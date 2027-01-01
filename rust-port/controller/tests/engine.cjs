@@ -40,6 +40,13 @@ function reader(stream) {
   };
 }
 
+/** The bit for the greeting. Like the engine, it refuses what its card can't do. */
+const attention = (plan, device) => {
+  const known = json('cards.json').cards[device.index]?.attention;
+  assert.ok(known ? known.includes(plan.attention) : !('attention' in plan), 'attention in the plan');
+  return plan.attention === 'precise' ? 2 ** 31 : 0;
+};
+
 async function prefill(file) {
   const a = json(file);
   if (a.mode) return require('./mock.cjs');
@@ -54,7 +61,7 @@ async function prefill(file) {
   assert.ok(['auto', 'direct'].includes(device.path)); // without it, the engine takes its slow portable kernels
   process.stdout.write(Buffer.concat([words(0x33474452, count(first, end), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
     words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0), Buffer.from(a.dflash2_target_sha256, 'hex'),
-    words(OFFER, a.tile_rows, a.states_mib === 64 ? 4 : 64, a.chats_mib === 0 ? 0 : 1024)]));
+    words(OFFER, a.tile_rows, a.states_mib === 64 ? 4 : 64, (a.chats_mib === 0 ? 0 : 1024) + attention(a, device))]));
   console.error('admission_and_load_ns,5000000');
   const read = reader(process.stdin);
   let last = 0, batches = 0, all = 0, resets = 0, tiles = 0, left = 0, state = EMPTY, last_row = 0, loaded;
@@ -129,6 +136,8 @@ async function serve(file) {
     assert.equal(b.subarray(56, 88).toString('hex'), plan.shards[0].sha256);
     assert.equal(b.readUInt32LE(88), OFFER);
     [l.tile, l.slots, l.chunks] = [92, 96, 100].map(i => b.readUInt32LE(i));
+    assert.equal(l.chunks >= 2 ** 31, config.attention === 'precise', 'different attention');
+    l.chunks %= 2 ** 31;
     }
     return up = true;
   };

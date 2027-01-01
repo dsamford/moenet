@@ -54,6 +54,39 @@ pub fn known_path(name: &str) -> bool {
     ["auto", "matrix", "direct"].contains(&name)
 }
 
+/// Which attention kernels calculate. All machines of a chain use the same.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Attention {
+    /// The same bits as the portable kernels. Every engine has them.
+    #[default]
+    Exact,
+    /// Faster on some cards, with other small differences.
+    Precise,
+}
+
+impl Attention {
+    /// The only place that says over which links a kind may be used. `precise`
+    /// has passed the questions, but not together with 8-bit values.
+    pub fn fits(self, network: &str) -> bool {
+        self == Self::Exact || network == "lan"
+    }
+
+    pub fn is_exact(&self) -> bool {
+        *self == Self::Exact
+    }
+}
+
+/// The best kind that this card may use, from the engine's `probe`. None for
+/// an engine that can't be told, which always uses the exact kernels.
+pub fn attention(probe: &Value, path: &str, owner: Option<Attention>) -> Option<Attention> {
+    let all = probe["attention"].as_array()?;
+    // The engine refuses a start file that contradicts these.
+    let own = ["MOENET_GFX1201", "MOENET_KERNELS"].iter().any(|k| std::env::var_os(k).is_some());
+    let precise = all.iter().any(|k| k == "precise") && path != "direct" && owner != Some(Attention::Exact) && !own;
+    Some(if precise { Attention::Precise } else { Attention::Exact })
+}
+
 /// The owner's file for `work --offer`.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,6 +110,9 @@ pub struct Allowed {
     /// Host memory for its waiting conversations.
     #[serde(default)]
     pub chats_mib: Option<u64>,
+    /// "exact" keeps the faster attention kernels out.
+    #[serde(default)]
+    pub attention: Option<Attention>,
 }
 
 impl Allowed {
@@ -128,6 +164,10 @@ pub struct Offer {
     pub capacity: u32,
     pub layer_ms: Option<Speed>,
     pub paths: Vec<String>,
+    /// The best kind that a coordinator may ask for. Older programs don't know
+    /// the word, so the usual one isn't sent.
+    #[serde(default, skip_serializing_if = "Attention::is_exact")]
+    pub attention: Attention,
     /// For each context from 4096 up to `capacity`, doubled each time.
     pub reach: Vec<Vec<usize>>,
 }
@@ -184,6 +224,8 @@ pub struct Assignment {
     /// The session's random number, for its report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Attention::is_exact")]
+    pub attention: Attention,
 }
 
 /// Cuts between routed layers as model blocks.
@@ -227,9 +269,10 @@ impl Allowed {
     }
 
     /// The owner's limit, or less if the card has less free memory.
-    async fn budget(&self) -> Result<u64> {
+    /// Also what the engine says about the card.
+    async fn budget(&self) -> Result<(u64, Value)> {
         let d = &self.device;
-        let v = ask(&self.engine.file, &["probe", &d.backend, &d.index.to_string()], "").await?;
+        let v = probe(&self.engine.file, &d.backend, d.index).await?;
         if v["product"] != d.product.as_str() || v["pci"] != d.pci.as_str() {
             return Err("the card isn't the one in the offer".into());
         }
@@ -239,7 +282,7 @@ impl Allowed {
         };
         match d.budget_mib.min(free) {
             0 => Err("the card has no free memory".into()),
-            n => Ok(n),
+            n => Ok((n, v)),
         }
     }
 
@@ -255,7 +298,7 @@ impl Allowed {
 
     pub async fn offer(&self) -> Result<Offer> {
         self.verify().await?;
-        let budget_mib = self.budget().await?;
+        let (budget_mib, card) = self.budget().await?;
         Offer {
             engine_sha256: self.engine.sha256.clone(),
             session: version(&self.engine.file).await,
@@ -265,9 +308,16 @@ impl Allowed {
             capacity: self.capacity,
             layer_ms: self.layer_ms,
             paths: self.device.paths.clone(),
+            attention: self.attention(&card, None).unwrap_or_default(),
             reach: self.reach(budget_mib, &self.device.paths[0], &contexts(self.capacity)).await?,
         }
         .check()
+    }
+
+    /// For the kernels `path`, or for all that the owner allows.
+    fn attention(&self, card: &Value, path: Option<&str>) -> Option<Attention> {
+        let other = || self.device.paths.iter().find(|p| *p != "direct").map_or("direct", String::as_str);
+        attention(card, path.unwrap_or_else(other), self.attention)
     }
 
     /// Refuses every request outside of the offer.
@@ -281,6 +331,9 @@ impl Allowed {
             return Err("unsupported assignment".into());
         }
         a.session.as_deref().map(report::check_session).transpose()?;
+        if !a.attention.fits(&a.network) {
+            return Err("the assignment asks for attention kernels that don't fit its link".into());
+        }
         if a.target_sha256 != self.model.sha256 {
             return Err("the assignment is for another model".into());
         }
@@ -295,7 +348,11 @@ impl Allowed {
 
     /// The engine's start file, or a refusal before it reads the whole model.
     pub async fn admission(&self, a: &Assignment) -> Result<Value> {
-        let budget = self.budget().await?;
+        let (budget, card) = self.budget().await?;
+        let best = self.attention(&card, Some(&a.path));
+        if a.attention != Attention::Exact && best != Some(a.attention) {
+            return Err("the assignment asks for attention kernels that this card or its owner doesn't allow".into());
+        }
         let ends = self.reach(budget, &a.path, &[a.capacity]).await?.pop().ok_or("no answer from the engine")?;
         let first = layer(a.first).ok_or("the assignment cuts through a layer")?;
         if ends.get(first).is_none_or(|most| Some(a.end) > block(*most)) {
@@ -314,6 +371,9 @@ impl Allowed {
             if let Some(mib) = mib {
                 v[name] = mib.into();
             }
+        }
+        if best.is_some() {
+            v["attention"] = json!(a.attention);
         }
         Ok(v)
     }
@@ -338,6 +398,11 @@ pub async fn reach(exe: &Path, model: &Path, stage: Value, contexts: &[u32], row
         return Err("unexpected answer from the engine".into());
     }
     Ok(all.into_iter().map(|o| o.ends).collect())
+}
+
+/// What the engine says about one card.
+pub async fn probe(exe: &Path, backend: &str, index: usize) -> Result<Value> {
+    ask(exe, &["probe", backend, &index.to_string()], "").await
 }
 
 /// One JSON line from a short run of the engine.
