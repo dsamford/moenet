@@ -6,6 +6,9 @@ version="0.1.0"
 publish=false
 license="MIT"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(apple_emulated)"] }
+
 [features]
 cuda=["dep:rayon"]
 qualification=[]

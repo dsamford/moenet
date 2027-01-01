@@ -648,6 +648,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hmac 0.13.0",
  "libc",
+ "moenet-macos",
  "moenet-reference",
  "moenet-tls",
  "moenet-transport",
@@ -665,6 +666,10 @@ dependencies = [
  "x509-parser",
  "zeroize",
 ]
+
+[[package]]
+name = "moenet-macos"
+version = "0.1.0"
 
 [[package]]
 name = "moenet-private-file"
