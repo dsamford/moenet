@@ -3,6 +3,7 @@
 //! Prediction depth is controlled by the speculative loop, not layer count.
 use moenet_reference::{
     gguf::Gguf,
+    rad::{Rad, NANO_IQ8R_SHA256},
     weights::{row_bytes, DType},
     Block, Family, Ffn, MixerKind, Result, Shape,
 };
@@ -168,6 +169,10 @@ fn validate(g: &Gguf, family: Family, bf16: bool) -> Result<()> {
 /// Authenticate the complete file before reserving any device memory.
 /// Keep the checkpoint immutable until the last tensor has been uploaded.
 pub fn open(family: Family, path: &Path) -> Result<Gguf> {
+    if path.is_absolute() && Rad::magic(path)? {
+        let rad = Rad::open_pinned(path, NANO_IQ8R_SHA256)?;
+        return Gguf::from_rad(rad, family)?.mtp();
+    }
     let p = pin(family);
     let len = path.metadata().map_err(|_| "missing MTP file")?.len();
     let bf16 = family == Family::Nano && len == BF16_BYTES;

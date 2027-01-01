@@ -12,12 +12,20 @@ const WORDS: usize = 9;
 
 /// Read and repack the matrix. Codes and scales keep their values.
 pub(super) fn read(path: &Path, vocab: usize, width: usize) -> Result<Vec<u32>> {
-    let w = Rad::open(path)?.draft_head(vocab, width)?;
+    words(&Rad::open(path)?.draft_head(vocab, width)?)
+}
+
+/// Device bytes of the repacked matrix.
+pub(super) fn bytes(vocab: usize, width: usize) -> u64 {
+    (vocab * (width / 128) * WORDS * 4) as u64
+}
+
+pub(super) fn words(w: &Weight) -> Result<Vec<u32>> {
     eprintln!(
         "draft_head,two_bit,sha256,{:x}",
         Sha256::digest(w.encoded())
     );
-    pack(&w)
+    pack(w)
 }
 
 /// Code 4m+k of a word moves from bit 2(4m+k) to bit 2(m+4k). A mask then
@@ -56,10 +64,18 @@ pub(super) struct RoughHead {
     groups: u32,
 }
 impl RoughHead {
-    pub(super) fn new(ctx: &mut Engine, full: &Matrix, words: &[u32]) -> Result<Self> {
-        let groups = full.k / 128;
+    /// False if this device packs the full matrix in a way `pick` can't read.
+    pub(super) fn supported(ctx: &Engine) -> bool {
         #[cfg(feature = "cuda")]
         if ctx.matrix && matches!(&ctx.gpu, Gpu::Cuda(_)) {
+            return false;
+        }
+        let _ = ctx;
+        true
+    }
+    pub(super) fn new(ctx: &mut Engine, full: &Matrix, words: &[u32]) -> Result<Self> {
+        let groups = full.k / 128;
+        if !Self::supported(ctx) {
             return Err("the 2-bit draft matrix does not read CUDA's packed layout yet".into());
         }
         if !is_int8(full.kind)

@@ -33,7 +33,8 @@ pub(crate) struct Coordinator {
 }
 
 impl Options {
-    fn plan(&self, family: Family, capacity: usize, tile: u32) -> Result<Plan> {
+    fn plan(&self, family: Family, files: &[Gguf], capacity: usize, tile: u32) -> Result<Plan> {
+        let named = self.dflash2.is_some() || !self.checkpoint.as_os_str().is_empty();
         // The generator also checks the target placement. Validate the draft
         // here so pricing and loading agree before either graph is allocated.
         let wide = tile == 512 && family == Family::Nano && self.backend() == "cuda";
@@ -46,6 +47,7 @@ impl Options {
             family: String::new(),
             strategy: self.strategy,
             checkpoint: self.checkpoint.clone(),
+            inside: !named && matches!(files, [f] if f.has_drafters()),
             draft_head: self.draft_head.clone(),
             dflash2: self.dflash2.clone().map(|checkpoint| dflash::Model {
                 checkpoint,
@@ -78,12 +80,12 @@ impl Options {
         capacity: usize,
         tile: u32,
     ) -> Result<()> {
-        let p = self.plan(family, capacity, tile)?;
+        let p = self.plan(family, files, capacity, tile)?;
         if p.strategy == Strategy::Dflash2 {
-            return dflash::price(&p.device, files);
+            return dflash::price(&p.device, files, p.inside);
         }
         let path = &self.checkpoint;
-        let file = once(&mut self.mtp, || draft_weights::open(family, path))?;
+        let file = once(&mut self.mtp, || mtp(family, &p, path, files))?;
         Session::price(family, &p, file)
     }
 
@@ -118,6 +120,13 @@ fn once<T>(slot: &mut Option<T>, open: impl FnOnce() -> Result<T>) -> Result<&mu
     slot.as_mut().ok_or("missing checkpoint".into())
 }
 
+fn mtp(family: Family, p: &Plan, path: &Path, files: &[Gguf]) -> Result<Gguf> {
+    match files {
+        [target] if p.inside => target.mtp(),
+        _ => draft_weights::open(family, path),
+    }
+}
+
 impl Coordinator {
     pub(crate) fn open(
         mut o: Options,
@@ -127,17 +136,17 @@ impl Coordinator {
         capacity: usize,
         tile: u32,
     ) -> Result<Self> {
-        let p = o.plan(family, capacity, tile)?;
+        let p = o.plan(family, files, capacity, tile)?;
         let active = if p.strategy == Strategy::Dflash2 {
             for s in stages {
                 s.ctx.taps = Some(vec![]);
             }
-            let path = &p.dflash2.as_ref().ok_or("missing DFlash2 file")?.checkpoint;
+            let path = p.dflash2.as_ref().map(|m| &*m.checkpoint);
             Active::Dflash(Box::new(dflash::Session::load(&p, path, files)?))
         } else {
             let mut file = match o.mtp.take() {
                 Some(file) => file,
-                None => draft_weights::open(family, &p.checkpoint)?,
+                None => mtp(family, &p, &p.checkpoint, files)?,
             };
             let session = Session::load(family, &p, &mut file, Engine::open)?;
             eprintln!(
@@ -353,24 +362,24 @@ fn only_nano_cuda_drafts_price_512_prompt_rows() -> Result<()> {
         .unwrap();
         for strategy in [Strategy::Dflash2, Strategy::Mtp] {
             options.strategy = strategy;
-            let p = options.plan(Family::Nano, 8192, 256)?;
+            let p = options.plan(Family::Nano, &[], 8192, 256)?;
             assert_eq!(p.strategy, strategy);
             assert_eq!(p.prompt_rows, 256);
-            let wide = options.plan(Family::Nano, 8192, 512);
+            let wide = options.plan(Family::Nano, &[], 8192, 512);
             assert_eq!(wide.is_ok(), backend == "cuda");
             if let Ok(p) = wide {
                 assert_eq!(p.strategy, strategy);
                 assert_eq!(p.prompt_rows, 512);
                 assert_eq!(p.pipeline, None);
             }
-            assert!(options.plan(Family::Flash, 8192, 512).is_err());
+            assert!(options.plan(Family::Flash, &[], 8192, 512).is_err());
             for n in [257, 511, 513, 1024] {
-                assert!(options.plan(Family::Nano, 8192, n).is_err());
+                assert!(options.plan(Family::Nano, &[], 8192, n).is_err());
             }
         }
         for depth in [0, 8] {
             options.depth = depth;
-            assert!(options.plan(Family::Nano, 8192, 512).is_err());
+            assert!(options.plan(Family::Nano, &[], 8192, 512).is_err());
         }
     }
     Ok(())
