@@ -18,8 +18,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -52,7 +51,10 @@ struct Session {
 const FAMILY: &str = "nano";
 /// So many starts in a row without success end this program.
 const TRIES: u32 = 5;
-/// A run of this length counts as a success.
+/// The same part may fail this often in a row while it loads. Then the cause
+/// stays, for example too little memory, and loading again only takes time.
+const LOADS: u32 = 2;
+/// An engine that answered for so long counts as a success.
 const STABLE: Duration = Duration::from_secs(60);
 /// A lost worker may come back for so long. Then others may take its layers.
 const AWAY: Duration = Duration::from_secs(30);
@@ -328,11 +330,11 @@ pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) 
     let s = Session::open(path)?;
     platform::one_engine(&folder)?;
     let mut failures = 0;
+    let mut starts = Starts::default();
     let mut next = None;
     let doubts = Doubts::default();
     loop {
-        let began = Instant::now();
-        match once(&folder, &s, next.take(), &doubts, &mut stop).await {
+        match once(&folder, &s, next.take(), &doubts, &mut starts, &mut stop).await {
             Ok(None) => return Ok(()),
             Ok(chosen) => {
                 next = chosen;
@@ -342,7 +344,7 @@ pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) 
             Err(e) if e.is::<Final>() => return Err(e),
             Err(e) => {
                 eprintln!("moenet_session,failed,{e}");
-                failures = if began.elapsed() > STABLE { 1 } else { failures + 1 };
+                failures = if starts.stable() { 1 } else { failures + 1 };
                 if failures >= TRIES {
                     return Err(format!("{TRIES} starts in a row failed, the last one: {e}").into());
                 }
@@ -356,6 +358,37 @@ pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) 
     }
 }
 
+/// What earlier starts tell about the next one.
+#[derive(Default)]
+struct Starts {
+    /// Failures while loading since an engine last served, by the worker
+    /// whose part it was. None is this machine.
+    loads: HashMap<Option<String>, u32>,
+    /// When the last engine began to serve.
+    serving: Option<Instant>,
+}
+
+impl Starts {
+    /// The time for loading doesn't count, or a large model that never loads
+    /// would be tried for ever.
+    fn stable(&self) -> bool {
+        self.serving.is_some_and(|t| t.elapsed() > STABLE)
+    }
+
+    fn ended(&mut self, serving: Option<Instant>, part: Option<&str>) {
+        self.serving = serving;
+        if serving.is_some() {
+            self.loads.clear();
+        } else {
+            *self.loads.entry(part.map(Into::into)).or_default() += 1;
+        }
+    }
+
+    fn hopeless(&self, part: Option<&str>) -> bool {
+        self.loads.get(&part.map(Into::into)).is_some_and(|n| *n >= LOADS)
+    }
+}
+
 /// None after the owner's stop, or the chain for the next engine. An engine
 /// that ends by itself is an error.
 async fn once(
@@ -363,6 +396,7 @@ async fn once(
     s: &Session,
     next: Option<Chosen>,
     doubts: &Doubts,
+    starts: &mut Starts,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Option<Chosen>> {
     let chosen = match next {
@@ -372,6 +406,11 @@ async fn once(
             _ = stop.wait_for(|s| *s) => return Ok(None),
         },
     };
+    // `prepare` has left it out if it could.
+    if let Some(id) = chosen.ranges.iter().map(|r| &chosen.all[r.worker].id).find(|id| starts.hopeless(Some(id))) {
+        return Err(Final(format!("the part of worker {id} failed {LOADS} times while it loaded, and no chain without it is possible. Its log says why. Too little free memory on its card is one cause")).into());
+    }
+    starts.serving = None;
     let config = write(folder, s, &chosen)?;
     let mut engine = Command::new(&s.engine.file);
     // Ctrl-C in a terminal is for this program only.
@@ -388,17 +427,21 @@ async fn once(
     let stdin = child.stdin.take();
     let log = child.stderr.take().ok_or("no log from the engine")?;
     let broken = Arc::new(Broken::default());
-    let serving = Arc::new(AtomicBool::new(false));
+    let serving = Arc::new(OnceLock::new());
     let failed = Arc::new(Mutex::new(None));
     let log = tokio::spawn(follow(log, broken.clone(), failed.clone(), serving.clone()));
     let next = tokio::select! {
         r = child.wait() => {
             let _ = timeout(Duration::from_secs(5), log).await;
             let mut why = format!("the engine ended with {}", r?);
-            if !serving.load(Ordering::Relaxed) {
-                if let Some(id) = &*failed.lock().unwrap() {
-                    doubts.add(id, 1);
+            let failed: Option<String> = failed.lock().unwrap().take();
+            starts.ended(serving.get().copied(), failed.as_deref());
+            if serving.get().is_none() {
+                if let Some(id) = failed {
+                    doubts.add(&id, 1);
                     why += &format!(", because the part of worker {id} failed. Its log says why");
+                } else if starts.hopeless(None) {
+                    return Err(Final(format!("{why} {LOADS} times while it loaded. Its last lines say why")).into());
                 }
             }
             return Err(why.into());
@@ -406,7 +449,7 @@ async fn once(
         _ = stop.wait_for(|s| *s) => None,
         c = replacement(folder, s, &chosen, &broken, doubts) => Some(c),
     };
-    let serving = serving.load(Ordering::Relaxed);
+    let serving = serving.get().is_some();
     if !finish(&mut child, stdin, &ask, serving).await? {
         // After a lost worker, and while it loads, an engine often can't end
         // without an error. It has ended, and that is enough here.
@@ -447,8 +490,8 @@ impl Troubles {
 }
 
 /// Ends only with another chain, for a worker that was lost and stays away,
-/// refuses its part now, or was lost again and again. Until then the engine keeps its layers, and uses the
-/// old links again once it can.
+/// refuses its part now, or was lost again and again. Until then the engine
+/// keeps its layers, and uses the old links again once it can.
 async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broken, doubts: &Doubts) -> Chosen {
     let mut since = None;
     let (mut said, mut pause) = (String::new(), LOOK);
@@ -464,7 +507,7 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             since = None;
             continue;
         }
-        let blamed: Vec<&str> = chosen.refusing(broken).chain(failing).collect();
+        let blamed: Vec<&str> = chosen.refusing(broken).chain(failing.iter().copied()).collect();
         match all_here(folder, chosen).await {
             Ok(true) if !blamed.is_empty() => {
                 since = None;
@@ -478,6 +521,17 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             _ => continue,
         }
         match prepare(folder, s, &chosen.all, doubts).await {
+            // With fewer layers, a worker that refuses its part may take it.
+            // One that fails again and again wouldn't get better. Another
+            // worker may only be connecting again, so this looks a few times.
+            Ok(c) if failing.iter().any(|id| c.ranges.iter().any(|r| c.all[r.worker].id == *id)) => {
+                eprintln!("moenet_waiting,there is no chain without worker {} now", failing.join(" and "));
+                if pause < AWAY {
+                    pause = (pause * 2).min(AWAY);
+                    continue;
+                }
+                pause = LOOK;
+            }
             // Loading everything again for the same chain helps nobody.
             Ok(c) if c.chain() != chosen.chain() => return c,
             Ok(_) => eprintln!("moenet_waiting,there is no better chain than the present one"),
@@ -565,7 +619,7 @@ async fn follow(
     log: impl tokio::io::AsyncRead + Unpin,
     broken: Arc<Broken>,
     failed: Arc<Mutex<Option<String>>>,
-    serving: Arc<AtomicBool>,
+    serving: Arc<OnceLock<Instant>>,
 ) {
     let mut log = BufReader::new(log);
     let mut line = vec![];
@@ -573,7 +627,7 @@ async fn follow(
         let text = String::from_utf8_lossy(&line);
         eprintln!("{}", text.trim_end());
         if let Some(address) = text.strip_prefix("serving,") {
-            serving.store(true, Ordering::Relaxed);
+            serving.get_or_init(Instant::now);
             eprintln!("moenet_serving,{}", address.trim_end());
         }
         let first = |s: &str| s.split(',').next().and_then(|n| n.trim_end().parse().ok());
@@ -597,6 +651,25 @@ fn a_worker_is_doubted_after_two_failures() {
     d.add("a", 1);
     d.add("b", 2);
     assert!(d.about("a") && d.about("b"));
+}
+
+#[test]
+fn a_part_that_never_loads_ends_the_session() {
+    let mut s = Starts::default();
+    for part in [None, Some("a")] {
+        s.ended(None, part);
+        assert!(!s.hopeless(part) && !s.stable());
+        s.ended(None, part);
+        // Also after a long time, because only serving counts.
+        assert!(s.hopeless(part) && !s.stable());
+    }
+    assert!(!s.hopeless(Some("b")));
+    s.ended(Some(Instant::now()), None);
+    assert!(!s.hopeless(None) && !s.hopeless(Some("a")) && !s.stable());
+    if let Some(t) = Instant::now().checked_sub(2 * STABLE) {
+        s.ended(Some(t), None);
+        assert!(s.stable());
+    }
 }
 
 #[test]
