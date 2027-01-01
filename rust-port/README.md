@@ -1,5 +1,7 @@
 # Moenet Rust port
 
+For the 130-episode calibration, see the [Rust pilot and lab handoff](pilot/README.md). It includes multilingual programming problems, long-answer controls and cost per accepted outcome.
+
 See [Nano and Flash kernel fusion](KERNEL-FUSION.md), [two half-width HIP cards](HALF-WIDTH.md), [distributed Nano and INT8 links](DISTRIBUTED-DFLASH2.md), [native DFlash2 and MTP](DFLASH2.md), [the multi-card and sampling test plan](NATIVE-ROUND.md), [authenticated transport](transport/README.md), the [R9700 kernel and accuracy handoff](R9700-HANDOFF.md) and [wide Nano and Flash worker results](WIDE-COORDINATOR.md) for the current qualification paths.
 
 ## Testing from main
