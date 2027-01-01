@@ -136,6 +136,10 @@ pub struct Stage {
     // Set only by authenticated generate placement. Never read from a stage JSON.
     #[serde(skip)]
     offloaded: Vec<std::ops::Range<usize>>,
+    /// Bytes that the owner loads after this stage, such as the vocabulary
+    /// head. Never read from a stage JSON.
+    #[serde(skip)]
+    later: u64,
     pub first: usize,
     pub end: usize,
     device: Card,
@@ -316,8 +320,8 @@ struct Layout {
 }
 impl Layout {
     /// Transfer boxes for `Segment::overlap_ahead`, behind everything else.
-    /// A card without room for them keeps the plan that it had.
-    fn add_boxes(&mut self, d: Config, limits: Limits, bytes: &mut u64, budget: u64) {
+    /// A card without room for them and for `later` keeps the plan it had.
+    fn add_boxes(&mut self, d: Config, limits: Limits, bytes: &mut u64, later: u64, budget: u64) {
         let words = limits.max_rows as u64 * (d.width * d.streams) as u64;
         let Some((first, middle)) = reserve(self.words, words) else {
             return;
@@ -327,7 +331,7 @@ impl Layout {
         };
         // The arena's share of `bytes` grows by what alignment adds too.
         let total = *bytes + 4 * u64::from(end - self.words);
-        if total <= budget {
+        if total.checked_add(later).is_some_and(|all| all <= budget) {
             self.s.boxes = Some([first, second]);
             self.words = end;
             *bytes = total;
@@ -591,7 +595,8 @@ fn plan_segment(
         }
     }
     if run_ahead() {
-        owner.add_boxes(f.config(), limits, &mut bytes[0], stage.device.budget()?);
+        let budget = stage.device.budget()?;
+        owner.add_boxes(f.config(), limits, &mut bytes[0], stage.later, budget);
     }
     Ok((owner, bytes))
 }
@@ -2126,15 +2131,28 @@ fn transfer_boxes_never_cost_a_stage_its_place() -> Result<()> {
     let (first, middle) = reserve(plain.words, u64::from(words)).unwrap();
     let (second, last) = reserve(middle, u64::from(words)).unwrap();
     let full = 4 + 4 * u64::from(last);
-    for (budget, fits) in [(full, true), (full - 1, false), (used, false)] {
+    // The boxes alone would fit, but not together with a vocabulary head.
+    let head = 816 << 20;
+    for (budget, later, fits) in [
+        (full, 0, true),
+        (full - 1, 0, false),
+        (used, 0, false),
+        (full + head, head, true),
+        (full + head - 1, head, false),
+        (full, head, false),
+        (used + head, head, false),
+        (u64::MAX, u64::MAX, false),
+    ] {
         let (mut plan, mut bytes) = (layout(0..2, Family::Nano, limits)?, used);
-        plan.add_boxes(Family::Nano.config(), limits, &mut bytes, budget);
+        plan.add_boxes(Family::Nano.config(), limits, &mut bytes, later, budget);
         let (boxes, end, total) = if fits {
             (Some([first, second]), last, full)
         } else {
             (None, plain.words, used)
         };
         assert_eq!((plan.s.boxes, plan.words, bytes), (boxes, end, total));
+        // So a plan that fits without the boxes is never refused for them.
+        assert!(bytes.saturating_add(later) <= budget || used.saturating_add(later) > budget);
     }
     Ok(())
 }
