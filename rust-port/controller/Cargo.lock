@@ -572,6 +572,7 @@ dependencies = [
  "moenet-reference",
  "moenet-tls",
  "moenet-transport",
+ "moenet-windows",
  "rustix",
  "rustls",
  "serde",
@@ -633,6 +634,14 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "x509-parser",
+]
+
+[[package]]
+name = "moenet-windows"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

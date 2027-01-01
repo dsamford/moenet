@@ -101,25 +101,16 @@ mod system {
 #[cfg(windows)]
 mod system {
     use super::*;
+    use moenet_windows as calls;
     use std::{
         pin::Pin,
-        process::{Command, Output},
         task::{Context, Poll},
         time::Duration,
     };
     use tokio::{
         io::{AsyncRead, AsyncWrite, ReadBuf},
-        net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
+        net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer},
     };
-
-    fn tool(name: &str, args: &[&str]) -> Result<Output> {
-        let root = std::env::var_os("SystemRoot").ok_or("SystemRoot isn't set")?;
-        let out = Command::new(Path::new(&root).join("System32").join(name)).args(args).output()?;
-        if !out.status.success() {
-            return Err(format!("{name} failed").into());
-        }
-        Ok(out)
-    }
 
     /// A new folder inherits nothing and belongs to one user. Its rights and
     /// those of its files are checked at every start, also after a start that
@@ -129,32 +120,20 @@ mod system {
         if !std::fs::symlink_metadata(dir)?.is_dir() {
             return Err("use a private state folder".into());
         }
-        let out = tool("whoami.exe", &["/user", "/fo", "csv", "/nh"])?;
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let sid: String = text
-            .find("S-1-")
-            .map(|i| text[i..].chars().take_while(|c| *c == 'S' || *c == '-' || c.is_ascii_digit()).collect())
-            .ok_or("cannot identify the owner of the state folder")?;
-        let path = dir.to_str().ok_or("expected a readable state path")?;
+        let user = calls::user()?;
         if std::fs::read_dir(dir)?.next().is_none() {
-            tool("icacls.exe", &[path, "/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F")])?;
+            calls::protect(dir, &user)?;
         }
-        // The path goes through the environment, never into the script.
-        let script = "$ErrorActionPreference='Stop'; $d=$env:MOENET_DIR; \
-            [Console]::WriteLine([IO.Directory]::GetAccessControl($d).Sddl); \
-            foreach($f in [IO.Directory]::GetFiles($d)){[Console]::WriteLine([IO.File]::GetAccessControl($f).Sddl)}";
-        let root = std::env::var_os("SystemRoot").ok_or("SystemRoot isn't set")?;
-        let out = Command::new(Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("MOENET_DIR", path)
-            .output()?;
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let mut all = text.lines();
-        let good = out.status.success()
-            && all.next().is_some_and(|l| private_sddl(l, &sid, true))
-            && all.all(|l| private_sddl(l, &sid, false));
+        let mut good = private_sddl(&calls::rights(dir)?, &user, true);
+        for f in std::fs::read_dir(dir)? {
+            let f = f?;
+            // Folders are checked when they are opened as state folders.
+            if !f.file_type()?.is_dir() {
+                good &= private_sddl(&calls::rights(&f.path())?, &user, false);
+            }
+        }
         if !good {
-            return Err(format!("other users may open {path}. Use a new state folder").into());
+            return Err(format!("other users may open {}. Use a new state folder on an NTFS disk", dir.display()).into());
         }
         Ok(())
     }
@@ -200,10 +179,11 @@ mod system {
     pub struct Listener(NamedPipeServer, String);
 
     impl Listener {
-        /// The pipe has an unguessable name. Its token is in the private folder.
+        /// Only this user can open the pipe. It also has an unguessable name,
+        /// and its token is in the private folder.
         pub fn bind(_state: &Path, name: &str) -> Result<Self> {
             let path = format!(r"\\.\pipe\{name}");
-            let first = ServerOptions::new().first_pipe_instance(true).create(&path)?;
+            let first = calls::pipe(&path, true)?;
             Ok(Self(first, path))
         }
 
@@ -213,7 +193,7 @@ mod system {
 
         pub async fn accept(&mut self) -> Result<Stream> {
             self.0.connect().await?;
-            let next = ServerOptions::new().create(&self.1)?;
+            let next = calls::pipe(&self.1, false)?;
             Ok(Stream::Server(std::mem::replace(&mut self.0, next)))
         }
     }
@@ -233,8 +213,22 @@ mod system {
         std::env::var("COMPUTERNAME").unwrap_or_default()
     }
 
+    /// Ctrl-C, Ctrl-Break, a closed window, or the end of the login session.
+    /// For the last two, Windows ends this program after some seconds. An
+    /// engine has no window, sees its closed input and ends in order.
     pub async fn stopped() {
-        let _ = tokio::signal::ctrl_c().await;
+        use tokio::signal::windows as on;
+        let all = || Ok::<_, std::io::Error>((on::ctrl_break()?, on::ctrl_close()?, on::ctrl_logoff()?, on::ctrl_shutdown()?));
+        match all() {
+            Ok((mut a, mut b, mut c, mut d)) => tokio::select! {
+                _ = tokio::signal::ctrl_c() => (),
+                _ = a.recv() => (),
+                _ = b.recv() => (),
+                _ = c.recv() => (),
+                _ = d.recv() => (),
+            },
+            Err(_) => drop(tokio::signal::ctrl_c().await),
+        }
     }
 
     /// Windows has nothing for this. The engine ends once it has loaded.
