@@ -326,15 +326,15 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         }
     };
     if overlapped {
-        // The drafter's window goes through the serial loop below, which
-        // also captures its features. Whole tiles keep the serial boundaries.
+        // Whole tiles keep the serial boundaries. The serial loop below takes
+        // the last rows. For DFlash2 these fill its window and it captures
+        // their features. MTP gets every earlier tile as it leaves the cards.
         let end = match &draft {
-            Some(c) => {
-                let window = c
-                    .window()
-                    .ok_or("overlapped prefill supports only DFlash2")?;
-                target_prefill::overlap_end(p.tokens.len(), limits.max_rows, window)
-            }
+            Some(c) => target_prefill::overlap_end(
+                p.tokens.len(),
+                limits.max_rows,
+                c.window().unwrap_or(1),
+            ),
             None => p.tokens.len(),
         };
         for stage in &mut stages {
@@ -375,12 +375,19 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
                         prefixes.push((end, id, format!("{:x}", Sha256::digest(&logits))));
                     }
                 }
+                if let Some(c) = draft.as_mut().filter(|c| c.window().is_none()) {
+                    // The earlier stages may be one tile ahead. MTP reads only
+                    // the last one's output.
+                    let last = readout(&rows, &read, &norm, cfg.rms_eps)?;
+                    let chunk = &p.tokens[pos..pos + n];
+                    c.commit(std::slice::from_mut(stage), chunk, last, 0, 0)?;
+                }
                 progress(pos, pos + n);
                 pos += n;
                 Ok(std::mem::replace(&mut residual, rows))
             },
         )?;
-        if let Some(c) = &mut draft {
+        if let Some(c) = draft.as_mut().filter(|c| c.window().is_some()) {
             c.skip(&mut stages, pos, p.tokens.len())?;
         }
     }
