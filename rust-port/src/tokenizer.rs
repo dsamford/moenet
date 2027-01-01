@@ -287,6 +287,9 @@ impl crate::grammar::Vocabulary for Tokenizer {
     fn named(&self, text: &str) -> Option<u32> {
         self.vocab.get(text.as_bytes()).copied()
     }
+    fn split(&self, text: &str) -> Vec<u32> {
+        self.encode(text, false, false).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]

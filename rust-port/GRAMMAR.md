@@ -35,8 +35,9 @@ Only one of `grammar`, `json_schema` and `response_format` can be used.
 * **The model is asked first.** Its token stays if it fits. An answer that fits by itself is therefore not changed.
 * **Greedy answers** otherwise take the best token that fits. **Sampled answers** draw again, among the tokens that fit and that the first draw could have returned. This gives exactly the free distribution under the condition that the token fits. If there is no such token, the sampling limits apply again to the best 32 that fit (with `top_k`: that many).
 * **Drafting goes on.** Guesses that do not fit are dropped, the rest are confirmed as usual. Replacement draws depend only on seed, position and token, so the same answer comes out with and without drafting.
+* **Guesses from the grammar** (`MOENET_GRAMMAR_DRAFTS=1`, off by default, needs a drafter). Once the answer is a JSON schema's text, keys, colons, brackets and opening quotes up to the next free value are nearly certain. They replace the drafter's guesses or follow them, up to seven guesses in all. Spaces and line breaks are copied from the answer so far. In other grammars only bytes without an alternative are guessed. The model checks every guess, so a wrong one costs a row and changes nothing. In 135 recorded answers, with a simulated drafter, 9 to 11% more tokens came from each round. The speed on cards has not been measured yet.
 * **The answer can end only where the grammar can.** `finish_reason` `length` means that the limit came first: do not parse such an answer. A grammar that needs too much work, or that leads to a place where no token fits, ends the answer with an error.
-* Reports and logs contain counts only: tokens checked and replaced, guesses dropped.
+* Reports and logs contain counts only: tokens checked and replaced, guesses dropped and added.
 
 Scores are read from the card only for a token that does not fit, one row of 1 MiB.
 
