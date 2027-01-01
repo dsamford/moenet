@@ -244,8 +244,8 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     let mut prefixes = Vec::new();
     let overlapped = match option("MOENET_LOCAL_OVERLAP")?.as_deref() {
         None | Some("0") => false,
-        Some("1") if draft.is_none() && policy.width == policy.frame => true,
-        Some("1") => return Err("overlapped prefill has no drafter or wider coordinator".into()),
+        Some("1") if policy.width == policy.frame => true,
+        Some("1") => return Err("overlapped prefill has no wider coordinator".into()),
         _ => return Err("invalid MOENET_LOCAL_OVERLAP".into()),
     };
     // Wall time at each 8,192 positions shows how the rate changes with context.
@@ -255,7 +255,22 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         }
     };
     if overlapped {
-        let mut chunks = p.tokens.chunks(limits.max_rows);
+        // The drafter's window goes through the serial loop below, which
+        // also captures its features. Whole tiles keep the serial boundaries.
+        let end = match &draft {
+            Some(c) => {
+                let window = c
+                    .window()
+                    .ok_or("overlapped prefill supports only DFlash2")?;
+                let early = p.tokens.len().saturating_sub(window);
+                early - early % limits.max_rows
+            }
+            None => p.tokens.len(),
+        };
+        for stage in &mut stages {
+            stage.ctx.taps = None;
+        }
+        let mut chunks = p.tokens[..end].chunks(limits.max_rows);
         let mut fed = 0;
         Segment::overlap(
             &mut stages,
@@ -296,6 +311,9 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
                 Ok(())
             },
         )?;
+        if let Some(c) = &mut draft {
+            c.skip(&mut stages, pos, p.tokens.len())?;
+        }
     }
     for chunk in p.tokens[pos..].chunks(limits.max_rows) {
         let batch = policy.batch(pos, chunk.len())?;
