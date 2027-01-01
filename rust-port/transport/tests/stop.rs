@@ -60,7 +60,7 @@ impl Case {
     /// Complete batches. A cut one is an error.
     fn batches(&self) -> usize {
         let text = fs::read_to_string(self.0.join("plan.log")).unwrap();
-        assert!(text.len() % 2 == 0 && text.as_bytes().chunks(2).all(|b| b == b"<>"), "cut batch: {text}");
+        assert!(text.len().is_multiple_of(2) && text.as_bytes().chunks(2).all(|b| b == b"<>"), "cut batch: {text}");
         text.len() / 2
     }
 }

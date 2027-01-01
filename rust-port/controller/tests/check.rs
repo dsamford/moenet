@@ -157,7 +157,7 @@ fn sha(b: &[u8]) -> String {
 /// Complete batches of the stand-in engine. None while one is running.
 fn batches(plan: &str) -> Option<usize> {
     let text = fs::read_to_string(Path::new(plan).with_extension("log")).unwrap_or_default();
-    (text.len() % 2 == 0 && text.as_bytes().chunks(2).all(|b| b == b"<>")).then_some(text.len() / 2)
+    (text.len().is_multiple_of(2) && text.as_bytes().chunks(2).all(|b| b == b"<>")).then_some(text.len() / 2)
 }
 
 fn until(what: &str, limit: Duration, ok: impl Fn() -> bool) {
