@@ -333,6 +333,16 @@ impl Gpu {
     pub fn finish(&mut self) -> Result<()> {
         call!(self, finish())
     }
+    /// Whether everything launched is complete, without waiting for it. CUDA
+    /// has no such question here yet and waits.
+    pub(crate) fn idle(&mut self) -> Result<bool> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(g) => g.finish().map(|()| true),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.idle(),
+        }
+    }
 }
 
 fn valid_tile(label: &str, columns: u32, threads: u32) -> bool {

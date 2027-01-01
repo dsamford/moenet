@@ -71,6 +71,9 @@ impl Endpoint {
     }
 }
 
+/// Most frames on their way to a worker and back.
+const MOST: usize = moenet_reference::prefill::MAX_DEPTH as usize;
+
 pub(super) struct Pipe {
     child: Child,
     writer: Option<SyncSender<Vec<u8>>>,
@@ -121,7 +124,9 @@ impl Pipe {
         // One coordinator call emits at most one tile, its frames and a few
         // control messages. Session limits them to what the worker offered.
         let (tx, rx) = sync_channel::<Vec<u8>>(256);
-        let (send, replies_rx) = sync_channel(2);
+        // Room for a full window. A prompt pipeline takes replies only between
+        // other steps, and a link that stands still must not stop the worker.
+        let (send, replies_rx) = sync_channel(MOST + 2);
         let mut pipe = Self {
             child,
             timeout,
@@ -179,6 +184,17 @@ impl Pipe {
     pub fn read(&self) -> Result<Vec<u8>> {
         self.receive(lifetime::boundary)?
             .ok_or("premature remote EOF".into())
+    }
+    /// The next reply, if it is here.
+    pub fn poll(&self) -> Result<Option<Vec<u8>>> {
+        match self.replies.try_recv() {
+            Ok(reply) => Ok(Some(reply?.ok_or("premature remote EOF")?)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err("transport reader exited".into()),
+        }
+    }
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
     /// Whether the link still stands and owes nothing. Only between answers.
     pub fn idle(&mut self) -> bool {

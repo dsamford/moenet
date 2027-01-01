@@ -115,9 +115,15 @@ fn main() -> Result<()> {
         [cmd, backend, index] if cmd == "probe" => {
             let mut dev = driver::Gpu::open(backend, index.parse().map_err(|_| "bad ordinal")?)?;
             let matrix = dev.select_path("auto")?;
+            let precise = backend == "hip" && dev.architecture().as_deref() == Some("gfx1201");
+            let attention = if precise {
+                &["exact", "precise"][..]
+            } else {
+                &["exact"]
+            };
             println!(
                 "{}",
-                serde_json::json!({"backend":backend,"product":dev.name(),"pci":dev.pci(),"free":dev.free_bytes(),"max_allocation":dev.max_allocation(),"matrix":dev.matrix_info(),"architecture":dev.architecture(),"automatic":if matrix {"matrix"}else{"direct"}})
+                serde_json::json!({"backend":backend,"product":dev.name(),"pci":dev.pci(),"free":dev.free_bytes(),"max_allocation":dev.max_allocation(),"matrix":dev.matrix_info(),"architecture":dev.architecture(),"automatic":if matrix {"matrix"}else{"direct"},"attention":attention})
             );
             Ok(())
         }

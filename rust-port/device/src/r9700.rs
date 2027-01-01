@@ -154,6 +154,60 @@ pub(crate) fn pack_requested() -> Result<bool, String> {
     Ok(false)
 }
 
+/// Which attention kernels a session runs, as its start file names them.
+/// `exact` writes the same bits as the earlier kernels, `precise` is
+/// `online,precise`. Two programs of one session have to run the same kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Attention {
+    Exact,
+    Precise,
+}
+impl Attention {
+    pub fn label(precise: bool) -> &'static str {
+        if precise {
+            "precise"
+        } else {
+            "exact"
+        }
+    }
+}
+
+/// `online` alone is for comparisons of kernels and has no name in a session.
+#[cfg(any(feature = "hip", test))]
+fn agrees(flags: u32, want: Attention) -> bool {
+    flags & (ONLINE | PRECISE)
+        == match want {
+            Attention::Exact => 0,
+            Attention::Precise => ONLINE | PRECISE,
+        }
+}
+
+/// The start file names the kernels. A variable that says something else is an
+/// error, so the file tells the truth. Before the first device opens.
+pub(crate) fn attention(want: Attention) -> Result<(), String> {
+    #[cfg(feature = "hip")]
+    {
+        use crate::driver::selection;
+        let flags = match selection::explicit("MOENET_GFX1201")? {
+            Some(value) => parse_profile(&value).ok_or("invalid MOENET_GFX1201 profile")?,
+            None if selection::baseline()? => 0,
+            None if want == Attention::Precise => return scored_session(),
+            None if SCORED.load(std::sync::atomic::Ordering::Acquire) => ONLINE | PRECISE,
+            None => 0,
+        };
+        if !agrees(flags, want) {
+            return Err("the chosen kernels contradict the attention in the plan".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "hip"))]
+    match want {
+        Attention::Exact => Ok(()),
+        Attention::Precise => Err("precise attention needs an R9700".into()),
+    }
+}
+
 /// Set before the first device opens, see `scored_session`.
 #[cfg(feature = "hip")]
 static SCORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -242,6 +296,13 @@ impl super::Gpu {
         let _ = (bit, ALL);
         false
     }
+    /// Whether this card runs the precise attention kernels.
+    pub(crate) fn precise(&self) -> Result<bool, String> {
+        match (self.gfx1201(ONLINE), self.gfx1201(PRECISE)) {
+            (true, false) => Err("online attention without precise is for tests only".into()),
+            (online, _) => Ok(online),
+        }
+    }
     /// Whether this card runs any gfx1201 kernels, chosen automatically or
     /// with `MOENET_GFX1201`. Both keep fusion on, so that comparing two
     /// lists compares only the kernels.
@@ -269,6 +330,26 @@ mod tests {
             parse_profile(automatic(true)),
             Some(flags | ONLINE | PRECISE)
         );
+    }
+
+    #[test]
+    fn a_start_file_and_a_variable_have_to_agree() {
+        use crate::driver::selection;
+        let (exact, precise) = (Attention::Exact, Attention::Precise);
+        for (list, kind) in [
+            (selection::GFX1201, Some(exact)),
+            (selection::GFX1201_SCORED, Some(precise)),
+            ("off", Some(exact)),
+            ("all,joined,online", None),
+        ] {
+            let flags = parse_profile(list).unwrap();
+            assert_eq!(agrees(flags, exact), kind == Some(exact), "{list}");
+            assert_eq!(agrees(flags, precise), kind == Some(precise), "{list}");
+        }
+        let read = serde_json::from_str::<Attention>;
+        assert_eq!(read("\"exact\"").unwrap(), exact);
+        assert_eq!(read("\"precise\"").unwrap(), precise);
+        assert!(read("\"online\"").is_err());
     }
 
     #[test]

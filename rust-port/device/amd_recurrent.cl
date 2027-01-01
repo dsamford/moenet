@@ -125,7 +125,8 @@ MN_ENTRY void amd_rnn_update(__global uint *a, __global const uint *w, mn_parame
 // The group also does the work of rnn_conv and rnn_prepare for its head, with
 // the same operations. Nobody else reads their results. Of the convolution
 // ring it writes only the rows that a rollback to one of the kept states can
-// need. Each wave prepares one of the four vectors for half of the next rows.
+// need. Each wave prepares one of the four vectors for half of the next rows,
+// and the lanes of one value channel share out the rows of that channel.
 #define RNN_AHEAD 8u
 #ifndef MN_KEEP
 // The compiler must not move the read behind this point.
@@ -133,10 +134,11 @@ MN_ENTRY void amd_rnn_update(__global uint *a, __global const uint *w, mn_parame
 #endif
 #define RNN_CHANNELS 8
 #define RNN_HALF (RNN_AHEAD / 2u)
+#define RNN_PAIR (RNN_AHEAD / 4u)
 typedef struct {
     float vector[(RNN_HALF + 3u) * 4u];
-    float value[RNN_AHEAD * 3u];
-    float gate[RNN_AHEAD];
+    float value[(RNN_PAIR + 3u) * 3u];
+    float gate[RNN_PAIR];
     float factor;
 } amd_rnn_block;
 
@@ -161,13 +163,15 @@ static inline __attribute__((always_inline)) void amd_rnn_read(
 #pragma unroll
         for (uint r = 0u; r < 4u; ++r) b->vector[j * 4u + r] = as_float(a[src + r * 32u]);
     }
+    // Lanes 8 * n to 8 * n + 7 read for the rows 2 * n and 2 * n + 1.
+    int own = (int)(from + (lane >> 3) * RNN_PAIR);
 #pragma unroll
-    for (uint j = 0u; j < RNN_AHEAD; ++j) {
-        uint src = amd_rnn_place(p, past, (int)(from + j)) + channel;
+    for (uint j = 0u; j < RNN_PAIR + 3u; ++j) {
+        uint src = amd_rnn_place(p, past, own + (int)j - 3) + channel;
 #pragma unroll
         for (uint step = 0u; step < 3u; ++step)
             b->value[j * 3u + step] = as_float(a[src + 4u * keys + step * heads * 64u]);
-        b->gate[j] = as_float(a[src + heads * 704u]);
+        if (j >= 3u) b->gate[j - 3u] = as_float(a[src + heads * 704u]);
     }
     b->factor = as_float(a[amd_rnn_place(p, past, (int)(from + ((tid >> 2) & (RNN_AHEAD - 1u))))
         + heads * 768u + (tid & 3u) * heads + head]);
@@ -233,6 +237,8 @@ MN_ENTRY void amd_rnn_scan(__global uint *a, __global const uint *w, mn_paramete
     // Four rows of the query and three keys, and of the decay and three gains.
     __local float vector[RNN_AHEAD * 4 * 128];
     __local float factor[RNN_AHEAD * 4];
+    // The three values and the gate of every channel, for each row.
+    __local float value[RNN_AHEAD * 4 * 64];
     uint state = p[2] + (head * 64u + wave * 8u) * 128u + lane, initial = state + slot * snapshot;
     float s[4 * RNN_CHANNELS];
 #pragma unroll
@@ -263,24 +269,21 @@ MN_ENTRY void amd_rnn_scan(__global uint *a, __global const uint *w, mn_paramete
 #pragma unroll
         for (uint r = 0u; r < 3u; ++r) taps[16u + r * 4u + t] = as_float(a[p[6] + (value_at + r * values) * 4u + t]);
     }
-    // The values of the three rows before the next block.
-    float tail[9];
-#pragma unroll
-    for (uint j = 0u; j < 3u; ++j) {
-#pragma unroll
-        for (uint r = 0u; r < 3u; ++r) {
-            float x = as_float(a[past[j] + value_at + r * values]);
-            tail[j * 3u + r] = held[j] ? x : 0.0f;
-        }
-    }
     amd_rnn_block next;
     amd_rnn_read(a, p, past, &next, 0u, tid, head);
     if (half_at == 0u) {
 #pragma unroll
         for (uint j = 0u; j < 12u; ++j) next.vector[j] = held[j / 4u] ? next.vector[j] : 0.0f;
     }
+    // Lanes 0..7 have the three rows before the batch, 8..15 the last of them.
+    uint before = lane < 8u ? 0u : lane < 16u ? 2u : 3u;
+#pragma unroll
+    for (uint j = 0u; j < 9u; ++j) {
+        uint at = j / 3u + before;
+        bool keep = at >= 3u || (at == 0u ? held[0] : at == 1u ? held[1] : held[2]);
+        next.value[j] = keep ? next.value[j] : 0.0f;
+    }
     for (uint from = 0u; from < rows; from += RNN_AHEAD) {
-        float value[RNN_AHEAD * 3u], gate[RNN_AHEAD];
         // Keep what the next batch may read.
         if (from + RNN_AHEAD + slots + 3u > rows) {
 #pragma unroll
@@ -293,33 +296,27 @@ MN_ENTRY void amd_rnn_scan(__global uint *a, __global const uint *w, mn_paramete
                     for (uint r = 0u; r < 4u; ++r)
                         a[dst + vector_at + r * 32u] = as_uint(next.vector[((j & (RNN_HALF - 1u)) + 3u) * 4u + r]);
                 }
-                if (lane < 8u) {
+                if (j / RNN_PAIR == lane >> 3) {
 #pragma unroll
-                    for (uint r = 0u; r < 3u; ++r) a[dst + value_at + r * values] = as_uint(next.value[j * 3u + r]);
+                    for (uint r = 0u; r < 3u; ++r)
+                        a[dst + value_at + r * values] = as_uint(next.value[(j % RNN_PAIR + 3u) * 3u + r]);
                 }
             }
         }
 #pragma unroll
-        for (uint r = 0u; r < 3u; ++r) {
-            float x[RNN_AHEAD + 3u];
-            __private const float *t = taps + 16u + r * 4u;
+        for (uint j = 0u; j < RNN_PAIR; ++j) {
+            __local float *to = value + ((lane >> 3) * RNN_PAIR + j) * 256u + wave * 8u + (lane & 7u);
 #pragma unroll
-            for (uint j = 0u; j < 3u; ++j) x[j] = tail[j * 3u + r];
-#pragma unroll
-            for (uint j = 0u; j < RNN_AHEAD; ++j) x[j + 3u] = next.value[j * 3u + r];
-#pragma unroll
-            for (uint j = 0u; j < RNN_AHEAD; ++j) {
-                float sum = fma(t[0], x[j], 0.0f);
-                sum = fma(t[1], x[j + 1u], sum);
-                sum = fma(t[2], x[j + 2u], sum);
-                sum = fma(t[3], x[j + 3u], sum);
-                value[j * 3u + r] = rnn_silu(a, w, p, 0, tid, head, MN_WIDTH, sum);
+            for (uint r = 0u; r < 3u; ++r) {
+                __private const float *t = taps + 16u + r * 4u, *y = next.value + j * 3u + r;
+                float sum = fma(t[0], y[0], 0.0f);
+                sum = fma(t[1], y[3], sum);
+                sum = fma(t[2], y[6], sum);
+                sum = fma(t[3], y[9], sum);
+                to[r * 64u] = rnn_silu(a, w, p, 0, tid, head, MN_WIDTH, sum);
             }
-#pragma unroll
-            for (uint j = 0u; j < 3u; ++j) tail[j * 3u + r] = x[RNN_AHEAD + j];
+            to[192] = rnn_silu(a, w, p, 0, tid, head, MN_WIDTH, next.gate[j]);
         }
-#pragma unroll
-        for (uint j = 0u; j < RNN_AHEAD; ++j) gate[j] = next.gate[j];
 #pragma unroll
         for (uint j = 0u; j < RNN_HALF; ++j) {
             float x[4];
@@ -347,13 +344,15 @@ MN_ENTRY void amd_rnn_scan(__global uint *a, __global const uint *w, mn_paramete
         for (uint j = 0u; j < RNN_AHEAD && from + j < rows; ++j) {
             uint row = from + j;
             __local const float *k = vector + j * 512u + lane;
-            __private const float *v = value + j * 3u;
+            __local const float *v = value + j * 256u + wave * 8u + (lane & 7u);
             // All reads of the row before any arithmetic.
-            float z[16], factors[4];
+            float z[16], factors[4], own[3];
 #pragma unroll
             for (uint r = 0u; r < 16u; ++r) z[r] = k[r * 32u];
 #pragma unroll
             for (uint r = 0u; r < 4u; ++r) factors[r] = factor[j * 4u + r];
+#pragma unroll
+            for (uint r = 0u; r < 3u; ++r) own[r] = v[r * 64u];
 #pragma unroll
             for (uint r = 0u; r < 16u; ++r) MN_KEEP(z[r]);
 #pragma unroll
@@ -361,21 +360,20 @@ MN_ENTRY void amd_rnn_scan(__global uint *a, __global const uint *w, mn_paramete
 #pragma unroll
             for (uint step = 1u; step < 4u; ++step) {
                 __private const float *x = z + step * 4u;
-                float delta = factors[step] * (v[step - 1u] - amd_rnn_scan_dot(s, x, lane));
+                float delta = factors[step] * (own[step - 1u] - amd_rnn_scan_dot(s, x, lane));
 #define RNN_ADD(i, r) { \
-                    float own = RNN_SHARE(delta, i); \
-                    s[i] = fma(own, x[0], s[i]); \
-                    s[RNN_CHANNELS + i] = fma(own, x[1], s[RNN_CHANNELS + i]); \
-                    s[2 * RNN_CHANNELS + i] = fma(own, x[2], s[2 * RNN_CHANNELS + i]); \
-                    s[3 * RNN_CHANNELS + i] = fma(own, x[3], s[3 * RNN_CHANNELS + i]); \
+                    float part = RNN_SHARE(delta, i); \
+                    s[i] = fma(part, x[0], s[i]); \
+                    s[RNN_CHANNELS + i] = fma(part, x[1], s[RNN_CHANNELS + i]); \
+                    s[2 * RNN_CHANNELS + i] = fma(part, x[2], s[2 * RNN_CHANNELS + i]); \
+                    s[3 * RNN_CHANNELS + i] = fma(part, x[3], s[3 * RNN_CHANNELS + i]); \
                 }
                 RNN_EACH(RNN_ADD, 0)
 #undef RNN_ADD
             }
             float readout = amd_rnn_scan_dot(s, z, lane);
             if (lane < 8u) {
-                float open = rnn_silu(a, w, p, 0, tid, head, MN_WIDTH, gate[j]);
-                a[p[4] + row * values + unit] = as_uint((readout / sqrt(128.0f)) * open);
+                a[p[4] + row * values + unit] = as_uint((readout / sqrt(128.0f)) * v[192]);
             }
             slot = slot + 1u == slots ? 0u : slot + 1u;
             if (row + slots >= rows) {

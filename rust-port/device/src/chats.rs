@@ -505,6 +505,7 @@ mod tests {
                 tile: 1024,
                 slots: 4,
                 chunks: 10,
+                precise: false,
             },
             4096,
         );

@@ -60,8 +60,10 @@ use std::collections::{BTreeMap, BTreeSet};
 const HEADROOM: u64 = 2 << 30;
 /// What the HIP runtime takes on a card beyond the bytes of the plan, from
 /// before the target opens until the draft beside it has opened. Measured on
-/// an R9700: 253 MB in three layouts. Other drivers have not been measured.
-const HIP_RUNTIME: u64 = 256 << 20;
+/// an R9700: 155 MB for the first engine, 4 MB for each further one, and 4 to
+/// 8 MB per block, so about 300 MB for 20 blocks of an IQ8R file. Other
+/// drivers have not been measured.
+const HIP_RUNTIME: u64 = 384 << 20;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1538,18 +1540,24 @@ impl Engine {
     // `read_output` overwrites every byte or returns an error.
     fn read_floats_into(&mut self, base: u32, words: usize, mut out: Vec<f32>) -> Result<Vec<f32>> {
         out.resize(words, f32::NAN);
+        self.read_floats_to(base, &mut out)?;
+        Ok(out)
+    }
+
+    fn read_floats_to(&mut self, base: u32, out: &mut [f32]) -> Result<()> {
         // SAFETY: every f32 bit pattern is valid and padding-free. The
         // transfer borrows the vector exclusively until read finishes.
-        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), words * 4) };
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), size_of_val(out)) };
         self.gpu.read_output(self.arena, base as usize * 4, dst)?;
         #[cfg(target_endian = "big")]
-        for v in &mut out {
+        for v in &mut *out {
             *v = f32::from_bits(v.to_bits().swap_bytes());
         }
-        if !all_finite(&out) {
+        if !all_finite(out) {
             return Err("nonfinite GPU output".into());
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -2210,6 +2218,11 @@ impl Stage {
     }
     pub(crate) fn wants_peer(&self) -> bool {
         self.transfer == split::Transfer::Peer
+    }
+    /// Whether the cards and their layout are like those in which
+    /// `online,precise` attention passed the paired 840 questions.
+    pub(crate) fn scored(&self) -> bool {
+        !self.halved() && self.cards().all(|c| c.backend == "hip")
     }
     /// Whether two cards share every block of this stage.
     pub(crate) fn halved(&self) -> bool {
