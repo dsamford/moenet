@@ -182,6 +182,10 @@ impl Driver {
                 r.read.load(Relaxed),
                 r.wrote.load(Relaxed),
             );
+            // An unused small buffer must not hide the one that was used.
+            if new.1 == 0 {
+                continue;
+            }
             let old = seen.buffers.entry(label.into()).or_insert(new);
             (old.2, old.3) = (old.2 | new.2, old.3 | new.3);
             if new.0 - new.1 < old.0 - old.1 {
@@ -219,7 +223,7 @@ extern "C" fn report() {
     let named = |v: &str| std::env::var(v).unwrap_or_default();
     for (name, s) in &d.seen {
         let (kernel, form) = name.split_once(' ').unwrap_or((name, ""));
-        let buffers = s.buffers.iter().filter(|(_, b)| b.1 > 0).map(|(name, b)| {
+        let buffers = s.buffers.iter().map(|(name, b)| {
             let access = match (b.2, b.3) {
                 (true, true) => "rw",
                 (true, _) => "r",
