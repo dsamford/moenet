@@ -98,6 +98,14 @@ impl Session {
         Ok(sha)
     }
 
+    /// Requests of 16 prompt rows that the engine has on the way at once. They
+    /// overlap within one tile only, and only with `pipeline`.
+    fn depth(&self) -> usize {
+        let number = |v: &Value| v.as_u64().map_or(1, |n| n.clamp(1, 1024) as usize);
+        let frames = number(&self.serve["plan"]["tile"]).div_ceil(16);
+        number(&self.serve["pipeline"]).min(frames).min(16)
+    }
+
     fn capacity(&self) -> Result<u32> {
         let c = self.serve["plan"]["capacity"].as_u64().and_then(|c| c.try_into().ok());
         c.ok_or_else(|| "`serve.plan` has no capacity".into())
@@ -451,7 +459,7 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
             let mib = if out { 0 } else { c.offer.budget_mib };
             Remote { card: card(mib, c.offer.layer_ms.unwrap_or(s.layer_ms)), link: c.link, required }
         });
-        plan::choose(card(s.layers_mib, s.layer_ms), &remotes.collect::<Vec<_>>(), capacity, s.network == "wan")
+        plan::choose(card(s.layers_mib, s.layer_ms), &remotes.collect::<Vec<_>>(), capacity, s.network == "wan", s.depth())
     };
     let plan = choose(true).or_else(|_| choose(false))?;
     for c in all.iter().filter(|c| doubts.about(&c.id)) {
