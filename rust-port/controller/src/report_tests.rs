@@ -11,7 +11,7 @@ fn range(first: u32, end: u32) -> Range {
 }
 
 fn example() -> Own {
-    own("Card", Tested::Passed, "wan", 32768, vec![range(3, 17), range(17, 38)])
+    own("Card", PASSED, "wan", 32768, vec![range(3, 17), range(17, 38)])
 }
 
 fn workers() -> Vec<String> {
@@ -19,7 +19,7 @@ fn workers() -> Vec<String> {
 }
 
 fn ended(first: u32, end: u32) -> Part {
-    Part { reason: Reason::Done, links: 1, sent_bytes: 9, ..part((first, end), "Other card", Tested::Passed) }
+    Part { reason: Reason::Done, links: 1, sent_bytes: 9, ..part((first, end), "Other card", PASSED) }
 }
 
 fn finished(book: &mut Book) -> Report {
@@ -31,13 +31,16 @@ fn finished(book: &mut Book) -> Report {
     r
 }
 
+const PASSED: Tested = Tested { verdict: Verdict::Passed, kernels: Some(Kernels::Matrix) };
+const LONG: Tested = Tested { verdict: Verdict::Unknown, kernels: Some(Kernels::Matrix) };
+
 #[test]
 fn the_largest_report_fits_into_a_note() {
     let size = |v: &dyn Fn() -> String| v().len();
     let text = "\\".repeat(128); // doubled in JSON
     let all = Some(MOST);
     let p = Part {
-        first: u32::MAX - 1, end: u32::MAX, product: text.clone(), tested: Tested::Unknown, started_s: MOST, ended_s: MOST,
+        first: u32::MAX - 1, end: u32::MAX, product: text.clone(), tested: LONG, kernels: Some(Kernels::Matrix), started_s: MOST, ended_s: MOST,
         reason: Reason::Running, links: MOST, sent_bytes: MOST, received_bytes: MOST, load_us: all, device_bytes: all,
         peak_bytes: all, frames: all, rows: all, gpu_us: all,
     };
@@ -60,7 +63,7 @@ fn the_largest_report_fits_into_a_note() {
             guesses: MOST, accepted: MOST,
         };
         let coordinator = Own {
-            product: text.clone(), tested: Tested::Unknown, network: Network::Wan, context: u32::MAX, started_s: MOST, ended_s: MOST,
+            product: text.clone(), tested: LONG, kernels: Some(Kernels::Matrix), network: Network::Wan, context: u32::MAX, started_s: MOST, ended_s: MOST,
             reason: Reason::Running, totals, ranges: vec![r.clone(); n], answers: vec![a.clone(); lines(n)],
         };
         let whole = Report { version: VERSION, session: ID.into(), coordinator, workers: vec![site.clone(); n] };
@@ -76,7 +79,7 @@ fn the_largest_report_fits_into_a_note() {
     }
     let answer = size(&|| json!(a).to_string()) + 1;
     assert!(answer <= LINE, "{answer}");
-    let empty = Report { version: VERSION, session: ID.into(), coordinator: own(&text, Tested::Unknown, "wan", u32::MAX, vec![]), workers: vec![] };
+    let empty = Report { version: VERSION, session: ID.into(), coordinator: own(&text, Tested::UNKNOWN, "wan", u32::MAX, vec![]), workers: vec![] };
     assert!(size(&|| json!(empty).to_string()) + 10 * 16 + 2 * 16 <= HEAD);
 }
 
@@ -104,7 +107,7 @@ fn the_engines_lines_become_numbers() {
     assert_eq!((o.totals.answers, o.answers.len(), o.answers.last().unwrap().prompt), (1002, lines(2), 999));
     o.check().unwrap();
 
-    let mut p = part((3, 17), "Card", Tested::Passed);
+    let mut p = part((3, 17), "Card", PASSED);
     for l in [
         "admission_and_load_ns,5000", "prefill_window,rows,2048,depth,4,device_bytes,77", "segment_total,2,30,400,0",
         "segment_total,1,3,4,99", "segment_total,x", "other",
@@ -189,13 +192,13 @@ fn sessions_and_their_sizes_are_limited() {
 fn a_worker_keeps_its_part_until_the_right_report_comes() {
     let f = Folder::new();
     let o = Outbox::new(f.0.clone());
-    assert!(o.begin(Some("x/y"), (3, 17), "Card", Tested::Passed).is_err());
-    let first = o.begin(Some(ID), (3, 17), "Card", Tested::Passed).unwrap();
+    assert!(o.begin(Some("x/y"), (3, 17), "Card", PASSED).is_err());
+    let first = o.begin(Some(ID), (3, 17), "Card", PASSED).unwrap();
     lock(&first.part).sent_bytes = 10;
     o.end(&first, Reason::Failed).unwrap();
     // The next connection goes on, also in a new process.
     let o = Outbox::new(f.0.clone());
-    let second = o.begin(Some(ID), (3, 17), "Card", Tested::Passed).unwrap();
+    let second = o.begin(Some(ID), (3, 17), "Card", PASSED).unwrap();
     lock(&second.part).sent_bytes += 5;
     o.end(&second, Reason::Done).unwrap();
     let mine = lock(&second.part).clone();
@@ -224,9 +227,32 @@ fn a_worker_keeps_its_part_until_the_right_report_comes() {
     assert!(!show(&f.0).unwrap().contains("Incomplete"));
     // A fixed plan stays here, and old parts make room.
     for _ in 0..PARTS + 3 {
-        let r = o.begin(None, (0, 0), "", Tested::Unknown).unwrap();
+        let r = o.begin(None, (0, 0), "", Tested::UNKNOWN).unwrap();
         assert!(o.end(&r, Reason::Done).is_none());
     }
     assert!(o.waiting().is_empty());
     assert_eq!(files(&folder(&f.0).unwrap(), "part-").len(), PARTS);
+}
+
+#[test]
+fn a_session_shows_which_kernels_were_tested() {
+    let matrix = "native_policy,auto,gfx1201,matrix";
+    for (tested, line, kernels, warning) in [
+        (PASSED, matrix, Some(Kernels::Matrix), false),
+        (PASSED, "native_policy,auto,gfx1201,direct", Some(Kernels::Direct), true),
+        (PASSED, "native_policy,auto,gfx1201,other", None, true),
+        (PASSED, "another line", None, true),
+        (Tested { kernels: None, ..PASSED }, matrix, Some(Kernels::Matrix), true),
+        (Tested::SKIPPED, matrix, Some(Kernels::Matrix), true),
+        (Tested::UNKNOWN, matrix, Some(Kernels::Matrix), false),
+    ] {
+        let mut p = part((3, 4), "Card", tested);
+        p.line(line);
+        assert_eq!((p.kernels, p.to_string().contains("WARNING")), (kernels, warning), "{tested:?} {line}");
+        let mut o = own("Card", tested, "lan", 4096, vec![]);
+        o.line(line);
+        assert_eq!(o.kernels, kernels);
+    }
+    assert_eq!(Kernels::named(&json!({"path": "direct"})), Some(Kernels::Direct));
+    assert_eq!(Kernels::named(&json!({"path": "auto"})), None);
 }

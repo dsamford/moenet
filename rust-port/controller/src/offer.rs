@@ -1,6 +1,6 @@
 //! What a worker's owner allows, and how a coordinator's request becomes the
 //! engine's start file. Only the owner names programs, files and cards.
-use crate::{crypto, report, session_rules, state, wire::LIMITS, Result};
+use crate::{crypto, report, selftest::Subject, session_rules, state, wire::LIMITS, Result};
 use moenet_reference::Family;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -65,6 +65,9 @@ pub struct Allowed {
     /// Host memory for its waiting conversations.
     #[serde(default)]
     pub chats_mib: Option<u64>,
+    /// True: the owner goes without the card's test before its first use.
+    #[serde(default)]
+    pub skip_selftest: bool,
 }
 
 pub fn rows() -> u32 {
@@ -184,6 +187,13 @@ impl Allowed {
         Ok(a)
     }
 
+    /// For the test before the first use.
+    pub fn subject(&self) -> Subject<'_> {
+        let mut device = json!(self.device);
+        device["path"] = json!("auto"); // as in `admission`
+        Subject { engine: &self.engine, model: &self.model, device, skip: self.skip_selftest }
+    }
+
     pub async fn verify(&self) -> Result<()> {
         let e = self.engine.clone();
         tokio::task::spawn_blocking(move || moenet_transport::verify(&e.file, moenet_transport::digest(&e.sha256)?)).await?
@@ -299,7 +309,7 @@ pub async fn reach(exe: &Path, model: &Path, stage: Value, contexts: &[u32], row
 }
 
 /// One JSON line from a short run of the engine.
-async fn ask(exe: &Path, args: &[&str], question: &str) -> Result<Value> {
+pub async fn ask(exe: &Path, args: &[&str], question: &str) -> Result<Value> {
     let mut child = Command::new(exe).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (mut input, question) = (child.stdin.take().ok_or("no input")?, question.to_string());
     let run = async move {

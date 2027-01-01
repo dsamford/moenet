@@ -32,6 +32,11 @@ function reader(stream) {
   };
 }
 
+/** Like the real one, which takes the slow kernels if nobody asks. */
+function kernels(device) {
+  if (device.path === 'auto') console.error('native_policy,auto,test,matrix');
+}
+
 async function prefill(file) {
   const a = json(file);
   if (a.mode) return require('./mock.cjs');
@@ -46,6 +51,7 @@ async function prefill(file) {
   assert.equal(device.path, 'auto'); // without it, the engine takes its slow portable kernels
   process.stdout.write(Buffer.concat([words(0x33474452, count(first, end), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
     words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0), Buffer.from(a.dflash2_target_sha256, 'hex')]));
+  kernels(device);
   console.error('admission_and_load_ns,5000000');
   const read = reader(process.stdin);
   let last = 0, batches = 0, resets = 0, all = 0;
@@ -103,6 +109,7 @@ async function serve(file) {
   };
   if (!await open()) return fail('no worker');
   served = true;
+  kernels(config.plan.stages[0].device ?? {});
   console.error('serving,' + config.listen);
   const once = async rows => {
     for (let pos = 0; pos < 64; pos += rows) for (const l of links) {

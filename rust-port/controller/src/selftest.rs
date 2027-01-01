@@ -1,0 +1,366 @@
+//! Checks a card before its first use. The engine computes a block
+//! of each kind of the owner's own model from made-up inputs, and the
+//! reference in Rust does the same on the CPU. A pass is kept for exactly this engine, model,
+//! card and driver. A failure isn't kept, and it ends the program.
+use crate::{crypto, offer, platform, report::{self, Kernels, Tested, Verdict}, state, Final, Result};
+use moenet_reference::{
+    gguf::Gguf,
+    load::{load_segment, Limits},
+    rad::Rad,
+    Family, Ffn, MixerKind,
+};
+use moenet_transport::verify;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    path::Path,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    process::Command,
+    sync::watch,
+    time::timeout,
+};
+
+/// Another version of this test makes earlier passes worthless.
+const VERSION: u32 = 3;
+/// Rows per batch, and all rows. The last batch of each run is a short one,
+/// so these are batches of 16, 1, 128 and 4 rows. The engine itself repeats
+/// every batch, and its last 7 rows once more after taking them back.
+const RUNS: [(usize, usize); 2] = [(16, 17), (128, 132)];
+const ROWS: usize = 132;
+/// One row of Nano's activations: width times streams.
+const ROW: usize = 3072 * 3;
+const CAPACITY: usize = 4096;
+/// Largest error of a row and of the middle row, as a share of the change
+/// that the block makes. If only the last bit of its input changes, the
+/// reference differs from itself by up to 0.0086 and 0.0038 (Nano's 28
+/// routed blocks, these batches).
+const WORST: f64 = 0.03;
+const MIDDLE: f64 = 0.008;
+/// Passes that stay on disk.
+const KEPT: usize = 32;
+
+/// What is tested.
+pub struct Subject<'a> {
+    pub engine: &'a offer::File,
+    pub model: &'a offer::File,
+    /// As in the session's plan for the engine, also with the same path.
+    pub device: Value,
+    /// The owner's decision to go without.
+    pub skip: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Pass {
+    passed_s: u64,
+    product: String,
+    blocks: Vec<usize>,
+    kernels: Kernels,
+    middle_error: f64,
+    worst_error: f64,
+}
+
+/// None if the owner stops the program meanwhile.
+pub async fn check(folder: &Path, s: Subject<'_>, stop: watch::Receiver<bool>) -> Result<Option<Tested>> {
+    if s.skip {
+        eprintln!("moenet_warning,the owner switched the card's self-test off. Wrong results stay unnoticed");
+        return Ok(Some(Tested::SKIPPED));
+    }
+    let e = s.engine.clone();
+    tokio::task::spawn_blocking(move || verify(&e.file, moenet_transport::digest(&e.sha256)?))
+        .await?
+        .map_err(|_| Final("the engine is missing or changed".into()))?;
+    let text = |k: &str| s.device[k].as_str().unwrap_or_default();
+    let index = s.device["index"].as_u64().unwrap_or_default().to_string();
+    let card = offer::ask(&s.engine.file, &["probe", text("backend"), &index], "").await?;
+    if card["product"] != s.device["product"] || card["pci"] != s.device["pci"] {
+        return Err(Final("the card isn't the one in the owner's file".into()).into());
+    }
+    let dir = state::folder(folder).join("selftests");
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join(format!("{}.json", identity(&s, &card, &system())?));
+    let passed = |p: Pass| Ok(Some(Tested { verdict: Verdict::Passed, kernels: Some(p.kernels) }));
+    if let Ok(p) = state::load::<Pass>(&file) {
+        return passed(p);
+    }
+    let began = Instant::now();
+    eprintln!("moenet_selftest,{},first use with this version. It takes a minute or two, 4 GiB on the card and 6 GiB of memory", text("product"));
+    let pass = match examine(&dir, &s, stop).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(Final(format!("this card failed its self-test and isn't used: {e}. Its owner can use it anyway, with \"skip_selftest\": true, but its answers may be wrong")).into()),
+    };
+    eprintln!("moenet_selftest,passed,{} kernels,{:.0} s,error {:.1e} at most {:.1e}", report::word(&pass.kernels), began.elapsed().as_secs_f64(), pass.middle_error, pass.worst_error);
+    state::save(&file, &pass)?;
+    thin(&dir);
+    passed(pass)
+}
+
+/// Everything that could change the card's results.
+fn identity(s: &Subject, card: &Value, system: &[String]) -> Result<String> {
+    let mut card = card.clone();
+    // This one changes all the time.
+    card.as_object_mut().ok_or("unexpected answer from the engine")?.remove("free");
+    let mut names: Vec<_> = std::env::vars_os()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+        .filter(|(k, _)| ["MOENET_", "HSA_", "HIP_", "CUDA_", "SYCL_", "UR_", "ZE_"].iter().any(|p| k.starts_with(p)))
+        .collect();
+    names.sort();
+    let all = json!([VERSION, s.engine.sha256, s.model.sha256, s.device, card, names, system]);
+    Ok(crypto::text(crypto::sha(all.to_string().as_bytes())))
+}
+
+/// The versions of the system and its drivers.
+#[cfg(not(windows))]
+fn system() -> Vec<String> {
+    let files = ["/proc/version", "/proc/driver/nvidia/version", "/sys/module/amdgpu/srcversion", "/sys/module/xe/srcversion",
+        "/sys/module/i915/srcversion", "/sys/module/nvidia/srcversion", "/System/Library/CoreServices/SystemVersion.plist"];
+    files.iter().map(|f| std::fs::read_to_string(f).unwrap_or_default()).collect()
+}
+
+#[cfg(windows)]
+fn system() -> Vec<String> {
+    let root = std::env::var_os("SystemRoot").unwrap_or_default();
+    let script = "Get-CimInstance Win32_VideoController | Sort-Object PNPDeviceID | ForEach-Object { $_.PNPDeviceID + ' ' + $_.DriverVersion }; [Environment]::OSVersion.Version.ToString()";
+    let out = std::process::Command::new(Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output();
+    vec![out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()]
+}
+
+/// The oldest passes make room.
+fn thin(dir: &Path) {
+    let all = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    let mut all: Vec<_> = all.filter(|f| f.extension().is_some_and(|e| e == "json"))
+        .map(|f| (f.metadata().and_then(|m| m.modified()).ok(), f)).collect();
+    all.sort();
+    for (_, f) in all.iter().rev().skip(KEPT) {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// One routed block with each kind of mixer, if the file has them. They run
+/// alone: one block's rounding would hide errors of the other.
+fn choose(blocks: &[usize]) -> Vec<usize> {
+    let kind = |id: usize| Family::Nano.block(id).ok().filter(|b| b.ffn == Ffn::Routed).map(|b| b.mixer);
+    let first = |m| blocks.iter().copied().filter(|id| kind(*id) == Some(m)).min();
+    [MixerKind::Attention, MixerKind::Recurrent].into_iter().filter_map(first).collect()
+}
+
+fn open(model: &Path) -> moenet_reference::Result<Gguf> {
+    if Rad::magic(model)? { Gguf::from_rad(Rad::open(model)?, Family::Nano) } else { Gguf::open(model) }
+}
+
+/// Made-up activations, always the same: sums of 12 even numbers are nearly
+/// normally distributed.
+fn inputs() -> Vec<f32> {
+    let mut noise = 0x6d6f_656e_6574u64;
+    let mut next = || {
+        noise ^= noise << 13;
+        noise ^= noise >> 7;
+        noise ^= noise << 17;
+        (noise >> 40) as f32 / (1 << 24) as f32
+    };
+    (0..ROWS * ROW).map(|_| (0..12).map(|_| next()).sum::<f32>() - 6.).collect()
+}
+
+/// The reference. Smaller batches than the card's give the same numbers here.
+fn reference(model: &Path, block: usize, x: &[f32], stop: &AtomicBool) -> Result<Vec<f32>> {
+    let limits = Limits { capacity: CAPACITY, max_rows: 4, max_rollback: 0, max_bytes: 3 << 30 };
+    fn failed(e: impl std::fmt::Display) -> String {
+        format!("the reference failed: {e}")
+    }
+    let mut s = load_segment(Family::Nano, &mut [open(model).map_err(failed)?], block..block + 1, limits).map_err(failed)?;
+    let mut y = Vec::with_capacity(x.len());
+    for x in x.chunks(4 * ROW) {
+        if stop.load(Ordering::Relaxed) {
+            return Err("stopped".into());
+        }
+        y.extend(s.decode(s.end(), x).map_err(failed)?);
+    }
+    Ok(y)
+}
+
+/// The middle and the largest error of a row.
+fn judge(x: &[f32], right: &[f32], got: &[f32]) -> Result<(f64, f64)> {
+    if got.len() != right.len() || x.len() < got.len() || got.is_empty() || got.len() % ROW != 0 {
+        return Err("rows are missing in the card's result".into());
+    }
+    let length = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2)).sum::<f64>().sqrt();
+    let rows = x.chunks(ROW).zip(right.chunks(ROW)).zip(got.chunks(ROW));
+    let mut all: Vec<f64> = rows.map(|((x, r), g)| length(r, g) / length(r, x)).collect();
+    let worst = all.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or_default();
+    all.sort_by(f64::total_cmp);
+    let middle = all[all.len() / 2];
+    // Not a number is never fine.
+    if middle <= MIDDLE && worst.1 <= WORST {
+        return Ok((middle, worst.1));
+    }
+    Err(format!("its results differ too much from the CPU's: middle row {middle:.1e} of {MIDDLE}, row {} {:.1e} of {WORST}", worst.0, worst.1).into())
+}
+
+async fn examine(dir: &Path, s: &Subject<'_>, mut stop: watch::Receiver<bool>) -> Result<Option<Pass>> {
+    // Another program may test at the same time. What is left of a killed
+    // one goes after a day.
+    for old in std::fs::read_dir(dir)?.flatten().map(|e| e.path()).filter(|f| f.is_dir()) {
+        let age = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a > Duration::from_secs(86_400)) {
+            let _ = std::fs::remove_dir_all(old);
+        }
+    }
+    let dir = dir.join(format!("run-{}", report::session()?));
+    std::fs::create_dir(&dir)?;
+    let result = async {
+        let model = s.model.file.clone();
+        let blocks = choose(&open(&model)?.blocks().collect::<Vec<_>>());
+        if blocks.is_empty() {
+            return Err("the model's file has no block for it".into());
+        }
+        let x = Arc::new(inputs());
+        let end = Ended(Arc::default());
+        // On the CPU while the card works.
+        let right: Vec<_> = blocks.iter().map(|&block| {
+            let (model, rows, end) = (model.clone(), x.clone(), end.0.clone());
+            tokio::task::spawn_blocking(move || reference(&model, block, &rows, &end))
+        }).collect();
+        let mut errors = (0., 0.);
+        let mut kernels = None;
+        let mut results = vec![];
+        for &block in &blocks {
+            for (tile, n) in RUNS {
+                let Some((y, k)) = run(&dir, s, block, tile, &x[..n * ROW], &mut stop).await? else { return Ok(None) };
+                let k = k.ok_or("the engine doesn't say which kernels it used")?;
+                if kernels.replace(k).is_some_and(|before| before != k) {
+                    return Err("the engine changed its kernels during the test".into());
+                }
+                results.push(y);
+            }
+        }
+        for ((right, block), got) in right.into_iter().zip(&blocks).zip(results.chunks(RUNS.len())) {
+            let right = tokio::select! {
+                r = right => r??,
+                _ = stop.wait_for(|s| *s) => return Ok(None),
+            };
+            if right.len() != x.len() {
+                return Err("the reference failed".into());
+            }
+            for y in got {
+                let (middle, worst) = judge(&x, &right[..y.len().min(right.len())], y).map_err(|e| format!("block {block}: {e}"))?;
+                errors = (f64::max(errors.0, middle), f64::max(errors.1, worst));
+            }
+        }
+        let kernels = kernels.ok_or("nothing was tested")?;
+        let product = s.device["product"].as_str().unwrap_or_default().into();
+        Ok(Some(Pass { passed_s: report::now(), product, blocks, kernels, middle_error: errors.0, worst_error: errors.1 }))
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// Ends the reference's threads, however the test ends.
+struct Ended(Arc<AtomicBool>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn bytes(x: &[f32]) -> Vec<u8> {
+    x.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// One start of the engine. It is asked to stop, but never killed: the card
+/// may be working.
+async fn run(
+    dir: &Path,
+    s: &Subject<'_>,
+    block: usize,
+    tile: usize,
+    x: &[f32],
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Option<(Vec<f32>, Option<Kernels>)>> {
+    let path = |name: &str| dir.join(format!("{name}-{block}-{tile}"));
+    let rows = x.len() / ROW;
+    let x = bytes(x);
+    std::fs::write(path("in"), &x)?;
+    let plan = json!({
+        "family": "nano", "shards": [s.model], "capacity": CAPACITY, "tile": tile, "tokens": vec![1; rows],
+        "stages": [{"first": block, "end": block + 1, "device": s.device}],
+        "input": {"file": path("in"), "sha256": crypto::text(crypto::sha(&x))},
+    });
+    state::save(&path("plan"), &plan)?;
+    let mut engine = Command::new(&s.engine.file);
+    #[cfg(unix)]
+    engine.process_group(0);
+    let mut child = engine
+        .arg("run")
+        .args([path("plan"), path("out")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| "the engine doesn't start")?;
+    let log = child.stderr.take().map(|l| tokio::spawn(read(l)));
+    let mut stopped = *stop.borrow();
+    if stopped {
+        platform::stop(&child)?;
+    }
+    let status = loop {
+        tokio::select! {
+            r = timeout(Duration::from_secs(60), child.wait()) => match r {
+                Ok(r) => break r?,
+                Err(_) => eprintln!("moenet_waiting,the self-test still works"),
+            },
+            _ = stop.wait_for(|s| *s), if !stopped => {
+                stopped = true;
+                platform::stop(&child)?;
+            }
+        }
+    };
+    if stopped {
+        return Ok(None);
+    }
+    let (last, kernels) = match log {
+        Some(l) => timeout(Duration::from_secs(5), l).await.ok().and_then(|r| r.ok()).unwrap_or_default(),
+        None => Default::default(),
+    };
+    if !status.success() {
+        return Err(format!("the engine ended with {status}: {last}").into());
+    }
+    let out = path("out");
+    if std::fs::metadata(&out).map_err(|_| "the engine gave no result")?.len() != x.len() as u64 {
+        return Err("rows are missing in the card's result".into());
+    }
+    let y = std::fs::read(&out)?;
+    let y = y.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    Ok(Some((y, kernels.or(Kernels::named(&s.device)))))
+}
+
+/// The engine's last line, and the kernels that it chose.
+async fn read(log: impl tokio::io::AsyncRead + Unpin) -> (String, Option<Kernels>) {
+    let mut kernels = None;
+    let (mut log, mut line, mut last) = (BufReader::new(log), vec![], String::new());
+    while let Ok(1..) = (&mut log).take(4096).read_until(b'\n', &mut line).await {
+        let text = String::from_utf8_lossy(&line);
+        if !text.trim().is_empty() {
+            last = text.trim_end().into();
+            kernels = Kernels::chosen(&last).or(kernels);
+        }
+        line.clear();
+    }
+    (last, kernels)
+}
+
+#[cfg(test)]
+#[path = "selftest_tests.rs"]
+mod tests;

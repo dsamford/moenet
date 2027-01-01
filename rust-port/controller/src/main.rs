@@ -17,6 +17,7 @@ mod report;
 mod report_rules;
 #[path = "../../enrolment_bounds.rs"]
 mod rules;
+mod selftest;
 mod server;
 mod session;
 #[path = "../../session_bounds.rs"]
@@ -59,6 +60,7 @@ On a worker:
   moenet-net join --state DIR --server HOST:PORT --pin SHA256 [--name NAME] [--devices Vulkan0,Vulkan1]
   moenet-net work --state DIR --exe FILE --exe-sha256 SHA256 --plan FILE --plan-sha256 SHA256 [--once yes]
   moenet-net work --state DIR --offer OFFER.json [--once yes]
+  moenet-net selftest --state DIR --offer OFFER.json   (`work` does it by itself)
 For the engine:
   moenet-net LINK.json";
 
@@ -195,6 +197,13 @@ async fn run(args: Vec<String>) -> Result<()> {
                 once: f.take("once").is_ok_and(|v| v == "yes"),
             };
             client::work(w, stopping()).await
+        }
+        "selftest" => {
+            let mut f = Flags::parse(rest, &["state", "offer"])?;
+            let a = offer::Allowed::open(&f.path("offer")?)?;
+            let tested = selftest::check(&f.path("state")?, a.subject(), stopping()).await?;
+            println!("{}", tested.map_or("Stopped".into(), |t| format!("{t:?}")));
+            Ok(())
         }
         "session" => {
             let mut f = Flags::parse(rest, &["state", "plan"])?;
