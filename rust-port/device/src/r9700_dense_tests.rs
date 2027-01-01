@@ -519,6 +519,256 @@ fn gfx1201_gate_and_routing() -> Result<()> {
     gpu.finish()
 }
 
+// BF16 values next to those of `floats`, as binary32 and as halves.
+fn short_floats(n: u32, seed: u32, scale: f32) -> (Vec<u8>, Vec<u8>) {
+    let mut wide = floats(n, seed, scale);
+    wide.as_chunks_mut::<4>().0.iter_mut().for_each(|v| {
+        v[0] = 0;
+        v[1] = 0;
+    });
+    let short = wide
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|v| [v[2], v[3]])
+        .collect();
+    (wide, short)
+}
+
+#[test]
+#[ignore = "requires an idle gfx1201 GPU with the HIP test image"]
+fn gfx1201_bf16_products() -> Result<()> {
+    let mut gpu = device()?;
+    let max = 65u32;
+    for (k, n) in [(3072u32, 96u32), (3072, 20), (5632, 160), (3072, 512)] {
+        let (_, short) = short_floats(n * k, 17, 6.3e-12);
+        let gate = gpu.alloc_weight(short.len())?;
+        gpu.write(gate, 0, &short)?;
+        let mut p = [0; 32];
+        let ld = n + 40;
+        p[0] = GUARD;
+        p[1] = p[0] + max * k + GUARD;
+        p[4..8].copy_from_slice(&[k, n, ld, 30]);
+        p[11] = 1;
+        let out = (p[1], (max + 4) * ld);
+        let arena = gpu.alloc((out.0 + out.1 + GUARD) as usize * 4)?;
+        gpu.write(arena, p[0] as usize * 4, &floats(max * k, 123, 4.4e-10))?;
+        for rows in [1, 3, 4, 5, 16, 17, 31, 32, 33, 64, 65] {
+            p[13] = rows;
+            let grid = (n.div_ceil(8) * rows, 256);
+            let buffers = (arena, gate);
+            let reference = capture(&mut gpu, "float_project", grid, buffers, &p, out)?;
+            check_rows(&reference, rows, n, ld);
+            let grid = (n / 4 * rows.div_ceil(4) + 1, 128);
+            let actual = capture(&mut gpu, "amd_float_rows", grid, buffers, &p, out)?;
+            exact(&reference, &actual, &format!("BF16 {k}x{n} rows={rows}"));
+            if n.is_multiple_of(16) {
+                let grid = (n / 16 * rows.div_ceil(32) + 2, 256);
+                let actual = capture(&mut gpu, "amd_float_wide", grid, buffers, &p, out)?;
+                exact(&reference, &actual, &format!("wide {k}x{n} rows={rows}"));
+            }
+        }
+    }
+    gpu.finish()
+}
+
+#[test]
+#[ignore = "requires an idle gfx1201 GPU with the HIP test image"]
+fn gfx1201_gate_choice() -> Result<()> {
+    let mut gpu = device()?;
+    let max = 130u32;
+    for k in [3072u32, 5632] {
+        let (wide, mut short) = short_floats(512 * k, 17, 6.3e-12);
+        let size = 2 * k as usize;
+        // Equal columns tie in every row. The lower ID has to win.
+        for (from, to) in [(3usize, 400usize), (77, 78), (500, 1)] {
+            short.copy_within(from * size..(from + 1) * size, to * size);
+        }
+        let norm = crate::stage::router_norm(&short, k as usize);
+        drop(wide);
+        let gate = gpu.alloc_weight(short.len())?;
+        gpu.write(gate, 0, &short)?;
+        let (input, bias) = (GUARD, GUARD + max * k + GUARD);
+        let logits = bias + 512 + GUARD;
+        let ids = logits + max * 512 + GUARD;
+        let probs = ids + max * 10 + GUARD;
+        let out = (ids, max * 20 + GUARD);
+        let arena = gpu.alloc((probs + max * 10 + GUARD) as usize * 4)?;
+        let mut x = floats(max * k, 123, 4.4e-10);
+        // All sums are zero, then all are far below and far above zero.
+        x[..size * 2].fill(0);
+        for (i, v) in x[size * 2..size * 6]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let y = f32::from_le_bytes(*v) * if i < k as usize { 1e-20 } else { 1e6 };
+            *v = y.to_le_bytes();
+        }
+        gpu.write(arena, input as usize * 4, &x)?;
+        for with_bias in [false, true] {
+            let offsets = if with_bias {
+                floats(512, 29, 2.0e-10)
+            } else {
+                vec![0; 2048]
+            };
+            gpu.write(arena, bias as usize * 4, &offsets)?;
+            for flash in [0, 1] {
+                for rows in [1, 4, 63, 64, 65, max] {
+                    let mut p = [0; 32];
+                    (p[0], p[1]) = (input, logits);
+                    p[4..8].copy_from_slice(&[k, 512, 512, 30]);
+                    (p[11], p[13]) = (1, rows);
+                    let buffers = (arena, gate);
+                    gpu.launch("float_project", rows * 64, 256, arena, gate, &p)?;
+                    let mut q = [0; 32];
+                    q[..5].copy_from_slice(&[logits, bias, ids, probs, flash]);
+                    let reference = capture(&mut gpu, "route", (rows, 256), buffers, &q, out)?;
+                    let clear = vec![0xff; max as usize * 2048];
+                    gpu.write(arena, logits as usize * 4, &clear)?;
+                    gpu.launch(
+                        "amd_gate_near",
+                        rows.div_ceil(64) * 8 + 1,
+                        256,
+                        arena,
+                        gate,
+                        &p,
+                    )?;
+                    let mut q = [0; 32];
+                    q[..8].copy_from_slice(&[input, logits, ids, probs, k, bias, flash, norm]);
+                    let actual = capture(&mut gpu, "amd_gate_pick", (rows, 32), buffers, &q, out)?;
+                    let what = format!("K={k} bias={with_bias} flash={flash} rows={rows}");
+                    exact(&reference, &actual, &what);
+                }
+            }
+        }
+    }
+    gpu.finish()
+}
+
+#[test]
+#[ignore = "timing on an idle gfx1201 HIP GPU"]
+fn gfx1201_gate_timing() -> Result<()> {
+    let mut gpu = device()?;
+    let (k, max) = (3072u32, 2048u32);
+    let (wide, short) = short_floats(512 * k, 17, 6.3e-12);
+    let norm = crate::stage::router_norm(&short, k as usize);
+    let old = gpu.alloc_weight(wide.len())?;
+    gpu.write(old, 0, &wide)?;
+    let new = gpu.alloc_weight(short.len())?;
+    gpu.write(new, 0, &short)?;
+    let logits = max * k;
+    let (bias, ids) = (logits + max * 512, logits + max * 512 + 512);
+    let probs = ids + max * 10;
+    let arena = gpu.alloc((probs + max * 10) as usize * 4)?;
+    gpu.write(arena, 0, &floats(max * k, 42, 4.1e-10))?;
+    gpu.write(arena, bias as usize * 4, &floats(512, 29, 2.0e-10))?;
+    let gate = |rows: u32, kind: u32, n: u32| {
+        let mut p = [0; 32];
+        p[1] = logits;
+        p[4..8].copy_from_slice(&[k, n, n, kind]);
+        (p[11], p[13]) = (1, rows);
+        p
+    };
+    let mut choice = [0; 32];
+    choice[..4].copy_from_slice(&[logits, bias, ids, probs]);
+    let mut pick = [0; 32];
+    pick[..8].copy_from_slice(&[0, logits, ids, probs, k, bias, 0, norm]);
+    let full = super::r9700::unfilled;
+    let quick = std::env::var_os("MOENET_TEST_QUICK").is_some();
+    let sizes = [1u32, 4, 5, 16, 32, 64, 128, 256, 512, 1024, 2048];
+    let (sizes, trials, repeats) = if quick {
+        (&sizes[2..6], 2, 1)
+    } else {
+        (&sizes[..], 9, 16)
+    };
+    for &rows in sizes {
+        let (few, many) = (rows.div_ceil(4), rows.div_ceil(32));
+        let product = if rows > 32 {
+            ("amd_router_wide", full(many * 32), 256)
+        } else {
+            ("amd_router_project", few * 128, 128)
+        };
+        type Call = (&'static str, u32, u32, u32, [u32; 32]);
+        let mut cases: Vec<(&str, Vec<Call>)> = vec![
+            (
+                "router now",
+                vec![
+                    (product.0, product.1, product.2, old, gate(rows, 0, 512)),
+                    ("amd_route", rows, 32, old, choice),
+                ],
+            ),
+            (
+                "router new",
+                vec![
+                    (
+                        "amd_gate_near",
+                        full(rows.div_ceil(64) * 8),
+                        256,
+                        new,
+                        gate(rows, 30, 512),
+                    ),
+                    ("amd_gate_pick", rows, 32, new, pick),
+                ],
+            ),
+            (
+                "96 now",
+                vec![("float_project", rows * 12, 256, new, gate(rows, 30, 96))],
+            ),
+            (
+                "96 rows",
+                vec![("amd_float_rows", few * 24, 128, new, gate(rows, 30, 96))],
+            ),
+            (
+                "96 wide",
+                vec![(
+                    "amd_float_wide",
+                    full(many * 6),
+                    256,
+                    new,
+                    gate(rows, 30, 96),
+                )],
+            ),
+        ];
+        for i in 0..2 {
+            let one = cases[1].1[i];
+            cases.push((one.0, vec![one]));
+        }
+        let mut us = vec![vec![]; cases.len()];
+        for trial in 0..trials {
+            for which in 0..cases.len() {
+                let i = (trial + which) % cases.len();
+                // The choice alone starts from sums that are there.
+                for (name, groups, threads, weights, p) in &cases[1].1 {
+                    gpu.launch(name, *groups, *threads, arena, *weights, p)?;
+                }
+                gpu.finish()?;
+                let start = std::time::Instant::now();
+                for _ in 0..repeats {
+                    for (name, groups, threads, weights, p) in &cases[i].1 {
+                        gpu.launch(name, *groups, *threads, arena, *weights, p)?;
+                    }
+                }
+                gpu.finish()?;
+                if trial > 0 {
+                    us[i].push(start.elapsed().as_secs_f64() * 1e6 / f64::from(repeats));
+                }
+            }
+        }
+        for (case, mut us) in cases.iter().zip(us) {
+            us.sort_by(f64::total_cmp);
+            eprintln!(
+                "gate,{},rows,{rows},us,{:.1},{:.1}",
+                case.0,
+                us[0],
+                us[us.len() / 2]
+            );
+        }
+    }
+    gpu.finish()
+}
+
 #[test]
 #[ignore = "requires an idle gfx1201 HIP GPU"]
 fn gfx1201_mx_expert_layout() -> Result<()> {

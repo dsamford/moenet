@@ -29,6 +29,8 @@ pub(crate) mod draft;
 mod draft_weights;
 #[path = "../../exchange_bounds.rs"]
 mod exchange_bounds;
+#[path = "gate.rs"]
+mod gate;
 #[cfg(feature = "qualification")]
 #[path = "generate.rs"]
 pub(crate) mod generate;
@@ -283,6 +285,10 @@ struct Layer {
     /// The first mixer products of one input as one matrix, in output
     /// order, and their number.
     joined: Option<(Matrix, usize)>,
+    /// All later mixer products, if their weights are BF16, as one matrix.
+    joined_rest: Option<Matrix>,
+    /// The largest column norm of a router with BF16 weights, as bits.
+    gate: Option<u32>,
 }
 /// Recurrent mixer products in the order of their columns in a mixed row.
 const RECURRENT_MIXER: [&str; 6] = [
@@ -468,6 +474,8 @@ fn layout_sized(
             vectors,
             matrices: BTreeMap::new(),
             joined: None,
+            joined_rest: None,
+            gate: None,
         });
     }
     Ok(Layout {
@@ -640,6 +648,56 @@ fn device_bytes(t: DType, bytes: u64) -> u64 {
     }
 }
 
+/// Encoded columns of the first products in `names` with the same encoding,
+/// placed after each other, and their number. None for fewer than two.
+type Gathered = Option<(Shape, u32, usize, Vec<u8>)>;
+fn gather(
+    block: usize,
+    names: &[&str],
+    shapes: &[Shape],
+    files: &mut [Gguf],
+    limits: Limits,
+    wanted: fn(u32) -> bool,
+) -> Result<Gathered> {
+    let mut data = Vec::new();
+    let (mut k, mut n, mut kind, mut count) = (0, 0, 0, 0);
+    for &name in names {
+        lifetime::boundary()?;
+        // A border sender has no mixer.
+        let Some(t) = shapes.iter().find(|t| t.name == name) else {
+            return Ok(None);
+        };
+        let name = format!("blk.{block}.{name}");
+        let file = files
+            .iter_mut()
+            .find(|file| file.tensor_bytes(&name).is_ok())
+            .ok_or("missing planned tensor")?;
+        let next = dtype(file.tensor_shape(&name)?.0)?;
+        if !wanted(next) || (count > 0 && next != kind) {
+            break;
+        }
+        let weight = file.load_tensor(&name, limits.max_bytes)?;
+        if weight.shape() != (t.k, t.n, 1) || (n > 0 && t.k != k) {
+            return Err(format!("invalid shape for {name}"));
+        }
+        data.extend_from_slice(&device_rows(&weight)?.1);
+        (k, n, kind, count) = (t.k, n + t.n, next, count + 1);
+    }
+    let shape = Shape {
+        name: "mixer.weight",
+        k,
+        n,
+        m: 1,
+        linear: true,
+    };
+    Ok((count > 1).then_some((shape, kind, count, data)))
+}
+
+#[cfg(test)]
+pub(crate) fn router_norm(short: &[u8], k: usize) -> u32 {
+    gate::narrow(30, short, k).unwrap().1
+}
+
 /// Encoded rows as the kernels read them. Only the repeated scale is new, no
 /// code and no scale changes.
 fn device_rows(w: &Weight) -> Result<(u32, Cow<'_, [u8]>)> {
@@ -750,34 +808,28 @@ impl Engine {
         if !self.matrix || self.ggml || !self.gpu.gfx1201(crate::driver::r9700::JOINED) {
             return Ok(None);
         }
-        let mut data = Vec::new();
-        let (mut k, mut n, mut kind, mut count) = (0, 0, 0, 0);
-        for &name in names {
-            lifetime::boundary()?;
-            // A border sender has no mixer.
-            let Some(t) = shapes.iter().find(|t| t.name == name) else {
-                return Ok(None);
-            };
-            let name = format!("blk.{block}.{name}");
-            let file = files
-                .iter_mut()
-                .find(|file| file.tensor_bytes(&name).is_ok())
-                .ok_or("missing planned tensor")?;
-            let next = dtype(file.tensor_shape(&name)?.0)?;
-            if !is_int8(next) || (count > 0 && next != kind) {
-                break;
-            }
-            let weight = file.load_tensor(&name, limits.max_bytes)?;
-            if weight.shape() != (t.k, t.n, 1) || (n > 0 && t.k != k) {
-                return Err(format!("invalid shape for {name}"));
-            }
-            data.extend_from_slice(&device_rows(&weight)?.1);
-            (k, n, kind, count) = (t.k, n + t.n, next, count + 1);
-        }
-        if count < 2 {
+        let gathered = gather(block, names, shapes, files, limits, is_int8)?;
+        let Some((t, kind, count, data)) = gathered else {
             return Ok(None);
+        };
+        Ok(Some((self.join_columns(t.k, t.n, kind, &data)?, count)))
+    }
+    /// The same for BF16 products after the joined ones. Their kernel treats
+    /// every column alone, so the values stay the same.
+    fn join_floats(
+        &mut self,
+        block: usize,
+        names: &[&str],
+        shapes: &[Shape],
+        files: &mut [Gguf],
+        limits: Limits,
+    ) -> Result<Option<Matrix>> {
+        match gather(block, names, shapes, files, limits, |kind| kind == 30)? {
+            Some((t, kind, count, data)) if count == names.len() => {
+                Ok(Some(self.upload(&t, kind, &data, None)?))
+            }
+            _ => Ok(None),
         }
-        Ok(Some((self.join_columns(k, n, kind, &data)?, count)))
     }
     /// Encoded int8 columns with the same input as one packed matrix.
     fn join_columns(&mut self, k: usize, n: usize, kind: u32, data: &[u8]) -> Result<Matrix> {
@@ -978,10 +1030,18 @@ impl Segment {
                 MixerKind::Recurrent => &RECURRENT_MIXER,
                 MixerKind::Attention => &ATTENTION_MIXER,
             };
-            layer.joined = engines[0].join(layer.block.id, mixer, &shapes, files, limits)?;
+            let (id, owner) = (layer.block.id, &mut engines[0]);
+            layer.joined = owner.join(id, mixer, &shapes, files, limits)?;
+            let mut joined = layer.joined.as_ref().map_or(0, |j| j.1);
+            if joined > 0 && layer.block.mixer == MixerKind::Recurrent {
+                let rest = &mixer[joined..];
+                layer.joined_rest = owner.join_floats(id, rest, &shapes, files, limits)?;
+                if layer.joined_rest.is_some() {
+                    joined = mixer.len();
+                }
+            }
             for t in shapes {
                 lifetime::boundary()?;
-                let joined = layer.joined.as_ref().map_or(0, |j| j.1);
                 if mixer[..joined].contains(&t.name) {
                     continue;
                 }
@@ -1015,7 +1075,13 @@ impl Segment {
                     )?;
                     continue;
                 }
-                let (kind, data) = device_rows(&weight)?;
+                let (mut kind, mut data) = device_rows(&weight)?;
+                if t.name == "ffn_gate_inp.weight" && engines[0].selects(&t) {
+                    if let Some((narrow, norm)) = gate::narrow(kind, &data, t.k) {
+                        layer.gate = Some(norm);
+                        (kind, data) = (30, std::borrow::Cow::Owned(narrow.into_owned()));
+                    }
+                }
                 let data = &data[..];
                 if t.m == 512 {
                     if let Some(split) = &mut layer.split {

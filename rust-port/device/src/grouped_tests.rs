@@ -307,12 +307,13 @@ fn native_grouped_blocks() -> Result<()> {
             let n = rows * stride;
             let e = distances(&y, &reference[..n], &x[..n], stride);
             println!(
-                "block {id} {:?} {:?} width {width}: median {:.2e}, 90% {:.2e}, worst {:.2e}, {ms:.0} ms",
+                "block {id} {:?} {:?} width {width}: median {:.2e}, 90% {:.2e}, worst {:.2e}, {ms:.0} ms, {:.12x}",
                 family.block(id)?.mixer,
                 family.block(id)?.ffn,
                 e[rows / 2],
                 e[rows * 9 / 10],
-                e[rows - 1]
+                e[rows - 1],
+                <sha2::Sha256 as sha2::Digest>::digest(raw(&y))
             );
             assert!(e[rows / 2] < 0.05 && e[rows * 9 / 10] < 0.1);
         }

@@ -306,6 +306,7 @@ fn main() {
                     "amd_recurrent.cl",
                     "amd_expert.cl",
                     "amd_router.cl",
+                    "amd_gate.cl",
                     "amd_verify.cl",
                     "amd_halves.cl",
                 ] {
