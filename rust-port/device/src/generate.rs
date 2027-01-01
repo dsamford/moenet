@@ -326,13 +326,13 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         let mut fed = 0;
         Segment::overlap(
             &mut stages,
-            || {
+            |mut input| {
                 let Some(chunk) = chunks.next() else {
                     return Ok(None);
                 };
                 let at = fed;
                 fed += chunk.len();
-                let mut input = vec![0f32; stride * chunk.len()];
+                input.resize(stride * chunk.len(), 0.);
                 for (&id, row) in chunk.iter().zip(input.chunks_exact_mut(stride)) {
                     for (v, dst) in embedding
                         .row(0, id as usize)?
@@ -359,8 +359,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
                 }
                 progress(pos, pos + n);
                 pos += n;
-                residual = rows;
-                Ok(())
+                Ok(std::mem::replace(&mut residual, rows))
             },
         )?;
         if let Some(c) = &mut draft {

@@ -1131,7 +1131,13 @@ impl Segment {
 
 impl Engine {
     fn read_floats(&mut self, base: u32, words: usize) -> Result<Vec<f32>> {
-        let mut out = vec![f32::NAN; words];
+        self.read_floats_into(base, words, Vec::new())
+    }
+
+    // Reusing a large vector avoids thousands of page faults per transfer.
+    // `read_output` overwrites every byte or returns an error.
+    fn read_floats_into(&mut self, base: u32, words: usize, mut out: Vec<f32>) -> Result<Vec<f32>> {
+        out.resize(words, f32::NAN);
         // SAFETY: every f32 bit pattern is valid and padding-free. The
         // transfer borrows the vector exclusively until read finishes.
         let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), words * 4) };
@@ -1168,8 +1174,8 @@ impl Segment {
     #[cfg(feature = "qualification")]
     pub(crate) fn overlap(
         stages: &mut [Self],
-        mut next: impl FnMut() -> Result<Option<(usize, Vec<f32>)>>,
-        mut done: impl FnMut(&mut Self, usize, Vec<f32>) -> Result<()>,
+        mut next: impl FnMut(Vec<f32>) -> Result<Option<(usize, Vec<f32>)>>,
+        mut done: impl FnMut(&mut Self, usize, Vec<f32>) -> Result<Vec<f32>>,
     ) -> Result<()> {
         let family = stages.first().ok_or("missing stage")?.family;
         let d = family.config();
@@ -1185,36 +1191,64 @@ impl Segment {
             return Err("overlapped prefill requires plain staged local links".into());
         }
         let mut flight: Vec<Option<(usize, usize)>> = vec![None; count];
+        // Waiting for a card, and this thread's other work, in turn per stage.
+        let begin = std::time::Instant::now();
+        let mut waited = vec![std::time::Duration::ZERO; count];
+        let mut spare: Vec<Vec<f32>> = Vec::new();
         let mut open = true;
         while open || flight.iter().any(Option::is_some) {
-            // The last stage retires first, which frees each successor
-            // before its predecessor hands over the following tile.
-            for i in (0..count).rev() {
-                let Some((pos, rows)) = flight[i].take() else {
-                    continue;
-                };
-                let host = stages[i].download(rows * stride)?;
-                if !stages[i].window.append(pos as u32, rows as u32) {
-                    return Err("inconsistent stage cursor".into());
-                }
-                if i + 1 == count {
-                    done(&mut stages[i], pos, host)?;
-                } else {
-                    stages[i + 1].start(pos, &host, stride)?;
-                    stages[i + 1].relay_bytes += std::mem::size_of_val(&host[..]) as u64;
-                    flight[i + 1] = Some((pos, rows));
-                }
-            }
-            if open {
-                match next()? {
-                    Some((pos, input)) => {
-                        stages[0].start(pos, &input, stride)?;
-                        flight[0] = Some((pos, input.len() / stride));
+            // A stage restarts as soon as its own tile is out. The host copy
+            // in `carry` lets it run ahead while its successor still works.
+            let mut carry = if open {
+                next(spare.pop().unwrap_or_default())?
+            } else {
+                None
+            };
+            open = carry.is_some();
+            for (i, stage) in stages.iter_mut().enumerate() {
+                let out = match flight[i].take() {
+                    Some((pos, rows)) => {
+                        let wait = std::time::Instant::now();
+                        stage.ctx.gpu.finish()?;
+                        waited[i] += wait.elapsed();
+                        let base = stage.ctx.s.residual;
+                        let host = stage.ctx.read_floats_into(
+                            base,
+                            rows * stride,
+                            spare.pop().unwrap_or_default(),
+                        )?;
+                        if !stage.window.append(pos as u32, rows as u32) {
+                            return Err("inconsistent stage cursor".into());
+                        }
+                        Some((pos, host))
                     }
-                    None => open = false,
+                    None => None,
+                };
+                // The last stage has to stand still here. `done` may use its
+                // scratch memory for logits.
+                let out = match out {
+                    Some((pos, host)) if i + 1 == count => {
+                        spare.push(done(stage, pos, host)?);
+                        None
+                    }
+                    out => out,
+                };
+                if let Some((pos, input)) = carry {
+                    stage.start(pos, &input, stride)?;
+                    if i > 0 {
+                        stage.relay_bytes += std::mem::size_of_val(&input[..]) as u64;
+                    }
+                    flight[i] = Some((pos, input.len() / stride));
+                    spare.push(input);
                 }
+                carry = out;
             }
         }
+        let waited: Vec<_> = waited.iter().map(|d| d.as_millis()).collect();
+        eprintln!(
+            "overlap_ms,total,{},waited_per_stage,{waited:?}",
+            begin.elapsed().as_millis()
+        );
         Ok(())
     }
 
