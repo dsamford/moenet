@@ -25,7 +25,7 @@ export function builtKernels(maker,text){
     for(const m of text.matchAll(/^(?:\.visible |\.weak )?\.entry ([A-Za-z0-9_$]+)[\s\S]*?^\}/gm)) out.set(m[1],hash(m[0].replace(numbered,'$1')));
     return out;
   }
-  // A kernel's digest covers itself, every function and macro it can reach, and
+  // A kernel's digest covers itself, every function, type and macro it can reach, and
   // all other text outside functions. A change elsewhere leaves its earlier
   // runs valid.
   const {functions,macros,shared}=split(text), kernel=/^\s*(?:MN_ENTRY|__kernel) void ([a-z0-9_]+)/;
@@ -40,7 +40,7 @@ export function builtKernels(maker,text){
   return out;
 }
 
-/** Top-level functions and macros by name, and everything else. OpenCL C and C++. */
+/** Top-level functions, struct types and macros by name, and everything else. OpenCL C and C++. */
 export function split(text){
   const functions=new Map(), macros=new Map(), shared=[];
   let chunk=[], depth=0, directive=false, macro, empty=false;
@@ -63,10 +63,11 @@ export function split(text){
     depth+=(line.match(/\{/g)??[]).length-(line.match(/\}/g)??[]).length;
     if(depth<0) throw Error(`unbalanced braces at: ${line}`);
     if(depth||!/[;}]$/.test(line)) continue;
-    const all=chunk.join('\n'), name=/^[^;={]*?(\w+)\s*\([^;]*\{/.exec(all)?.[1];
+    const all=chunk.join('\n'), type=/^typedef struct\b[^{]*\{[^}]*\}\s*(\w+);$/.exec(all)?.[1], name=/^[^;={]*?(\w+)\s*\([^;]*\{/.exec(all)?.[1];
     chunk=[];
     if(/^static inline [^{=]*\);$/.test(all)) continue; // a prototype
-    if(!name||/^(typedef|struct)\b/.test(all)) {shared.push(all); empty=false;}
+    if(type) functions.set(type,functions.has(type)?`${functions.get(type)}\n${all}`:all);
+    else if(!name||/^(typedef|struct)\b/.test(all)) {shared.push(all); empty=false;}
     // Variants under #if carry the same name, so they belong together.
     else functions.set(name,functions.has(name)?`${functions.get(name)}\n${all}`:all);
   }
