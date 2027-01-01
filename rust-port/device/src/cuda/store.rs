@@ -21,6 +21,10 @@ pub(super) struct Store {
     blocks: Vec<Block>,
     /// Bytes the plan still allows.
     left: u64,
+    #[cfg(windows)]
+    pending_host: u64,
+    #[cfg(windows)]
+    timed_out: bool,
     copy: Option<(Send, Release)>,
     pub(super) sent: u64,
 }
@@ -41,6 +45,8 @@ fn available() -> Option<u64> {
 #[cfg(windows)]
 pub(super) struct Admission {
     guard: moenet_reference::PinGuard,
+    before: (u64, u64),
+    pending: u64,
     page: u64,
     pub(super) room: u64,
 }
@@ -49,16 +55,76 @@ pub(super) struct Admission {
 impl Admission {
     pub(super) fn start(limit: u64) -> Option<Self> {
         let guard = moenet_reference::PinGuard::acquire()?;
+        Self::sample(guard, limit, 0).filter(|a| a.room > 0)
+    }
+
+    fn sample(guard: moenet_reference::PinGuard, limit: u64, draft: u64) -> Option<Self> {
         let (page, physical, commit) = guard.headroom()?;
-        let room = crate::device_bounds::pin_budget(physical, commit, limit, page);
-        (room > 0).then_some(Self { guard, page, room })
+        let pending = draft.checked_next_multiple_of(page)?;
+        let room =
+            crate::device_bounds::optional_pin_budget(physical, commit, limit, page, pending);
+        Some(Self {
+            guard,
+            before: (physical, commit),
+            pending,
+            page,
+            room,
+        })
+    }
+
+    fn optional(store: &mut Store) -> Option<Self> {
+        // After a timeout, later tensors can still claim an idle mutex
+        // without waiting a second for every remaining layer.
+        let lock = if store.timed_out {
+            moenet_reference::PinGuard::try_acquire()
+        } else {
+            moenet_reference::PinGuard::acquire()
+        };
+        let Some(guard) = lock else {
+            store.timed_out = true;
+            return None;
+        };
+        Self::sample(guard, store.left, store.pending_host)
+    }
+
+    fn report(self, bytes: usize, after: Option<(u64, u64, u64)>) {
+        let (physical, commit) = self.before;
+        let (pending, room) = (self.pending, self.room);
+        drop(self);
+        if std::env::var_os("MOENET_CUDA_PIN_TRACE").is_some() {
+            let (_, end_phys, end_commit) = after.unwrap_or_default();
+            eprintln!("cuda_pin,physical,{physical},commit,{commit},draft,{pending},room,{room},attempt,{bytes},after_physical,{end_phys},after_commit,{end_commit}");
+        }
     }
 
     pub(super) fn safe(&self) -> bool {
-        self.guard
-            .headroom()
-            .is_some_and(|(_, physical, commit)| physical >= SPARE && commit >= SPARE)
+        headroom_kept(self.guard.headroom(), self.pending)
     }
+}
+
+#[cfg(windows)]
+fn headroom_kept(sample: Option<(u64, u64, u64)>, pending: u64) -> bool {
+    sample
+        .is_some_and(|(_, physical, commit)| physical.min(commit).saturating_sub(pending) >= SPARE)
+}
+
+fn retry_store<T>(
+    mut count: usize,
+    mut attempt: impl FnMut(&mut usize) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    // Retry at half the actual size, even when memory already limited it.
+    // Zero means that we could not safely attempt an allocation.
+    let attempts = if cfg!(windows) { 3 } else { 1 };
+    for _ in 0..attempts {
+        if count == 0 {
+            break;
+        }
+        if let Some(block) = attempt(&mut count)? {
+            return Ok(Some(block));
+        }
+        count /= 2;
+    }
+    Ok(None)
 }
 
 #[cfg(all(windows, test))]
@@ -74,6 +140,105 @@ fn host_budget_checks_commit_pages_and_telemetry() {
     assert_eq!(pin_budget(u64::MAX, SPARE + page, u64::MAX, page), page);
     drop(guard);
     assert!(Admission::start(0).is_none());
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn optional_store_preserves_draft_on_both_limits() {
+    use crate::device_bounds::optional_pin_budget;
+    let page = 4096;
+    for draft in [0, 816 << 20, 1496 << 20, 1536 << 20] {
+        let floor = SPARE + draft;
+        for (p, c) in [(floor, u64::MAX), (u64::MAX, floor)] {
+            assert_eq!(optional_pin_budget(p, c, u64::MAX, page, draft), 0);
+            assert!(headroom_kept(Some((page, p, c)), draft));
+            assert!(!headroom_kept(Some((page, p - 1, c - 1)), draft));
+        }
+        assert_eq!(
+            optional_pin_budget(floor + 8191, floor + 9000, u64::MAX, page, draft),
+            page
+        );
+        assert_eq!(
+            optional_pin_budget(u64::MAX, u64::MAX, page, page, draft),
+            page
+        );
+    }
+    assert!(!headroom_kept(None, 0));
+    let guard = moenet_reference::PinGuard::acquire().unwrap();
+    let a = Admission::sample(guard, 0, 4097).unwrap();
+    assert_eq!(a.pending, 4097u64.next_multiple_of(a.page));
+    assert_eq!(a.room, 0);
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn optional_pins_retry_real_counts_and_propagate_driver_errors() {
+    let mut counts = vec![];
+    let got = retry_store(512, |n| {
+        *n = (*n).min(101);
+        counts.push(*n);
+        Ok((*n <= 25).then_some(*n))
+    })
+    .unwrap();
+    assert_eq!((counts, got), (vec![101, 50, 25], Some(25)));
+    let mut calls = 0;
+    assert_eq!(
+        retry_store::<()>(512, |_| {
+            calls += 1;
+            Ok(None)
+        }),
+        Ok(None)
+    );
+    assert_eq!(calls, 3);
+    assert!(retry_store::<()>(512, |_| {
+        calls += 1;
+        Err("device error".into())
+    })
+    .is_err());
+    assert_eq!(calls, 4);
+    assert_eq!(
+        retry_store::<()>(512, |n| {
+            calls += 1;
+            *n = 0;
+            Ok(None)
+        }),
+        Ok(None)
+    );
+    assert_eq!(calls, 5);
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn a_timed_out_store_can_admit_later_tensors_without_another_wait() {
+    // Keep other parallel tests off the named mutex. The owning thread
+    // can re-enter it so the nonblocking case is deterministic.
+    let _held = moenet_reference::PinGuard::acquire().unwrap();
+    // A different thread must fall back immediately without discarding
+    // its budget. Only the owning thread can re-enter the mutex.
+    std::thread::spawn(|| {
+        let mut contended = Store {
+            left: 16 << 20,
+            timed_out: true,
+            ..Store::default()
+        };
+        assert!(Admission::optional(&mut contended).is_none());
+        assert_eq!(contended.left, 16 << 20);
+    })
+    .join()
+    .unwrap();
+    let mut store = Store {
+        left: 16 << 20,
+        timed_out: true,
+        pending_host: u64::MAX,
+        ..Store::default()
+    };
+    // Cannot round this reservation up to a whole page. No budget is lost.
+    assert!(Admission::optional(&mut store).is_none());
+    store.pending_host = 816 << 20;
+    let a = Admission::optional(&mut store).unwrap();
+    assert_eq!(a.pending, 816 << 20);
+    assert_eq!(store.left, 16 << 20);
+    assert!(a.room <= store.left);
 }
 
 impl Store {
@@ -135,6 +300,21 @@ impl Store {
 }
 
 impl Device {
+    #[cfg(windows)]
+    pub(crate) fn check_host(bytes: u64) -> Result<()> {
+        if bytes > 0 && Admission::start(u64::MAX).is_none_or(|a| a.room < bytes) {
+            return Err(
+                "MTP embeddings exceed available host memory or telemetry is unavailable".into(),
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn reserve_host(&mut self, bytes: u64) {
+        self.store.pending_host = bytes;
+    }
+
     /// Allow at most `bytes` of page-locked weights.
     pub fn store_limit(&mut self, bytes: u64) {
         self.store.left = bytes;
@@ -146,18 +326,25 @@ impl Device {
         if want == 0 || size == 0 || self.store.left < size as u64 {
             return Ok(None);
         }
+        retry_store(want, |count| self.store_once(count, size))
+    }
+
+    fn store_once(&mut self, want: &mut usize, size: usize) -> Result<Option<(u32, usize)>> {
         #[cfg(windows)]
-        let Some(admission) = Admission::start(self.store.left) else {
-            self.store.left = 0;
-            eprintln!("expert_store,skipped,host memory guard unavailable or insufficient");
+        let Some(admission) = Admission::optional(&mut self.store) else {
+            *want = 0;
+            eprintln!("expert_store,skipped,host memory guard unavailable");
             return Ok(None);
         };
         #[cfg(windows)]
         let room = admission.room;
         #[cfg(not(windows))]
         let room = available().map_or(u64::MAX, |v| v.saturating_sub(SPARE));
-        let n = (self.store.left.min(room) / size as u64).min(want as u64) as usize;
+        let n = (self.store.left.min(room) / size as u64).min(*want as u64) as usize;
+        *want = n;
         if n == 0 {
+            #[cfg(windows)]
+            admission.report(0, None);
             return Ok(None);
         }
         let bytes = n.checked_mul(size).ok_or("host block overflow")?;
@@ -167,11 +354,17 @@ impl Device {
             .ok_or("expert store page overflow")?;
         #[cfg(not(windows))]
         let charge = bytes as u64;
+        #[cfg(windows)]
+        let mut after = None;
         let (store, library) = (&mut self.store, &self.library);
         let block = self.ctx.run(|api| {
             let allocated = store.allocate(api, library, bytes)?;
             #[cfg(windows)]
-            if allocated.is_some() && !admission.safe() {
+            {
+                after = admission.guard.headroom();
+            }
+            #[cfg(windows)]
+            if allocated.is_some() && !headroom_kept(after, admission.pending) {
                 let (_, release) = store.copy.ok_or("missing expert store driver")?;
                 let unused = store
                     .blocks
@@ -183,6 +376,8 @@ impl Device {
             }
             Ok(allocated)
         })?;
+        #[cfg(windows)]
+        admission.report(bytes, after);
         match block {
             Some(b) => {
                 self.store.left = self
@@ -196,8 +391,11 @@ impl Device {
                 );
             }
             None => {
-                eprintln!("expert_store,refused,{bytes},the rest is read from the checkpoint");
-                self.store.left = 0;
+                eprintln!("expert_store,refused,{bytes}");
+                #[cfg(not(windows))]
+                {
+                    self.store.left = 0;
+                }
             }
         }
         Ok(block.map(|b| (b, n)))

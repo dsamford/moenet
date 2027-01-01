@@ -5,6 +5,62 @@ use vstd::prelude::*;
 
 verus! {
 
+/// A zero window denotes an all-history drafter (or no draft). A finite
+/// window captures complete tiles overlapping the final window. The first
+/// such tile can reposition the draft before feeding any new rows.
+pub struct DraftTile {
+    pub capture: bool,
+    pub enter: bool,
+    pub feed: bool,
+}
+
+pub fn draft_tile(at: usize, rows: usize, total: usize, window: usize) -> (r: Option<DraftTile>)
+    ensures
+        r.is_some() == (rows > 0 && at + rows <= total),
+        r.is_some() ==> ({
+            let v = r.unwrap();
+            &&& v.capture == (window > 0 && at + rows + window > total)
+            &&& v.enter == (v.capture && at + window <= total)
+            &&& v.feed == (at + rows < total && (window == 0 || v.capture))
+            &&& at + rows == total ==> !v.feed && (window == 0 || v.capture)
+            &&& v.enter ==> total - at >= window && total - at < window + rows
+            &&& window > 0 && !v.capture ==> total - (at + rows) >= window
+        }),
+{
+    if at >= total || rows == 0 || rows > total - at { return None; }
+    let after = total - at - rows;
+    let capture = after < window;
+    Some(DraftTile {
+        capture,
+        enter: capture && total - at >= window,
+        feed: after > 0 && (window == 0 || capture),
+    })
+}
+
+/// Once a readout is taken, every later tile is captured and none may
+/// reposition the draft again. This also holds across pass boundaries.
+pub proof fn draft_suffix(at: int, rows: int, next: int, n: int, total: int, window: int)
+    requires 0 <= at, rows > 0, at + rows <= next, n > 0, next + n <= total,
+        at + rows + window > total,
+    ensures next + window > total, next + n + window > total,
+{}
+
+/// Keep the mandatory draft allocation available when sizing an optional
+/// expert block. The caller rounds the draft up to the Windows page size.
+#[allow(dead_code)]
+pub fn optional_pin_budget(physical:u64, commit:u64, cap:u64, page:u64, draft:u64) -> (r:u64)
+    ensures
+        r <= cap,
+        r > 0 ==> page > 0 && r % page == 0,
+        r > 0 ==> r + draft + 8589934592 <= physical,
+        r > 0 ==> r + draft + 8589934592 <= commit,
+{
+    if physical < draft || commit < draft {
+        return 0;
+    }
+    pin_budget(physical - draft, commit - draft, cap, page)
+}
+
 /// A snapshot of both limits, in bytes. Reserve 8 GiB for other work.
 /// Rounding the allowance down to a page also covers a partial final page.
 #[allow(dead_code)]
