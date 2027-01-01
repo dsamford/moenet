@@ -29,6 +29,8 @@ A block with a feed-forward part needs two exchanges. The experts read the resid
 
 The cards exchange through one page-locked host buffer. Kernels write and read it in place. An event pair orders both queues, without a CPU wait inside a batch. The buffer has two generations. The [Verus model](hip_fence_bounds.rs) covers their reuse, given events that HIP reports faithfully. No card accesses the other card's memory.
 
+With `halves` in `MOENET_GFX1201` each card also keeps its own half in its arena. It then fetches only the other half from the host buffer, and issues all those loads before it waits for the first one. A sum of two halves doesn't depend on their order, so the bits stay the same. It works with and without `fold`. Off by default.
+
 ## Seven-block test
 
 Nano blocks 3–9, calibrated Q8_0 trunk, MXFP4 experts, 4,096 recorded rows. Two Radeon AI PRO R9700s, ROCm 10.1.0, `MOENET_GFX1201=all,joined,beside` with all fusion. Two fresh processes per layout and batch size in alternating order, timed through the final wait of both cards. The host was busy, with a load average of 35–55.

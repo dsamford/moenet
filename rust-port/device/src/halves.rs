@@ -20,6 +20,37 @@ pub(super) struct Twin {
     generation: u32,
     fences: u64,
     check: bool,
+    #[cfg(feature = "qualification")]
+    feed: Feed,
+}
+
+/// Qualification only: what recording the launches costs the CPU, summed in
+/// nanoseconds over all runs of 1, 2 to 4, and more rows.
+#[cfg(feature = "qualification")]
+#[derive(Default)]
+struct Feed {
+    sums: [[u64; 5]; 3],
+    marks: Vec<std::time::Instant>,
+}
+#[cfg(feature = "qualification")]
+impl Feed {
+    fn mark(&mut self) {
+        self.marks.push(std::time::Instant::now());
+    }
+    // Both cards, the fence, both cards, and so on, as in `Twin::run`.
+    fn finish(&mut self, rows: u32, launches: u64) {
+        let sum = &mut self.sums[(rows > 1) as usize + (rows > 4) as usize];
+        for m in self.marks.chunks_exact(3) {
+            sum[2] += (m[1] - m[0]).as_nanos() as u64;
+            sum[3] += (m[2] - m[1]).as_nanos() as u64;
+        }
+        if let (Some(a), Some(b)) = (self.marks.first(), self.marks.last()) {
+            sum[4] += (*b - *a).as_nanos() as u64;
+        }
+        sum[0] += 1;
+        sum[1] += launches;
+        self.marks.clear();
+    }
 }
 
 /// Validate the request. None for all other plans.
@@ -151,6 +182,8 @@ impl Twin {
             generation: 0,
             fences: 0,
             check: std::env::var_os("MOENET_HALF_CHECK").is_some_and(|v| v == "1"),
+            #[cfg(feature = "qualification")]
+            feed: Feed::default(),
         };
         for layer in layers {
             let mut other = Layer {
@@ -246,6 +279,13 @@ impl Twin {
             self.fences,
             self.region * 4 * 2 * GENERATIONS
         );
+        #[cfg(feature = "qualification")]
+        for (rows, s) in ["1", "2-4", "5+"].iter().zip(self.feed.sums) {
+            if s[0] > 0 {
+                let [runs, launches, a, b, all] = s;
+                eprintln!("half_feed,rows,{rows},runs,{runs},launches,{launches},first_card_ns,{a},second_card_ns,{b},all_ns,{all}");
+            }
+        }
     }
 
     /// Fence number k is recorded on both cards after every launch that reads
@@ -280,11 +320,19 @@ impl Twin {
         }
         let d = config(Family::Nano);
         let shared = self.shared;
+        #[cfg(feature = "qualification")]
+        let before = a.dispatches + b.dispatches;
         for (i, layer) in layers.iter().enumerate() {
             lifetime::boundary()?;
             let to = self.slots();
+            #[cfg(feature = "qualification")]
+            self.feed.mark();
             a.half_mix(layer, &d, pos, rows, (shared[0], to[0]))?;
+            #[cfg(feature = "qualification")]
+            self.feed.mark();
             b.half_mix(&self.layers[i], &d, pos, rows, (shared[1], to[1]))?;
+            #[cfg(feature = "qualification")]
+            self.feed.mark();
             let from = self.fence(a, b)?;
             #[cfg(feature = "qualification")]
             if self.check {
@@ -296,8 +344,14 @@ impl Twin {
                 }
             }
             let to = self.slots();
+            #[cfg(feature = "qualification")]
+            self.feed.mark();
             let more = a.half_forward(layer, &d, rows, shared[0], from, to, 0)?;
+            #[cfg(feature = "qualification")]
+            self.feed.mark();
             b.half_forward(&self.layers[i], &d, rows, shared[1], from, to, 1)?;
+            #[cfg(feature = "qualification")]
+            self.feed.mark();
             if more {
                 let from = self.fence(a, b)?;
                 #[cfg(feature = "qualification")]
@@ -305,13 +359,21 @@ impl Twin {
                     let (at, words) = ((layer.block.id, pos), rows * d.width as u32);
                     self.halves_agree(a, b, trace::FORWARD, at, from, words)?;
                 }
-                a.half_finish(layer, &d, rows, shared[0], from)?;
-                b.half_finish(&self.layers[i], &d, rows, shared[1], from)?;
+                #[cfg(feature = "qualification")]
+                self.feed.mark();
+                a.half_finish(layer, &d, rows, shared[0], from, 0)?;
+                #[cfg(feature = "qualification")]
+                self.feed.mark();
+                b.half_finish(&self.layers[i], &d, rows, shared[1], from, 1)?;
+                #[cfg(feature = "qualification")]
+                self.feed.mark();
             }
             if self.check {
                 compare(a, b, layer, &d, rows)?;
             }
         }
+        #[cfg(feature = "qualification")]
+        self.feed.finish(rows, a.dispatches + b.dispatches - before);
         Ok(())
     }
 }
@@ -473,6 +535,21 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether this card keeps its own half of an exchange in its arena and
+    /// fetches only the other one. Those kernels have fixed widths.
+    fn near_half(&self, d: &Config) -> bool {
+        self.gpu.gfx1201(crate::driver::r9700::HALVES) && (d.width, d.latent) == (3072, 768)
+    }
+
+    /// Where a consumer finds the two halves, and its last parameter.
+    fn half_places(&self, d: &Config, from: [u32; 2], side: usize, own: u32) -> [u32; 3] {
+        if self.near_half(d) {
+            [from[1 - side], own, 1]
+        } else {
+            [from[0], from[1], 0]
+        }
+    }
+
     // Everything that depends only on the residual before the mixer's write.
     fn half_mix(
         &mut self,
@@ -484,6 +561,7 @@ impl Engine {
     ) -> Result<()> {
         let s = self.s;
         let e = d.width as u32;
+        let near = u32::from(self.near_half(d));
         let paired = self.read_mixer(l, e, rows, true)?;
         let routed = l.block.ffn == Ffn::Routed;
         if routed && !paired {
@@ -500,7 +578,14 @@ impl Engine {
                 "half_experts",
                 rows,
                 shared,
-                &[s.products, s.probs, to + rows * e, d.latent as u32],
+                &[
+                    s.products,
+                    s.probs,
+                    to + rows * e,
+                    d.latent as u32,
+                    s.combined,
+                    near,
+                ],
             )
         };
         let mixer = |x: &mut Self| {
@@ -535,7 +620,7 @@ impl Engine {
         rows: u32,
         width: u32,
         shared: u32,
-        from: [u32; 2],
+        from: [u32; 3],
     ) -> Result<()> {
         let p = [
             self.s.residual,
@@ -544,6 +629,7 @@ impl Engine {
             from[0],
             from[1],
             width,
+            from[2],
         ];
         self.launch("half_write", rows, 256, shared, &p)
     }
@@ -563,6 +649,9 @@ impl Engine {
         let e = d.width as u32;
         let v = &l.vectors;
         let names = ["hc_attn_mix.weight", "hc_attn_write.weight"];
+        // The mixer's output and the weighted sum are still in the arena.
+        let sums = self.half_places(d, from.map(|x| x + rows * e), side, s.combined);
+        let from = self.half_places(d, from, side, s.out);
         if l.block.ffn == Ffn::None {
             self.half_residual(l, names, rows, e, shared, from)?;
             self.gpu.flush()?;
@@ -585,7 +674,7 @@ impl Engine {
                     from[0],
                     from[1],
                     e,
-                    0,
+                    from[2],
                     v["hc_ffn_read.weight"],
                     v["ffn_norm.weight"],
                     s.f,
@@ -624,13 +713,14 @@ impl Engine {
                 256,
                 shared,
                 &[
-                    from[0] + rows * e,
-                    from[1] + rows * e,
+                    sums[0],
+                    sums[1],
                     v["ffn_routed_norm.weight"],
                     s.combined,
                     d.latent as u32,
                     x.s.codes,
                     x.s.scales,
+                    sums[2],
                 ],
             )?;
             if pack {
@@ -653,7 +743,7 @@ impl Engine {
                 "half_forward",
                 rows,
                 shared,
-                &[s.y, s.more, to[side], e, first],
+                &[s.y, s.more, to[side], e, first, from[2]],
             )?;
         } else {
             let words = rows * e;
@@ -675,8 +765,10 @@ impl Engine {
         rows: u32,
         shared: u32,
         from: [u32; 2],
+        side: usize,
     ) -> Result<()> {
         let names = ["hc_ffn_mix.weight", "hc_ffn_write.weight"];
+        let from = self.half_places(d, from, side, self.s.y);
         self.half_residual(l, names, rows, d.width as u32, shared, from)?;
         self.gpu.flush()
     }

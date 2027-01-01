@@ -39,6 +39,8 @@ pub(crate) const MANY: u32 = 1 << 18;
 pub(crate) const TIMES: u32 = 1 << 23;
 // Short batches: a product or read packs its own result for the next product. Same bits, opt-in until qualified.
 pub(crate) const FOLD: u32 = 1 << 24;
+// Two half-width cards: fetch only the other card's half, all at once. Same bits, opt-in until qualified.
+pub(crate) const HALVES: u32 = 1 << 25;
 pub(crate) const MANY_ROWS: u32 = 64;
 // One pass over the residual from the end of a block to the start of the next. Same bits.
 pub(crate) const TURN: u32 = 1 << 20;
@@ -80,6 +82,7 @@ fn items(value: &str) -> Option<u32> {
             "gate" => GATE,
             "times" => TIMES,
             "fold" => FOLD,
+            "halves" => HALVES,
             _ => return None,
         };
         (flags & bit == 0).then_some(flags | bit)
@@ -109,7 +112,8 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
                     | NEAR
                     | GATE
                     | TIMES
-                    | FOLD)
+                    | FOLD
+                    | HALVES)
                 == 0)
                 .then_some(ALL | extra)
                 .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0)
@@ -283,6 +287,7 @@ mod tests {
         assert_eq!(parse_profile("all,turn"), Some(ALL | TURN));
         assert_eq!(parse_profile("all,fold"), None);
         assert_eq!(parse_profile("all,ahead,fold"), Some(ALL | AHEAD | FOLD));
+        assert_eq!(parse_profile("all,halves"), Some(ALL | HALVES));
         assert_eq!(parse_profile("all,pack,many"), Some(ALL | PACK | MANY));
         assert_eq!(parse_profile("many"), None);
         assert_eq!(parse_profile("all,gate"), Some(ALL | GATE));
@@ -308,7 +313,8 @@ mod tests {
                 | TURN
                 | GATE
                 | TIMES
-                | FOLD),
+                | FOLD
+                | HALVES),
             0
         );
         for invalid in [
