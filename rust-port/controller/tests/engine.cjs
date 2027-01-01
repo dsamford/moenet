@@ -3,7 +3,7 @@
 'use strict';
 const {createHash} = require('node:crypto');
 const {spawn} = require('node:child_process');
-const {appendFileSync, readFileSync} = require('node:fs');
+const {appendFileSync, existsSync, readFileSync} = require('node:fs');
 const {basename, isAbsolute} = require('node:path');
 const assert = require('node:assert/strict');
 
@@ -122,20 +122,25 @@ async function serve(file) {
   });
   // After a loss: other ranges are closed too, and the next request starts
   // all links again.
-  for (let since; ;) {
+  for (let since, both; ;) {
     await new Promise(r => setTimeout(r, 1000));
     if (!lost || stopping) continue;
     await close();
-    since ??= Date.now();
     const was = lost;
     if (stopping) continue;
+    // Another link can end at the same time. Its own worker is fine.
+    if (!both) {
+      both = existsSync('both') ? links.filter(l => l.first !== was.first) : [];
+      both.forEach(l => gone(l, 'the link ended'));
+    }
+    since ??= Date.now();
     if (!await open()) {
       // The real one tries for 30 s. Then this request fails too.
       if (Date.now() - since > 5000) { gone(lost, 'no link'); since = undefined; }
       continue;
     }
-    console.error(`remote_back,${was.first},${was.end}`);
-    lost = since = undefined;
+    for (const l of [was, ...both]) console.error(`remote_back,${l.first},${l.end}`);
+    lost = since = both = undefined;
     await three();
   }
 }
