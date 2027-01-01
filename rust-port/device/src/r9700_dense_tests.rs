@@ -999,3 +999,105 @@ fn gfx1201_expert_sum() -> Result<()> {
     }
     gpu.finish()
 }
+
+/// Separates arithmetic from memory: the same number of jobs for few experts
+/// (full tiles, weights from the cache) and for all 512.
+#[test]
+#[ignore = "requires an idle gfx1201 HIP GPU"]
+fn gfx1201_expert_many_timing() -> Result<()> {
+    // One short pass over every address for the CPU stand-in.
+    let quick = std::env::var_os("MOENET_TEST_QUICK").is_some();
+    let sizes: &[(u32, u32)] = if quick {
+        &[(768, 128), (4096, 768)]
+    } else {
+        &[(768, 4096), (4096, 768), (768, 2048), (2048, 768)]
+    };
+    for &(k, n) in sizes {
+        let mut gpu = device()?;
+        let size = 512 * (n / 16) * (k / 32) * 272;
+        let weights = gpu.alloc_weight(size as usize)?;
+        let chunk = vec![0x77u8; 1 << 24];
+        for at in (0..size as usize).step_by(chunk.len()) {
+            gpu.write(weights, at, &chunk[..chunk.len().min(size as usize - at)])?;
+        }
+        let mut arena = None;
+        let widths: &[u32] = if quick { &[64] } else { &[2048, 1024, 512] };
+        for &rows in widths {
+            let jobs = rows * 10;
+            let inputs = if k > 768 && n == 768 { jobs } else { rows };
+            let blocks = inputs * (k / 32);
+            let (hist, meta, records) = crate::matrix_bounds::grouped_layout(jobs).unwrap();
+            let mut p = [0; 32];
+            p[3] = blocks * 8;
+            p[4..9].copy_from_slice(&[k, n, n, 39, if inputs == rows { 1 } else { 2 }]);
+            p[9] = p[3] + blocks;
+            p[10..14].copy_from_slice(&[0, 512, u32::from(inputs == rows), jobs]);
+            p[14] = p[9] + jobs;
+            p[16] = p[14] + records;
+            p[17] = p[16] + hist;
+            p[18] = records / 10;
+            p[1] = p[16] + meta;
+            if inputs == rows {
+                p[20] = p[1];
+                p[22] = jobs * n / 32;
+                p[21] = p[20] + p[22] * 8;
+            }
+            let end = p[1] + jobs * n;
+            let arena = match arena {
+                Some(arena) => arena,
+                None => *arena.insert(gpu.alloc(end as usize * 4)?),
+            };
+            gpu.write(arena, 0, &vec![1u8; (blocks * 32) as usize])?;
+            gpu.write(arena, p[3] as usize * 4, &vec![0x3c; (blocks * 4) as usize])?;
+            let counts: &[u32] = if quick {
+                &[16, 512]
+            } else {
+                &[16, 64, 128, 256, 512]
+            };
+            for &experts in counts {
+                let ids: Vec<_> = (0..jobs)
+                    .flat_map(|i| ((i * 7 + i / 512) % experts).to_le_bytes())
+                    .collect();
+                gpu.write(arena, p[9] as usize * 4, &ids)?;
+                let mut q = p;
+                for (name, groups) in [
+                    ("group_histogram", hist / 256),
+                    ("group_prefix", 1),
+                    ("group_scatter", jobs.div_ceil(256)),
+                ] {
+                    gpu.launch(name, groups, 256, arena, weights, &q)?;
+                }
+                q[16] = p[17] - hist;
+                let tiles = jobs / 64 + 512;
+                q[18] = tiles;
+                gpu.launch("amd_expert_list", 1, 256, arena, weights, &q)?;
+                gpu.finish()?;
+                let mut us = [0f64; 7];
+                for trial in 0..8usize {
+                    let start = std::time::Instant::now();
+                    for _ in 0..if quick { usize::from(trial == 1) } else { 8 } {
+                        gpu.launch(
+                            "amd_expert_many",
+                            tiles * (n / 128),
+                            256,
+                            arena,
+                            weights,
+                            &q,
+                        )?;
+                    }
+                    gpu.finish()?;
+                    if trial > 0 {
+                        us[trial - 1] = start.elapsed().as_secs_f64() * 125_000.;
+                    }
+                }
+                us.sort_by(f64::total_cmp);
+                eprintln!(
+                    "expert {k}x{n} rows {rows} experts {experts} us {:.0}",
+                    us[3]
+                );
+            }
+        }
+        gpu.finish()?;
+    }
+    Ok(())
+}

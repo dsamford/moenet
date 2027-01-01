@@ -17,5 +17,8 @@ On gfx1201, `wide` starts above 64 rows (router: above 32) and `ahead` ends at 1
 These choices stay off:
 
 - `online` and `precise` attention and the half-width split change the order of rounded additions. They need the paired 840-question run first.
-- `scan`, `short` and `pack` keep the bits, but no gain is proven.
+- `short` and `pack` keep the bits, but no gain is proven.
+- `scan` keeps the bits. One launch does the convolution, normalization and
+  update of a recurrent mixer. At 2,048 rows it takes 1.9 ms on an R9700
+  instead of 3.6 ms in three launches. At 1 to 64 rows there is no clear gain.
 - The 2-bit draft matrix is a file in the plan, not a kernel setting.

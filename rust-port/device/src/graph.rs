@@ -842,22 +842,23 @@ impl Engine {
             stride,
             0,
         ];
-        self.op("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
         let paired = self.gpu.gfx1201(r9700::RECURRENT);
+        let scan = paired && self.gpu.gfx1201(r9700::SCAN);
+        if !scan {
+            self.op("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
+        }
         #[cfg(feature = "cuda")]
         let eight = self.wide(crate::cuda::kernels::RECURRENT, rows);
         #[cfg(not(feature = "cuda"))]
         let eight = false;
-        if paired || eight || rows > 16 {
+        if !scan && (paired || eight || rows > 16) {
             self.op("rnn_prepare", rows * h / 2, &p)?;
         }
-        if paired {
-            let name = if self.gpu.gfx1201(r9700::SCAN) {
-                "amd_rnn_ahead"
-            } else {
-                "amd_rnn_update"
-            };
-            self.op(name, h * 4, &p)?;
+        if scan {
+            // One group a head, which also does the convolution.
+            self.op("amd_rnn_scan", h, &p)?;
+        } else if paired {
+            self.op("amd_rnn_update", h * 4, &p)?;
         } else if eight {
             // Two warps a group, so that even 24 heads spread over the card.
             self.launch("rnn_update_eight", h * 4, 64, self.dummy, &p)?;
