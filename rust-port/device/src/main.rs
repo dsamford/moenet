@@ -1,4 +1,7 @@
 //! Direct Rust GPU worker. No Moenet library or system compiler at runtime.
+#[macro_use]
+#[path = "../../log_line.rs"]
+mod log_line;
 #[cfg(feature = "cuda")]
 mod cuda;
 // The proof statement and executable use the same remainder expression.
