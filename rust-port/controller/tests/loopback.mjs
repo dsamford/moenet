@@ -702,7 +702,8 @@ const cases = {
       const kind = expected.split(',')[0], used = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json'))).attention;
       run.kill('SIGTERM');
       assert.equal((await run.done).code, 0);
-      return [used, kind, events().filter(e => e.start).slice(before).map(e => e.start.attention)];
+      // The two engines start at the same time.
+      return [used, kind, events().filter(e => e.start).slice(before).map(e => e.start.attention).sort()];
     };
     // Engines that don't know the word never see it.
     assert.deepEqual(await kinds("exact,this machine's engine has no other"), [undefined, 'exact', [undefined, undefined]]);
