@@ -113,3 +113,16 @@ fn a_larger_tile_hides_the_way_there_and_back() {
     assert!(big > 28. * FAST.prompt && big < time(16).batch_ms - 30.);
     assert_eq!(time(16).round_ms, time(512).round_ms);
 }
+
+#[test]
+fn the_estimate_counts_the_bytes_that_are_sent() {
+    // 200 Mbit/s are 25,000 bytes per ms. A frame of 16 rows has 589,840 bytes
+    // with 32-bit values and 165,904 with 8-bit values, and goes both ways.
+    let time = |format| {
+        let way = Way { local: false, format };
+        choose(&[card(30, FAST)], &[Remote { way, ..remote(30, FAST, 42.) }], 16).unwrap()
+    };
+    let (float32, int8) = (time(class::Format::Float32), time(class::Format::Int8));
+    assert!((float32.batch_ms - int8.batch_ms - 2. * (589_840. - 165_904.) / 25_000.).abs() < 0.01);
+    assert!(float32.round_ms > int8.round_ms);
+}

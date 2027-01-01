@@ -157,6 +157,41 @@ pub fn known_path(name: &str) -> bool {
     ["auto", "matrix", "direct"].contains(&name)
 }
 
+/// Which attention kernels calculate. All machines of a chain use the same.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Attention {
+    /// The same bits as the portable kernels. Every engine has them.
+    #[default]
+    Exact,
+    /// Faster on some cards, with other small differences.
+    Precise,
+}
+
+impl Attention {
+    /// The only place that says over which links a kind may be used. `precise`
+    /// has passed the questions, but not together with 8-bit values.
+    pub fn fits(self, network: &str) -> bool {
+        self == Self::Exact || network == "lan"
+    }
+
+    pub fn is_exact(&self) -> bool {
+        *self == Self::Exact
+    }
+}
+
+/// The best kind that all these cards of a computer may use, from the
+/// engine's `probe` for each. None for an engine that can't be told, which
+/// always uses the exact kernels.
+pub fn attention(cards: &[Value], path: &str, owner: Option<Attention>) -> Option<Attention> {
+    let all: Option<Vec<_>> = cards.iter().map(|c| c["attention"].as_array()).collect();
+    let all = all.filter(|a| !a.is_empty())?;
+    // The engine refuses a start file that contradicts these.
+    let own = ["MOENET_GFX1201", "MOENET_KERNELS"].iter().any(|k| std::env::var_os(k).is_some());
+    let precise = all.iter().all(|c| c.iter().any(|k| k == "precise")) && path != "direct" && owner != Some(Attention::Exact) && !own;
+    Some(if precise { Attention::Precise } else { Attention::Exact })
+}
+
 /// The owner's file for `work --offer`.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -184,6 +219,9 @@ pub struct Allowed {
     /// True: the owner goes without the card's test before its first use.
     #[serde(default)]
     pub skip_selftest: bool,
+    /// "exact" keeps the faster attention kernels out.
+    #[serde(default)]
+    pub attention: Option<Attention>,
 }
 
 impl Allowed {
@@ -232,6 +270,10 @@ pub struct Offer {
     pub capacity: u32,
     /// Allowed on all of its cards.
     pub paths: Vec<String>,
+    /// The best kind that a coordinator may ask for, on all of its cards.
+    /// Older programs don't know the word, so the usual one isn't sent.
+    #[serde(default, skip_serializing_if = "Attention::is_exact")]
+    pub attention: Attention,
     /// In the order in which they get layers. The worker uses all or none.
     pub cards: Vec<Card>,
 }
@@ -336,6 +378,8 @@ pub struct Assignment {
     /// The session's random number, for its report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Attention::is_exact")]
+    pub attention: Attention,
 }
 
 /// Cuts between routed layers as model blocks.
@@ -388,13 +432,21 @@ impl Allowed {
 
     /// Every card for the test before the first use, with one of `paths`.
     pub fn subjects(&self, path: &str) -> Vec<Subject<'_>> {
-        let device = |d: &Device| d.engine(d.budget_mib, path);
-        self.cards().map(|d| device(&d)).map(|device| Subject { engine: &self.engine, model: &self.model, device, skip: self.skip_selftest }).collect()
+        let subject = |d: Device| {
+            let device = d.engine(d.budget_mib, path);
+            Subject { engine: &self.engine, model: &self.model, device, attention: self.attention(), skip: self.skip_selftest }
+        };
+        self.cards().map(subject).collect()
     }
 
     /// Every card that the engine may use.
     pub fn cards(&self) -> impl Iterator<Item = Device> + '_ {
         self.device.iter().flat_map(Device::all)
+    }
+
+    /// The owner's choice. Nobody has tried `precise` with helper cards yet.
+    fn attention(&self) -> Option<Attention> {
+        if self.device.iter().any(|d| !d.helpers.is_empty()) { Some(Attention::Exact) } else { self.attention }
     }
 
     pub async fn verify(&self) -> Result<()> {
@@ -409,8 +461,9 @@ impl Allowed {
     }
 
     /// The owner's limit, or less if the card has less free memory.
-    async fn budget(&self, d: &Device) -> Result<u64> {
-        let v = ask(&self.engine.file, &["probe", &d.backend, &d.index.to_string()], "").await?;
+    /// Also what the engine says about the card.
+    async fn budget(&self, d: &Device) -> Result<(u64, Value)> {
+        let v = probe(&self.engine.file, &d.backend, d.index).await?;
         if v["product"] != d.product.as_str() || v["pci"] != d.pci.as_str() {
             return Err("the card isn't the one in the offer".into());
         }
@@ -420,21 +473,23 @@ impl Allowed {
         };
         match d.budget_mib.min(free) {
             0 => Err("the card has no free memory".into()),
-            n => Ok(n),
+            n => Ok((n, v)),
         }
     }
 
-    /// A card and its helpers with what each can use now, for `place`.
-    async fn stage(&self, d: &Device, path: &str) -> Result<Value> {
-        let mut stage = json!({"first": 0, "end": 1, "device": d.engine(self.budget(d).await?, path)});
+    /// A card and its helpers with what each can use now, for `place`, and what
+    /// the engine says about the card itself.
+    async fn stage(&self, d: &Device, path: &str) -> Result<(Value, Value)> {
+        let (budget, card) = self.budget(d).await?;
+        let mut stage = json!({"first": 0, "end": 1, "device": d.engine(budget, path)});
         let mut helpers = vec![];
         for (card, h) in d.all().skip(1).zip(&d.helpers) {
-            helpers.push(json!({"device": card.engine(self.budget(&card).await?, path), "blocks": h.blocks}));
+            helpers.push(json!({"device": card.engine(self.budget(&card).await?.0, path), "blocks": h.blocks}));
         }
         if !helpers.is_empty() {
             stage["helpers"] = helpers.into();
         }
-        Ok(stage)
+        Ok((stage, card))
     }
 
     async fn reach(&self, stage: &Value, contexts: &[u32]) -> Result<Vec<Vec<usize>>> {
@@ -444,18 +499,22 @@ impl Allowed {
     pub async fn offer(&self) -> Result<Offer> {
         self.verify().await?;
         let (paths, contexts) = (self.paths(), contexts(self.capacity));
-        let mut cards = vec![];
+        let (mut cards, mut all) = (vec![], vec![]);
         for d in &self.device {
-            let stage = self.stage(d, &paths[0]).await?;
+            let (stage, card) = self.stage(d, &paths[0]).await?;
+            all.push(card);
             let reach = self.reach(&stage, &contexts).await?;
             let budget_mib = stage["device"]["budget_mib"].as_u64().unwrap_or_default();
             cards.push(Card { product: d.product.clone(), budget_mib, layer_ms: d.layer_ms.or(self.layer_ms), helpers: d.helpers.len(), reach });
         }
+        let path = paths.iter().find(|p| *p != "direct").map_or("direct", String::as_str);
+        let attention = attention(&all, path, self.attention()).unwrap_or_default();
         Offer {
             engine_sha256: self.engine.sha256.clone(),
             session: version(&self.engine.file).await,
             model_sha256: self.model.sha256.clone(),
             capacity: self.capacity,
+            attention,
             paths,
             cards,
         }
@@ -473,6 +532,9 @@ impl Allowed {
             return Err("unsupported assignment".into());
         }
         a.session.as_deref().map(report::check_session).transpose()?;
+        if !a.attention.fits(&a.network) {
+            return Err("the assignment asks for attention kernels that don't fit its link".into());
+        }
         if a.target_sha256 != self.model.sha256 {
             return Err("the assignment is for another model".into());
         }
@@ -492,8 +554,10 @@ impl Allowed {
     pub async fn admission(&self, a: &Assignment) -> Result<Value> {
         let bounds: Vec<usize> = [a.first].into_iter().chain(a.cuts.iter().copied()).chain([a.end]).collect();
         let mut stages = vec![];
+        let mut cards = vec![];
         for (d, r) in self.device.iter().zip(bounds.windows(2)) {
-            let mut stage = self.stage(d, &a.path).await?;
+            let (mut stage, card) = self.stage(d, &a.path).await?;
+            cards.push(card);
             let ends = self.reach(&stage, &[a.capacity]).await?.pop().ok_or("no answer from the engine")?;
             let first = layer(r[0]).ok_or("the assignment cuts through a layer")?;
             if ends.get(first).is_none_or(|most| Some(r[1]) > block(*most)) {
@@ -501,6 +565,10 @@ impl Allowed {
             }
             place(&mut stage, r[0], r[1]);
             stages.push(stage);
+        }
+        let best = attention(&cards, &a.path, self.attention());
+        if a.attention != Attention::Exact && best != Some(a.attention) {
+            return Err("the assignment asks for attention kernels that these cards or their owner don't allow".into());
         }
         let cards: usize = stages.iter().map(|s| 1 + s["helpers"].as_array().map_or(0, Vec::len)).sum();
         let more = stages.split_off(1);
@@ -517,6 +585,9 @@ impl Allowed {
             if let Some(mib) = mib {
                 v[name] = mib.into();
             }
+        }
+        if best.is_some() {
+            v["attention"] = json!(a.attention);
         }
         Ok(v)
     }
@@ -551,6 +622,11 @@ pub async fn reach(exe: &Path, model: &Path, stage: Value, contexts: &[u32], row
         return Err("unexpected answer from the engine".into());
     }
     Ok(all.into_iter().map(|o| o.ends).collect())
+}
+
+/// What the engine says about one card.
+pub async fn probe(exe: &Path, backend: &str, index: usize) -> Result<Value> {
+    ask(exe, &["probe", backend, &index.to_string()], "").await
 }
 
 /// One JSON line from a short run of the engine.

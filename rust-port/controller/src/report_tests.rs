@@ -40,7 +40,7 @@ fn the_largest_report_fits_into_a_note() {
     let text = "\\".repeat(128); // doubled in JSON
     let all = Some(MOST);
     let p = Part {
-        first: u32::MAX - 1, end: u32::MAX, product: text.clone(), tested: LONG, kernels: Some(Kernels::Matrix), started_s: MOST, ended_s: MOST,
+        first: u32::MAX - 1, end: u32::MAX, product: text.clone(), tested: LONG, kernels: Some(Kernels::Matrix), attention: Some(Attention::Precise), started_s: MOST, ended_s: MOST,
         reason: Reason::Running, links: MOST, sent_bytes: MOST, received_bytes: MOST, load_us: all, device_bytes: all,
         peak_bytes: all, frames: all, rows: all, gpu_us: all,
     };
@@ -63,7 +63,7 @@ fn the_largest_report_fits_into_a_note() {
             guesses: MOST, accepted: MOST,
         };
         let coordinator = Own {
-            product: text.clone(), tested: LONG, kernels: Some(Kernels::Matrix), context: u32::MAX, started_s: MOST, ended_s: MOST,
+            product: text.clone(), tested: LONG, kernels: Some(Kernels::Matrix), attention: Some(Attention::Precise), context: u32::MAX, started_s: MOST, ended_s: MOST,
             reason: Reason::Running, totals, ranges: vec![r.clone(); n], answers: vec![a.clone(); lines(n)],
         };
         let whole = Report { version: VERSION, session: ID.into(), coordinator, workers: vec![site.clone(); n] };
@@ -255,4 +255,14 @@ fn a_session_shows_which_kernels_were_tested() {
     }
     assert_eq!(Kernels::named(&json!({"path": "direct"})), Some(Kernels::Direct));
     assert_eq!(Kernels::named(&json!({"path": "auto"})), None);
+}
+
+#[test]
+fn several_cards_give_one_verdict() {
+    let direct = Tested { kernels: Some(Kernels::Direct), ..PASSED };
+    assert_eq!(PASSED.and(PASSED), PASSED);
+    assert_eq!(PASSED.and(direct), Tested { kernels: None, ..PASSED });
+    for (a, b) in [(PASSED, Tested::SKIPPED), (Tested::UNKNOWN, PASSED)] {
+        assert_eq!(a.and(b).verdict, Verdict::Unknown);
+    }
 }

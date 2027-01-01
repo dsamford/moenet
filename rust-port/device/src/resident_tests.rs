@@ -280,3 +280,28 @@ fn native_resident_experts() -> Result<()> {
     }
     e.gpu.finish()
 }
+
+/// Only headers are read. The refusal comes before a card is opened.
+#[test]
+#[ignore = "needs MOENET_RAD"]
+fn paging_refuses_a_rad_file() -> Result<()> {
+    let path = std::env::var_os("MOENET_RAD").ok_or("set MOENET_RAD")?;
+    let rad = moenet_reference::rad::Rad::open(std::path::Path::new(&path))?;
+    let files = [Gguf::from_rad(rad, Family::Nano)?];
+    let limits = Limits {
+        capacity: 4096,
+        max_rows: 16,
+        max_rollback: 7,
+        max_bytes: u64::MAX,
+    };
+    let mut stage: Stage = serde_json::from_value(serde_json::json!({"first": 3, "end": 4,
+        "device": {"backend": "cuda", "product": "GPU", "index": 0, "budget_mib": 30000}}))
+    .map_err(|e| e.to_string())?;
+    preflight(&stage, Family::Nano, &files, limits)?;
+    for slots in [1, 64, 512] {
+        stage.expert_slots = Some(slots);
+        let e = preflight(&stage, Family::Nano, &files, limits).unwrap_err();
+        assert!(e.contains(".rad files") && e.contains("MXFP4 GGUF"), "{e}");
+    }
+    Ok(())
+}

@@ -58,6 +58,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Free device bytes that no budget may claim.
 const HEADROOM: u64 = 2 << 30;
+/// What the HIP runtime takes on a card beyond the bytes of the plan, from
+/// before the target opens until the draft beside it has opened. Measured on
+/// an R9700: 155 MB for the first engine, 4 MB for each further one, and 4 to
+/// 8 MB per block, so about 300 MB for 20 blocks of an IQ8R file. Other
+/// drivers have not been measured.
+const HIP_RUNTIME: u64 = 384 << 20;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,6 +108,12 @@ impl Card {
             .try_fold(0u64, |sum, (_, n)| sum.checked_add(n))
             .ok_or("target size overflow")?;
         let budget = self.budget()?;
+        let runtime = if self.backend == "hip" {
+            HIP_RUNTIME
+        } else {
+            0
+        };
+        let room = room.saturating_sub(runtime);
         if !exchange_bounds::shared_target_room(room, budget, used) {
             let left = room.saturating_sub(budget);
             return Err(format!(
@@ -551,6 +563,9 @@ fn plan_segment(
     if edges.active() && limits.max_rows > 16 {
         return Err("Flash borders require unjoined batches of at most 16 rows".into());
     }
+    if stage.expert_slots.is_some() && files.iter().any(Gguf::has_drafters) {
+        return Err("expert_slots does not support .rad files yet, use the MXFP4 GGUF file".into());
+    }
     let extra = usize::from(edges.outgoing.is_some());
     load::segment_bytes(f, files, stage.first..stage.end + extra, limits)?;
     if halves::requested(stage, f, edges)? {
@@ -578,8 +593,11 @@ fn plan_segment(
                 .find(|file| file.tensor_bytes(&name).is_ok())
                 .ok_or("missing planned tensor")?;
             let kind = file.tensor_shape(&name)?.0;
-            let size = device_bytes(kind, file.tensor_bytes(&name)?);
-            dtype(kind)?;
+            let mut size = device_bytes(kind, file.tensor_bytes(&name)?);
+            let id = dtype(kind)?;
+            if t.name == "ffn_gate_inp.weight" {
+                size += gate::norm_bytes(id, t.n);
+            }
             if !size.is_multiple_of(t.m as u64) || !(size / t.m as u64).is_multiple_of(4) {
                 return Err("invalid native weight alignment".into());
             }
@@ -1531,18 +1549,24 @@ impl Engine {
     // `read_output` overwrites every byte or returns an error.
     fn read_floats_into(&mut self, base: u32, words: usize, mut out: Vec<f32>) -> Result<Vec<f32>> {
         out.resize(words, f32::NAN);
+        self.read_floats_to(base, &mut out)?;
+        Ok(out)
+    }
+
+    fn read_floats_to(&mut self, base: u32, out: &mut [f32]) -> Result<()> {
         // SAFETY: every f32 bit pattern is valid and padding-free. The
         // transfer borrows the vector exclusively until read finishes.
-        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), words * 4) };
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), size_of_val(out)) };
         self.gpu.read_output(self.arena, base as usize * 4, dst)?;
         #[cfg(target_endian = "big")]
-        for v in &mut out {
+        for v in &mut *out {
             *v = f32::from_bits(v.to_bits().swap_bytes());
         }
-        if !all_finite(&out) {
+        if !all_finite(out) {
             return Err("nonfinite GPU output".into());
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -2204,6 +2228,11 @@ impl Stage {
     pub(crate) fn wants_peer(&self) -> bool {
         self.transfer == split::Transfer::Peer
     }
+    /// Whether the cards and their layout are like those in which
+    /// `online,precise` attention passed the paired 840 questions.
+    pub(crate) fn scored(&self) -> bool {
+        !self.halved() && self.cards().all(|c| c.backend == "hip")
+    }
     /// Whether two cards share every block of this stage.
     pub(crate) fn halved(&self) -> bool {
         self.helpers.iter().any(|h| h.half_width)
@@ -2249,4 +2278,27 @@ fn transfer_boxes_never_cost_a_stage_its_place() -> Result<()> {
         assert!(bytes.saturating_add(later) <= budget || used.saturating_add(later) > budget);
     }
     Ok(())
+}
+
+/// Figures from one R9700. The first plan passed a check without the
+/// runtime's share and then failed once the whole target had loaded.
+#[test]
+fn a_draft_beside_the_target_leaves_room_for_the_runtime() -> Result<()> {
+    let card = |backend: &str, budget: u64| -> Result<Card> {
+        let c =
+            serde_json::json!({"backend":backend,"index":1,"product":"test","budget_mib":budget});
+        serde_json::from_value(c).map_err(|e| e.to_string())
+    };
+    let (free, target) = (33_617_346_560u64, 26_682_685_416u64);
+    let fits = |backend: &str, budget: u64| -> Result<bool> {
+        let c = card(backend, budget)?;
+        Ok(c.admit_beside([(&c, target)], free - HEADROOM).is_ok())
+    };
+    assert!(!fits("hip", 4390)?);
+    assert!(fits("hip", 4150)?);
+    assert!(fits("cuda", 4390)?);
+    // A target on another card takes nothing here.
+    let (draft, mut other) = (card("hip", 4390)?, card("hip", 1)?);
+    other.index = 0;
+    draft.admit_beside([(&other, u64::MAX)], free - HEADROOM)
 }

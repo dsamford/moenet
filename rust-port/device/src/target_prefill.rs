@@ -404,8 +404,10 @@ mod tests {
         assert!(d
             .beside(&stages, &[vec![u64::MAX, gib(24)]], gib(28))
             .is_err());
-        assert!(d.beside(&stages, &[vec![0, gib(23)]], gib(28)).is_ok());
-        assert!(d.beside(&stages, &[vec![0, gib(23) + 1]], gib(28)).is_err());
+        // 384 MiB stay for the HIP runtime.
+        let most = gib(23) - (384 << 20);
+        assert!(d.beside(&stages, &[vec![0, most]], gib(28)).is_ok());
+        assert!(d.beside(&stages, &[vec![0, most + 1]], gib(28)).is_err());
     }
 
     #[test]

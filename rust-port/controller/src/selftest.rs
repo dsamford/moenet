@@ -2,7 +2,7 @@
 //! of each kind of the owner's own model from made-up inputs, and the
 //! reference in Rust does the same on the CPU. A pass is kept for exactly this engine, model,
 //! card and driver. A failure isn't kept, and it ends the program.
-use crate::{crypto, offer::{self, Allowed}, platform, report::{self, Kernels, Tested, Verdict}, state, Final, Result};
+use crate::{crypto, offer::{self, Allowed, Attention}, platform, report::{self, Kernels, Tested, Verdict}, state, Final, Result};
 use moenet_reference::{
     gguf::Gguf,
     load::{load_segment, Limits},
@@ -29,7 +29,7 @@ use tokio::{
 };
 
 /// Another version of this test makes earlier passes worthless.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// Rows per batch, and all rows. The last batch of each run is a short one,
 /// so these are batches of 16, 1, 128 and 4 rows. The engine itself repeats
 /// every batch, and its last 7 rows once more after taking them back.
@@ -53,6 +53,8 @@ pub struct Subject<'a> {
     pub model: &'a offer::File,
     /// As in the session's plan for the engine, also with the same path.
     pub device: Value,
+    /// The owner's choice of attention kernels.
+    pub attention: Option<Attention>,
     /// The owner's decision to go without.
     pub skip: bool,
 }
@@ -115,8 +117,8 @@ pub async fn check(folder: &Path, s: Subject<'_>, stop: watch::Receiver<bool>) -
         return passed(p);
     }
     let began = Instant::now();
-    eprintln!("moenet_selftest,{},first use with this version. It takes a minute or two, 4 GiB on the card and 6 GiB of memory. It covers short contexts only, up to {} rows", text("product"), ROWS);
-    let pass = match examine(&dir, &s, stop).await {
+    eprintln!("moenet_selftest,{},first use with this version. It takes up to two minutes, longer with a slow disk, about 2 GiB on the card and 5 GiB of memory. It covers short contexts only, up to {} rows", text("product"), ROWS);
+    let pass = match examine(&dir, &s, &kinds(&card, text("path"), s.attention), stop).await {
         Ok(Some(p)) => p,
         Ok(None) => return Ok(None),
         Err(e) => return Err(Final(format!("this card failed its self-test and isn't used: {e}. Its owner can use it anyway, with \"skip_selftest\": true, but its answers may be wrong")).into()),
@@ -137,7 +139,7 @@ fn identity(s: &Subject, card: &Value, system: &[String]) -> Result<String> {
         .filter(|(k, _)| ["MOENET_", "HSA_", "HIP_", "CUDA_", "SYCL_", "UR_", "ZE_"].iter().any(|p| k.starts_with(p)))
         .collect();
     names.sort();
-    let all = json!([VERSION, s.engine.sha256, s.model.sha256, s.device, card, names, system]);
+    let all = json!([VERSION, s.engine.sha256, s.model.sha256, s.device, s.attention, card, names, system]);
     Ok(crypto::text(crypto::sha(all.to_string().as_bytes())))
 }
 
@@ -176,6 +178,20 @@ fn choose(blocks: &[usize]) -> Vec<usize> {
     let kind = |id: usize| Family::Nano.block(id).ok().filter(|b| b.ffn == Ffn::Routed).map(|b| b.mixer);
     let first = |m| blocks.iter().copied().filter(|id| kind(*id) == Some(m)).min();
     [MixerKind::Attention, MixerKind::Recurrent].into_iter().filter_map(first).collect()
+}
+
+fn attends(block: usize) -> bool {
+    Family::Nano.block(block).is_ok_and(|b| b.mixer == MixerKind::Attention)
+}
+
+/// The attention kernels that a session can ask this card for. None: an engine
+/// that can't be told.
+fn kinds(card: &Value, path: &str, owner: Option<Attention>) -> Vec<Option<&'static str>> {
+    match offer::attention(std::slice::from_ref(card), path, owner) {
+        Some(Attention::Precise) => vec![Some("exact"), Some("precise")],
+        Some(Attention::Exact) => vec![Some("exact")],
+        None => vec![None],
+    }
 }
 
 fn open(model: &Path) -> moenet_reference::Result<Gguf> {
@@ -230,7 +246,7 @@ fn judge(x: &[f32], right: &[f32], got: &[f32]) -> Result<(f64, f64)> {
     Err(format!("its results differ too much from the CPU's: middle row {middle:.1e} of {MIDDLE}, row {} {:.1e} of {WORST}", worst.0, worst.1).into())
 }
 
-async fn examine(dir: &Path, s: &Subject<'_>, mut stop: watch::Receiver<bool>) -> Result<Option<Pass>> {
+async fn examine(dir: &Path, s: &Subject<'_>, kinds: &[Option<&str>], mut stop: watch::Receiver<bool>) -> Result<Option<Pass>> {
     // Another program may test at the same time. What is left of a killed
     // one goes after a day.
     for old in std::fs::read_dir(dir)?.flatten().map(|e| e.path()).filter(|f| f.is_dir()) {
@@ -255,19 +271,23 @@ async fn examine(dir: &Path, s: &Subject<'_>, mut stop: watch::Receiver<bool>) -
             tokio::task::spawn_blocking(move || reference(&model, block, &rows, &end))
         }).collect();
         let mut errors = (0., 0.);
-        let mut kernels = None;
-        let mut results = vec![];
-        for &block in &blocks {
-            for (tile, n) in RUNS {
-                let Some((y, k)) = run(&dir, s, block, tile, &x[..n * ROW], &mut stop).await? else { return Ok(None) };
-                let k = k.ok_or("the engine doesn't say which kernels it used")?;
-                if kernels.replace(k).is_some_and(|before| before != k) {
-                    return Err("the engine changed its kernels during the test".into());
-                }
-                results.push(y);
+        // The card's other attention kernels need a start of their own. They
+        // change nothing in a recurrent block.
+        let (mut results, mut chosen) = (vec![], vec![]);
+        for (i, kind) in kinds.iter().enumerate() {
+            let blocks: Vec<_> = blocks.iter().copied().filter(|b| i == 0 || attends(*b)).collect();
+            if blocks.is_empty() {
+                continue;
             }
+            let Some((more, k)) = run(&dir, s, *kind, &blocks, &x, &mut stop).await? else { return Ok(None) };
+            results.extend(more);
+            chosen.extend(k);
         }
-        for ((right, block), got) in right.into_iter().zip(&blocks).zip(results.chunks(RUNS.len())) {
+        let kernels = chosen.first().copied().or(Kernels::named(&s.device)).ok_or("the engine doesn't say which kernels it used")?;
+        if chosen.iter().any(|k| *k != kernels) {
+            return Err("the engine changed its kernels during the test".into());
+        }
+        for (right, block) in right.into_iter().zip(&blocks) {
             let right = tokio::select! {
                 r = right => r??,
                 _ = stop.wait_for(|s| *s) => return Ok(None),
@@ -275,12 +295,13 @@ async fn examine(dir: &Path, s: &Subject<'_>, mut stop: watch::Receiver<bool>) -
             if right.len() != x.len() {
                 return Err("the reference failed".into());
             }
-            for y in got {
-                let (middle, worst) = judge(&x, &right[..y.len().min(right.len())], y).map_err(|e| format!("block {block}: {e}"))?;
+            for (_, kind, y) in results.iter().filter(|r| r.0 == *block) {
+                let name = kind.filter(|_| attends(*block)).map_or(String::new(), |k| format!(" with {k} attention"));
+                let (middle, worst) = judge(&x, &right[..y.len().min(right.len())], y).map_err(|e| format!("block {block}{name}: {e}"))?;
+                eprintln!("moenet_selftest,tested,block {block}{name}, {} rows,error {middle:.1e} at most {worst:.1e}", y.len() / ROW);
                 errors = (f64::max(errors.0, middle), f64::max(errors.1, worst));
             }
         }
-        let kernels = kernels.ok_or("nothing was tested")?;
         let product = s.device["product"].as_str().unwrap_or_default().into();
         Ok(Some(Pass { passed_s: report::now(), product, blocks, kernels, middle_error: errors.0, worst_error: errors.1 }))
     }
@@ -302,31 +323,46 @@ fn bytes(x: &[f32]) -> Vec<u8> {
     x.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// One start of the engine. It is asked to stop, but never killed: the card
+/// A block, the attention kernels' name, and the rows that came out.
+type Output<'a> = (usize, Option<&'a str>, Vec<f32>);
+
+/// The results of each of `RUNS` for every block.
+/// One start of the engine for all, so that it checks the model's digest only
+/// once. It is asked to stop, but never killed: the card
 /// may be working.
-async fn run(
+async fn run<'a>(
     dir: &Path,
     s: &Subject<'_>,
-    block: usize,
-    tile: usize,
+    kind: Option<&'a str>,
+    blocks: &[usize],
     x: &[f32],
     stop: &mut watch::Receiver<bool>,
-) -> Result<Option<(Vec<f32>, Option<Kernels>)>> {
-    let path = |name: &str| dir.join(format!("{name}-{block}-{tile}"));
-    let rows = x.len() / ROW;
-    let x = bytes(x);
-    std::fs::write(path("in"), &x)?;
-    let plan = json!({
-        "family": "nano", "shards": [s.model], "capacity": CAPACITY, "tile": tile, "tokens": vec![1; rows],
-        "stages": [{"first": block, "end": block + 1, "device": s.device}],
-        "input": {"file": path("in"), "sha256": crypto::text(crypto::sha(&x))},
-    });
-    state::save(&path("plan"), &plan)?;
+) -> Result<Option<(Vec<Output<'a>>, Vec<Kernels>)>> {
+    let mut outputs = vec![];
+    let mut files = vec![];
+    for &block in blocks {
+        for (tile, rows) in RUNS {
+            let path = |name: &str| dir.join(format!("{name}-{}-{block}-{tile}", kind.unwrap_or("any")));
+            let x = bytes(&x[..rows * ROW]);
+            std::fs::write(path("in"), &x)?;
+            let mut plan = json!({
+                "family": "nano", "shards": [s.model], "capacity": CAPACITY, "tile": tile, "tokens": vec![1; rows],
+                "stages": [{"first": block, "end": block + 1, "device": s.device}],
+                "input": {"file": path("in"), "sha256": crypto::text(crypto::sha(&x))},
+            });
+            if let Some(kind) = kind {
+                plan["attention"] = kind.into();
+            }
+            state::save(&path("plan"), &plan)?;
+            files.extend([path("plan"), path("out")]);
+            outputs.push((block, path("out"), x.len()));
+        }
+    }
     let mut engine = Command::new(&s.engine.file);
     let ask = platform::engine(&mut engine)?;
     let mut child = engine
         .arg("run")
-        .args([path("plan"), path("out")])
+        .args(files)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -359,24 +395,29 @@ async fn run(
     if !status.success() {
         return Err(format!("the engine ended with {status}: {last}").into());
     }
-    let out = path("out");
-    if std::fs::metadata(&out).map_err(|_| "the engine gave no result")?.len() != x.len() as u64 {
-        return Err("rows are missing in the card's result".into());
+    let mut all = vec![];
+    for (block, out, length) in outputs {
+        if std::fs::metadata(&out).map_err(|_| "the engine gave no result")?.len() != length as u64 {
+            return Err("rows are missing in the card's result".into());
+        }
+        let y = std::fs::read(&out)?;
+        all.push((block, kind, y.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()));
     }
-    let y = std::fs::read(&out)?;
-    let y = y.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-    Ok(Some((y, kernels.or(Kernels::named(&s.device)))))
+    Ok(Some((all, kernels)))
 }
 
-/// The engine's last line, and the kernels that it chose.
-async fn read(log: impl tokio::io::AsyncRead + Unpin) -> (String, Option<Kernels>) {
-    let mut kernels = None;
+/// The engine's last line, and the kernels that it chose, once each in a row.
+async fn read(log: impl tokio::io::AsyncRead + Unpin) -> (String, Vec<Kernels>) {
+    let mut kernels = vec![];
     let (mut log, mut line, mut last) = (BufReader::new(log), vec![], String::new());
     while let Ok(1..) = (&mut log).take(4096).read_until(b'\n', &mut line).await {
         let text = String::from_utf8_lossy(&line);
         if !text.trim().is_empty() {
             last = text.trim_end().into();
-            kernels = Kernels::chosen(&last).or(kernels);
+            if let Some(k) = Kernels::chosen(&last).filter(|k| kernels.last() != Some(k)) {
+                // More than a few changes say nothing new.
+                if kernels.len() < 4 { kernels.push(k); }
+            }
         }
         line.clear();
     }

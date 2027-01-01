@@ -86,6 +86,10 @@ pub enum Format {
     Int8,
 }
 
+/// Also over the internet. 8-bit values need their own paired 840 questions in
+/// this engine first. Then this is the line to change.
+pub const DEFAULT: Format = Format::Float32;
+
 /// Of the values between two machines.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
@@ -115,11 +119,14 @@ impl Way {
             return Ok(None);
         }
         let class: Class = serde_json::from_value(v["class"].clone())?;
-        let f: Formats = serde_json::from_value(v["formats"].clone())?;
+        Self::of(class, serde_json::from_value(v["formats"].clone())?).map(Some)
+    }
+
+    pub fn of(class: Class, f: Formats) -> Result<Self> {
         if f.prompt != f.answer {
             return Err(Final("this engine can't use two formats on one link. Set one with `moenet-net links`".into()).into());
         }
-        Ok(Some(Self { local: class == Class::Local, format: f.prompt }))
+        Ok(Self { local: class == Class::Local, format: f.prompt })
     }
 }
 
@@ -151,7 +158,7 @@ impl Default for Rules {
             local_mbps: None,
             internet_mbps: None,
             local_formats: Formats::both(Format::Float32),
-            internet_formats: Formats::both(Format::Int8),
+            internet_formats: Formats::both(DEFAULT),
         }
     }
 }

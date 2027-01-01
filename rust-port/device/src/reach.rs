@@ -1,7 +1,10 @@
 //! Which layers fit on a card, for a plan over several machines. It reads only
 //! the headers of the model's files and never opens a card. The numbers are
 //! those of `preflight`, which decides again when a worker starts.
-use crate::{stage::{self, generate::answer::fits_without}, Stage};
+use crate::{
+    stage::{self, generate::answer::fits_without},
+    Stage,
+};
 use moenet_reference::{gguf::Gguf, load::Limits, rad::Rad, Family, Result};
 use serde::Deserialize;
 use std::{
@@ -74,7 +77,12 @@ pub(super) fn run() -> Result<()> {
     let mut all = vec![];
     for &capacity in &q.capacities {
         for &max_rows in &q.rows {
-            let limits = Limits { capacity, max_rows, max_rollback: q.rollback, max_bytes: u64::MAX };
+            let limits = Limits {
+                capacity,
+                max_rows,
+                max_rollback: q.rollback,
+                max_bytes: u64::MAX,
+            };
             let mut why = String::new();
             let mut fits = |first: usize, end: usize| {
                 let begin = if q.front && first == 0 { 0 } else { cut(first) };

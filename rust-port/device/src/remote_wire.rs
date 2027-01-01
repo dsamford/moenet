@@ -50,6 +50,10 @@ impl FeatureFormat {
             other => other,
         }
     }
+    /// Whether a link with this setting carries 8-bit rows.
+    pub fn packed(self, network: Network) -> bool {
+        self.resolve(network == Network::Wan) == Self::Int8
+    }
     pub fn label(self) -> &'static str {
         if self == Self::Int8 {
             "int8"

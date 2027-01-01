@@ -5,6 +5,7 @@
 //! both cases it runs the same tiles as a new process, so an answer never
 //! depends on earlier requests.
 use super::*;
+use crate::driver::r9700::{self, Attention};
 use crate::private::Private;
 use crate::stage::remote_wire::control::Control;
 use crate::{topology, Plan, VOCAB};
@@ -170,6 +171,8 @@ pub(crate) struct Setup {
     pub(crate) chat_bytes: usize,
     /// More than one answer, of any length.
     pub(crate) many: bool,
+    /// None: precise where `scored` allows it and nothing is remote.
+    pub(crate) attention: Option<Attention>,
 }
 
 struct Head {
@@ -197,6 +200,9 @@ pub(crate) struct Loaded {
     stride: usize,
     tile: usize,
     overlapped: bool,
+    /// Most frames on the way to a remote machine while it reads a prompt. 1:
+    /// one tile at a time.
+    window: u32,
     x: Vec<f32>,
     line: Line,
     chats: Chats,
@@ -387,6 +393,16 @@ fn marks(bounds: &[usize], total: usize, newest: usize) -> Vec<usize> {
     marks
 }
 
+/// Whether `online,precise` attention passed the paired 840 questions in a
+/// session like this one. Anything else, also a half-width stage, keeps the
+/// kernels that write the same bits as the earlier ones.
+fn scored(family: Family, head: DType, stages: &[Stage]) -> bool {
+    family == Family::Nano
+        && head == DType::Q8_0
+        && !stages.is_empty()
+        && stages.iter().all(Stage::scored)
+}
+
 impl Loaded {
     /// Load once. `files` are the plan's own shards, already authenticated.
     pub(crate) fn open(setup: Setup, mut files: Vec<Gguf>, tok: &Tokenizer) -> Result<Self> {
@@ -399,6 +415,7 @@ impl Loaded {
             state_bytes,
             chat_bytes,
             many,
+            attention,
         } = setup;
         let family = family(&p)?;
         if p.input.is_some() || (p.tile != 0 && p.tile < 8) || !p.logits {
@@ -424,6 +441,21 @@ impl Loaded {
             max_rollback: 7,
             max_bytes: u64::MAX,
         };
+        let head = load::global_kind(&files, "output.weight")?;
+        let fits = scored(family, head, &p.stages);
+        match attention {
+            None if fits && remote.is_empty() => r9700::scored_session()?,
+            None => {}
+            Some(Attention::Precise) if !fits => {
+                return Err(
+                    "precise attention needs Nano in Q8_0 with whole layers on R9700s".into(),
+                );
+            }
+            Some(Attention::Precise) if remote.iter().any(remote::Peer::packed) => {
+                return Err("precise attention needs float32 links".into());
+            }
+            Some(kind) => r9700::attention(kind)?,
+        }
         let head_bytes = head_bytes(&files, family)?;
         p.stages.last_mut().ok_or("no stages")?.later = head_bytes;
         let automatic = p.tile == 0;
@@ -520,6 +552,13 @@ impl Loaded {
                 &mut used,
             )?);
         }
+        if let Some(kind) = attention {
+            for s in &stages {
+                if s.precise()? != (kind == Attention::Precise) {
+                    return Err("a card can't run the attention in the plan".into());
+                }
+            }
+        }
         let last = &mut stages.last_mut().unwrap().ctx;
         let matrix = last.upload(&shape, kind, &head_rows, None)?;
         Segment::connect(&mut stages)?;
@@ -541,7 +580,8 @@ impl Loaded {
             })
             .transpose()?;
         let known = (!many).then_some(p.tokens.len());
-        let links = remote::Links::open(&p, &mut stages, remote, policy.depth, known)?;
+        let window = pipeline.unwrap_or(moenet_reference::prefill::MAX_DEPTH);
+        let links = remote::Links::open(&p, &mut stages, remote, window, known)?;
         let stride = cfg.width * cfg.streams;
         Ok(Self {
             capacity,
@@ -561,6 +601,7 @@ impl Loaded {
             stride,
             tile: limits.max_rows,
             overlapped,
+            window,
             x: vec![0f32; stride * limits.max_rows],
             line: Line::new(state_bytes),
             chats: Chats::new(chat_bytes),
@@ -686,6 +727,7 @@ impl Loaded {
             stride,
             tile,
             overlapped,
+            window,
             x,
             ..
         } = self;
@@ -796,7 +838,8 @@ impl Loaded {
                 draft: draft.as_mut().map(|c| c.save(pos)).transpose()?,
             })
         };
-        if *overlapped {
+        let far = *window > 1 && !policy.framed() && remote::line::fits(stages);
+        if *overlapped || far {
             // Whole tiles keep the serial boundaries. The serial loop below takes
             // the last rows. For DFlash2 these fill its window and it captures
             // their features. MTP gets every earlier tile as it leaves the cards.
@@ -807,7 +850,10 @@ impl Loaded {
                 }
                 None => total,
             };
-            for stop in marks.iter().copied().filter(|&n| n < end).chain([end]) {
+            // Remote machines keep their states while the line stays filled.
+            let ahead = far && remote::Links::keeps_ahead(stages);
+            let stops = marks.iter().copied().filter(|&n| n < end && !ahead);
+            for stop in stops.chain([end]) {
                 if stop == pos {
                     continue;
                 }
@@ -834,7 +880,10 @@ impl Loaded {
                     }
                     Ok(Some((at, input)))
                 };
-                let done = |stage: &mut Segment, at: usize, rows: Vec<f32>| {
+                let done = |stage: &mut Segment,
+                            at: usize,
+                            rows: Vec<f32>,
+                            kept: Option<Vec<checkpoint::Saved>>| {
                     let n = rows.len() / stride;
                     if at != pos {
                         return Err("overlapped tiles left their order".into());
@@ -857,17 +906,30 @@ impl Loaded {
                     progress(pos, pos + n);
                     line.rows.extend_from_slice(chunk);
                     pos += n;
+                    if let Some(stages) = kept {
+                        line.add(Point {
+                            pos,
+                            stages,
+                            draft: draft.as_mut().map(|c| c.save(pos)).transpose()?,
+                        })?;
+                    }
                     Ok(std::mem::replace(&mut residual, rows))
                 };
-                if super::run_ahead() && Segment::has_boxes(stages) {
+                let mut done = done;
+                if far {
+                    let marks = if ahead { &marks[..] } else { &[] };
+                    remote::line::run(stages, *window, tile, marks, next, done)?;
+                } else if super::run_ahead() && Segment::has_boxes(stages) {
+                    let done = |s: &mut Segment, at, rows| done(s, at, rows, None);
                     Segment::overlap_ahead(stages, still, next, done)?;
                 } else {
+                    let done = |s: &mut Segment, at, rows| done(s, at, rows, None);
                     Segment::overlap(stages, next, done)?;
                 }
                 if pos < stop {
                     finish!(vec![], Stop::Cancelled, start.elapsed(), String::new());
                 }
-                if marks.contains(&pos) {
+                if marks.contains(&pos) && !line.holds(pos) {
                     save(&mut line, stages, draft, pos)?;
                 }
             }
@@ -985,6 +1047,11 @@ impl Loaded {
             if let Some(c) = draft.as_mut() {
                 let last = head.readout(&residual)?;
                 let mut guesses = c.commit(stages, input, last, anchor, cap - tokens.len())?;
+                // To compare two drafters. These are tokens, so only on request.
+                #[cfg(feature = "qualification")]
+                if std::env::var_os("MOENET_TEST_PROPOSALS").is_some() {
+                    eprintln!("draft_proposal,{pos},{anchor},{guesses:?}");
+                }
                 if let Some(r) = &mut rule {
                     let keep = r.rule.keep(&guesses);
                     guesses.truncate(r.note(keep).unwrap_or(0));
@@ -1131,6 +1198,34 @@ fn spread(row: &[f32], out: &mut [f32]) {
             dst.fill(*v);
         }
     }
+}
+
+#[test]
+fn only_a_session_like_the_scored_one_takes_other_bits() -> Result<()> {
+    let stage = |owner: &str, helper: Option<&str>| -> Result<Stage> {
+        let card = |b: &str| json!({"backend":b,"index":0,"product":"test","budget_mib":1,"pci":"0000:01:00.0"});
+        let mut s = json!({"first":0,"end":20,"device":card(owner)});
+        if let Some(b) = helper {
+            s["helpers"] = json!([{"device":card(b),"blocks":{}}]);
+        }
+        serde_json::from_value(s).map_err(|e| e.to_string())
+    };
+    let hip = [stage("hip", None)?, stage("hip", Some("hip"))?];
+    let (nano, q8) = (Family::Nano, DType::Q8_0);
+    assert!(scored(nano, q8, &hip));
+    assert!(!scored(Family::Flash, q8, &hip));
+    for other in [DType::BF16, DType::Int8Rotated, DType::Int8Group] {
+        assert!(!scored(nano, other, &hip));
+    }
+    assert!(!scored(nano, q8, &[]));
+    let mut split = json!({"first":0,"end":20,"device":{"backend":"hip","index":0,"product":"test","budget_mib":1,"pci":"0000:01:00.0"}});
+    split["helpers"] = json!([{"half_width":true,"blocks":{},"device":{"backend":"hip","index":1,"product":"test","budget_mib":1,"pci":"0000:02:00.0"}}]);
+    let split: Stage = serde_json::from_value(split).map_err(|e| e.to_string())?;
+    assert!(!scored(nano, q8, &[stage("hip", None)?, split]));
+    for mixed in [stage("cuda", None)?, stage("hip", Some("intel"))?] {
+        assert!(!scored(nano, q8, &[stage("hip", None)?, mixed]));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
