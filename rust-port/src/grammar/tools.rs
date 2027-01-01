@@ -34,7 +34,7 @@ fn shift(e: &mut Expr, rules: usize, objects: usize) {
         Expr::Members(n) => *n += objects,
         Expr::Seq(all) | Expr::Alt(all) => all.iter_mut().for_each(|e| shift(e, rules, objects)),
         Expr::Repeat(e, ..) => shift(e, rules, objects),
-        Expr::Empty | Expr::Chars(_) | Expr::Text(_) | Expr::Token { .. } => {}
+        Expr::Empty | Expr::Chars(_) | Expr::Text(_) | Expr::Token { .. } | Expr::Edge(_) => {}
     }
 }
 fn join(all: &mut Source, mut more: Source) {

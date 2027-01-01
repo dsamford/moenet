@@ -30,6 +30,8 @@ pub struct Spec {
     pub ordered_keys: bool,
     /// Keys and items that a schema neither names nor forbids may appear.
     pub standard_defaults: bool,
+    /// Most spaces, tabs and line breaks between two parts of JSON.
+    pub json_spaces: Option<u32>,
 }
 
 /// A checked constraint for any number of answers.
@@ -97,11 +99,18 @@ impl Spec {
             Some("all") => true,
             _ => return bad("constrain is either answer or all"),
         };
-        let of_schema = self.lenient || self.ordered_keys || self.standard_defaults;
+        let of_schema = self.lenient
+            || self.ordered_keys
+            || self.standard_defaults
+            || self.json_spaces.is_some();
+        if self.json_spaces.is_some_and(|n| n > 256) {
+            return bad("json_spaces is at most 256");
+        }
         let options = Schema {
             lenient: self.lenient,
             ordered: self.ordered_keys,
             standard: self.standard_defaults,
+            spaces: self.json_spaces.unwrap_or(Schema::default().spaces),
         };
         let ((grammar, ignored), json) = match (&self.grammar, &self.json_schema, format) {
             (None, None, None) => {
@@ -117,7 +126,9 @@ impl Spec {
             _ => return bad("only one of grammar, json_schema and response_format is possible"),
         };
         if !json && of_schema {
-            return bad("lenient, ordered_keys and standard_defaults belong to a schema");
+            return bad(
+                "lenient, ordered_keys, standard_defaults and json_spaces belong to a schema",
+            );
         }
         let mut r = Rules::free(grammar, v, ignored);
         r.think = r.think.filter(|_| !whole);
