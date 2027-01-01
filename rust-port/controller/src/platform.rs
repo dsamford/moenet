@@ -249,7 +249,7 @@ fn private_sddl(text: &str, user: &str, folder: bool) -> bool {
         })
 }
 
-pub use moenet_transport::stop::{engine, Stop};
+pub use moenet_transport::stop::{engine, one_engine, Stop};
 pub use system::*;
 
 #[cfg(test)]

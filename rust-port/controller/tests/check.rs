@@ -240,6 +240,27 @@ fn sessions(net: &Net) {
     until("the engine outlived its launcher", LIMIT, || batches(&echo.0) == Some(1));
     println!("ok  after a forced end of moenet-net, the engine ends by itself");
 
+    // The same with an engine that doesn't see it, and a restart meanwhile.
+    if cfg!(windows) {
+        let deaf = net.plan("deaf2", "deaf");
+        let w = net.work(&worker, &deaf);
+        net.status(&server, "ready");
+        let l = net.link(&server, &deaf);
+        until("the engine never started", LIMIT, || batches(&deaf.0).is_none());
+        drop((w, l));
+        let echo = net.plan("echo3", "echo");
+        let w = net.work(&worker, &echo);
+        net.status(&server, "ready");
+        let l = net.link(&server, &echo);
+        until("the new moenet-net didn't notice the old engine", LIMIT, || w.text().contains("the last engine still works"));
+        assert!(batches(&deaf.0) != Some(75) && !Path::new(&echo.0).with_extension("log").exists(), "{}", w.text());
+        drop(l);
+        until("the old engine never ended", LIMIT * 2, || batches(&deaf.0) == Some(75));
+        net.status(&server, "ready");
+        net.echo(&server, &w, &echo);
+        println!("ok  a restarted moenet-net waits for the old engine");
+    }
+
     net.run(&["stop", "--state", &server]).unwrap();
     assert!(s.end(LIMIT).success(), "{}", s.text());
     assert!(TcpStream::connect(&address).is_err());
