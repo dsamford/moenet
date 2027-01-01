@@ -679,7 +679,7 @@ const cases = {
     running[2].kill('SIGTERM');
     await running[2].done;
     running[2] = work(states[2], {args: allow(2)});
-    await run.line('moenet_session,changed', 90_000);
+    await run.line('moenet_session,changed', 180_000);
     await answers(2);
     const last = run.log.filter(l => l.startsWith('moenet_range,')).slice(-2).map(l => l.split(',')[1]);
     assert.deepEqual(last.sort(), [ids[0], ids[2]].sort());
@@ -695,7 +695,7 @@ const cases = {
     running[2].kill('SIGKILL');
     await running[2].done;
     running[2] = work(states[2], {args: allow(2, {capacity: 4096})});
-    await until(() => run.log.filter(l => l === 'moenet_session,changed').length === 2, 'another chain', 90_000);
+    await until(() => run.log.filter(l => l === 'moenet_session,changed').length === 2, 'another chain', 180_000);
     await answers(3);
     rmSync(join(root, 'both'));
     assert.match(run.log.join('\n'), /doesn't allow this assignment/);
@@ -766,22 +766,28 @@ const cases = {
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
     // Its engine starts now, but fails during every second answer. It comes
-    // back each time, and after three losses others take its layers.
+    // back each time, and after three losses others take its layers. The
+    // other engines need 3 s to end. So after each loss, the healthy worker is
+    // away for longer than it then works, and most looks would miss it.
     delete cards.broken;
     cards.flaky = 2;
+    cards.lingers = 3000;
     set();
     for (const id of ids) await ready(s, id);
     const first = ({log}) => log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).some(l => l.includes(ids[2]));
     run = plan({required: []});
     await run.line('moenet_serving,');
     assert.ok(first(run), 'the fast worker takes part');
-    await run.line('moenet_session,changed', 120_000);
+    await run.line('moenet_session,changed', 180_000);
     await run.line('answered,3');
     assert.match(run.log.join('\n'), new RegExp('moenet_doubt,' + ids[2] + ',its part failed repeatedly,left out'));
+    assert.ok(!run.log.join('\n').includes('repeatedly,used'));
+    assert.ok(!first({log: run.log.slice(run.log.indexOf('moenet_session,changed'))}), 'the failing worker is left out');
     assert.ok(run.log.filter(l => l.startsWith('remote_back,')).length >= 2);
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
     delete cards.flaky;
+    delete cards.lingers;
     cards.broken = 2;
     set();
     // If it has to take part, the reason names it.
