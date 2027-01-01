@@ -13,7 +13,10 @@ use moenet_reference::{
 use std::{
     io::{Read, Write},
     sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -22,6 +25,9 @@ use std::{
 pub(super) struct Links {
     pub slots: Option<Arc<Slots>>,
     pub border: Option<moenet_reference::border::Receiver>,
+    /// True once the input said that this link has ended. Then waiting work is
+    /// dropped, and a half message is no error.
+    pub over: Arc<AtomicBool>,
 }
 
 pub(super) enum Extra {
@@ -318,6 +324,7 @@ pub(super) fn serve(
     let mut source = Reader::new(input, s);
     source.slots = links.slots.clone();
     source.border = links.border;
+    let over = || links.over.load(Ordering::Acquire);
     // Room for one whole tile and the start of the next one.
     let tiles = s.offer.map_or(0, |o| 2 * o.tile.div_ceil(s.tile));
     let count = depth.max(tiles) as usize;
@@ -328,13 +335,14 @@ pub(super) fn serve(
     let (ack, barrier) = sync_channel(1);
     let (tx, rx) = sync_channel(count);
     let (send, replies) = sync_channel(count);
+    let places = links.slots.clone();
     // A failed GPU request terminates this worker process. In that case a
     // reader waiting for its parent must not hold up error propagation.
     let reader = thread::Builder::new()
         .spawn(move || receive(source, slots, tx, barrier))
         .map_err(|_| "cannot start worker reader")?;
     let writer = thread::Builder::new()
-        .spawn(move || retire(output, s, replies, links.slots, release, ack))
+        .spawn(move || retire(output, s, replies, places, release, ack))
         .map_err(|_| "cannot start worker writer")?;
     let mut total = Total::default();
     let mut pending = None;
@@ -344,6 +352,9 @@ pub(super) fn serve(
         lifetime::boundary()?;
         if writer.is_finished() {
             return Err("worker output stopped".into());
+        }
+        if over() {
+            break;
         }
         let input = if let Some(f) = pending.take() {
             f
@@ -361,7 +372,11 @@ pub(super) fn serve(
                 continue;
             }
         };
-        let frames = collect(frame, &rx, &mut pending, s)?;
+        let frames = match collect(frame, &rx, &mut pending, s) {
+            // Half a tile. Nothing of it is computed.
+            Err(_) if over() => break,
+            frames => frames?,
+        };
         let start = Instant::now();
         let reply = execute(frames, s, &mut packed, finished, &mut compute)?;
         total.busy += start.elapsed();
@@ -389,6 +404,9 @@ pub(super) fn serve(
         }
     }
     writer.join().map_err(|_| "worker output failed")??;
+    if over() {
+        return Ok(());
+    }
     input_result
 }
 

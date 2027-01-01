@@ -17,11 +17,16 @@ use std::{
     collections::BTreeSet,
     env,
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 mod edge;
+mod pieces;
 mod queue;
 mod request;
 mod slots;
@@ -273,7 +278,9 @@ fn reject_unsupported() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn serve(path: &Path) -> Result<()> {
+/// `several`: the links come one after another, in pieces. Each one finds the
+/// state of a new process.
+pub(super) fn serve(path: &Path, several: bool) -> Result<()> {
     reject_unsupported()?;
     let file = File::open(path).map_err(|_| "missing local prefill plan")?;
     if file
@@ -289,6 +296,9 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     let (family, window, mut settings, layers) =
         plan.negotiate(setting("MOENET_PREFILL_QUEUE_MIB")?.unwrap_or(2048))?;
     let remote = plan.readout_contract(family)?;
+    if several && (remote.is_none() || plan.local_slots || plan.border.is_some()) {
+        return Err("--keep needs a pinned remote coordinator and whole layers".into());
+    }
     if let Some(kind) = plan.attention {
         plan.attention_fits(kind, family, remote)?;
         r9700::attention(kind)?;
@@ -480,88 +490,116 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         settings.offer = Some(offer);
     }
     let state = gpus.iter().map(Segment::state_bytes).sum();
-    let mut stdout = io::stdout();
-    stdout
-        .write_all(&settings.ready(family, layers, state))
-        .and_then(|_| stdout.flush())
-        .map_err(|_| "cannot write worker readiness")?;
-    if let Some(contract) = remote {
-        stdout
-            .write_all(&contract.hello(settings.prompt, window.depth))
-            .and_then(|_| stdout.write_all(&settings.offer.unwrap().bytes()))
-            .and_then(|_| stdout.flush())
-            .map_err(|_| "cannot write readout handshake")?;
-    }
-    // A frame keeps its place until its reply is out. The coordinator of a
-    // pipeline fills the whole window.
-    let depth = if width > settings.tile {
-        window.depth
-    } else {
-        1
+    let mut links = queue::Links {
+        slots,
+        border: incoming,
+        over: Arc::default(),
     };
-    queue::serve(
-        settings,
-        depth,
-        io::stdin(),
-        stdout,
-        queue::Links {
-            slots,
-            border: incoming,
-        },
-        |job| {
-            let (frame, x) = match job {
-                queue::Job::Rows(frame, x) => (frame, x),
-                queue::Job::State(c) => {
-                    keep(&mut gpus, &mut states, &mut parked, c)?;
-                    return Ok((Vec::new(), None));
+    loop {
+        let over = Arc::new(AtomicBool::new(false));
+        let (input, mut stdout): (Box<dyn Read + Send>, Box<dyn Write + Send>) = if several {
+            (
+                Box::new(pieces::Input::new(io::stdin(), over.clone())),
+                Box::new(pieces::Output::new(io::stdout())),
+            )
+        } else {
+            (Box::new(io::stdin()), Box::new(io::stdout()))
+        };
+        stdout
+            .write_all(&settings.ready(family, layers, state))
+            .and_then(|_| stdout.flush())
+            .map_err(|_| "cannot write worker readiness")?;
+        if let Some(contract) = remote {
+            stdout
+                .write_all(&contract.hello(settings.prompt, window.depth))
+                .and_then(|_| stdout.write_all(&settings.offer.unwrap().bytes()))
+                .and_then(|_| stdout.flush())
+                .map_err(|_| "cannot write readout handshake")?;
+        }
+        // A frame keeps its place until its reply is out. The coordinator of a
+        // pipeline fills the whole window.
+        let depth = if width > settings.tile {
+            window.depth
+        } else {
+            1
+        };
+        queue::serve(
+            settings,
+            depth,
+            input,
+            stdout,
+            queue::Links {
+                over: over.clone(),
+                ..std::mem::take(&mut links)
+            },
+            |job| {
+                let (frame, x) = match job {
+                    queue::Job::Rows(frame, x) => (frame, x),
+                    queue::Job::State(c) => {
+                        keep(&mut gpus, &mut states, &mut parked, c)?;
+                        return Ok((Vec::new(), None));
+                    }
+                };
+                let pos = frame.pos;
+                parked.active.cut(pos as usize);
+                let remote = remote.map(|c| if frame.plain { c.plain() } else { c });
+                if let Some(c) = remote {
+                    gpus.iter_mut()
+                        .for_each(|g| g.collect_readouts(c.mask != 0));
                 }
-            };
-            let pos = frame.pos;
-            parked.active.cut(pos as usize);
-            let remote = remote.map(|c| if frame.plain { c.plain() } else { c });
-            if let Some(c) = remote {
-                gpus.iter_mut()
-                    .for_each(|g| g.collect_readouts(c.mask != 0));
-            }
-            for gpu in &mut gpus {
-                match frame.action {
-                    wire::Action::Reset => gpu.reset()?,
-                    wire::Action::Rewind => gpu.rollback(pos as usize)?,
-                    wire::Action::Append => (),
+                for gpu in &mut gpus {
+                    match frame.action {
+                        wire::Action::Reset => gpu.reset()?,
+                        wire::Action::Rewind => gpu.rollback(pos as usize)?,
+                        wire::Action::Append => (),
+                    }
                 }
-            }
-            let (data, products) =
-                Segment::border_pipeline(&mut gpus, pos as usize, x, frame.incoming.as_ref())?;
-            let extra = match (&outgoing, products) {
-                (Some(session), Some(m)) => {
-                    session.validate(frame.rows as usize, &m)?;
-                    Some(queue::Extra::Border(session.pack(
-                        frame.batch(),
-                        &m.ids,
-                        &m.weights,
-                        &m.products,
-                    )?))
+                let (data, products) =
+                    Segment::border_pipeline(&mut gpus, pos as usize, x, frame.incoming.as_ref())?;
+                let extra = match (&outgoing, products) {
+                    (Some(session), Some(m)) => {
+                        session.validate(frame.rows as usize, &m)?;
+                        Some(queue::Extra::Border(session.pack(
+                            frame.batch(),
+                            &m.ids,
+                            &m.weights,
+                            &m.products,
+                        )?))
+                    }
+                    (None, None) => None,
+                    _ => return Err("missing or unexpected border products".into()),
+                };
+                if let Some(c) = remote {
+                    let batch = stage::remote_wire::Batch::capture(
+                        c,
+                        pos,
+                        (x.len() / settings.stride as usize) as u32,
+                        if c.mask == 0 {
+                            Vec::new()
+                        } else {
+                            let all = gpus.iter_mut().map(Segment::take_readouts);
+                            all.collect::<Result<Vec<_>>>()?.concat()
+                        },
+                    )?;
+                    return Ok((data, Some(queue::Extra::Taps(batch))));
                 }
-                (None, None) => None,
-                _ => return Err("missing or unexpected border products".into()),
-            };
-            if let Some(c) = remote {
-                let batch = stage::remote_wire::Batch::capture(
-                    c,
-                    pos,
-                    (x.len() / settings.stride as usize) as u32,
-                    if c.mask == 0 {
-                        Vec::new()
-                    } else {
-                        let all = gpus.iter_mut().map(Segment::take_readouts);
-                        all.collect::<Result<Vec<_>>>()?.concat()
-                    },
-                )?;
-                return Ok((data, Some(queue::Extra::Taps(batch))));
-            }
-            Ok((data, extra))
-        },
-    )?;
+                Ok((data, extra))
+            },
+        )?;
+        if !over.load(Ordering::Acquire) {
+            break;
+        }
+        // An error ends this process, so a bad state never meets a new link.
+        gpus.iter_mut().try_for_each(Segment::fresh)?;
+        states.iter_mut().for_each(|s| *s = None);
+        let chunks = parked.chunks;
+        parked = Parked::default();
+        parked.chunks = chunks;
+        eprintln!("prefill_link_ended");
+        pieces::Output::new(io::stdout())
+            .end()
+            .map_err(|_| "cannot answer the end of the link")?;
+    }
     gpus.iter().try_for_each(Segment::audit)
 }
 

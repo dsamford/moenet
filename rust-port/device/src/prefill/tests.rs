@@ -792,3 +792,74 @@ fn prompts_fill_simulated_links() {
         }
     }
 }
+
+// The link may break after any byte. The batches that were complete by then may
+// be computed or not, but the next link gets exactly its own answers.
+#[test]
+fn a_link_lost_anywhere_leaves_nothing_for_the_next_one() {
+    use super::pieces::{Input, Output};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let offer = stage::remote_wire::control::Offer {
+        tile: 64,
+        slots: 0,
+        chunks: 0,
+        precise: false,
+    };
+    let s = Settings {
+        prompt: 0,
+        offer: Some(offer),
+        ..settings()
+    };
+    // A tile of 40 rows in three frames, then two short batches.
+    let tile = words([0x314c5443, 1, 1, 40]);
+    let old = [
+        tile,
+        message(2, 0, 16),
+        message(3, 16, 16),
+        message(4, 32, 8),
+        message(5, 40, 4),
+        message(6, 44, 1),
+    ]
+    .concat();
+    let run = |bytes: &[u8]| {
+        let over = Arc::new(AtomicBool::new(false));
+        let out = Capture::default();
+        let links = queue::Links {
+            over: over.clone(),
+            ..Default::default()
+        };
+        let mut seen = vec![];
+        let input = Input::new(Cursor::new(bytes.to_vec()), over.clone());
+        let r = queue::serve(s, 4, input, Output::new(out.clone()), links, |job| {
+            let queue::Job::Rows(f, x) = job else {
+                unreachable!()
+            };
+            seen.push((f.pos, x.len() / 3));
+            Ok((x.to_vec(), None))
+        });
+        let all = out.0.lock().unwrap().clone();
+        (r, over.load(Ordering::Acquire), seen, all)
+    };
+    let pieces = |b: &[u8]| {
+        let mut all = vec![];
+        for p in b.chunks(50) {
+            all.extend((p.len() as u32).to_le_bytes());
+            all.extend(p);
+        }
+        all
+    };
+    let whole = run(&pieces(&old));
+    assert_eq!((&whole.0, whole.1), (&Ok(()), false));
+    assert_eq!(whole.2, [(0, 40), (40, 4), (44, 1)]);
+    for cut in 0..=old.len() {
+        let (r, over, seen, _) = run(&[pieces(&old[..cut]), vec![0; 4]].concat());
+        assert_eq!((r, over), (Ok(()), true), "{cut}");
+        // Never a part of a tile.
+        assert!(whole.2.starts_with(&seen), "{cut}: {seen:?}");
+    }
+    // A closed pipe in the middle stays an error, and so does a wrong message.
+    assert!(run(&pieces(&old[..30])).0.is_err());
+    let mut wrong = old.clone();
+    wrong[16] ^= 1;
+    assert!(run(&[pieces(&wrong), vec![0; 4]].concat()).0.is_err());
+}
