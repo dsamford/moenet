@@ -130,4 +130,103 @@ void intel_dense(__global uint *a, __global const uint *w, mn_parameters params)
     else if (left == 2u) mn_dense(a, w, p, 2u, 1u);
     else mn_dense(a, w, p, 1u, 1u);
 }
+
+// MXFP4 panels: 4 dwords of nibble pairs for 16 outputs, then 16 exponents.
+#define MN_PANEL_MX 68u
+
+__attribute__((reqd_work_group_size(32,1,1)))
+__kernel __attribute__((intel_reqd_sub_group_size(16)))
+void intel_pack_mx(__global uint *a, __global const uint *w, mn_parameters params) {
+    __private const uint *p = params.words;
+    const uint lane = (uint)get_sub_group_local_id(), blocks = p[1];
+    const uint tile = (uint)get_group_id(0) * 2u + (uint)get_sub_group_id();
+    __global const uchar *src = (__global const uchar *)(w + p[5]);
+    src += (size_t)((tile / blocks * 16u + lane) * blocks + tile % blocks) * 17u;
+    const size_t dst = (size_t)(p[2] + tile) * MN_PANEL_MX;
+    for (uint j = 0; j < 4u; ++j) a[dst + j * 16u + lane] = as_uint(vload4(0, src + 1u + j * 4u));
+    ((__global uchar *)(a + dst + 64u))[lane] = src[0];
+}
+
+// `m * sets` jobs of one expert by 16 outputs. Codes are read and widened
+// once for all jobs. Every absent job repeats the first.
+static inline __attribute__((always_inline))
+void mn_expert(__global uint *a, __global const uint *w, __private const uint *p, const uint record, const uint live, const uint m, const uint sets) {
+    const uint lane = (uint)get_sub_group_local_id(), blocks = p[4] / 32u;
+    const uint tile = (uint)get_group_id(0) % (p[5] / 32u) * 2u + (uint)get_sub_group_id();
+    const uint first = (a[record] - p[10]) * p[5] / 16u + tile;
+    uint slot[4][8], at[4][8];
+    #pragma unroll
+    for (uint i = 0; i < 4u; ++i)
+        #pragma unroll
+        for (uint r = 0; r < 8u; ++r) {
+            const uint n = i * 8u + r;
+            slot[i][r] = a[n < live ? record + i * 10u + 2u + r : record + 2u];
+            at[i][r] = (p[8] == 1u ? slot[i][r] / 10u : slot[i][r]) * blocks;
+        }
+    float8 acc[4] = {(float8)(0.0f), (float8)(0.0f), (float8)(0.0f), (float8)(0.0f)};
+    for (uint j = 0; j < blocks; ++j) {
+        __global const uint *panel = w + (size_t)(first * blocks + j) * MN_PANEL_MX;
+        if (j + MN_AHEAD < blocks) {
+            #pragma unroll
+            for (uint t = 0; t < 5u; ++t) MN_FETCH_LINE(panel + MN_AHEAD * MN_PANEL_MX + min(t * 16u, 67u));
+            if (j % 2u == 0u) {
+                #pragma unroll
+                for (uint i = 0; i < sets; ++i)
+                    #pragma unroll
+                    for (uint r = 0; r < m; ++r) MN_FETCH_LINE(a + p[2] + (at[i][r] + j + MN_AHEAD) * 8u);
+            }
+        }
+        const uint4 codes = intel_sub_group_block_read4(panel);
+        const uint e = (uint)intel_sub_group_block_read_uc((__global const uchar *)(panel + 64u));
+        const float scale = as_float(e < 2u ? 0x00200000u << (e & 1u) : (e - 1u) << 23u);
+        int8 weights;
+        #pragma unroll
+        for (uint i = 0; i < 4u; ++i) {
+            weights[i] = as_int(proj_mx(a, w, p, (__local float *)0, 0u, 0u, 0u, codes[i]));
+            weights[i + 4u] = as_int(proj_mx(a, w, p, (__local float *)0, 0u, 0u, 0u, codes[i] >> 4u));
+        }
+        #pragma unroll
+        for (uint i = 0; i < sets; ++i) {
+            short8 x = (short8)(0);
+            float8 steps = (float8)(0.0f);
+            #pragma unroll
+            for (uint r = 0; r < m; ++r) {
+                const uint q = at[i][r] + j;
+                x[r] = as_short(intel_sub_group_block_read_us((__global const ushort *)(a + p[2] + q * 8u)));
+                steps[r] = as_float(a[p[3] + q]);
+            }
+            acc[i] = mn_block(x, weights, steps, scale, acc[i], m);
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < sets; ++i)
+        #pragma unroll
+        for (uint r = 0; r < m; ++r)
+            if (i * 8u + r < live) a[p[1] + slot[i][r] * p[6] + tile * 16u + lane] = as_uint(p[12] ? mn_act(acc[i][r]) : acc[i][r]);
+}
+
+// Two subgroups of 16 outputs for one record. With compact records (p[17]
+// is the table of first records, then of job counts, per expert) the first
+// of every four records serves up to 32 jobs and the others return.
+__attribute__((reqd_work_group_size(32,1,1)))
+__kernel __attribute__((intel_reqd_sub_group_size(16)))
+void intel_expert(__global uint *a, __global const uint *w, mn_parameters params) {
+    __private const uint *p = params.words;
+    const uint batch = (uint)get_group_id(0) / (p[5] / 32u), record = p[14] + batch * 10u;
+    uint live = a[record + 1u];
+    if (live == 0u) return;
+    const uint expert = a[record];
+    if (expert < p[10] || expert >= p[11]) return;
+    if (p[17] != 0u) {
+        const uint rank = batch - a[p[17] + expert];
+        if (rank % 4u != 0u) return;
+        live = min(32u, a[p[17] + 512u + expert] - rank * 8u);
+    }
+    if (live == 1u) mn_expert(a, w, p, record, live, 1u, 1u);
+    else if (live == 2u) mn_expert(a, w, p, record, live, 2u, 1u);
+    else if (live <= 4u) mn_expert(a, w, p, record, live, 4u, 1u);
+    else if (live <= 8u) mn_expert(a, w, p, record, live, 8u, 1u);
+    else if (live <= 16u) mn_expert(a, w, p, record, live, 8u, 2u);
+    else mn_expert(a, w, p, record, live, 8u, 4u);
+}
 #endif

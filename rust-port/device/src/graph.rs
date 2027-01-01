@@ -294,6 +294,26 @@ impl Engine {
                 self.launch("intel_dense", groups, threads, bank.buffer, &p)?;
                 continue;
             }
+            if m.intel_packed && m.kind == 39 {
+                if !self.matrix || self.ggml || mode == 0 {
+                    return Err("invalid packed Intel expert projection".into());
+                }
+                let mut params = [0; 20];
+                params[..16].copy_from_slice(&p);
+                let records = if rows > 16 {
+                    let (hist, _, records) = crate::matrix_bounds::grouped_layout(jobs)
+                        .ok_or("invalid Intel expert records")?;
+                    params[17] = s.groups + records + hist;
+                    records / 10
+                } else {
+                    jobs
+                };
+                let groups = crate::driver::intel::expert_grid(m.n, records)
+                    .ok_or("invalid packed Intel expert extent")?;
+                let threads = crate::driver::intel::THREADS;
+                self.launch("intel_expert", groups, threads, bank.buffer, &params)?;
+                continue;
+            }
             if m.amd_packed && m.kind == 8 {
                 if !self.matrix
                     || self.ggml

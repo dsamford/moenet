@@ -5,14 +5,18 @@
 use moenet_reference::Result;
 
 pub(crate) const DENSE: u8 = 1;
+pub(crate) const EXPERTS: u8 = 2;
+const ALL: u8 = DENSE | EXPERTS;
 /// Work items per group: two subgroups of 32 outputs each.
 pub(crate) const THREADS: u32 = 32;
 
 fn parse(value: &str, qualified: bool) -> Option<u8> {
     match value {
-        "auto" => Some(if qualified { DENSE } else { 0 }),
+        "auto" => Some(if qualified { ALL } else { 0 }),
         "off" => Some(0),
-        "all" | "dense" => Some(DENSE),
+        "all" | "dense,experts" => Some(ALL),
+        "dense" => Some(DENSE),
+        "experts" => Some(EXPERTS),
         _ => None,
     }
 }
@@ -28,7 +32,7 @@ pub(super) fn initialize() -> Result<()> {
             let value = value.to_str().ok_or("invalid MOENET_INTEL profile")?;
             let flags = [parse(value, false), parse(value, true)];
             let [Some(other), Some(tested)] = flags else {
-                return Err("MOENET_INTEL must be auto, off, all or dense".into());
+                return Err("MOENET_INTEL must be auto, off, all, dense or experts".into());
             };
             eprintln!("rust_intel,{value}");
             Ok([other, tested])
@@ -64,15 +68,26 @@ pub(crate) fn dense_grid(n: u32, rows: u32) -> Option<u32> {
     groups.checked_mul(THREADS).is_some().then_some(groups)
 }
 
+/// One group computes 32 outputs for one record of up to eight jobs, or,
+/// with compact records, every fourth group for up to 32.
+pub(crate) fn expert_grid(n: u32, records: u32) -> Option<u32> {
+    if n == 0 || n > 262144 || !n.is_multiple_of(32) || records == 0 || records > 40960 {
+        return None;
+    }
+    let groups = (n / 32).checked_mul(records)?;
+    groups.checked_mul(THREADS).is_some().then_some(groups)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn profile_is_explicit_and_bounded() {
         assert_eq!(parse("auto", false), Some(0));
-        assert_eq!(parse("auto", true), Some(DENSE));
+        assert_eq!(parse("auto", true), Some(ALL));
         assert_eq!(parse("off", true), Some(0));
         assert_eq!(parse("dense", false), Some(DENSE));
+        assert_eq!(parse("experts", false), Some(EXPERTS));
         for bad in ["", "dense,", "on", "all,dense"] {
             assert_eq!(parse(bad, true), None);
         }

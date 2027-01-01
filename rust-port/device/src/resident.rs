@@ -62,7 +62,7 @@ impl Upload {
             && t.n > 0
             && t.n.is_multiple_of(16);
         let amd = amd_q8 || amd_mx;
-        let intel = engine.matrix
+        let intel_q8 = engine.matrix
             && engine.gpu.intel(crate::driver::intel::DENSE)
             && kind == 8
             && !paging
@@ -71,6 +71,15 @@ impl Upload {
             && t.k.is_multiple_of(64)
             && t.n > 0
             && t.n.is_multiple_of(64);
+        let intel_mx = engine.matrix
+            && engine.gpu.intel(crate::driver::intel::EXPERTS)
+            && matches!(t.name, UP | DOWN)
+            && kind == 39
+            && t.k > 0
+            && t.k.is_multiple_of(64)
+            && t.n > 0
+            && t.n.is_multiple_of(32);
+        let intel = intel_q8 || intel_mx;
         if !packed && !amd && !intel {
             return Ok(Self {
                 group: 1,
@@ -149,11 +158,16 @@ impl Upload {
                 engine.gpu.write(engine.arena, p[5] as usize * 4, chunk)?;
                 let mut threads = 256;
                 let (name, groups) = if self.intel_packed() {
-                    if !tiles.is_multiple_of(2) || p[5] != 0 {
+                    if !tiles.is_multiple_of(2) {
                         return Err("misaligned packed Intel upload".into());
                     }
                     threads = crate::driver::intel::THREADS;
-                    ("intel_pack_q8", tiles / 2)
+                    let name = if p[3] == 39 {
+                        "intel_pack_mx"
+                    } else {
+                        "intel_pack_q8"
+                    };
+                    (name, tiles / 2)
                 } else if self.amd_packed() && p[3] == 39 {
                     if !tiles.is_multiple_of(8) || !base.is_multiple_of(8) {
                         return Err("misaligned packed MXFP4 upload".into());
