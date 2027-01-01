@@ -381,10 +381,8 @@ impl Loaded {
         p.stages.last_mut().ok_or("no stages")?.later = head_bytes;
         let automatic = p.tile == 0;
         let shared = match &draft {
-            Some(d) if (automatic && local != target_prefill::Local::Frame) || p.tile >= 512 => {
-                d.room(&p.stages)?
-            }
-            _ => None,
+            Some(d) => d.room(&p.stages)?,
+            None => None,
         };
         if automatic {
             if local == target_prefill::Local::Cuda {
@@ -436,11 +434,10 @@ impl Loaded {
         }
         let estimates = price(&p.stages, family, &files, limits, head_bytes)?;
         if let Some(d) = &mut draft {
-            // Also for a width from the user: refuse before the target loads.
-            if !automatic {
-                if let Some(room) = shared {
-                    d.beside(&p.stages, &estimates, room)?;
-                }
+            // At every width, also with remote blocks: the draft's whole budget
+            // has to be free after the target. Refuse before the target loads.
+            if let Some(room) = shared {
+                d.beside(&p.stages, &estimates, room)?;
             }
             d.fits(family, &files, p.capacity, policy.width)?;
         }
@@ -889,6 +886,11 @@ impl Loaded {
             if let Some(c) = draft.as_mut() {
                 let last = head.readout(&residual)?;
                 let mut guesses = c.commit(stages, input, last, anchor, cap - tokens.len())?;
+                // To compare two drafters. These are tokens, so only on request.
+                #[cfg(feature = "qualification")]
+                if std::env::var_os("MOENET_TEST_PROPOSALS").is_some() {
+                    eprintln!("draft_proposal,{pos},{anchor},{guesses:?}");
+                }
                 if let Some(r) = &mut rule {
                     let keep = r.rule.keep(&guesses);
                     guesses.truncate(r.note(keep).unwrap_or(0));

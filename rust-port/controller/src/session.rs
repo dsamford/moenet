@@ -98,6 +98,14 @@ impl Session {
         Ok(sha)
     }
 
+    /// Requests of 16 prompt rows that the engine has on the way at once. They
+    /// overlap within one tile only, and only with `pipeline`.
+    fn depth(&self) -> usize {
+        let number = |v: &Value| v.as_u64().map_or(1, |n| n.clamp(1, 1024) as usize);
+        let frames = number(&self.serve["plan"]["tile"]).div_ceil(16);
+        number(&self.serve["pipeline"]).min(frames).min(16)
+    }
+
     fn capacity(&self) -> Result<u32> {
         let c = self.serve["plan"]["capacity"].as_u64().and_then(|c| c.try_into().ok());
         c.ok_or_else(|| "`serve.plan` has no capacity".into())
@@ -144,9 +152,10 @@ impl Chosen {
         self.ranges.iter().map(|r| (self.all[r.worker].id.as_str(), r.first, r.end)).collect()
     }
 
-    /// The workers of these ranges.
-    fn by<'a>(&'a self, broken: &Broken) -> impl Iterator<Item = &'a str> {
-        let broken: Vec<u32> = broken.lock().unwrap().keys().copied().collect();
+    /// The workers whose own links couldn't be opened again. Others may have
+    /// lost theirs once at the same time, which says nothing about them.
+    fn refusing<'a>(&'a self, broken: &Broken) -> impl Iterator<Item = &'a str> {
+        let broken: Vec<u32> = broken.lock().unwrap().iter().filter(|(_, n)| **n > 1).map(|(first, _)| *first).collect();
         let of = self.ranges.iter().filter(move |r| broken.contains(&(r.first as u32)));
         of.map(|r| self.all[r.worker].id.as_str())
     }
@@ -383,17 +392,15 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
         // The engine opens links only for a request. So the first message
         // says that a link ended. Another one says that for 30 s it couldn't
         // open it again, whether the worker is connected or not.
-        let refused = match broken.lock().unwrap().values().max() {
-            None => {
-                since = None;
-                continue;
-            }
-            Some(n) => *n > 1,
-        };
+        if broken.lock().unwrap().is_empty() {
+            since = None;
+            continue;
+        }
+        let refusing: Vec<&str> = chosen.refusing(broken).collect();
         match all_here(folder, chosen).await {
-            Ok(true) if refused => {
+            Ok(true) if !refusing.is_empty() => {
                 since = None;
-                chosen.by(broken).filter(|id| !doubts.about(id)).for_each(|id| doubts.add(id, 2));
+                refusing.iter().filter(|id| !doubts.about(id)).for_each(|id| doubts.add(id, 2));
             }
             Ok(true) => {
                 since = None;
@@ -452,7 +459,7 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
             let mib = if out { 0 } else { c.offer.budget_mib };
             Remote { card: card(mib, c.offer.layer_ms.unwrap_or(s.layer_ms)), link: c.link, required }
         });
-        plan::choose(card(s.layers_mib, s.layer_ms), &remotes.collect::<Vec<_>>(), capacity, s.network == "wan")
+        plan::choose(card(s.layers_mib, s.layer_ms), &remotes.collect::<Vec<_>>(), capacity, s.network == "wan", s.depth())
     };
     let plan = choose(true).or_else(|_| choose(false))?;
     for c in all.iter().filter(|c| doubts.about(&c.id)) {
@@ -519,6 +526,22 @@ fn a_worker_is_doubted_after_two_failures() {
     d.add("a", 1);
     d.add("b", 2);
     assert!(d.about("a") && d.about("b"));
+}
+
+#[test]
+fn only_a_range_that_failed_twice_counts() {
+    let worker = |id: &str| Candidate {
+        id: id.into(),
+        fingerprint: String::new(),
+        offer: serde_json::from_value(json!({"engine_sha256": "", "session": 1, "model_sha256": "", "product": "", "budget_mib": 1, "capacity": 4096, "layer_ms": null})).unwrap(),
+        link: Link { rtt_ms: 1., up_mbps: 100., down_mbps: 100. },
+    };
+    let ranges = vec![plan::Range { worker: 1, first: 3, end: 17 }, plan::Range { worker: 0, first: 17, end: 38 }];
+    let chosen = Chosen { all: vec![worker("a"), worker("b")], ranges };
+    for (counts, want) in [(vec![], vec![]), (vec![(3, 1), (17, 1)], vec![]), (vec![(3, 1), (17, 2)], vec!["a"]), (vec![(3, 3), (17, 2)], vec!["b", "a"])] {
+        let broken = Mutex::new(counts.into_iter().collect());
+        assert_eq!(chosen.refusing(&broken).collect::<Vec<_>>(), want);
+    }
 }
 
 #[test]
