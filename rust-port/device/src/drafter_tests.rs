@@ -176,3 +176,59 @@ fn native_drafters_take_wide_tiles() -> Result<()> {
     }
     Ok(())
 }
+
+/// `draft_far` on embeddings in host memory against `draft_pair` on the card.
+#[test]
+#[ignore = "requires idle native HIP GPU"]
+fn native_far_embeddings_match() -> Result<()> {
+    let width = FAR_WIDTH;
+    let mut e = crate::stage::grouped_tests::engine(16)?;
+    let (arena, s) = (e.arena, e.s);
+    let mut seed = 5u32;
+    // Normal BF16 values between 2^-8 and 2^8, other rows in every chunk.
+    let chunk: Vec<u8> = (0..(8 << 20) - 3)
+        .flat_map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = (seed >> 16 & 0x807f) | (119 + (seed >> 8 & 15)) << 7;
+            (v as u16).to_le_bytes()
+        })
+        .collect();
+    let size = VOCAB as usize * width as usize * 2;
+    let near = e.gpu.alloc_weight(size)?;
+    let far = e.gpu.host_buffer(size)?.ok_or("no host buffers")?;
+    for at in (0..size).step_by(chunk.len()) {
+        let part = &chunk[..chunk.len().min(size - at)];
+        e.gpu.write(near, at, part)?;
+        e.gpu.write(far, at, part)?;
+    }
+    let floats: Vec<f32> = (0..8 * width)
+        .map(|i| (i % 977) as f32 / 311. - 1.5)
+        .collect();
+    let (ids, norms, carry) = (s.ids, s.q, s.more);
+    e.gpu.write(arena, carry as usize * 4, raw(&floats))?;
+    e.gpu.write(
+        arena,
+        norms as usize * 4,
+        raw(&floats[7..][..2 * width as usize]),
+    )?;
+    for tokens in [[0u32, VOCAB - 1, 1, 77_777], [131_072, 9, VOCAB - 2, VOCAB]] {
+        let words: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        e.gpu.write(arena, ids as usize * 4, &words)?;
+        let mut run = |name: &str, table: u32| -> Result<Vec<u8>> {
+            let mut out = vec![0; 8 * width as usize * 4];
+            e.gpu
+                .write(arena, s.residual as usize * 4, &vec![255; out.len()])?;
+            let p = [ids, carry, norms, norms + width, s.residual, width, 1];
+            e.launch(name, 8, 256, table, &p)?;
+            e.gpu.read(arena, s.residual as usize * 4, &mut out)?;
+            Ok(out)
+        };
+        let expected = run("draft_pair", near)?;
+        // The last row of the second set has no such token.
+        let valid = if tokens[3] < VOCAB { 8 } else { 6 } * width as usize * 4;
+        assert!(finite(&expected[..valid]));
+        assert!(expected == run("draft_pair", far)?);
+        assert!(expected == run("draft_far", far)?);
+    }
+    e.gpu.finish()
+}

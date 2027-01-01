@@ -114,6 +114,19 @@ impl Gpu {
             _ => Ok(false),
         }
     }
+    /// One host buffer that kernels use in place. None when this backend
+    /// has none.
+    pub fn host_buffer(&mut self, bytes: usize) -> Result<Option<u32>> {
+        match self {
+            #[cfg(feature = "hip")]
+            Self::Other(g) => g.host_buffer(bytes),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = bytes;
+                Ok(None)
+            }
+        }
+    }
     /// One host buffer that kernels on both devices use in place, with its
     /// id here and there. None when this pair cannot share memory.
     pub fn shared_host(&mut self, other: &mut Self, bytes: usize) -> Result<Option<(u32, u32)>> {

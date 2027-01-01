@@ -14,6 +14,9 @@ pub(crate) struct Options {
     #[serde(default)]
     draft_head: Option<PathBuf>,
     dflash2: Option<PathBuf>,
+    /// Keep MTP's token embeddings in page-locked system memory (HIP).
+    #[serde(default)]
+    host_embeddings: bool,
     device: Card,
     depth: u32,
     /// The authenticated MTP file, from the first check until it is loaded.
@@ -62,6 +65,7 @@ impl Options {
             checkpoint: self.checkpoint.clone(),
             inside: !named && matches!(files, [f] if f.has_drafters()),
             draft_head: self.draft_head.clone(),
+            host_embeddings: self.host_embeddings,
             dflash2: self.dflash2.clone().map(|checkpoint| dflash::Model {
                 checkpoint,
                 target: vec![],

@@ -38,6 +38,8 @@ const VOCAB: u32 = 262144;
 // Verification, projection qualification and the wire frame stay at 16.
 // Only confirmed prompt input can use the wider native graph.
 const ROWS: u32 = 16;
+/// Width that `draft_far` is written for.
+const FAR_WIDTH: u32 = 3072;
 const PLAN_BYTES: u64 = 512 << 20;
 
 #[derive(Deserialize)]
@@ -67,6 +69,10 @@ struct Plan {
     /// Radiance file with a 2-bit output matrix for the MTP drafter.
     #[serde(default)]
     draft_head: Option<PathBuf>,
+    /// Keep the token embeddings in page-locked system memory. A guess reads
+    /// one row of them.
+    #[serde(default)]
+    host_embeddings: bool,
     device: Card,
     #[serde(default)]
     helpers: Vec<Helper>,
@@ -158,6 +164,9 @@ impl Plan {
         }
         if !enabled && !self.inside && self.checkpoint.as_os_str().is_empty() {
             return Err("supply an MTP checkpoint for this target".into());
+        }
+        if self.host_embeddings && (enabled || self.ggml || self.device.backend != "hip") {
+            return Err("host_embeddings needs the native MTP drafter on HIP".into());
         }
         self.strategy = if enabled {
             Strategy::Dflash2
@@ -297,6 +306,8 @@ struct Session {
     pos: u32,
     embeddings: u32,
     bf16_embedding: bool,
+    /// Entry that reads an embedding row and prepares both inputs.
+    pair: &'static str,
     tokens: u32,
     carry: u32,
     hidden: u32,
@@ -410,6 +421,9 @@ impl Session {
                 let name = draft_weights::name(f, t.name);
                 let size = file.tensor_bytes(&name)?;
                 max_tensor = max_tensor.max(size);
+                if p.host_embeddings && t.name == "token_embd.weight" {
+                    continue;
+                }
                 let size = device_bytes(file.tensor_shape(&name)?.0, size);
                 if let Some(q) = &layer.parallel {
                     if q.charge(t, size, &mut sizes)? {
@@ -496,7 +510,14 @@ impl Session {
                 )?;
             } else if t.name == "token_embd.weight" {
                 let data = w.encoded();
-                let b = ctx.gpu.alloc_weight(data.len())?;
+                let b = if p.host_embeddings {
+                    eprintln!("draft_embeddings,host_bytes,{}", data.len());
+                    ctx.gpu
+                        .host_buffer(data.len())?
+                        .ok_or("this device has no page-locked buffers")?
+                } else {
+                    ctx.gpu.alloc_weight(data.len())?
+                };
                 // Embeddings are addressed by token, never by MMA tile.
                 for (i, chunk) in data.chunks(16 << 20).enumerate() {
                     ctx.gpu.write(b, i * (16 << 20), chunk)?;
@@ -541,6 +562,11 @@ impl Session {
             config,
             pos: 0,
             bf16_embedding,
+            pair: if p.host_embeddings && bf16_embedding && width == FAR_WIDTH {
+                "draft_far"
+            } else {
+                "draft_pair"
+            },
             embeddings: embeddings.ok_or("missing embedding")?,
             tokens,
             carry,
@@ -581,7 +607,7 @@ impl Session {
         let s = self.ctx.s;
         let v = &self.layer.vectors;
         self.ctx.launch(
-            "draft_pair",
+            self.pair,
             rows * 2,
             256,
             self.embeddings,

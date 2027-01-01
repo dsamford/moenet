@@ -242,8 +242,9 @@ pub(super) struct Host {
 // https://rocm.docs.amd.com/projects/HIP/en/latest/how-to/hip_runtime_api/memory_management/coherence_control.html
 const SHARED: u32 = 0x4000_0003;
 
-// Host memory in the buffer lists of two devices. Each Host lets go after
-// its own streams are idle. The last one frees it.
+// Host memory in the buffer lists of one or two devices. Each Host lets go
+// after its own streams are idle. The last one frees it. `peer` is the other
+// device's queue, or the own one if there is no other device.
 struct Shared {
     id: usize,
     memory: Rc<Ptr>,
@@ -515,6 +516,24 @@ impl Host {
         self.peer_access.insert(source, enabled);
         Ok(enabled)
     }
+    /// Zeroed, page-locked pages without an owner yet.
+    fn host_memory(&self, bytes: usize) -> Result<Ptr> {
+        self.select()?;
+        let mut memory = null_mut();
+        // SAFETY: valid output pointer. The new pages have no other user, so
+        // the CPU can clear them before any device learns the address.
+        unsafe {
+            self.api.check(
+                "allocate shared host memory",
+                (self.api.host_alloc)(&mut memory, bytes, SHARED),
+            )?;
+            if memory.is_null() {
+                return Err("HIP returned no shared host memory".into());
+            }
+            memory.cast::<u8>().write_bytes(0, bytes);
+        }
+        Ok(memory)
+    }
     fn is_shared(&self, id: usize) -> bool {
         self.shared.iter().any(|s| s.id == id)
     }
@@ -525,7 +544,7 @@ impl Host {
         };
         // A drain forgets its links, and the peer can have launched since.
         // After the peer let go, its stream no longer exists.
-        if Rc::strong_count(&shared.memory) > 1 {
+        if Rc::strong_count(&shared.memory) > 1 && !Rc::ptr_eq(&shared.peer, &self.queue) {
             self.queue.link(&shared.peer);
         }
         let memory = *shared.memory;
@@ -628,6 +647,18 @@ impl Driver for Host {
         self.read_check(check)?;
         Ok(true)
     }
+    fn host_buffer(&mut self, bytes: usize) -> Result<bool> {
+        let _guard = self.watch.arm();
+        self.queue.ready()?;
+        let memory = Rc::new(self.host_memory(bytes)?);
+        self.shared.push(Shared {
+            id: self.allocations.len(),
+            memory: Rc::clone(&memory),
+            peer: Rc::clone(&self.queue),
+        });
+        self.allocations.push(*memory);
+        Ok(true)
+    }
     fn shared_host(&mut self, other: &mut dyn Driver, bytes: usize) -> Result<bool> {
         let Some(other) = (other as &mut dyn std::any::Any).downcast_mut::<Self>() else {
             return Ok(false);
@@ -637,21 +668,7 @@ impl Driver for Host {
         }
         let _guard = self.watch.arm();
         other.queue.ready()?;
-        self.select()?;
-        let mut memory = null_mut();
-        // SAFETY: valid output pointer. The new pages have no other user, so
-        // the CPU can clear them before either device learns the address.
-        unsafe {
-            self.api.check(
-                "allocate shared host memory",
-                (self.api.host_alloc)(&mut memory, bytes, SHARED),
-            )?;
-            if memory.is_null() {
-                return Err("HIP returned no shared host memory".into());
-            }
-            memory.cast::<u8>().write_bytes(0, bytes);
-        }
-        let memory = Rc::new(memory);
+        let memory = Rc::new(self.host_memory(bytes)?);
         let queues = [Rc::clone(&other.queue), Rc::clone(&self.queue)];
         for (host, peer) in [self, other].into_iter().zip(queues) {
             host.shared.push(Shared {

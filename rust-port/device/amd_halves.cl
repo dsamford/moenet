@@ -135,3 +135,35 @@ static inline __attribute__((always_inline)) void half_commit(
 MN_ENTRY void half_write(__global uint *a, __global const uint *w, mn_parameters params) {
     half_commit(a, w, params.words);
 }
+
+// draft_pair() for embeddings in page-locked host memory: BF16, 3,072 wide,
+// 256 threads, the same parameters and bits. All loads from the host go out
+// before the first wait.
+MN_ENTRY void draft_far(__global uint *a, __global const uint *w, mn_parameters params) {
+    __private const uint *p = params.words;
+    __local float s[MN_LOCAL_WORDS];
+    uint tid = MN_LANE, gid = (uint)get_group_id(0), dim = MN_WIDTH, width = p[5];
+    uint row = gid / 2u, base = p[4] + gid * width, norm = p[2 + (gid & 1u)];
+    float v[HALF_STEPS];
+    if ((gid & 1u) != 0u) {
+        half_fetch(a, p[1] + row * width, HALF_STEPS, v);
+    } else {
+        uint token = a[p[0] + row], x[HALF_STEPS];
+        uint from = min(token, 262143u) * (width / 2u) + tid / 2u;
+#pragma unroll
+        for (uint i = 0u; i < HALF_STEPS; ++i) x[i] = w[from + i * 128u];
+#pragma unroll
+        for (uint i = 0u; i < HALF_STEPS; ++i) {
+            v[i] = as_float(token < 262144u ? (x[i] >> ((tid & 1u) * 16u)) << 16 : 2143289344u);
+        }
+    }
+    float sq = 0.0f;
+#pragma unroll
+    for (uint i = 0u; i < HALF_STEPS; ++i) sq = fma(v[i], v[i], sq);
+    float inv = 1.0f / sqrt(resid_sum(a, w, p, s, tid, gid, dim, sq) / (float)width + 1.0e-5f);
+#pragma unroll
+    for (uint i = 0u; i < HALF_STEPS; ++i) {
+        uint k = i * 256u + tid;
+        a[base + k] = as_uint((v[i] * inv) * as_float(a[norm + k]));
+    }
+}

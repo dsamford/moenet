@@ -73,6 +73,10 @@ trait Driver: std::any::Any {
     fn peer_copy(&mut self, _src: &mut dyn Driver, _copy: PeerCopy) -> Result<bool> {
         Ok(false)
     }
+    /// Add one zeroed, page-locked host allocation to the buffer list.
+    fn host_buffer(&mut self, _bytes: usize) -> Result<bool> {
+        Ok(false)
+    }
     /// Add one zeroed host allocation to both devices' buffer lists.
     fn shared_host(&mut self, _other: &mut dyn Driver, _bytes: usize) -> Result<bool> {
         Ok(false)
@@ -317,6 +321,24 @@ impl Device {
             src_at: region(&src.sizes, src_buf, src_offset, len)?,
         };
         self.both(src, |a, b| a.peer_copy(b, copy))
+    }
+    /// One zeroed, page-locked host buffer that kernels read and write in
+    /// place, for data that is rarely used. It takes no device memory. Either
+    /// launch argument accepts it. Copies between devices do not.
+    /// None, before any allocation, when this backend has no such buffer.
+    pub fn host_buffer(&mut self, bytes: usize) -> Result<Option<u32>> {
+        if self.pending.is_some() {
+            return Err("incomplete device weight bank".into());
+        }
+        if bytes == 0 || bytes > isize::MAX as usize {
+            return Err("invalid allocation size".into());
+        }
+        let id = u32::try_from(self.sizes.len()).map_err(|_| "too many GPU allocations")?;
+        if !self.execute(|d| d.host_buffer(bytes))? {
+            return Ok(None);
+        }
+        self.sizes.push(bytes);
+        Ok(Some(id))
     }
     /// One zeroed, page-locked host buffer that kernels on both devices
     /// read and write in place. Returns its id here and on `other`. Either
