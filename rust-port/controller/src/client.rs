@@ -5,7 +5,8 @@ use crate::{
     farewell,
     modules::{self, Notes},
     platform,
-    offer::Allowed,
+    offer::{Allowed, Assignment},
+    report::{self, Counted, Outbox, Part, Reason, Running, Shared, Tested},
     rules::{pause, Digest},
     server::{collect, message, ticker},
     state::{self, Credentials, Enrolment, Lock},
@@ -205,16 +206,30 @@ async fn sessions(w: &Work, server: &Address, pin: Digest, code: &str, notes: &N
             n @ ..=7 => eprintln!("moenet_expires,{n} days. The coordinator renews this by itself once it is reachable"),
             _ => (),
         }
-        let result = session(w, server, pin, &c, code, &mut welcome, &mut stop).await;
+        let result = session(w, server, pin, &c, code, &mut welcome, &notes.here.reports, &mut stop).await;
         match result {
             Ok(End::Stopped) => return Ok(()),
-            Ok(End::Session(r)) => {
+            Ok(End::Session(r, running)) => {
                 notes.send(farewell::NAME, farewell::after(&r, *stop.borrow()));
                 match &r {
                     Ok(()) => eprintln!("moenet_session,ok"),
                     Err(e) => eprintln!("moenet_session,failed,{e}"),
                 }
+                let here = &notes.here.reports;
+                if let Some(run) = &running {
+                    let reason = match &r {
+                        _ if *stop.borrow() => Reason::Stopped,
+                        Ok(()) => Reason::Done,
+                        Err(_) => Reason::Failed,
+                    };
+                    if let Some(note) = here.end(run, reason) {
+                        notes.send(report::NAME, note);
+                    }
+                }
                 if w.once {
+                    if let Some(run) = running.filter(|run| run.send && !*stop.borrow()) {
+                        here.settle(&run.session).await;
+                    }
                     return r;
                 }
             }
@@ -232,7 +247,7 @@ async fn sessions(w: &Work, server: &Address, pin: Digest, code: &str, notes: &N
 
 enum End {
     Stopped,
-    Session(Result<()>),
+    Session(Result<()>, Option<Running>),
 }
 
 async fn check_files(plan: &Plan) -> Result<()> {
@@ -248,7 +263,7 @@ async fn check_files(plan: &Plan) -> Result<()> {
 }
 
 /// The engine to start, or why not. The details stay in this worker's log.
-async fn prepare(w: &Work, digest: &str, assignment: Option<&str>) -> std::result::Result<Worker, NotOpened> {
+async fn prepare(w: &Work, digest: &str, assignment: Option<&str>) -> std::result::Result<(Worker, Option<Assignment>), NotOpened> {
     let no = |why: NotOpened| move |e: crate::Error| {
         eprintln!("moenet_refused,{e}");
         why
@@ -256,7 +271,7 @@ async fn prepare(w: &Work, digest: &str, assignment: Option<&str>) -> std::resul
     match (&w.plan, assignment) {
         (Plan::Fixed(worker, plan), None) if plan == digest => {
             check_files(&w.plan).await.map_err(no(NotOpened::Files))?;
-            Ok(worker.clone())
+            Ok((worker.clone(), None))
         }
         (Plan::Offer(a), Some(text)) => {
             if crypto::text(crypto::sha(text.as_bytes())) != digest {
@@ -269,7 +284,7 @@ async fn prepare(w: &Work, digest: &str, assignment: Option<&str>) -> std::resul
                 .map_err(|e| no(NotOpened::Files)(e.into()))?;
             state::save(&plan, &file).map_err(no(NotOpened::Files))?;
             eprintln!("moenet_assigned,{},{},{}", asked.first, asked.end, asked.capacity);
-            Ok(Worker { exe: a.engine.file.clone(), sha256: a.engine.sha256.clone(), plan })
+            Ok((Worker { exe: a.engine.file.clone(), sha256: a.engine.sha256.clone(), plan }, Some(asked)))
         }
         _ => Err(NotOpened::Plan),
     }
@@ -287,6 +302,24 @@ async fn meanwhile<T>(out: &mut (impl AsyncWrite + Unpin), work: impl Future<Out
     }
 }
 
+/// The report goes on without its file if the disk is full.
+fn begin(w: &Work, asked: Option<&Assignment>, here: &Outbox) -> (Option<Running>, Shared<Part>) {
+    let product = match &w.plan {
+        Plan::Offer(a) => a.device.product.as_str(),
+        Plan::Fixed(..) => "",
+    };
+    let blocks = asked.map_or((0, 0), |a| (a.first as u32, a.end as u32));
+    let session = asked.and_then(|a| a.session.as_deref());
+    match here.begin(session, blocks, product, Tested::Unknown) {
+        Ok(r) => (Some(r.clone()), r.part),
+        Err(e) => {
+            eprintln!("moenet_warning,no report: {e}");
+            (None, Shared::new(report::part(blocks, product, Tested::Unknown).into()))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn session(
     w: &Work,
     server: &Address,
@@ -294,6 +327,7 @@ async fn session(
     c: &Credentials,
     code: &str,
     welcome: &mut bool,
+    here: &Outbox,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<End> {
     let tls = tokio::select! {
@@ -326,7 +360,7 @@ async fn session(
                 };
                 let engine = meanwhile(&mut out, prepare(w, &digest, assignment.as_deref())).await?;
                 put(&mut out, &Opened { open: engine.is_ok(), reason: engine.as_ref().err().copied() }).await?;
-                let engine = match engine {
+                let (engine, asked) = match engine {
                     Ok(e) => e,
                     Err(reason) => {
                         eprintln!("moenet_not_opened,{reason:?}");
@@ -342,7 +376,11 @@ async fn session(
                     stop: Box::pin(async move { drop(stop.wait_for(|s| *s).await) }),
                 };
                 let grace = Duration::from_secs(30);
-                return Ok(End::Session(worker::run(&engine, io::join(r, out), timing, grace, |_| ()).await));
+                let (running, part) = begin(w, asked.as_ref(), here);
+                let log = part.clone();
+                let line = move |l: &str| report::lock(&log).line(l);
+                let socket = Counted(io::join(r, out), part);
+                return Ok(End::Session(worker::run(&engine, socket, timing, grace, line).await, running));
             }
         }
     }

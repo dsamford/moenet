@@ -17,6 +17,7 @@ mod remote_bounds;
 mod remote_frame_bounds;
 mod enrolment_bounds;
 mod session_bounds;
+mod report_bounds;
 mod transport_bounds;
 mod exchange_bounds;
 mod upload_bounds;
@@ -1588,6 +1589,7 @@ fn main() {
     transport_bounds::check();
     enrolment_bounds::check();
     session_bounds::check();
+    report_bounds::check();
     remote_frame_bounds::check();
     check_int8_replies();
     check_exchange();

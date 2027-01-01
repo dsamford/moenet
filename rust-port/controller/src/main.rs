@@ -11,6 +11,9 @@ mod modules;
 mod offer;
 mod plan;
 mod platform;
+mod report;
+#[path = "../../report_bounds.rs"]
+mod report_rules;
 #[path = "../../enrolment_bounds.rs"]
 mod rules;
 mod server;
@@ -50,6 +53,7 @@ On the coordinator:
   moenet-net why     --state DIR --worker CODE
   moenet-net stop    --state DIR
   moenet-net session --state DIR --plan SESSION.json
+  moenet-net report  --state DIR      (also on a worker)
 On a worker:
   moenet-net join --state DIR --server HOST:PORT --pin SHA256 [--name NAME] [--devices Vulkan0,Vulkan1]
   moenet-net work --state DIR --exe FILE --exe-sha256 SHA256 --plan FILE --plan-sha256 SHA256 [--once yes]
@@ -144,6 +148,10 @@ async fn run(args: Vec<String>) -> Result<()> {
             let message = json!({"command": "module", "module": farewell::NAME, "body": {"id": f.take("worker")?}});
             let (_, v) = link::call(&f.path("state")?, message).await?;
             println!("{}", v.as_str().unwrap_or_default());
+            Ok(())
+        }
+        "report" => {
+            print!("{}", report::show(&Flags::parse(rest, &["state"])?.path("state")?)?);
             Ok(())
         }
         "join" => {

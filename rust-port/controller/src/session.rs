@@ -7,6 +7,7 @@ use crate::{
     offer::{self, Assignment, File, Offer, Speed},
     plan::{self, Card, Link, Remote},
     platform,
+    report::{self, Own, Reason, Shared, Teller, Tested},
     rules::pause,
     state, Final, Result,
 };
@@ -175,7 +176,7 @@ fn skipped(quiet: bool, id: &str, why: &str) {
 }
 
 /// Writes the files of one session and returns the engine's configuration.
-fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<PathBuf> {
+fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen, session: &str) -> Result<PathBuf> {
     let dir = std::path::absolute(state::folder(folder))?.join("session");
     platform::private_dir(&dir)?;
     let transport = std::env::current_exe()?;
@@ -193,6 +194,7 @@ fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<
             capacity: s.capacity()?,
             network: s.network.clone(),
             readouts,
+            session: Some(session.into()),
         };
         let text = serde_json::to_string(&a)?;
         let link = json!({
@@ -219,13 +221,23 @@ fn file_digest(path: &Path) -> Result<String> {
     Ok(crypto::text(crypto::sha(&std::fs::read(path)?)))
 }
 
-pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) -> Result<()> {
+pub async fn run(folder: PathBuf, path: &Path, stop: watch::Receiver<bool>) -> Result<()> {
     let s = Session::open(path)?;
+    let mut last = None;
+    let result = engines(&folder, &s, stop, &mut last).await;
+    if let Some(session) = last {
+        report::wait(&folder, &session).await;
+    }
+    result
+}
+
+/// `last` is the number of the newest session.
+async fn engines(folder: &Path, s: &Session, mut stop: watch::Receiver<bool>, last: &mut Option<String>) -> Result<()> {
     let mut failures = 0;
     let mut next = None;
     loop {
         let began = Instant::now();
-        match once(&folder, &s, next.take(), &mut stop).await {
+        match once(folder, s, next.take(), &mut stop, last).await {
             Ok(None) => return Ok(()),
             Ok(chosen) => {
                 next = chosen;
@@ -249,7 +261,7 @@ pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) 
 
 /// None after the owner's stop, or the chain for the next engine. An engine
 /// that ends by itself is an error.
-async fn once(folder: &Path, s: &Session, next: Option<Chosen>, stop: &mut watch::Receiver<bool>) -> Result<Option<Chosen>> {
+async fn once(folder: &Path, s: &Session, next: Option<Chosen>, stop: &mut watch::Receiver<bool>, last: &mut Option<String>) -> Result<Option<Chosen>> {
     let chosen = match next {
         Some(c) => c,
         None => tokio::select! {
@@ -257,14 +269,52 @@ async fn once(folder: &Path, s: &Session, next: Option<Chosen>, stop: &mut watch
             _ = stop.wait_for(|s| *s) => return Ok(None),
         },
     };
-    let config = write(folder, s, &chosen)?;
+    let session = report::session()?;
+    let config = write(folder, s, &chosen, &session)?;
+    let teller = teller(folder, s, &chosen, session);
+    *last = Some(teller.session.clone());
+    let result = engine(folder, s, &chosen, &config, teller.own.clone(), stop).await;
+    let reason = match &result {
+        Ok(None) => Reason::Stopped,
+        Ok(Some(_)) => Reason::Changed,
+        Err(_) => Reason::Failed,
+    };
+    teller.end(reason).await;
+    result
+}
+
+fn teller(folder: &Path, s: &Session, chosen: &Chosen, session: String) -> Teller {
+    let whole = |x: f64| x.clamp(0., 1e12) as u64;
+    let range = |r: &plan::Range| {
+        let link = &chosen.all[r.worker].link;
+        report::Range {
+            first: r.first as u32, end: r.end as u32, rtt_us: whole(link.rtt_ms * 1000.), there_kbit: whole(link.up_mbps * 1000.),
+            back_kbit: whole(link.down_mbps * 1000.), links: 0, lost: 0, stream: None,
+        }
+    };
+    let product = s.serve["plan"]["stages"][0]["device"]["product"].as_str().unwrap_or_default();
+    let capacity = s.capacity().unwrap_or_default();
+    let own = report::own(product, Tested::Unknown, &s.network, capacity, chosen.ranges.iter().map(range).collect());
+    let workers = chosen.ranges.iter().map(|r| chosen.all[r.worker].id.clone()).collect();
+    Teller::start(folder, session, workers, own)
+}
+
+/// Runs one engine until the owner's stop, its own end or a better chain.
+async fn engine(
+    folder: &Path,
+    s: &Session,
+    chosen: &Chosen,
+    config: &Path,
+    own: Shared<Own>,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Option<Chosen>> {
     let mut engine = Command::new(&s.engine.file);
     // Ctrl-C in a terminal is for this program only.
     #[cfg(unix)]
     engine.process_group(0);
     let mut child = engine
         .arg("serve")
-        .arg(&config)
+        .arg(config)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -275,7 +325,7 @@ async fn once(folder: &Path, s: &Session, next: Option<Chosen>, stop: &mut watch
     let log = child.stderr.take().ok_or("no log from the engine")?;
     let broken = Arc::new(Broken::default());
     let serving = Arc::new(AtomicBool::new(false));
-    let log = tokio::spawn(follow(log, broken.clone(), serving.clone()));
+    let log = tokio::spawn(follow(log, broken.clone(), serving.clone(), own));
     let next = tokio::select! {
         r = child.wait() => {
             let _ = timeout(Duration::from_secs(5), log).await;
@@ -393,12 +443,13 @@ async fn finish(child: &mut Child, stdin: Option<ChildStdin>, serving: bool) -> 
 }
 
 /// The engine's log goes to ours. Long lines are cut.
-async fn follow(log: impl tokio::io::AsyncRead + Unpin, broken: Arc<Broken>, serving: Arc<AtomicBool>) {
+async fn follow(log: impl tokio::io::AsyncRead + Unpin, broken: Arc<Broken>, serving: Arc<AtomicBool>, own: Shared<Own>) {
     let mut log = BufReader::new(log);
     let mut line = vec![];
     while let Ok(1..) = (&mut log).take(4096).read_until(b'\n', &mut line).await {
         let text = String::from_utf8_lossy(&line);
         eprintln!("{}", text.trim_end());
+        report::lock(&own).line(text.trim_end());
         if let Some(address) = text.strip_prefix("serving,") {
             serving.store(true, Ordering::Relaxed);
             eprintln!("moenet_serving,{}", address.trim_end());
