@@ -31,6 +31,9 @@ mod wire;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Admission {
+    /// A Nano file digest or the aggregate of the three ordered Flash pins.
+    /// The legacy, DFlash2-named field is valid only for Nano.
+    target_sha256: Option<String>,
     dflash2_target_sha256: Option<String>,
     #[serde(default)]
     residual_only: bool,
@@ -80,8 +83,8 @@ struct Admission {
     /// Host memory for the attention rows of its waiting chats. Without it, a
     /// quarter of the free memory, at most 4 GiB.
     chats_mib: Option<usize>,
-    /// Which attention kernels this worker has to run, for a remote
-    /// coordinator. None: what the environment of this process selects.
+    /// Remote Flash requires exact attention. Nano may inherit this
+    /// process's environment when the plan omits the field.
     attention: Option<Attention>,
 }
 fn states_mib() -> u64 {
@@ -98,6 +101,8 @@ struct Settings {
     prompt: u32,
     marks: bool,
     stride: u32,
+    /// At admission, the host-safe ceiling for a named tile. Replaced by
+    /// the opportunistic join width once the device offer is known.
     cap: u32,
     timing: bool,
     flags: u32,
@@ -144,7 +149,9 @@ impl Admission {
         {
             return Err("invalid prefill stage, rollback, stream or context".into());
         }
-        if !self.more.is_empty() && self.dflash2_target_sha256.is_none() {
+        // Nano and Flash name the pin of their coordinator differently.
+        let pinned = self.target_sha256.is_some() || self.dflash2_target_sha256.is_some();
+        if !self.more.is_empty() && !pinned {
             return Err("several cards need a pinned remote coordinator".into());
         }
         stage.validate_incoming(None)?;
@@ -186,6 +193,16 @@ impl Admission {
         )?;
         window.check_offer(local)?;
         let d = f.config();
+        // The receive queue can hold two named tiles even with few link
+        // credits. Price them at the full, expanded residual width.
+        let cap = match remote {
+            Some(_) => prefill::remote_ceiling(self.tile_rows.unwrap_or(512), local.rows)
+                .ok_or("tile_rows must be a power of two in 16..=1024 and fit the queue")?,
+            None if self.tile_rows.is_some() => {
+                return Err("tile_rows needs a pinned remote target".into());
+            }
+            None => self.rows,
+        };
         let settings = Settings {
             block: stage.first as u32,
             capacity: self.capacity,
@@ -195,7 +212,7 @@ impl Admission {
             prompt: self.prompt_tokens,
             marks: self.stream_marks,
             stride: (d.width * d.streams) as u32,
-            cap: self.rows,
+            cap,
             timing: false,
             flags: 0,
             remote,
@@ -287,8 +304,11 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         .map_err(|e| format!("invalid prefill plan: {e}"))?;
     let (family, window, mut settings, layers) =
         plan.negotiate(setting("MOENET_PREFILL_QUEUE_MIB")?.unwrap_or(2048))?;
-    let remote = plan.readout_contract(family)?;
-    if let Some(kind) = plan.attention {
+    let remote = settings.remote;
+    let attention = plan
+        .attention
+        .or_else(|| remote.filter(|c| c.needs_exact()).map(|_| Attention::Exact));
+    if let Some(kind) = attention {
         plan.attention_fits(kind, family, remote)?;
         r9700::attention(kind)?;
     }
@@ -364,8 +384,11 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         spare.min(budget.saturating_sub(baseline)),
         cap.unwrap_or(16),
     )?;
+    let ceiling = settings.cap;
     let wanted = if settings.prompt == 0 && !settings.marks {
         settings.tile
+    } else if remote.is_some() {
+        allowed.min(ceiling)
     } else {
         allowed
     };
@@ -383,25 +406,16 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     // A remote coordinator names every tile itself. The bits depend on the
     // tile, so it can't follow from the time at which frames arrive.
     let (width, bytes) = match remote {
-        Some(_) => {
-            let most = plan.tile_rows.unwrap_or(512);
-            if !(16..=control::MAX_TILE).contains(&most) || !most.is_power_of_two() {
-                return Err("tile_rows must be a power of two in 16..=1024".into());
+        Some(_) => fit(ceiling, width, |w| {
+            let need = stage::preflight(stage, family, &files, settings.limits(w))?;
+            if need > budget {
+                return Err("tile exceeds the budget".into());
             }
+            let more = plan.more.iter();
+            let more = more.map(|s| stage::preflight(s, family, &files, settings.limits(w)));
             // The widest one that fits on every card.
-            fit(most.max(width), width, |w| {
-                let need = stage::preflight(stage, family, &files, settings.limits(w))?;
-                if need > budget {
-                    return Err("tile exceeds the budget".into());
-                }
-                let more = plan.more.iter();
-                let more = more.map(|s| stage::preflight(s, family, &files, settings.limits(w)));
-                Ok(need + more.sum::<Result<u64>>()?)
-            })?
-        }
-        None if plan.tile_rows.is_some() => {
-            return Err("tile_rows needs a pinned remote target".into());
-        }
+            Ok(need + more.sum::<Result<u64>>()?)
+        })?,
         None => (width, bytes),
     };
     let incoming = borders
@@ -449,10 +463,7 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     let mut parked = Parked::default();
     if remote.is_some() {
         let precise = stage::generate::remote::one_kind(gpus.iter().map(Segment::precise))?;
-        if plan
-            .attention
-            .is_some_and(|kind| precise != (kind == Attention::Precise))
-        {
+        if attention.is_some_and(|kind| precise != (kind == Attention::Precise)) {
             return Err("this card can't run the attention in the plan".into());
         }
         settings.flags |= stage::remote_wire::FLAG;
@@ -495,6 +506,8 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     // pipeline fills the whole window.
     let depth = if width > settings.tile {
         window.depth
+    } else if remote.is_some() {
+        window.depth.min(2)
     } else {
         1
     };
@@ -622,36 +635,50 @@ impl Admission {
         if family != Family::Nano || !self.stage.scored() || !self.more.iter().all(Stage::scored) {
             return Err("precise attention needs Nano with whole layers on R9700s".into());
         }
-        if contract.packed() {
+        if contract.needs_exact() {
             return Err("precise attention needs float32 links".into());
         }
         Ok(())
     }
     fn readout_contract(&self, family: Family) -> Result<Option<stage::remote_wire::Contract>> {
-        let Some(sha) = &self.dflash2_target_sha256 else {
+        let pin = match (&self.target_sha256, &self.dflash2_target_sha256) {
+            (Some(_), Some(_)) => return Err("ambiguous worker target pins".into()),
+            (_, Some(_)) if family != Family::Nano => {
+                return Err("Flash needs target_sha256".into());
+            }
+            (pin, legacy) => pin.as_ref().or(legacy.as_ref()),
+        };
+        let Some(sha) = pin else {
             if self.residual_only
                 || self.network == stage::remote_wire::Network::Wan
                 || self.link_format != stage::remote_wire::FeatureFormat::Unset
                 || self.feature_format != stage::remote_wire::FeatureFormat::Unset
             {
-                return Err("remote formats require a pinned Nano target".into());
+                return Err("remote formats require a pinned target".into());
             }
             return Ok(None);
         };
-        if family != Family::Nano
-            || self.rows != 16
+        if self.rows != 16
             || self.rollback != 7
             || self.local_slots
             || self.border.is_some()
             || self.stream_marks
             || self.cross_batch
-            || (!self.layer_files && !self.shards[0].sha256.eq_ignore_ascii_case(sha))
         {
-            return Err("incompatible DFlash2 worker or target pin".into());
+            return Err("incompatible remote worker configuration".into());
+        }
+        // Standalone layers have their own file pins and checked spans, plus
+        // the target identity approved by the owner. A full model must bind
+        // the contract to every file in its checkpoint, in the same order.
+        if !self.layer_files {
+            let pins: Vec<_> = self.shards.iter().map(|s| s.sha256.as_str()).collect();
+            if !moenet_reference::target_pin(family, &pins)?.eq_ignore_ascii_case(sha) {
+                return Err("worker checkpoint differs from the pinned target".into());
+            }
         }
         let end = self.more.last().unwrap_or(&self.stage).end;
         Ok(Some(
-            stage::remote_wire::Contract::new(self.stage.first, end, sha)?
+            stage::remote_wire::Contract::for_family(family, self.stage.first, end, sha)?
                 .with_mode(self.residual_only, false)?
                 .formats(self.network, self.link_format, self.feature_format)?,
         ))

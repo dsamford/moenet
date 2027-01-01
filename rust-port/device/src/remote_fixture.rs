@@ -13,6 +13,8 @@ pub(crate) enum Case {
     ResidualOnly,
     Int8Taps,
     Int8Both,
+    Flash,
+    FlashInt8,
 }
 
 // Every 32-value block has an exact scale, a signed off-grid input and
@@ -71,16 +73,20 @@ pub(crate) fn exercise(
         "transport":config["transport"],"link":{"file":link,"sha256":format!("{:x}",Sha256::digest(&raw))},
         "timeout_ms":15000
     })).unwrap();
-    let residual_only = case == Case::ResidualOnly;
+    let family = match case {
+        Case::Flash | Case::FlashInt8 => Family::Flash,
+        _ => Family::Nano,
+    };
+    let residual_only = family == Family::Flash || case == Case::ResidualOnly;
     let int8_taps = matches!(case, Case::Int8Taps | Case::Int8Both);
-    let mut contract = Contract::new(3, 38, &"ab".repeat(32))
+    let mut contract = Contract::for_family(family, 3, family.blocks() - 2, &"ab".repeat(32))
         .unwrap()
         .with_mode(residual_only, !residual_only)
         .unwrap();
     if int8_taps {
         contract = contract.with_format(wire::FeatureFormat::Int8).unwrap();
     }
-    if case == Case::Int8Both {
+    if matches!(case, Case::Int8Both | Case::FlashInt8) {
         contract = contract.with_link(wire::FeatureFormat::Int8).unwrap();
     }
     assert_eq!(contract.mask, if residual_only { 0 } else { 15 });
@@ -93,9 +99,9 @@ pub(crate) fn exercise(
     let mut r = Session::new(contract, io, depth, offer, 1048576);
     for (pos, n, kept) in [(0, 64, 64), (64, 4, 2), (66, 4, 4)] {
         // Use exact signed INT8 grid values only for the packed residual case.
-        let mut residual: Vec<f32> = (0..STRIDE * n)
+        let mut residual: Vec<f32> = (0..contract.stride() * n)
             .map(|i| match case {
-                Case::Int8Both => {
+                Case::Int8Both | Case::FlashInt8 => {
                     let code = if (i / 3) % 32 == 0 {
                         -127.
                     } else {
@@ -141,7 +147,7 @@ pub(crate) fn exercise(
         }
     }
     // A tile whose features nobody wants comes back without them.
-    let mut residual: Vec<f32> = vec![127.; 20 * STRIDE];
+    let mut residual: Vec<f32> = vec![127.; 20 * contract.stride()];
     let initial = residual.clone();
     r.exchange(70, &mut residual, None, true).unwrap();
     assert_eq!(residual, initial);

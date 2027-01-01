@@ -449,7 +449,8 @@ impl Loaded {
         };
         let head = load::global_kind(&files, "output.weight")?;
         let fits = scored(family, head, &p.stages);
-        match attention {
+        let exact = remote.iter().any(|peer| peer.needs_exact(family));
+        match attention.or_else(|| exact.then_some(Attention::Exact)) {
             None if fits && remote.is_empty() => r9700::scored_session()?,
             None => {}
             Some(Attention::Precise) if !fits => {
@@ -457,7 +458,7 @@ impl Loaded {
                     "precise attention needs Nano in Q8_0 with whole layers on R9700s".into(),
                 );
             }
-            Some(Attention::Precise) if remote.iter().any(remote::Peer::packed) => {
+            Some(Attention::Precise) if exact => {
                 return Err("precise attention needs float32 links".into());
             }
             Some(kind) => r9700::attention(kind)?,
@@ -636,6 +637,9 @@ impl Loaded {
     /// Frame rows, coordinator rows and pipeline depth.
     pub(crate) fn rows(&self) -> [u32; 3] {
         [self.policy.frame, self.policy.width, self.policy.depth]
+    }
+    pub(crate) fn remote_rows(&self) -> Vec<serde_json::Value> {
+        remote::Links::negotiated(&self.stages, self.tile)
     }
     pub(crate) fn draft_report(&self) -> Option<serde_json::Value> {
         self.draft.as_ref().map(|c| c.report())

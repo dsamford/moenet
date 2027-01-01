@@ -82,6 +82,8 @@ async function enrol(s, state, ...rest) {
 }
 
 // The stand-in from the transport's tests, started as `prefill PLAN`.
+// Extensionless engine commands are CommonJS even if TMP is inside the repository.
+writeFileSync(join(root, 'package.json'), JSON.stringify({type: 'commonjs'}));
 copyFileSync(new URL('../../transport/tests/mock-worker.cjs', import.meta.url), join(root, 'mock.cjs'));
 for (const command of ['prefill', 'probe', 'reach', 'version', 'serve']) copyFileSync(new URL('engine.cjs', import.meta.url), join(root, command));
 const exeSha = sha(readFileSync(process.execPath));
@@ -590,6 +592,60 @@ const cases = {
     assert.equal(e.events().length, starts);
     await s.tell('revoke', id);
     assert.match((await w.done).log, /revoked this worker/);
+    await s.stop();
+  },
+
+  async 'Flash with two assigned workers and a border-only coordinator'() {
+    const s = await serve(folder('flash-server'));
+    const shards = [1, 2, 3].map(i => {
+      const file = folder('shard'), bytes = 'synthetic Flash ' + i;
+      writeFileSync(file, bytes);
+      return {file, sha256: sha(bytes)};
+    });
+    const cards = ['cuda', 'hip', 'cuda'].map((backend, index) => ({
+      backend, product: 'Test card', pci: '0000:0' + index + ':00.0', free: 40 * 2 ** 30, attention: ['exact']
+    }));
+    writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2, cards}));
+    const device = (index, budget_mib) => {
+      const {backend, product, pci} = cards[index];
+      return {backend, product, pci, index, budget_mib};
+    };
+    const engine = {file: process.execPath, sha256: exeSha};
+    const required = [], workers = [];
+    for (const i of [0, 1]) {
+      const state = folder('flash-worker'), file = folder('offer') + '.json';
+      required.push(await enrol(s, state, 'gpu-' + i));
+      // Each card fits exactly 18 routed units in the synthetic engine.
+      writeFileSync(file, JSON.stringify({engine, family: 'flash', model: shards, device: device(i, 31624),
+        capacity: 65536, available_mib: 8192, expert_slots: 64, tile_rows: 64, skip_selftest: true}));
+      workers.push(work(state, {args: ['--offer', file]}, '--once', 'yes'));
+    }
+    for (const [i,id] of required.entries()) {
+      await until(async () => {
+        if (workers[i].p.exitCode !== null) throw Error('early worker exit: ' + workers[i].log.at(-1));
+        return (await s.list()).workers.find(w => w.id === id)?.status === 'ready';
+      }, 'Flash worker not ready');
+    }
+    const file = folder('flash-session') + '.json';
+    writeFileSync(file, JSON.stringify({engine, required, network: 'wan', skip_selftest: true, timeout_ms: 30000,
+      layer_ms: {prompt: 0.8, answer: 0.6},
+      serve: {listen: '127.0.0.1:1', plan: {family: 'flash', capacity: 32768, shards, tokens: [], logits: true,
+        stages: [{first: 0, end: 52, device: device(2, 7024)}]}}}));
+    const session = start('session', '--state', s.state, '--plan', file);
+    await session.line('answered,3', 60000);
+    const events = () => readFileSync(join(root, 'flash-events'), 'utf8').trim().split('\n').map(JSON.parse);
+    const starts = events().filter(e => e.start?.family === 'flash').map(e => e.start);
+    assert.deepEqual(starts.map(a => [a.stage.first, a.stage.end]).sort((a, b) => a[0] - b[0]), [[3,27],[27,50]]);
+    for (const a of starts) {
+      assert.deepEqual(a.shards, shards);
+      assert.equal(a.stage.expert_slots, 64);
+      assert.equal(a.link_format, 'int8');
+      assert.equal(a.network, 'wan');
+    }
+    session.kill('SIGTERM');
+    await session.done;
+    for (const w of workers) await w.done;
+    assert.equal(events().filter(e => e.end?.tiles === 4).length, 2);
     await s.stop();
   },
 

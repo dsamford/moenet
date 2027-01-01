@@ -39,7 +39,9 @@ $run = 'results/local/nano-local-cold-01'
 & $pilot status $run
 ```
 
-To check all 222 request shapes on Windows, set `MOENET_PILOT_VOCAB` to the absolute path of a local Nano GGUF containing its full vocabulary. With the Windows Intel build prerequisites available, run the following. The tests require no GPU time. They use the service parser, a fixed provisional assistant reply on multi-turn prompts and a synthetic 256,000-token answer sink. This establishes transport and accounting behavior. Live inference and model quality require a separate run.
+To check all 222 request shapes on Windows, set `MOENET_PILOT_VOCAB` to a local Nano GGUF or the first Flash GGUF shard containing the full vocabulary. Set `MOENET_PILOT_FAMILY` to `flash` for the latter. The default is `nano`. Both calibrated tokenizers are checked against the frozen counts. With the Windows Intel build prerequisites available, run the following. The tests require no GPU time. They use the service parser, a fixed provisional assistant reply on multi-turn prompts and a synthetic 256,000-token answer sink. This establishes transport and accounting behavior. Live inference and model quality require a separate run.
+
+Distributed Flash requires per-turn `remotePrompt` evidence in the captured calls. The runner checks the number of workers, frame and tile sizes, negotiated windows, formats and exact attention. It copies only those public settings and block ranges. A change in placement, link format or kernel policy during a paired run needs a separate result. See [Flash qualification](../FLASH-LINKS.md).
 
 ```powershell
 cargo +1.97.1 test --locked --release --manifest-path rust-port/device/Cargo.toml --target-dir .cache/pilot-audit --features intel --bin moenet-gpu -- --ignored pilot_requests --nocapture

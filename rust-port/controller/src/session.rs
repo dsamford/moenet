@@ -14,7 +14,6 @@ use crate::{
     state, Final, Result,
 };
 use moenet_reference::{gguf::Gguf, weights::DType, Family};
-use moenet_transport::verify;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -63,7 +62,6 @@ struct Session {
     tested: Option<Tested>,
 }
 
-const FAMILY: &str = "nano";
 /// So many starts in a row without success end this program.
 const TRIES: u32 = 5;
 /// The same part may fail this often in a row while it loads. Then the cause
@@ -87,7 +85,7 @@ impl Session {
             return Err("remove `layers_mib` from the session file. `budget_mib` of the stage's device now limits everything on this card except a drafter".into());
         }
         s.engine.check()?;
-        if let Some(name) = drafter(&s.serve["draft"])? {
+        if let Some(name) = drafter(s.family().unwrap_or(Family::Nano), &s.serve["draft"])? {
             // The engine and the workers' links have to agree on it.
             s.serve["draft"]["strategy"] = name.into();
         }
@@ -105,28 +103,154 @@ impl Session {
         if s.serve.get("attention").is_some() {
             return Err("write `attention` beside `serve`, not in it".into());
         }
-        if s.serve["plan"]["family"] != FAMILY || !(1..=offer::CARDS).contains(&s.stages().len()) {
-            return Err("`serve.plan` needs family nano and one stage for each card of this computer".into());
+        let family = s.family().map_err(|_| "`serve.plan` needs family nano or flash")?;
+        if !(1..=offer::CARDS).contains(&s.stages().len()) {
+            return Err("`serve.plan` needs one stage for each card of this computer".into());
+        }
+        if family == Family::Flash {
+            s.check_flash()?;
         }
         // The planner decides which blocks each one gets.
         for stage in s.serve["plan"]["stages"].as_array_mut().into_iter().flatten() {
             let stage = stage.as_object_mut().ok_or("invalid stage in `serve.plan`")?;
             stage.insert("first".into(), 0.into());
-            stage.insert("end".into(), Family::Nano.blocks().into());
+            stage.insert("end".into(), family.blocks().into());
         }
         s.target()?;
         s.kernels()?;
         let c = s.capacity()?;
-        if c < 4096 || !c.is_power_of_two() {
-            return Err("the context has to be a power of two from 4096".into());
+        if !(4096..=1_048_576).contains(&c) || !c.is_power_of_two() {
+            return Err("the context has to be a power of two from 4096 to 1048576".into());
         }
         Ok(s)
     }
 
-    fn target(&self) -> Result<&str> {
-        let sha = self.serve["plan"]["shards"][0]["sha256"].as_str().ok_or("`serve.plan` names no model")?;
-        crypto::digest(sha)?;
-        Ok(sha)
+    /// Fail before worker discovery or a self-test starts reading Flash files.
+    fn check_flash(&self) -> Result<()> {
+        let serve = &self.serve;
+        let p = &serve["plan"];
+        let listen = serve["listen"].as_str().ok_or("missing serve.listen")?;
+        let local = listen.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback());
+        let unix = cfg!(unix) && listen.strip_prefix("unix:").is_some_and(|s| Path::new(s).is_absolute());
+        if !local && !unix {
+            return Err("serve.listen needs a loopback address or an absolute Unix socket".into());
+        }
+        if p["tokens"].as_array().is_none_or(|a| !a.is_empty()) || p["logits"] != true || !p["input"].is_null() {
+            return Err("Flash serve.plan requires tokens [], logits true and no input".into());
+        }
+        if !serve["pipeline"].is_null() && serve["pipeline"].as_u64().is_none_or(|n| !(1..=128).contains(&n)) {
+            return Err("invalid coordinator pipeline depth".into());
+        }
+        for file in self.shards()? {
+            file.check()?;
+        }
+        let valid_device = |d: &Value| {
+            d["backend"].as_str().is_some_and(|s| !s.is_empty() && !s.starts_with('-'))
+                && d["index"].as_u64().is_some()
+                && d["product"].as_str().is_some_and(|s| !s.is_empty())
+                && d["budget_mib"].as_u64().is_some_and(|m| (1..=1<<24).contains(&m))
+        };
+        for (i, stage) in self.stages().iter().enumerate() {
+            if !stage["first"].is_null() && stage["first"] != 0 || !stage["end"].is_null() && stage["end"] != Family::Flash.blocks() {
+                return Err(format!("leave `first` and `end` out of Flash stages, or set 0 and {}", Family::Flash.blocks()).into());
+            }
+            if !valid_device(&stage["device"]) {
+                return Err("each Flash target and draft device needs backend, index, product and budget_mib".into());
+            }
+            if !stage["pass_rows"].is_null() || !stage["expert_pool_slots"].is_null() {
+                return Err("remote Flash requires per-layer expert_slots, without pass_rows or expert_pool_slots".into());
+            }
+            if !stage["expert_slots"].is_null() && stage["expert_slots"].as_u64().is_none_or(|n| !(1..=512).contains(&n)) {
+                return Err("invalid Flash stage.expert_slots".into());
+            }
+            if i == 0 && stage["transfer"] == "peer" {
+                return Err("the first Flash stage has no incoming peer".into());
+            }
+        }
+        let draft = &serve["draft"];
+        if !draft.is_null() {
+            let card = &draft["device"];
+            if !valid_device(card) {
+                return Err("each Flash target and draft device needs backend, index, product and budget_mib".into());
+            }
+            let cuda = card["backend"] == "cuda";
+            if !draft["expert_slots"].is_null()
+                && (!cuda || draft["expert_slots"].as_u64().is_none_or(|n| !(1..=512).contains(&n)))
+            {
+                return Err("Flash draft.expert_slots needs CUDA and 1 to 512 slots".into());
+            }
+            if (draft["target_head"] == true || draft["host_embeddings"] == true)
+                && !cuda && card["backend"] != "hip"
+            {
+                return Err("host_embeddings and target_head need HIP or CUDA".into());
+            }
+            // The last card here has the output matrix.
+            let head = self.stages().last().map_or(&Value::Null, |s| &s["device"]);
+            if draft["target_head"] == true && (head["backend"] != card["backend"] || head["index"] != card["index"])
+            {
+                return Err("Flash target_head requires the target and MTP on the same card".into());
+            }
+        }
+        if self.attention == Some(Attention::Precise) {
+            return Err("Flash requires exact attention".into());
+        }
+        if !p["tile"].is_null() && p["tile"].as_u64().is_none_or(|n| n > 1024 || !n.is_multiple_of(16)) {
+            return Err("remote Flash tile must be a multiple of 16 up to 1024".into());
+        }
+        if !draft.is_null() && !matches!(self.rows(), 16 | 64 | 128 | 256) {
+            return Err("Flash MTP requires a tile of 16, 64, 128 or 256".into());
+        }
+        self.decode_rows()?;
+        self.local_minimum()?;
+        Ok(())
+    }
+
+    /// Flash only: explicit helper expert lists are bound to the local stage.
+    /// Tensor parallel helpers have an empty map and do not pin a routed prefix.
+    fn local_minimum(&self) -> Result<usize> {
+        let family = self.family()?;
+        let mut minimum = 0;
+        if family == Family::Nano {
+            return Ok(minimum);
+        }
+        for (i, stage) in self.stages().iter().enumerate() {
+            for helper in stage["helpers"].as_array().into_iter().flatten() {
+                for block in helper["blocks"].as_object().into_iter().flat_map(|m| m.keys()) {
+                    let id = block.parse::<usize>().map_err(|_| "invalid helper block")?;
+                    let index = family.routed().binary_search(&id).map_err(|_| "helper block is not routed")?;
+                    // Its blocks depend on where the card before it ends.
+                    if i > 0 {
+                        return Err("only the first Flash card of this computer can have helpers with experts".into());
+                    }
+                    minimum = minimum.max(index + 1);
+                }
+            }
+        }
+        Ok(minimum)
+    }
+
+    fn family(&self) -> Result<Family> {
+        Ok(offer::family::deserialize(&self.serve["plan"]["family"])?)
+    }
+
+    fn shards(&self) -> Result<Vec<File>> {
+        serde_json::from_value(self.serve["plan"]["shards"].clone()).map_err(|_| "invalid model shards in `serve.plan`".into())
+    }
+
+    fn target(&self) -> Result<String> {
+        offer::pin(self.family()?, &self.shards()?)
+    }
+
+    fn decode_rows(&self) -> Result<usize> {
+        if self.family()? == Family::Nano {
+            return Ok(4);
+        }
+        let d = &self.serve["draft"];
+        if d.is_null() {
+            return Ok(1);
+        }
+        let n = d["depth"].as_u64().filter(|n| (1..=7).contains(n)).ok_or("Flash MTP needs depth 1..7")?;
+        Ok(n as usize + 1)
     }
 
     /// This machine's cards, one stage each.
@@ -136,10 +260,7 @@ impl Session {
 
     /// Every card here, those that only hold experts included.
     fn devices(&self) -> impl Iterator<Item = &Value> {
-        self.stages().iter().flat_map(|s| {
-            let helpers = s.get("helpers").and_then(Value::as_array).into_iter().flatten();
-            std::iter::once(&s["device"]).chain(helpers.map(|h| &h["device"]))
-        })
+        self.stages().iter().flat_map(devices)
     }
 
     /// What every card of the chain calculates with.
@@ -158,6 +279,9 @@ impl Session {
     /// engine that can't be told.
     async fn attention(&self) -> Result<Option<std::result::Result<(), &'static str>>> {
         let p = &self.serve["plan"];
+        if self.family()? == Family::Flash {
+            return Ok(Some(Err("Flash requires exact attention")));
+        }
         let mut cards = vec![];
         for s in self.stages() {
             let d = &s["device"];
@@ -183,7 +307,8 @@ impl Session {
     /// were here, so this program does.
     fn rows(&self) -> u32 {
         let rows = self.serve["plan"]["tile"].as_u64().and_then(|n| n.try_into().ok());
-        rows.filter(|n| *n > 0).unwrap_or_else(offer::rows)
+        let default = if self.serve["plan"]["family"] == "flash" && !self.serve["draft"].is_null() { 256 } else { offer::rows() };
+        rows.filter(|n| *n > 0).unwrap_or(default)
     }
 
     /// Most messages with prompt rows on the way to a worker. Every worker of
@@ -193,17 +318,45 @@ impl Session {
     }
 
     /// Which layers fit beside the rest on each of this machine's cards.
-    async fn cards(&self) -> Result<Vec<Card>> {
+    async fn ends(&self, resident: Option<&Chosen>) -> Result<Vec<Vec<usize>>> {
+        // A live engine already owns the target and draft allocations. Its
+        // observed free VRAM cannot price a replacement until it has stopped.
+        if let Some(chosen) = resident {
+            return Ok(chosen.local_ends.clone());
+        }
         let p = &self.serve["plan"];
-        let model = p["shards"][0]["file"].as_str().ok_or("`serve.plan` names no model")?;
-        let mut cards = vec![];
-        for (i, stage) in self.stages().iter().enumerate() {
-            let place = Place::Coordinator { front: i == 0, tail: i + 1 == self.stages().len() };
-            let mut all = offer::reach(&self.engine.file, Path::new(model), stage.clone(), &[self.capacity()?], self.rows(), place).await?;
-            let ends = all.pop().ok_or("no answer from the engine")?;
-            cards.push(Card { ends, speed: self.layer_ms });
+        let (family, shards) = (self.family()?, self.shards()?);
+        let mut stages = p["stages"].as_array().cloned().unwrap_or_default();
+        if family == Family::Flash {
+            self.leave_draft(&mut stages).await?;
+        }
+        let (last, mut cards) = (stages.len() - 1, vec![]);
+        for (i, stage) in stages.into_iter().enumerate() {
+            let place = Place::Coordinator { front: i == 0, tail: i == last };
+            let mut all = offer::reach(&self.engine.file, family, &shards, stage, &[self.capacity()?], self.rows(), place).await?;
+            cards.push(all.pop().ok_or("no answer from the engine")?);
         }
         Ok(cards)
+    }
+
+    /// Takes the drafter's budget off the quotes for its card.
+    async fn leave_draft(&self, stages: &mut [Value]) -> Result<()> {
+        let draft = &self.serve["draft"]["device"];
+        let (Some(backend), Some(index)) = (draft["backend"].as_str(), draft["index"].as_u64()) else { return Ok(()) };
+        if !self.devices().any(|d| d["backend"] == backend && d["index"] == index) {
+            return Ok(());
+        }
+        let probe = offer::probe(&self.engine.file, backend, index.try_into()?).await?;
+        let Some(free) = probe["free"].as_u64() else {
+            return if backend == "cuda" { Err("CUDA free memory unavailable for shared draft admission".into()) } else { Ok(()) };
+        };
+        for stage in stages {
+            reserve_draft(&mut stage["device"], draft, free)?;
+            for h in stage.get_mut("helpers").and_then(Value::as_array_mut).into_iter().flatten() {
+                reserve_draft(&mut h["device"], draft, free)?;
+            }
+        }
+        Ok(())
     }
 
     fn capacity(&self) -> Result<u32> {
@@ -212,20 +365,51 @@ impl Session {
     }
 }
 
+/// A stage's card, then its helpers.
+fn devices(stage: &Value) -> impl Iterator<Item = &Value> {
+    let helpers = stage.get("helpers").and_then(Value::as_array).into_iter().flatten();
+    std::iter::once(&stage["device"]).chain(helpers.map(|h| &h["device"]))
+}
+
+/// Only limit the quote. The engine checks the actual allocation and its
+/// owner's original budget again before starting. Mirror Card::admit_beside.
+fn reserve_draft(card: &mut Value, draft: &Value, free: u64) -> Result<()> {
+    if card["backend"] != draft["backend"] || card["index"] != draft["index"] {
+        return Ok(());
+    }
+    let own = card["budget_mib"].as_u64().ok_or("missing target budget_mib")?;
+    let reserved = draft["budget_mib"].as_u64().ok_or("missing draft budget_mib")?;
+    let runtime = if draft["backend"] == "hip" { 384 } else { 0 };
+    let room = free.saturating_sub(offer::HEADROOM) >> 20;
+    if own > room {
+        return Err("target budget leaves insufficient headroom".into());
+    }
+    let usable = own.min(room.saturating_sub(runtime).saturating_sub(reserved));
+    if usable == 0 {
+        return Err("no target memory left beside the draft budget".into());
+    }
+    card["budget_mib"] = usable.into();
+    Ok(())
+}
+
 /// The engine's rule for its drafter, applied once. Without a strategy, a
 /// DFlash2 file counts before the MTP checkpoint.
-fn drafter(draft: &Value) -> Result<Option<&'static str>> {
+fn drafter(family: Family, draft: &Value) -> Result<Option<&'static str>> {
     if draft.is_null() {
         return Ok(None);
     }
     let named = |key: &str| draft[key].as_str().map(Path::new);
     let name = match draft.get("strategy").map_or(Some("auto"), Value::as_str) {
-        Some("auto") if draft["dflash2"].is_null() => "mtp",
+        Some("auto") if family == Family::Flash || draft["dflash2"].is_null() => "mtp",
+        Some("dflash2") if family == Family::Flash => return Err("DFlash2 requires Nano; Flash uses MTP".into()),
         Some("auto" | "dflash2") => "dflash2",
         Some("mtp") => "mtp",
         _ => return Err("`serve.draft` needs the strategy auto, dflash2 or mtp".into()),
     };
     let file = named(if name == "mtp" { "checkpoint" } else { "dflash2" });
+    if family == Family::Flash && file.is_none() {
+        return Err("Flash needs a separate MTP checkpoint".into());
+    }
     // Without a file, the drafter is a part of the target's own file.
     if file.is_some_and(|f| !f.is_file()) {
         return Err(format!("the file of the {name} drafter is missing").into());
@@ -243,8 +427,11 @@ struct Candidate {
 }
 
 impl Candidate {
-    /// The engine's word for a format.
+    /// Nano uses the old format convention. Flash carries locality and format separately.
     fn network(&self) -> &'static str {
+        if self.offer.family == Family::Flash {
+            return if self.way.local { "lan" } else { "wan" };
+        }
         match self.way.format {
             Format::Int8 => "wan",
             Format::Float32 => "lan",
@@ -254,6 +441,8 @@ impl Candidate {
 
 /// A chosen chain. Its files are written only when no engine uses the old ones.
 struct Chosen {
+    /// What each card here can hold, asked while no engine ran.
+    local_ends: Vec<Vec<usize>>,
     all: Vec<Candidate>,
     plan: plan::Plan,
     /// What this machine may use, see `Session::attention`.
@@ -390,7 +579,7 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
             skipped(quiet, &id, "no offer", &mut refused);
             continue;
         };
-        let why = if offer.model_sha256 != s.target()? {
+        let why = if offer.family != s.family()? || offer.model_sha256 != s.target()? {
             "another model"
         } else if offer.capacity < s.capacity()? {
             "a smaller context"
@@ -419,10 +608,7 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
 /// The two sides agree within a few round trips after they connect. If the
 /// connection for notes is lost again and again, the last result counts.
 async fn way(folder: &Path, s: &Session, id: &str, old: &[Candidate]) -> Result<Way> {
-    let fixed = |class| {
-        let w = Way::of(class, class::Rules::open(folder)?.formats(class))?;
-        Ok(Way { format: s.link_format.unwrap_or(w.format), ..w })
-    };
+    let fixed = |class| Way::of(class, class::Rules::open(folder)?.formats(class), s.link_format);
     match s.network.as_deref() {
         Some("lan") => return fixed(Class::Local),
         Some(_) => return fixed(Class::Internet),
@@ -431,8 +617,8 @@ async fn way(folder: &Path, s: &Session, id: &str, old: &[Candidate]) -> Result<
     let asked = json!({"command": "module", "module": class::NAME, "body": {"id": id}});
     for _ in 0..20 {
         if let Ok((_, v)) = call(folder, asked.clone()).await {
-            if let Some(w) = Way::read(&v)? {
-                return Ok(Way { format: s.link_format.unwrap_or(w.format), ..w });
+            if let Some(w) = Way::read(&v, s.link_format)? {
+                return Ok(w);
             }
         }
         sleep(Duration::from_millis(250)).await;
@@ -465,8 +651,9 @@ fn write(folder: &Path, s: &Session, chosen: &Chosen, session: &str) -> Result<P
         let w = &all[r.worker];
         let a = Assignment {
             version: 1,
-            family: FAMILY.into(),
-            target_sha256: s.target()?.into(),
+            family: s.family()?,
+            link_format: (s.family()? == Family::Flash).then_some(w.way.format),
+            target_sha256: s.target()?,
             first: r.first,
             end: r.end,
             cuts: r.cuts.clone(),
@@ -486,8 +673,17 @@ fn write(folder: &Path, s: &Session, chosen: &Chosen, session: &str) -> Result<P
         let file = dir.join(format!("link-{i}.json"));
         state::save(&file, &link)?;
         let link = json!({"file": file, "sha256": file_digest(&file)?});
-        remote.push(json!({"first": r.first, "end": r.end, "network": w.network(), "residual_only": !readouts,
-            "endpoint": {"transport": transport, "link": link, "timeout_ms": s.timeout_ms}}));
+        let mut peer = json!({"first": r.first, "end": r.end, "network": w.network(), "residual_only": !readouts,
+            "endpoint": {"transport": transport, "link": link, "timeout_ms": s.timeout_ms}});
+        if a.family == Family::Flash {
+            // The first reply waits for all three shard checks and the cold
+            // load. Keep the owner's shorter deadline for ongoing traffic.
+            peer["endpoint"]["startup_timeout_ms"] = 600_000.into();
+        }
+        if let Some(format) = a.link_format {
+            peer["link_format"] = json!(format);
+        }
+        remote.push(peer);
     }
     let mut config = s.serve.clone();
     config["remote"] = remote.into();
@@ -495,7 +691,7 @@ fn write(folder: &Path, s: &Session, chosen: &Chosen, session: &str) -> Result<P
     let stages = config["plan"]["stages"].as_array_mut().ok_or("`serve.plan` has no stages")?;
     for (i, stage) in stages.iter_mut().enumerate() {
         let first = i.checked_sub(1).map_or(0, |i| plan.cuts[i]);
-        offer::place(stage, first, plan.cuts.get(i).copied().unwrap_or(Family::Nano.blocks()));
+        offer::place(stage, first, plan.cuts.get(i).copied().unwrap_or(s.family()?.blocks()));
     }
     if chosen.best.is_some() {
         config["attention"] = json!(attention);
@@ -514,6 +710,10 @@ fn file_digest(path: &Path) -> Result<String> {
 pub async fn run(folder: PathBuf, path: &Path, stop: watch::Receiver<bool>) -> Result<()> {
     let mut s = Session::open(path)?;
     platform::one_engine(&folder)?;
+    if s.family()? == Family::Flash {
+        s.engine.verify().await?;
+        offer::version(&s.engine.file, Family::Flash).await?;
+    }
     // The engine's own default may be the portable kernels.
     for stage in s.serve["plan"]["stages"].as_array_mut().into_iter().flatten() {
         let auto = |d: &mut Value| {
@@ -526,10 +726,13 @@ pub async fn run(folder: PathBuf, path: &Path, stop: watch::Receiver<bool>) -> R
             auto(&mut h["device"]);
         }
     }
-    let plan = &s.serve["plan"];
-    let model: File = serde_json::from_value(plan["shards"][0].clone()).map_err(|_| "`serve.plan` names no model")?;
-    let card = |d: &Value| Subject { engine: &s.engine, model: &model, device: d.clone(), attention: s.attention, skip: s.skip_selftest };
-    s.tested = selftest::each(&folder, s.devices().map(card).collect(), &stop).await?;
+    let shards = s.shards()?;
+    let card = |(stage, device): (&Value, &Value)| {
+        let expert_slots = serde_json::from_value(stage["expert_slots"].clone())?;
+        Ok(Subject { engine: &s.engine, family: s.family()?, shards: &shards, expert_slots, device: device.clone(), attention: s.attention, skip: s.skip_selftest })
+    };
+    let cards = s.stages().iter().flat_map(|stage| devices(stage).map(move |d| (stage, d))).map(card).collect::<Result<_>>()?;
+    s.tested = selftest::each(&folder, cards, &stop).await?;
     if s.tested.is_none() {
         return Ok(());
     }
@@ -633,7 +836,7 @@ impl Starts {
 async fn start(folder: &Path, s: &Session, doubts: &Doubts, starts: &Starts) -> Result<Chosen> {
     let began = Instant::now();
     loop {
-        let chosen = prepare(folder, s, &[], doubts).await?;
+        let chosen = prepare(folder, s, None, doubts).await?;
         // `prepare` has left it out if it could.
         let Some(id) = chosen.all.iter().map(|c| &c.id).find(|id| chosen.uses(id) && starts.hopeless(Some(id))) else {
             return Ok(chosen);
@@ -662,7 +865,14 @@ async fn once(
     // the last engine.
     starts.serving = None;
     let chosen = match next {
-        Some(c) => c,
+        Some(c) => tokio::select! {
+            // Recheck with the old engine unloaded, before starting a new one.
+            r = s.ends(None) => {
+                let ends = r?;
+                if ends == c.local_ends { c } else { select(s,c.all,ends,c.best,doubts)? }
+            },
+            _ = stop.wait_for(|s| *s) => return Ok(None),
+        },
         None => tokio::select! {
             r = start(folder, s, doubts, starts) => r?,
             _ = stop.wait_for(|s| *s) => return Ok(None),
@@ -832,7 +1042,7 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             _ => continue,
         }
         settled(folder, chosen, &failing).await;
-        match prepare(folder, s, &chosen.all, doubts).await {
+        match prepare(folder, s, Some(chosen), doubts).await {
             // With fewer layers, a worker that refuses its part may take it.
             // One that fails again and again wouldn't get better. Another
             // worker may only be connecting again, so this looks a few times.
@@ -898,12 +1108,11 @@ async fn settled(folder: &Path, chosen: &Chosen, failing: &[&str]) {
     }
 }
 
-async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts) -> Result<Chosen> {
-    let e = s.engine.clone();
-    tokio::task::spawn_blocking(move || verify(&e.file, moenet_transport::digest(&e.sha256)?))
-        .await?
-        .map_err(|_| Final("the engine is missing or changed".into()))?;
-    let (all, refused) = candidates(folder, s, offer::version(&s.engine.file).await, old).await?;
+async fn prepare(folder: &Path, s: &Session, resident: Option<&Chosen>, doubts: &Doubts) -> Result<Chosen> {
+    s.engine.verify().await.map_err(|_| Final("the engine is missing or changed".into()))?;
+    let version = offer::version(&s.engine.file, s.family()?).await?;
+    let old = resident.map_or(&[][..], |c| c.all.as_slice());
+    let (all, refused) = candidates(folder, s, version, old).await?;
     if let Some(id) = s.required.iter().find(|id| !all.iter().any(|c| c.id == **id)) {
         let why = format!("the required worker {id} isn't ready");
         return Err(if refused.contains(id) { why.into() } else { Absent(why).into() });
@@ -912,8 +1121,17 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
         let why = "no worker is ready";
         return Err(if refused.is_empty() { Absent(why.into()).into() } else { why.into() });
     }
+    let ends = s.ends(resident).await?;
+    let best = match resident { Some(c) => c.best, None => s.attention().await? };
+    select(s,all,ends,best,doubts)
+}
+
+fn select(
+    s: &Session, all: Vec<Candidate>, ends: Vec<Vec<usize>>, best: Option<std::result::Result<(), &'static str>>, doubts: &Doubts
+) -> Result<Chosen> {
     let capacity = s.capacity()?;
-    let local = s.cards().await?;
+    let local: Vec<Card> = ends.iter().map(|e| Card { ends: e.clone(), speed: s.layer_ms }).collect();
+    let (family, decode_rows, minimum) = (s.family()?, s.decode_rows()?, s.local_minimum()?);
     let choose = |without: bool| {
         let remotes = all.iter().map(|c| {
             let required = s.required.contains(&c.id);
@@ -925,11 +1143,11 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
             };
             Remote { cards: c.offer.cards.iter().enumerate().map(card).collect(), link: c.link, way: c.way, required }
         });
-        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.rows(), s.frames())
+        plan::choose(family, &local, &remotes.collect::<Vec<_>>(), s.rows(), s.frames(), decode_rows, minimum)
     };
     let plan = choose(true).or_else(|_| choose(false))?;
     // One that isn't connected at this moment is left out too.
-    Ok(Chosen { all, plan, best: s.attention().await?, doubted: doubts.all() })
+    Ok(Chosen { local_ends: ends, all, plan, best, doubted: doubts.all() })
 }
 
 /// The engine ends its links in order. It is never killed: a card may be
@@ -1018,7 +1236,7 @@ fn only_a_range_that_failed_twice_counts() {
         way: Way { local: true, format: Format::Float32 },
     };
     let ranges = vec![plan::Range { worker: 1, first: 3, end: 17, cuts: vec![] }, plan::Range { worker: 0, first: 17, end: 38, cuts: vec![] }];
-    let chosen = Chosen { all: vec![worker("a"), worker("b")], plan: plan::Plan { cuts: vec![], ranges, round_ms: 0., batch_ms: 0. }, best: None, doubted: vec![] };
+    let chosen = Chosen { local_ends: vec![], all: vec![worker("a"), worker("b")], plan: plan::Plan { cuts: vec![], ranges, round_ms: 0., batch_ms: 0. }, best: None, doubted: vec![] };
     for (counts, want) in [(vec![], vec![]), (vec![(3, 1), (17, 1)], vec![]), (vec![(3, 1), (17, 2)], vec!["a"]), (vec![(3, 3), (17, 2)], vec!["b", "a"])] {
         let broken = Mutex::new(Troubles { down: counts.into_iter().collect(), ..Default::default() });
         assert_eq!(chosen.refusing(&broken).collect::<Vec<_>>(), want);
@@ -1047,7 +1265,7 @@ fn only_a_range_that_failed_twice_counts() {
 #[test]
 fn the_drafter_is_resolved_once() {
     let here = std::env::current_exe().unwrap();
-    let name = |v: Value| drafter(&v).map_err(|e| e.to_string());
+    let name = |v: Value| drafter(Family::Nano, &v).map_err(|e| e.to_string());
     assert_eq!(name(Value::Null), Ok(None));
     for strategy in [None, Some("auto"), Some("dflash2"), Some("mtp")] {
         for file in [false, true] {
@@ -1066,3 +1284,7 @@ fn the_drafter_is_resolved_once() {
         assert!(name(bad).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "session_flash_tests.rs"]
+mod flash_tests;

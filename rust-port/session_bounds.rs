@@ -115,7 +115,15 @@ pub open spec fn two_power(c: u32) -> bool { c & sub(c, 1) == 0 }
 pub fn allowed(first: usize, end: usize, n: usize, capacity: u32, most: u32) -> (ok: bool)
     ensures ok == (0 < first && first < end && end <= n && 4096 <= capacity && capacity <= most && two_power(capacity)),
 {
-    0 < first && first < end && end <= n && 4096 <= capacity && capacity <= most
+    0 < first && allowed_flash(first, end, n, capacity, most)
+}
+
+/// Flash keeps its embedding, prefix, suffix and head locally even when
+/// workers own every routed layer. Zero here is a routed ordinal, not block 0.
+pub fn allowed_flash(first: usize, end: usize, n: usize, capacity: u32, most: u32) -> (ok: bool)
+    ensures ok == (first < end && end <= n && 4096 <= capacity && capacity <= most && two_power(capacity)),
+{
+    first < end && end <= n && 4096 <= capacity && capacity <= most
         && capacity & (capacity - 1) == 0
 }
 
@@ -158,6 +166,27 @@ pub fn rising(cuts: &Vec<usize>, first: usize, end: usize) -> (ok: bool)
 
 #[allow(dead_code)]
 pub fn check() {
+    // Flash has 36 routed layers. Exercise all coordinator/worker cuts,
+    // including the last group beyond Nano's reach.
+    assert!(allowed_flash(0, 36, 36, 4096, 4096));
+    assert!(complete(&vec![Part { first: 0, end: 36, most: 36 }], 36));
+    assert!(!allowed(0, 28, 28, 4096, 4096));
+    for (first, end, cap) in [(0,0,4096), (0,37,4096), (1,0,4096), (0,36,2048), (0,36,4097), (0,36,16384)] {
+        assert!(!allowed_flash(first, end, 36, cap, 8192));
+    }
+    for cut in 1..36 {
+        let front = Part { first: 0, end: cut, most: cut };
+        let worker = Part { first: cut, end: 36, most: 36 };
+        assert!(complete(&vec![front, worker], 36));
+        assert!(allowed(cut, 36, 36, 1048576, 1048576));
+        assert!(!allowed(cut, 36, 28, 1048576, 1048576));
+        assert!(!complete(&vec![front, Part { most: 35, ..worker }], 36));
+    }
+    let mut reach = vec![36; 36];
+    assert!(sound(&reach, 36));
+    assert!(!sound(&reach, 28));
+    reach[35] = 37;
+    assert!(!sound(&reach, 36));
     let p = |first, end| Part { first, end, most: 28 };
     assert!(complete(&vec![p(0, 9), p(9, 28)], 28));
     for bad in [vec![], vec![p(0, 27)], vec![p(1, 28)], vec![p(0, 9), p(10, 28)], vec![p(0, 9), p(8, 28)], vec![p(0, 0), p(0, 28)],

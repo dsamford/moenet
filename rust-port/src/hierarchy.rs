@@ -227,6 +227,17 @@ impl Topology {
         shape: Pipeline,
         costs: &[Cost],
     ) -> Result<Estimate> {
+        self.estimate_frames(family, route, shape, costs, 0)
+    }
+
+    fn estimate_frames(
+        &self,
+        family: Family,
+        route: &[u32],
+        shape: Pipeline,
+        costs: &[Cost],
+        reply_extra: usize,
+    ) -> Result<Estimate> {
         if route.is_empty()
             || route.len() >= family.routed().len()
             || route.iter().collect::<BTreeSet<_>>().len() != route.len()
@@ -289,6 +300,8 @@ impl Topology {
                     shape.head && i == direct.len(),
                     site.down_mbps,
                 )?;
+                let down =
+                    down + (reply_extra * rows.div_ceil(16)) as f64 * 8. / 1000. / site.down_mbps;
                 latency += down + site.rtt_ms / 2.;
                 if site.local {
                     peak = peak.max(down)
@@ -904,6 +917,7 @@ fn intervals(
     start: usize,
     n: usize,
     balance: bool,
+    allow_empty: bool,
     quote: &impl Fn(u32, usize, Range<usize>) -> Option<Quote>,
 ) -> Result<Vec<Option<Cut>>> {
     let mut states = vec![None; n + 1];
@@ -912,7 +926,11 @@ fn intervals(
         let mut next: Vec<Option<Cut>> = vec![None; n + 1];
         for (lo, state) in states.iter().enumerate().take(n) {
             let Some(prev) = state else { continue };
-            for (end, target) in next.iter_mut().enumerate().skip(lo + 1) {
+            for (end, target) in next
+                .iter_mut()
+                .enumerate()
+                .skip(lo + usize::from(!allow_empty))
+            {
                 let Some(q) = quote(machine.id, card, lo..end) else {
                     continue;
                 };
@@ -925,7 +943,7 @@ fn intervals(
                         .iter()
                         .any(|v| !v.is_finite() || *v < 0.)
                 {
-                    return Err("invalid Nano interval price".into());
+                    return Err("invalid routed interval price".into());
                 }
                 let serial = prev.serial + c.decode_ms;
                 let peak = prev.peak.max(c.prefill_ms).max(c.service_ms);
@@ -1004,7 +1022,23 @@ impl Topology {
         quote: impl Fn(u32, usize, Range<usize>) -> Option<Quote>,
         feasible: impl Fn(&Chain) -> bool,
     ) -> Result<Chain> {
-        let n = Family::Nano.routed().len();
+        self.choose_family(Family::Nano, r, quote, feasible)
+    }
+
+    /// Use the same path and interval search for either routed stack.
+    /// Both the quoted cuts and all traffic estimates use the chosen family.
+    pub fn choose_family(
+        &self,
+        family: Family,
+        r: &NanoRequest<'_>,
+        quote: impl Fn(u32, usize, Range<usize>) -> Option<Quote>,
+        feasible: impl Fn(&Chain) -> bool,
+    ) -> Result<Chain> {
+        // DFR2 includes a 32-byte state header in every residual reply,
+        // even without taps. Leave the original fork estimator unchanged.
+        let reply_extra = if family == Family::Flash { 32 } else { 0 };
+        let card_ms = if family == Family::Nano { 2.5 } else { 0. };
+        let n = family.routed().len();
         let local = r.coordinator;
         if r.machines.is_empty()
             || r.machines.len() > 128
@@ -1012,7 +1046,7 @@ impl Topology {
             || local.cards >= n
             || r.most == 0
         {
-            return Err("invalid Nano roster".into());
+            return Err("invalid routed roster".into());
         }
         let mut by_id = BTreeMap::new();
         for m in r.machines {
@@ -1026,12 +1060,16 @@ impl Topology {
             }
         }
         let required: BTreeSet<_> = r.required.iter().copied().collect();
-        let most = r.most.min(n - local.cards);
+        // A Flash coordinator may have room only for the dense ends, head
+        // and draft. A 0..0 quote still has to admit that local state.
+        let borders_only = family == Family::Flash && local.cards == 1;
+        let minimum = if borders_only { 0 } else { local.cards };
+        let most = r.most.min(n - minimum).min(n - 1);
         if required.len() > most || required.iter().any(|id| !by_id.contains_key(id)) {
             return Err("invalid required machines".into());
         }
         let reserve: usize = required.iter().map(|id| by_id[id].cards).sum();
-        if reserve + local.cards > n {
+        if reserve + minimum > n {
             return Err("too many required GPUs".into());
         }
         let valid_order = |ids: &[u32]| {
@@ -1062,7 +1100,7 @@ impl Topology {
                 // scanning all subset/endpoint states for each proposal
                 // makes the exact eight-site case needlessly expensive.
                 let mut states = vec![BTreeMap::<Vec<u32>, usize>::new(); n + 1];
-                for (end, cut) in intervals(local, 0, n, balance, &quote)?
+                for (end, cut) in intervals(local, 0, n, balance, borders_only, &quote)?
                     .into_iter()
                     .enumerate()
                 {
@@ -1075,7 +1113,7 @@ impl Topology {
                         })
                     }
                 }
-                for start in 1..n {
+                for start in minimum..n {
                     let mut incoming = std::mem::take(&mut rows[start]);
                     for p in std::mem::take(&mut progress[start]) {
                         if !incoming.iter().any(|i| i.order == p.order) {
@@ -1117,7 +1155,7 @@ impl Topology {
                                 continue;
                             }
                             if cuts.is_none() {
-                                cuts = Some(intervals(*m, start, n, balance, &quote)?)
+                                cuts = Some(intervals(*m, start, n, balance, false, &quote)?)
                             }
                             let mut order = prev.order.clone();
                             order.push(m.id);
@@ -1128,14 +1166,15 @@ impl Topology {
                                 // cost for any subsequent continuation.
                                 key[..count - 1].sort_unstable();
                             }
-                            let net = self.estimate(
-                                Family::Nano,
+                            let net = self.estimate_frames(
+                                family,
                                 &order,
                                 Pipeline {
                                     head: false,
                                     ..r.pipeline
                                 },
                                 &[],
+                                reply_extra,
                             )?;
                             for (end, addition) in cuts
                                 .as_ref()
@@ -1155,11 +1194,12 @@ impl Topology {
                                 cut.peak = cut.peak.max(q.peak);
                                 cut.fetch += q.fetch;
                                 if end == n {
-                                    let timing = self.estimate(
-                                        Family::Nano,
+                                    let timing = self.estimate_frames(
+                                        family,
                                         &order,
                                         r.pipeline,
                                         &cut.costs,
+                                        reply_extra,
                                     )?;
                                     let plan = Chain {
                                         route: order.clone(),
@@ -1174,8 +1214,8 @@ impl Topology {
                                     continue;
                                 }
                                 let rank = keys(
-                                    cut.serial + cut.counts.len() as f64 * 2.5 + net.link_ms,
-                                    (cut.peak + 2.5).max(net.batch_ms),
+                                    cut.serial + cut.counts.len() as f64 * card_ms + net.link_ms,
+                                    (cut.peak + card_ms).max(net.batch_ms),
                                     balance,
                                 );
                                 let item = Prefix {
@@ -1209,7 +1249,7 @@ impl Topology {
             .iter()
             .map(|p| p.timing.round_ms)
             .min_by(f64::total_cmp)
-            .ok_or("no admitted Nano chain in search")?;
+            .ok_or("no admitted chain in search")?;
         let near = || found.iter().filter(|p| p.timing.round_ms <= 1.1 * best);
         let mut chosen = near()
             .reduce(|a, b| {

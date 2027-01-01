@@ -1040,7 +1040,8 @@ impl std::fmt::Display for Report {
                 Site::Part(p) => write!(f, "Worker {}: {p}", i + 1)?,
                 Site::NoAnswer => write!(f, "Worker {}: blocks {} to {}, no answer", i + 1, r.first, r.end.saturating_sub(1))?,
             }
-            write!(f, "\n    link: {:.1} ms there and back, {} / {} Mbit/s, lost {} times", r.rtt_us as f64 / 1000.,
+            let format = match r.network { Network::Lan => "float32", Network::Wan => "int8" };
+            write!(f, "\n    link: {:.1} ms there and back, {} / {} Mbit/s, lost {} times, {format}", r.rtt_us as f64 / 1000.,
                 r.there_kbit / 1000, r.back_kbit / 1000, r.lost)?;
             if let Some(s) = &r.stream {
                 write!(f, "\n    engine: {} batches, {} rows, {} taken back, sent {:.1} MiB, received {:.1} MiB", s.frames, s.rows,

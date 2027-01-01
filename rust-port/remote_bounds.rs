@@ -1,13 +1,40 @@
-//! Shared by the Nano coordinator and worker. Only four intermediate taps
+//! Shared by the coordinator and worker. Only Nano's four intermediate taps
 //! travel remotely. The final normalized state is always local. A valid
 //! interval may contain no taps, so validate the interval separately.
 use vstd::prelude::*;
 
 verus! {
 
+/// No packed stream, including the optional Nano tap stream, may be paired
+/// with the alternate attention reduction. Flash only admits exact kernels.
+#[inline]
+pub fn needs_exact(flash: bool, residual_int8: bool, features_int8: bool) -> (exact: bool)
+    ensures !exact <==> !flash && !residual_int8 && !features_int8,
+{
+    flash || residual_int8 || features_int8
+}
+
+/// A worker cannot return a named tile before receiving all its frames.
+/// Grant exactly the larger of the negotiated window and a single tile.
+pub fn tile_credits(depth: u32, tile: u32) -> (out: Option<u32>)
+    ensures
+        out.is_some() <==> (1 <= depth <= 128 && 1 <= tile <= 1024),
+        out.is_some() ==> (
+            depth <= out.unwrap() <= 128 &&
+            tile <= 16 * out.unwrap() &&
+            (out.unwrap() == depth || 16 * (out.unwrap() - 1) < tile)
+        ),
+{
+    if depth == 0 || depth > 128 || tile == 0 || tile > 1024 {
+        return None;
+    }
+    let frames = (tile + 15) / 16;
+    Some(if depth < frames { frames } else { depth })
+}
+
 /// Return the MSG tag and packed position/row word. MSG1's 16-bit
 /// position is used through 65,535. MSG2 encodes rows minus one.
-/// Both layouts round-trip and reject ranges outside the Nano context.
+/// Both layouts round-trip and reject ranges outside the model context.
 #[inline]
 pub fn packed_header(seq: u32, pos: u32, rows: u32) -> (out: Option<(u32, u32)>)
     ensures
@@ -189,6 +216,58 @@ pub fn request_bytes(rows: u32, link_int8: bool) -> (n: Option<u32>)
     let stride = if link_int8 { 10368u32 } else { 36864u32 };
     Some(16 + rows * stride)
 }
+
+/// DFR2 carries only the three Flash residual streams. INT8 groups use
+/// one FP32 scale per 32 codes. Neither peer supplies a row byte count.
+#[inline]
+pub fn flash_request_bytes(rows: u32, packed: bool) -> (n: Option<u32>)
+    ensures
+        n.is_some() == (1 <= rows <= 16),
+        n.is_some() ==> n.unwrap() == 16 + rows * (if packed {19008int} else {67584int}),
+        n.is_some() && packed ==> n.unwrap() == 16 + rows * 16896 + rows * 528 * 4,
+        n.is_some() && !packed ==> n.unwrap() == 16 + rows * 16896 * 4,
+        n.is_some() ==> 16 < n.unwrap() <= 1081360,
+        n.is_some() && packed ==> n.unwrap() <= 304144,
+{
+    if rows == 0 || rows > 16 { return None; }
+    let stride = if packed { 19008u32 } else { 67584u32 };
+    Some(16 + rows * stride)
+}
+
+/// The same frame returns with a fixed state header and no feature plane.
+/// Blocks 0..3 and 50..52 must remain on the coordinator.
+#[inline]
+pub fn flash_reply_bytes(first: u32, end: u32, rows: u32, packed: bool) -> (n: Option<u32>)
+    ensures
+        n.is_some() == (3 <= first < end <= 50 && 1 <= rows <= 16),
+        n.is_some() ==> n.unwrap() == 48 + rows * (if packed {19008int} else {67584int}),
+        n.is_some() ==> 48 < n.unwrap() <= 1081392,
+        n.is_some() && packed ==> n.unwrap() <= 304176,
+{
+    if first < 3 || first >= end || end > 50 { return None; }
+    match flash_request_bytes(rows, packed) {
+        Some(size) => Some(size + 32),
+        None => None,
+    }
+}
+
+/// Flash uses stream-major codes, interleaved native FP32 cells and a
+/// separate scale plane. Each scale lies wholly before the state header.
+pub proof fn flash_residual_span(rows: int, row: int, stream: int, col: int)
+    requires 0 <= row < rows <= 16, 0 <= stream < 3, 0 <= col < 5632,
+    ensures ({
+        let cell = row * 16896 + col * 3 + stream;
+        let code = 16 + row * 16896 + stream * 5632 + col;
+        let scales = 16 + rows * 16896;
+        let scale = scales + (row * 528 + stream * 176 + col / 32) * 4;
+        &&& 16 <= 16 + 4 * cell < 16 + 4 * cell + 4 <= 16 + rows * 67584
+        &&& cell / 16896 == row && cell % 16896 / 3 == col && cell % 3 == stream
+        &&& 16 <= code < scales <= scale && scale + 4 <= 16 + rows * 19008
+        &&& (code - 16) / 16896 == row && (code - 16) % 16896 / 5632 == stream
+        &&& (code - 16) % 5632 == col && (code - 16) / 32 == (scale - scales) / 4
+        &&& scale % 4 == 0
+    })
+{}
 
 /// The residual plane packs each row in stream order while the native
 /// tensor interleaves three values per channel. Both addresses have an

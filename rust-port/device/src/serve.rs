@@ -113,7 +113,6 @@ enum Event {
     Done { finish: &'static str, usage: Usage },
     Failed(&'static str),
 }
-#[derive(Clone, Copy)]
 struct Usage {
     prompt: usize,
     reused: usize,
@@ -123,20 +122,24 @@ struct Usage {
     prefill: Duration,
     decode: Duration,
     rows: [u32; 3],
+    remote: Vec<Value>,
 }
 impl Usage {
-    fn json(self) -> Value {
+    fn json(&self) -> Value {
         json!({"prompt_tokens":self.prompt,"completion_tokens":self.output,
             "total_tokens":self.prompt+self.output,
             "prompt_tokens_details":{"cached_tokens":self.reused},
             "completion_tokens_details":{"reasoning_tokens":self.reasoning,
                 "visible_tokens":self.visible,"control_tokens":self.output-self.reasoning-self.visible}})
     }
-    fn measure(self, out: &mut Value) {
+    fn measure(&self, out: &mut Value) {
         let [batch, width, depth] = self.rows;
         let ms = |t: Duration| t.as_micros() as f64 / 1000.;
         out["timings"] = json!({"prompt_ms":ms(self.prefill),"predicted_ms":ms(self.decode)});
         out["moenet"] = json!({"batch_rows":batch,"coordinator_rows":width,"pipeline":depth});
+        if !self.remote.is_empty() {
+            out["moenet"]["remote_prompt"] = json!(&self.remote);
+        }
     }
 }
 
@@ -258,6 +261,7 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         prefill: a.prefilled,
         decode: a.decoded - a.prefilled,
         rows: loaded.rows(),
+        remote: loaded.remote_rows(),
     };
     let (finish, event) = match a.stop {
         Stop::Eog if live.reply.calls() > 0 => ("tool_calls", None),
@@ -804,6 +808,28 @@ mod tests {
     use super::*;
     use std::net::TcpStream;
 
+    #[test]
+    fn negotiated_prompt_is_distinct_from_the_local_plan() {
+        let link = json!({"frame_rows":16,"effective_tile_rows":64,
+            "window_frames":2,"tile_window_frames":4,"link_format":"int8"});
+        let usage = Usage {
+            prompt: 65,
+            reused: 0,
+            output: 1,
+            reasoning: 0,
+            visible: 1,
+            prefill: Duration::ZERO,
+            decode: Duration::ZERO,
+            rows: [256, 256, 8],
+            remote: vec![link.clone()],
+        };
+        let mut out = json!({});
+        usage.measure(&mut out);
+        assert_eq!(out["moenet"]["remote_prompt"][0], link);
+        assert_eq!(out["moenet"]["batch_rows"], 256);
+        assert_eq!(out["moenet"]["pipeline"], 8);
+    }
+
     // Exercise the real non-streaming writer with synthetic events. Neither
     // elapsed time nor the number of events says how fast a card would run.
     #[test]
@@ -845,6 +871,7 @@ mod tests {
             prefill: Duration::from_micros(12_345),
             decode: Duration::from_secs(36_000),
             rows: [16, 64, 8],
+            remote: vec![],
         };
         send.send(Event::Done {
             finish: "length",

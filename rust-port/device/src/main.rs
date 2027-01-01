@@ -139,7 +139,9 @@ fn main() -> Result<()> {
         [cmd,eager,paged,dir] if cmd=="resident-check"=>resident_check::run(Path::new(eager),Path::new(paged),Path::new(dir)),
         // Grows with every change of the messages between two engines.
         [cmd] if cmd == "version" => {
-            println!("{}", serde_json::json!({"session":2}));
+            // Legacy session 2 also supports Flash header queries and single
+            // blocks. Only advertise a distributed Flash engine with RDG4.
+            println!("{}", serde_json::json!({"session":2,"flash_remote":1}));
             Ok(())
         }
         [cmd] if cmd == "reach" => reach::run(),
