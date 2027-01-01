@@ -57,8 +57,15 @@ struct Case {
     path: String,
     prompt: String,
     repeats: usize,
+    #[serde(default = "legacy_tile")]
+    tile: usize,
+    #[serde(default)]
+    fusion_sweep: bool,
     #[serde(default)]
     reverse_load: bool,
+}
+fn legacy_tile() -> usize {
+    16
 }
 fn exact(a: &[f32], b: &[f32], what: &str) -> Result<()> {
     if a.len() != b.len() || a.is_empty() {
@@ -85,10 +92,14 @@ fn bytes(x: &[f32]) -> Vec<u8> {
 trait Lane {
     fn rewind(&mut self, pos: usize) -> Result<()>;
     fn step(&mut self, pos: usize, x: &[f32]) -> Result<Vec<f32>>;
+    fn dispatch_count(&self) -> u64;
 }
 macro_rules! lane {
-    ($s:ty) => {
+    ($s:ty, $counter:expr) => {
         impl Lane for $s {
+            fn dispatch_count(&self) -> u64 {
+                ($counter)(self)
+            }
             fn rewind(&mut self, pos: usize) -> Result<()> {
                 self.rollback(pos)
             }
@@ -98,27 +109,93 @@ macro_rules! lane {
         }
     };
 }
-lane!(stage::Segment);
-lane!(oracle::Segment);
+lane!(stage::Segment, stage::Segment::dispatch_count);
+// The untouched oracle ABI has no launch counter. Only publish Rust counts.
+lane!(oracle::Segment, |_| 0);
 
-fn pass(lane: &mut dyn Lane, x: &[f32], stride: usize, replay: bool) -> Result<(Vec<f32>, u128)> {
+struct Pass {
+    output: Vec<f32>,
+    ns: u128,
+    dispatches: u64,
+    replay_dispatches: u64,
+}
+
+fn pass(lane: &mut dyn Lane, x: &[f32], stride: usize, tile: usize, replay: bool) -> Result<Pass> {
     let mut output = Vec::with_capacity(x.len());
     let mut ns = 0;
-    for (i, input) in x.chunks(16 * stride).enumerate() {
-        let pos = i * 16;
+    let mut dispatches = 0;
+    let mut replay_dispatches = 0;
+    for (i, input) in x.chunks(tile * stride).enumerate() {
+        let pos = i * tile;
+        let before = lane.dispatch_count();
         let t = Instant::now();
         let values = lane.step(pos, input)?;
         ns += t.elapsed().as_nanos();
+        let after = lane.dispatch_count();
+        dispatches += after - before;
         if replay {
             let skip = (input.len() / stride).saturating_sub(7);
             lane.rewind(pos + skip)?;
             let tail = lane.step(pos + skip, &input[skip * stride..])?;
             exact(&tail, &values[skip * stride..], "rollback")?;
+            replay_dispatches += lane.dispatch_count() - after;
         }
         output.extend(values);
     }
-    Ok((output, ns))
+    Ok(Pass {
+        output,
+        ns,
+        dispatches,
+        replay_dispatches,
+    })
 }
+// Keep one copy of each engine's weights. Rotate the order to expose
+// clock and queue bias. The primary pass remains independently replayed.
+// Timing includes a blocking residual exchange per step, not model load.
+fn sweep(
+    rust: &mut stage::Segment,
+    native: &mut oracle::Segment,
+    x: &[f32],
+    expected: &[f32],
+    stride: usize,
+    id: usize,
+) -> Result<Vec<serde_json::Value>> {
+    let mut traces = vec![];
+    for tile in [1, 4, 8, 16] {
+        let mut clock = vec![];
+        let mut launches = vec![];
+        for round in 0usize..=6 {
+            let mut ns = [0u128; 3];
+            let mut counts = [0u64; 2];
+            for arm in 0..3 {
+                // Six warm rounds cover each of the six permutations.
+                let rotation = (id + round.saturating_sub(1) / 2) % 3;
+                let engine = (rotation + if round % 2 == 0 { 2 - arm } else { arm }) % 3;
+                let pass = if engine == 2 {
+                    native.reset()?;
+                    pass(native, x, stride, tile, false)?
+                } else {
+                    rust.audit_fusion(engine == 0)?;
+                    pass(rust, x, stride, tile, false)?
+                };
+                exact(
+                    &pass.output,
+                    expected,
+                    &format!("block {id} tile {tile} arm {engine} round {round}"),
+                )?;
+                ns[engine] = pass.ns;
+                if engine < 2 {
+                    counts[engine] = pass.dispatches;
+                }
+            }
+            clock.push(ns);
+            launches.push(counts);
+        }
+        traces.push(json!({"tile":tile,"ns":clock,"dispatches":launches}));
+    }
+    Ok(traces)
+}
+
 fn stages(id: usize, case: &Case) -> Result<(stage::Stage, oracle::Stage)> {
     let c = &case.reference;
     let backend = if c["backend"] == "sycl" {
@@ -143,12 +220,13 @@ fn run(case: Case, out: &Path) -> Result<()> {
     };
     if case.shards.len() != if family == Family::Nano { 1 } else { 3 }
         || !(2..=20).contains(&case.repeats)
+        || !matches!(case.tile, 1 | 4 | 8 | 16)
         || !case.repeats.is_multiple_of(2)
         || !matches!(case.path.as_str(), "direct" | "matrix" | "auto")
         || case.prompt.is_empty()
     {
         return Err(
-            "supply a complete model, nonempty prompt, GPU path and even repeat count 2..20".into(),
+            "supply a complete model, nonempty prompt, GPU path, tile 1/4/8/16 and even repeat count 2..20".into(),
         );
     }
     let start = Instant::now();
@@ -194,7 +272,7 @@ fn run(case: Case, out: &Path) -> Result<()> {
     }
     println!(
         "{}",
-        json!({"family":case.family,"path":case.path,"blocks":plans.len(),"model_bytes":resident,"tokens":ids,"width":stride,"preflight_ms":start.elapsed().as_millis()})
+        json!({"family":case.family,"path":case.path,"blocks":plans.len(),"model_bytes":resident,"tokens":ids,"width":stride,"tile":case.tile,"preflight_ms":start.elapsed().as_millis()})
     );
     for (id, (a, b)) in plans.iter().enumerate() {
         lifetime::boundary()?;
@@ -220,6 +298,9 @@ fn run(case: Case, out: &Path) -> Result<()> {
             (r, n, [t.elapsed().as_nanos() - first, first], "fork")
         };
         let mut timings = vec![];
+        let setup_dispatches = rust.dispatch_count();
+        let mut decode_dispatches = vec![];
+        let mut replay_dispatches = 0;
         let mut saved: Option<(Vec<f32>, Vec<f32>)> = None;
         for round in 0..=case.repeats {
             if round > 0 {
@@ -228,16 +309,19 @@ fn run(case: Case, out: &Path) -> Result<()> {
             }
             let replay = round == case.repeats;
             let first = (id + round) % 2 == 0;
-            let ((rx, rt), (ny, nt)) = if first {
+            let (r, n) = if first {
                 (
-                    pass(&mut rust, &x, stride, replay)?,
-                    pass(&mut native, &y, stride, replay)?,
+                    pass(&mut rust, &x, stride, case.tile, replay)?,
+                    pass(&mut native, &y, stride, case.tile, replay)?,
                 )
             } else {
-                let b = pass(&mut native, &y, stride, replay)?;
-                (pass(&mut rust, &x, stride, replay)?, b)
+                let b = pass(&mut native, &y, stride, case.tile, replay)?;
+                (pass(&mut rust, &x, stride, case.tile, replay)?, b)
             };
-            timings.push([rt, nt]);
+            timings.push([r.ns, n.ns]);
+            decode_dispatches.push(r.dispatches);
+            replay_dispatches += r.replay_dispatches;
+            let (rx, ny) = (r.output, n.output);
             exact(&rx, &ny, &format!("block {id} round {round}"))?;
             if let Some((expected, _)) = &saved {
                 exact(&rx, expected, "reset")?;
@@ -245,7 +329,15 @@ fn run(case: Case, out: &Path) -> Result<()> {
                 saved = Some((rx, ny));
             }
         }
-        (x, y) = saved.ok_or("empty validation")?;
+        let next = saved.ok_or("empty validation")?;
+        let sweep_data = if case.fusion_sweep {
+            // saved is the already compared primary output. Every arm
+            // below also has to match it, including across tile widths.
+            sweep(&mut rust, &mut native, &x, &next.0, stride, id)?
+        } else {
+            Vec::new()
+        };
+        (x, y) = next;
         rust.audit()?;
         native.audit()?;
         // Both engines have finished this pair. Windows otherwise lets
@@ -265,7 +357,8 @@ fn run(case: Case, out: &Path) -> Result<()> {
         };
         println!(
             "{}",
-            json!({"block":id,"class":class,"values":x.len(),"digest":format!("{:x}",Sha256::digest(bytes(&x))),"load_ns":load_ns,"first_loader":first_loader,"decode_ns":timings})
+            json!({"block":id,"class":class,"values":x.len(),"digest":format!("{:x}",Sha256::digest(bytes(&x))),"load_ns":load_ns,"first_loader":first_loader,"decode_ns":timings,
+                "fusion_sweep":sweep_data,"setup_dispatches":setup_dispatches,"decode_dispatches":decode_dispatches,"replay_dispatches":replay_dispatches})
         );
     }
     let read = load::global(&mut files, "hc_head_read.weight", 1 << 20)?.floats()?;
@@ -313,6 +406,11 @@ fn run(case: Case, out: &Path) -> Result<()> {
 }
 fn main() -> Result<()> {
     lifetime::start()?;
+    #[cfg(feature = "hip")]
+    {
+        moenet_accelerator::set_hip_cancel_check(lifetime::cancelled);
+        moenet_accelerator::enable_hip_worker_watchdog();
+    }
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let [plan, path] = args.as_slice() else {
         return Err("expected CASE.json NEW_LOGITS.f32".into());
@@ -320,4 +418,43 @@ fn main() -> Result<()> {
     let src = File::open(plan).map_err(|_| "cannot open case")?;
     let case = serde_json::from_reader(src.take(1 << 20)).map_err(|e| e.to_string())?;
     run(case, Path::new(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_and_rollback_launches_exclude_setup_and_keep_the_short_tail() -> Result<()> {
+        struct Trace(usize, u64);
+        impl Lane for Trace {
+            fn dispatch_count(&self) -> u64 {
+                self.1
+            }
+            fn rewind(&mut self, pos: usize) -> Result<()> {
+                assert!((1..=7).contains(&(self.0 - pos)));
+                self.0 = pos;
+                Ok(())
+            }
+            fn step(&mut self, pos: usize, x: &[f32]) -> Result<Vec<f32>> {
+                assert_eq!(pos, self.0);
+                self.0 += x.len() / 2;
+                self.1 += 3;
+                Ok(x.to_vec())
+            }
+        }
+        let data = (0..66).map(|n| n as f32).collect::<Vec<_>>();
+        for tile in [1, 4, 8, 16] {
+            for replay in [false, true] {
+                let mut lane = Trace(0, 17);
+                let p = pass(&mut lane, &data, 2, tile, replay)?;
+                assert_eq!(lane.0, 33);
+                assert_eq!(p.output, data);
+                assert_eq!(p.dispatches, 3 * 33u64.div_ceil(tile as u64));
+                assert_eq!(p.replay_dispatches, if replay { p.dispatches } else { 0 });
+                assert_eq!(lane.1, 17 + p.dispatches + p.replay_dispatches);
+            }
+        }
+        Ok(())
+    }
 }

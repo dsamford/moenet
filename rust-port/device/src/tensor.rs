@@ -206,6 +206,7 @@ mod tests {
         }))
         .unwrap();
         let p = Parallel::plan(std::slice::from_ref(&h))?.unwrap();
+        assert_eq!(p.part.transfer.policy(true, true), Transfer::Peer);
         let t = Shape {
             name: "attn_output.weight",
             k: 4096,
@@ -221,6 +222,8 @@ mod tests {
             "device":{"backend":"hip","index":2,"product":"gpu","budget_mib":4000}
         }))
         .unwrap();
+        let staged = Parallel::plan(std::slice::from_ref(&second))?.unwrap();
+        assert_eq!(staged.part.transfer.policy(true, true), Transfer::Staged);
         assert!(Parallel::plan(&[h, second]).is_err());
         Ok(())
     }

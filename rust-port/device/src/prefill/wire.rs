@@ -134,6 +134,11 @@ impl<R: Read> Reader<R> {
                 self.mark(seq, block, packed)?;
                 continue;
             }
+            #[cfg(feature = "qualification")]
+            let magic = match s.remote {
+                Some(c) => c.canonical_magic(magic)?,
+                None => magic,
+            };
             let (pos, rows) = decode(magic, packed)?;
             let received = Instant::now();
             if seq <= self.last
@@ -170,22 +175,40 @@ impl<R: Read> Reader<R> {
             self.last = seq;
             self.previous = pos;
             let words = (rows * s.stride) as usize;
-            data.resize(words, 0.);
-            // SAFETY: initialized binary32 storage, no padding or invalid bit
-            // patterns. No frame is exposed after a partial read.
-            let bytes = unsafe {
-                std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), 4 * words)
-            };
-            if let Some(slots) = &self.slots {
-                slots.take(seq, &header, bytes)?;
-            } else {
-                self.input
-                    .read_exact(bytes)
-                    .map_err(|_| "truncated frame payload")?;
+            #[cfg(feature = "qualification")]
+            let compressed = s.remote.filter(|c| c.packed());
+            #[cfg(feature = "qualification")]
+            if let Some(c) = compressed {
+                if self.slots.is_some() || self.border.is_some() {
+                    return Err("incompatible packed frame".into());
+                }
+                data = c.read_packed(&mut self.input, rows)?;
+                if data.len() != words {
+                    return Err("invalid packed stream width".into());
+                }
             }
-            #[cfg(target_endian = "big")]
-            for v in &mut data {
-                *v = f32::from_bits(v.to_bits().swap_bytes());
+            #[cfg(feature = "qualification")]
+            let raw = compressed.is_none();
+            #[cfg(not(feature = "qualification"))]
+            let raw = true;
+            if raw {
+                data.resize(words, 0.);
+                // SAFETY: initialized binary32 storage, no padding or invalid bit
+                // patterns. No frame is exposed after a partial read.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), 4 * words)
+                };
+                if let Some(slots) = &self.slots {
+                    slots.take(seq, &header, bytes)?;
+                } else {
+                    self.input
+                        .read_exact(bytes)
+                        .map_err(|_| "truncated frame payload")?;
+                }
+                #[cfg(target_endian = "big")]
+                for v in &mut data {
+                    *v = f32::from_bits(v.to_bits().swap_bytes());
+                }
             }
             if data
                 .iter()

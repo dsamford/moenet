@@ -29,6 +29,16 @@ macro_rules! call {
     }
 }
 impl Gpu {
+    pub(crate) fn is_hip(&self) -> bool {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => false,
+            #[cfg(feature = "hip")]
+            Self::Other(g) => g.is_hip(),
+            #[cfg(all(not(feature = "hip"), any(feature = "intel", feature = "metal")))]
+            Self::Other(_) => false,
+        }
+    }
     pub fn flush(&mut self) -> Result<()> {
         match self {
             #[cfg(feature = "cuda")]

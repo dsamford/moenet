@@ -47,6 +47,22 @@ pub fn offer(
     available: u64,
     queue_mib: u32,
 ) -> Result<Offer> {
+    offer_with_readouts(family, cards, relays, available, queue_mib, 0)
+}
+
+/// Price the DFlash2 feature buffers separately from the three residual
+/// streams. At most one readout per block is live in a queued response.
+pub fn offer_with_readouts(
+    family: Family,
+    cards: u32,
+    relays: u32,
+    available: u64,
+    queue_mib: u32,
+    taps: u32,
+) -> Result<Offer> {
+    if taps > 4 || (taps != 0 && family != Family::Nano) {
+        return Err("invalid prefill readout count".into());
+    }
     if cards == 0 {
         return Err("empty prefill host".into());
     }
@@ -56,6 +72,11 @@ pub fn offer(
     let price = (payload + 16 + 4096)
         .checked_mul(copies)
         .ok_or("prefill copy cost overflow")?;
+    // Include a TAP1 header even for an interval with no selected layers
+    // in the existing 4096-byte per-copy framing allowance.
+    let price = price
+        .checked_add(8 * 3072 * 4 * u64::from(taps))
+        .ok_or("readout cost overflow")?;
     let rows = bounds::host_rows(available, queue_mib, price)
         .ok_or("MOENET_PREFILL_QUEUE_MIB must be in 1..=4096")?;
     Ok(Offer { v: 1, rows })
@@ -804,6 +825,19 @@ mod tests {
         let first = (8 * 36864 + 16 + 4096) * 6 * 16;
         assert_eq!(offer(Nano, 1, 0, first - 1, 2048).unwrap().rows, 0);
         assert_eq!(offer(Nano, 1, 0, first, 2048).unwrap().rows, 8);
+        let full = first + 8 * 3072 * 4 * 4 * 16;
+        assert_eq!(
+            offer_with_readouts(Nano, 1, 0, full - 1, 2048, 4)
+                .unwrap()
+                .rows,
+            0
+        );
+        assert_eq!(
+            offer_with_readouts(Nano, 1, 0, full, 2048, 4).unwrap().rows,
+            8
+        );
+        assert!(offer_with_readouts(Nano, 1, 0, full, 2048, 5).is_err());
+        assert!(offer_with_readouts(Flash, 1, 0, full, 2048, 1).is_err());
     }
 
     #[test]

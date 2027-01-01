@@ -103,6 +103,30 @@ test('Nano and Flash assign separate private profiles without changing the model
   assert.equal(nano.MNB_EXPERT_PROMPT_TOKENS,undefined);
 });
 
+test('shutdown orders EOF after the last queued marker without disabling the stop deadline',async t=>{
+  const timers=new Set();
+  t.mock.method(globalThis,'setTimeout',(fn,ms)=>{
+    const timer={fn,ms};
+    timers.add(timer);
+    return timer;
+  });
+  t.mock.method(globalThis,'clearTimeout',timer=>timers.delete(timer));
+  for(const stuck of [false,true]) {
+    const exited=Promise.withResolvers(),marker=Promise.withResolvers(),events=[];
+    const child={stdin:{end(){events.push('EOF');exited.resolve(0);}},
+      kill(){events.push('stop');child.stdin.destroyed=true;exited.resolve(0);}};
+    const closed=closeSegment(child,exited.promise,2000,true,marker.promise);
+    assert.deepEqual(events,[]);
+    const [timer]=timers;
+    assert.equal(timer.ms,30000);
+    if(stuck) {timers.delete(timer);timer.fn();}
+    else marker.resolve();
+    assert.equal(await closed,0);
+    assert.deepEqual(events,[stuck?'stop':'EOF']);
+    assert.equal(timers.size,0);
+  }
+});
+
 test('only an active profile extends clean shutdown and flags a lost snapshot',async t=>{
   const warnings=[],timers=new Set();
   t.mock.method(console,'error',m=>warnings.push(m));

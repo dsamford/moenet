@@ -1,5 +1,8 @@
 //! Per-process A/B selection. An unset profile leaves the qualified path intact.
 //! Only gfx1201 code objects export these additional entry points.
+#[path = "../../amd_vocab_bounds.rs"]
+pub(crate) mod vocab_bounds;
+
 pub(crate) const MATRIX: u16 = 1;
 pub(crate) const ATTENTION: u16 = 2;
 pub(crate) const INDEX: u16 = 4;
@@ -9,6 +12,8 @@ pub(crate) const DENSE: u16 = 32;
 pub(crate) const VOCAB: u16 = 64;
 pub(crate) const REUSE: u16 = 128;
 pub(crate) const EXPERTS: u16 = 256;
+// Experimental output head. Keep existing A/B profiles stable during qualification.
+pub(crate) const SHORT: u16 = 512;
 const ALL: u16 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
 #[cfg(any(feature = "hip", test))]
@@ -16,6 +21,7 @@ fn parse(value: &str) -> Option<u16> {
     match value {
         "off" => Some(0),
         "all" => Some(ALL),
+        "all,short" => Some(ALL | SHORT),
         _ => value
             .split(',')
             .try_fold(0, |flags, item| {
@@ -29,11 +35,13 @@ fn parse(value: &str) -> Option<u16> {
                     "dense" => DENSE,
                     "vocab" => VOCAB,
                     "reuse" => REUSE,
+                    "short" => SHORT,
                     _ => return None,
                 };
                 (flags & bit == 0).then_some(flags | bit)
             })
-            .filter(|bits| bits & REUSE == 0 || bits & (DENSE | VOCAB) != 0),
+            .filter(|bits| bits & REUSE == 0 || bits & (DENSE | VOCAB) != 0)
+            .filter(|bits| bits & SHORT == 0 || bits & VOCAB != 0),
     }
 }
 
@@ -75,10 +83,18 @@ impl super::Gpu {
 mod tests {
     use super::*;
     #[test]
+    fn short_head_grid_and_tail_writers() {
+        vocab_bounds::check();
+    }
+
+    #[test]
     fn profile_is_explicit_and_composable() {
         assert_eq!(parse("all"), Some(ALL));
         assert_eq!(parse("off"), Some(0));
         assert_eq!(parse("index,router"), Some(INDEX | ROUTER));
+        assert_eq!(parse("vocab,short"), Some(VOCAB | SHORT));
+        assert_eq!(parse("all,short"), Some(ALL | SHORT));
+        assert_eq!(ALL & SHORT, 0);
         for invalid in [
             "",
             "all,index",
@@ -87,6 +103,9 @@ mod tests {
             "indexer",
             "off,router",
             "reuse",
+            "short",
+            "dense,short",
+            "vocab,short,short",
         ] {
             assert_eq!(parse(invalid), None);
         }

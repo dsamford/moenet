@@ -4,11 +4,17 @@ mod admission;
 mod attention_bounds;
 mod border_bounds;
 mod vocab_bounds;
+mod amd_vocab_bounds;
+mod fusion_bounds;
 mod ggml_bounds;
 mod device_bounds;
 mod gpu_bounds;
 mod cuda_matrix_bounds;
 mod dma_bounds;
+mod hip_peer_bounds;
+mod remote_bounds;
+mod remote_frame_bounds;
+mod transport_bounds;
 mod exchange_bounds;
 mod upload_bounds;
 mod matrix_bounds;
@@ -1297,6 +1303,140 @@ fn check_native_tiles() {
     println!("Passed {geometries} ISA geometries, {cells} CUDA writers, {direct} direct dot bytes, {panels} AMD panel bytes, {amd_outputs} AMD stores and {dpas} Intel DPAS positions.");
 }
 
+fn check_int8_replies() {
+    use remote_bounds::{int8_reply_bytes, link_reply_bytes, request_bytes};
+    for rows in (0..=17).chain([u32::MAX]) {
+        for compressed in [false, true] {
+            let width = if compressed { 3072 + 96 * 4 } else { 3072 * 4 };
+            let want = (1..=16).contains(&rows).then(|| 16 + rows * 3 * width);
+            assert_eq!(request_bytes(rows, compressed), want);
+        }
+    }
+    // Build the expected mask independently from the training order.
+    for first in (0..=39).chain([u32::MAX]) {
+        for end in (0..=39).chain([u32::MAX]) {
+            let mut taps = 0u32;
+            for (i, block) in [3, 12, 22, 32].into_iter().enumerate() {
+                if (first..end).contains(&block) {
+                    taps |= 1 << i;
+                }
+            }
+            for bits in (0..=16).chain([u32::MAX]) {
+                for rows in (0..=17).chain([u32::MAX]) {
+                    let valid = 3 <= first && first < end && end <= 38
+                        && (1..=16).contains(&rows) && bits == taps;
+                    let want = valid.then(|| {
+                        let residual = rows * 3 * 3072 * 4;
+                        let features = taps.count_ones() * rows * (3072 + 96 * 4);
+                        16 + residual + 32 + features
+                    });
+                    assert_eq!(int8_reply_bytes(first, end, bits, rows), want);
+                    for controls in [false, true] {
+                        for features in [false, true] {
+                            for link in [false, true] {
+                                let expected_mask = if controls { 0 } else { taps };
+                                let admitted = first >= 3 && first < end && end <= 38
+                                    && (1..=16).contains(&rows) && bits == expected_mask
+                                    && !(controls && features);
+                                let expected = admitted.then(|| {
+                                    let width = |packed| if packed { 3072 + 96 * 4 } else { 3072 * 4 };
+                                    48 + rows * (3 * width(link) + expected_mask.count_ones() * width(features))
+                                });
+                                assert_eq!(link_reply_bytes(first, end, bits, rows, controls, features, link), expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Walk every K32 block of every full-mask frame. Exact code and
+    // scale spans must partition all payload bytes after the TAP1 header.
+    for rows in 1..=16usize {
+        let size = int8_reply_bytes(3, 38, 15, rows as u32).unwrap() as usize;
+        let payload = 48 + rows * 36864;
+        let mut seen = vec![false; size - payload];
+        for tap in 0..4 {
+            let first = tap * rows * 3456;
+            let scales = first + rows * 3072;
+            for i in 0..rows * 96 {
+                let code = first + i * 32;
+                let scale = scales + i * 4;
+                for byte in (code..code + 32).chain(scale..scale + 4) {
+                    assert!(!seen[byte]);
+                    seen[byte] = true;
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|x| x));
+    }
+    println!("Passed Nano INT8 request lengths, link modes, readout masks and disjoint code/scale spans.");
+}
+
+fn check_fusion() {
+    use fusion_bounds::{dual_read_groups, packed_blocks};
+    for rows in (0..=4097).chain([u32::MAX]) {
+        let valid = (1..=4096).contains(&rows);
+        for width in [0, 3071, 3072, 3073, 5631, 5632, 5633, u32::MAX] {
+            let want = valid && matches!(width, 3072 | 5632);
+            assert_eq!(dual_read_groups(rows, width), want.then(|| 2 * rows));
+        }
+        // Reconstruct the group size from the number of input elements
+        // using wide arithmetic, independently of the division order.
+        for k in (0..=65536).step_by(256).chain([1, 32, 255, 257, 65535, 65792, u32::MAX]) {
+            let want = valid && k > 0 && k <= 65536 && k % 256 == 0;
+            let blocks = packed_blocks(rows, k);
+            assert_eq!(blocks.map(u64::from), want.then(|| u64::from(rows) * u64::from(k) / 32));
+        }
+    }
+    // Run two adjoining rows to expose any write from the padded half
+    // of Flash's final 1024-thread group into the next row.
+    for width in [3072usize, 5632] {
+        for threads in [256usize, 1024] {
+            let mut words = vec![false; width * 2 / 4];
+            for row in 0..2 {
+                let base = row * width;
+                for step in (0..width).step_by(threads) {
+                    for id in (0..threads).step_by(4) {
+                        let col = step + id;
+                        let block = (base + col) / 32;
+                        let live = block < (base + width) / 32;
+                        assert_eq!(live, col < width);
+                        if live {
+                            let word = block * 8 + (id & 31) / 4;
+                            assert_eq!(word, (base + col) / 4);
+                            assert!(!words[word]);
+                            words[word] = true;
+                        }
+                    }
+                }
+            }
+            assert!(words.into_iter().all(|x| x));
+        }
+    }
+    for heads in [24, 40] {
+        for rows in [1u32, 2, 7, 8, 16, 17, 256] {
+            let blocks = packed_blocks(rows, heads * 64).unwrap();
+            let mut writers = vec![false; blocks as usize * 8];
+            for g in 0..rows * heads / 8 {
+                for tid in (0..256).step_by(4) {
+                    let unit = (g * 256 + tid) / 32;
+                    for half in 0..2 {
+                        let word = (unit * 2 + half) * 8 + (tid & 31) / 4;
+                        let slot = &mut writers[word as usize];
+                        assert!(!*slot);
+                        *slot = true;
+                        let bytes = [0u32, 1, 2, 3].map(|mask| (tid ^ mask) as u8);
+                        assert_eq!(bytes, [0u32, 1, 2, 3].map(|n| (tid + n) as u8));
+                    }
+                }
+            }
+            assert!(writers.into_iter().all(|x| x));
+        }
+    }
+    println!("Passed fused residual, K32 packing and recurrent writer checks.");
+}
+
 fn main() {
     for rows in 1..=16 {
         for n in 0..=rows*10 {
@@ -1364,6 +1504,12 @@ fn main() {
     check_cuda_pack();
     check_cuda_bundle();
     check_dma();
+    hip_peer_bounds::check();
+    amd_vocab_bounds::check();
+    check_fusion();
+    transport_bounds::check();
+    remote_frame_bounds::check();
+    check_int8_replies();
     check_exchange();
     check_admission();
     assert_eq!(gpu_bounds::slot(0,0,u64::MAX),None);

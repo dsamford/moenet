@@ -124,6 +124,8 @@ test('an idle site with no queue memory stays enrolled without blocking automati
   await assert.rejects(discovery.assign({...trial,include:[ready.id,low.id]},{},home,{}),/required Flash site/);
   const {session}=await discovery.assign(trial,{},home,{});
   assert.deepEqual(session.sites.map(s=>s.id),[home.id,ready.id]);
+  assert.equal(session.pipeline,16);
+  assert.equal(session.prefill,undefined);
   assert.equal(discovery.has(low.id),true);
   discovery.drop(low.id);
   await Promise.all(offers);

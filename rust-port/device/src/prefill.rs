@@ -25,6 +25,20 @@ mod wire;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Admission {
+    #[cfg(feature = "qualification")]
+    dflash2_target_sha256: Option<String>,
+    #[cfg(feature = "qualification")]
+    #[serde(default)]
+    residual_only: bool,
+    #[cfg(feature = "qualification")]
+    #[serde(default)]
+    network: stage::remote_wire::Network,
+    #[cfg(feature = "qualification")]
+    #[serde(default)]
+    feature_format: stage::remote_wire::FeatureFormat,
+    #[cfg(feature = "qualification")]
+    #[serde(default)]
+    link_format: stage::remote_wire::FeatureFormat,
     family: String,
     shards: Vec<Artifact>,
     #[serde(default)]
@@ -67,6 +81,8 @@ struct Settings {
     cap: u32,
     timing: bool,
     flags: u32,
+    #[cfg(feature = "qualification")]
+    remote: Option<stage::remote_wire::Contract>,
 }
 
 fn setting<T: std::str::FromStr>(key: &str) -> Result<Option<T>> {
@@ -112,7 +128,20 @@ impl Admission {
         {
             return Err("invalid host card count or layer file count".into());
         }
-        let local = prefill::offer(f, cards, self.relays, self.available_bytes, queue_mib)?;
+        #[cfg(feature = "qualification")]
+        let remote = self.readout_contract(f)?;
+        #[cfg(feature = "qualification")]
+        let taps = remote.map_or(0, |c| c.mask.count_ones());
+        #[cfg(not(feature = "qualification"))]
+        let taps = 0;
+        let local = prefill::offer_with_readouts(
+            f,
+            cards,
+            self.relays,
+            self.available_bytes,
+            queue_mib,
+            taps,
+        )?;
         let window = prefill::negotiate(
             f,
             self.rows,
@@ -136,6 +165,8 @@ impl Admission {
             cap: self.rows,
             timing: false,
             flags: 0,
+            #[cfg(feature = "qualification")]
+            remote,
         };
         Ok((f, window, settings, count))
     }
@@ -223,6 +254,8 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         .map_err(|e| format!("invalid prefill plan: {e}"))?;
     let (family, window, mut settings, layers) =
         plan.negotiate(setting("MOENET_PREFILL_QUEUE_MIB")?.unwrap_or(2048))?;
+    #[cfg(feature = "qualification")]
+    let remote = plan.readout_contract(family)?;
     let cap = setting::<u32>("MOENET_GPU_JOIN_ROWS")?;
     let spare = setting::<u64>("MOENET_PREFILL_SPARE_BYTES")?;
     for (key, expected) in [
@@ -343,11 +376,25 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     } else {
         None
     };
+    #[cfg(feature = "qualification")]
+    if let Some(c) = remote {
+        settings.flags |= stage::remote_wire::FLAG;
+        if c.mask != 0 {
+            gpu.enable_readouts();
+        }
+    }
     let mut stdout = io::stdout();
     stdout
         .write_all(&settings.ready(family, layers, gpu.state_bytes()))
         .and_then(|_| stdout.flush())
         .map_err(|_| "cannot write worker readiness")?;
+    #[cfg(feature = "qualification")]
+    if let Some(contract) = remote {
+        stdout
+            .write_all(&contract.hello(settings.prompt, window.depth))
+            .and_then(|_| stdout.flush())
+            .map_err(|_| "cannot write readout handshake")?;
+    }
     let depth = if width > settings.tile {
         window.depth.min(2 * width / settings.tile)
     } else {
@@ -378,13 +425,64 @@ pub(super) fn serve(path: &Path) -> Result<()> {
             let extra = match (&outgoing, products) {
                 (Some(session), Some(m)) => {
                     session.validate(frame.rows as usize, &m)?;
-                    Some(session.pack(frame.batch(), &m.ids, &m.weights, &m.products)?)
+                    Some(queue::Extra::Border(session.pack(
+                        frame.batch(),
+                        &m.ids,
+                        &m.weights,
+                        &m.products,
+                    )?))
                 }
                 (None, None) => None,
                 _ => return Err("missing or unexpected border products".into()),
             };
+            #[cfg(feature = "qualification")]
+            if let Some(c) = remote {
+                let batch = stage::remote_wire::Batch::capture(
+                    c,
+                    pos,
+                    (x.len() / settings.stride as usize) as u32,
+                    if c.mask == 0 {
+                        Vec::new()
+                    } else {
+                        gpu.take_readouts()?
+                    },
+                )?;
+                return Ok((data, Some(queue::Extra::Taps(batch))));
+            }
             Ok((data, extra))
         },
     )?;
     gpu.audit()
+}
+
+#[cfg(feature = "qualification")]
+impl Admission {
+    fn readout_contract(&self, family: Family) -> Result<Option<stage::remote_wire::Contract>> {
+        let Some(sha) = &self.dflash2_target_sha256 else {
+            if self.residual_only
+                || self.network == stage::remote_wire::Network::Wan
+                || self.link_format != stage::remote_wire::FeatureFormat::Unset
+                || self.feature_format != stage::remote_wire::FeatureFormat::Unset
+            {
+                return Err("remote formats require a pinned Nano target".into());
+            }
+            return Ok(None);
+        };
+        if family != Family::Nano
+            || self.rows != 16
+            || self.rollback != 7
+            || self.local_slots
+            || self.border.is_some()
+            || self.stream_marks
+            || self.cross_batch
+            || (!self.layer_files && !self.shards[0].sha256.eq_ignore_ascii_case(sha))
+        {
+            return Err("incompatible DFlash2 worker or target pin".into());
+        }
+        Ok(Some(
+            stage::remote_wire::Contract::new(self.stage.first, self.stage.end, sha)?
+                .with_mode(self.residual_only, false)?
+                .formats(self.network, self.link_format, self.feature_format)?,
+        ))
+    }
 }

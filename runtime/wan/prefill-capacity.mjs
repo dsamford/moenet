@@ -2,7 +2,7 @@
 // flight even when the GPU has space to compute only one at a time.
 import {joinedRows,joinedEnvironment} from './joined-rows.mjs';
 import {freemem} from 'node:os';
-import {defaultGpuPipeline,frameLimit,gpuPipeline,maxPipeline,maxPrefillRows,pipelineDepth} from './lanes.mjs';
+import {frameLimit,gpuPipeline,maxPipeline,maxPrefillRows,pipelineDepth} from './lanes.mjs';
 import {wireSize} from './link-format.mjs';
 import {flashCodec} from './flash-codec.mjs';
 
@@ -41,7 +41,9 @@ export function prefillWindow({model,rows,requested,offers,local,decoder,legacy=
   const most=Math.min(upgraded?Math.min(decoder,limit):legacy,Math.floor(readOffer(local).rows/rows),
     ...peers.filter(Boolean).map(o=>Math.floor(o.rows/rows)));
   if(most<(model==='flash'?2:1)) throw Error('Insufficient prefill queue memory for '+model);
-  const depth=gpuPipeline(requested??(upgraded?'auto':defaultGpuPipeline),most,upgraded?rows:undefined);
+  // Even a legacy route can use its agreed frame limit. Only upgraded
+  // sessions can exceed it or join frames for a single GPU execution.
+  const depth=gpuPipeline(requested,most,upgraded?rows:undefined);
   if(model==='flash'&&depth<2) throw Error('Flash requires a pipeline of at least two frames');
   return {depth,...(upgraded&&{prefill:1,maxDepth:most})};
 }

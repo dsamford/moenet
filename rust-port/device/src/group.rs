@@ -82,13 +82,13 @@ fn group_scatter() {
     store(record + 2 + rank % 8, job);
 }
 
-// Short tiles use one dispatch. Each slot with rank 0 (mod 8) owns
-// a record [logical bank ID, count, job indexes ...].
-fn matrix_group() {
+// Each slot with rank 0 (mod 8) owns a record [logical bank ID,
+// count, job indexes ...]. All short paths use the same stable order.
+fn group_record() -> u32 {
     let job: u32 = id();
     let jobs: u32 = param(13);
     if job >= jobs {
-        return;
+        return 0;
     }
     let ids: u32 = param(9);
     let record: u32 = param(14) + job * 10;
@@ -103,7 +103,7 @@ fn matrix_group() {
     }
     if (rank & 7) != 0 {
         store(record + 1, 0);
-        return;
+        return 0;
     }
     store(record, expert);
     let mut count: u32 = 0;
@@ -118,4 +118,21 @@ fn matrix_group() {
         i += 1;
     }
     store(record + 1, count);
+    return count;
+}
+
+fn matrix_group() {
+    group_record();
+}
+
+// Short expert-up tiles have a whole number of eight-block pack groups.
+// The extra 256-thread group reads only the routed IDs and writes records.
+// No pack group touches those buffers. The branch is uniform across the
+// workgroup so pack_codes_group can use collective shuffles and barriers.
+fn group_pack() {
+    if group() == param(3) / 8 {
+        group_record();
+    } else {
+        pack_codes_group();
+    }
 }

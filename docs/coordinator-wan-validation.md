@@ -14,12 +14,14 @@ Start with the Windows 5090 and two Linux R9700s. Use the same 16,384-token prom
 
 | Run | Pipeline | Local coordinator rows | Worker joining |
 | --- | --- | ---: | --- |
-| A | 16 | 16 | Disabled for a 16-row control |
+| A | 16 | 16 | Negotiated |
 | B | auto | 16 | Negotiated |
 | C | auto | 128 | Same as B |
 | D, optional | auto | 256 | Same as B |
 
-Use A, B, C then C, B, A with equal warm-up on each start. Insert D only after C passes and reserve enough memory for both. If attributing the window alone, include a 16-frame run with joining enabled. Record the actual negotiated depth, resident request number, joined width histogram, hold time, coordinator target microbatch and MTP widths. A smaller negotiated window must cause a clear refusal of an incompatible explicit width.
+Run A and B with equal warm-up. Release the resident session between settings so automatic depth is negotiated again. For a separate control with joining disabled, set `MOENET_GPU_JOIN_ROWS=16` at both sites before starting. Hold C and D while investigating the Vulkan output difference at token 515. The live Nano A/B check covered 16 coordinator rows only. Wider Vulkan batches can also require extra VRAM outside the current launch estimate. Record the actual negotiated depth, resident request number, joined width histogram, hold time, coordinator target microbatch and MTP widths. A smaller negotiated window must cause a clear refusal of an incompatible explicit width.
+
+On `d64a58a`, automatic placement chose 10/9/9 with the calibrated `mxfp4-q8` profile. The first and resident requests reached 1,694 and 1,735 prompt tokens/s at depth 16, then 2,112 and 2,282 at automatic depth 128. Generation stayed near 42 tokens/s. All four runs matched on 1,024 generated tokens and 256 checkpoints, including their logit hashes. Windows CPU medians were 86–96% over the four requests. Treat this single sequence as evidence for that route.
 
 Compare checkpoint decisions, generated token IDs, logit hashes, verification batches and rollback, including replay of identical prefixes on a discrepancy. Prefer equality on the same hardware and route. Record the first divergence and stop increasing width on unexplained mismatches. A forced replay and independent free generation answer different questions.
 

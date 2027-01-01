@@ -6,8 +6,8 @@ import {checkPrefill} from '../runtime/wan/decoder.mjs';
 import {gpuPipeline} from '../runtime/wan/lanes.mjs';
 import {maxContext} from '../runtime/wan/network.mjs';
 
-test('GPU trials pipeline five prompt batches by default and honor serial and bounded overrides',()=>{
-  assert.equal(gpuPipeline(),5);
+test('GPU trials default to automatic pipeline depth and honor serial and bounded overrides',()=>{
+  assert.equal(gpuPipeline(),gpuPipeline('auto'));
   for(const n of [1,2,5,8,16]) {
     assert.equal(gpuPipeline(n),n);
     assert.equal(gpuPipeline(String(n)),n);
@@ -16,7 +16,8 @@ test('GPU trials pipeline five prompt batches by default and honor serial and bo
   // The peer's limit wins, whether the depth is explicit or automatic.
   assert.equal(gpuPipeline('auto'),16);
   for(const n of ['auto',16,'12']) assert.equal(gpuPipeline(n,8),8);
-  assert.equal(gpuPipeline(undefined,8),5);
+  assert.equal(gpuPipeline(undefined,8),8);
+  assert.equal(gpuPipeline(undefined,128,16),128);
 });
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
@@ -206,8 +207,8 @@ test('the CLI validates and describes the requested batch shape before GPU admis
     ...(rows?['--rows',rows]:[]),...(depth?['--pipeline',depth]:[]),...(draft?['--draft',draft]:[])],{cwd,encoding:'utf8'}));
   const defaults=describe(16384);
   assert.deepEqual([defaults.prefillRows,defaults.prefillBatches,defaults.pipeline,defaults.draftMode,defaults.maxDraft,
-    defaults.draftPolicy,defaults.rollbackWindow],[16,1024,5,'fixed',4,'fixed-4',7]);
-  assert.deepEqual(describe(16384,'16','5','fixed-4'),defaults);
+    defaults.draftPolicy,defaults.rollbackWindow],[16,1024,16,'fixed',4,'fixed-4',7]);
+  assert.deepEqual(describe(16384,'16','16','fixed-4'),defaults);
   const adaptive=describe(16384,'16','5','adaptive');
   assert.deepEqual([adaptive.draftMode,adaptive.draftPolicy,adaptive.maxDraft,adaptive.rollbackWindow],['adaptive','wan-v1',7,7]);
   const legacy=describe(16384,'8','5','fixed');

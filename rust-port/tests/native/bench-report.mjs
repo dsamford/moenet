@@ -86,10 +86,11 @@ export function checkedRun(dir,plan,exe){
   if(report.traceSha256!==undefined)
     assert.equal(report.traceSha256,createHash('sha256').update(rawTrace).digest('hex'));
   const trace=rawTrace.toString('utf8').trim().split(/\r?\n/).map(line=>JSON.parse(line));
-  const {pairedMs,warmMedianMs,end}=summarize(trace,spec,readFileSync(join(dir,'logits.f32')));
+  const {pairedMs,warmMedianMs,end,launches}=summarize(trace,spec,readFileSync(join(dir,'logits.f32')));
   verifyVectors(trace,spec);
   const log=read('worker.log');
-  assert.equal(dispatched(log,spec,end.verified_blocks,true),report.dispatches);
+  assert.deepEqual(launches,report.launches);
+  assert.equal(dispatched(log,spec,end.verified_blocks,true,launches),report.dispatches);
   assert.deepEqual(report.pairedMs,pairedMs);
   assert.deepEqual(report.end,end);
   const qualified=recheckLoad(report,spec.reference.budget_mib);
@@ -103,7 +104,8 @@ export function checkedRun(dir,plan,exe){
     gpuBusyPct:[report.gpu.busyPct,report.gpuAfter.busyPct],order:['rust','fork'],
     reverseLoad:spec.reverse_load===true,
     load:loadBreakdown(trace),byAllocation:byAllocation(trace,log),
-    firstMs:pairedMs[0],warmMedianMs,warmRoundsMs:pairedMs.slice(1),
+    firstMs:pairedMs[0],warmMedianMs,warmRoundsMs:pairedMs.slice(1),launches,
+    warmMedianMsPerStep:launches&&warmMedianMs.map(t=>t/launches.stepsPerPass),
     warmLatencyReductionPct:qualified?100*(1-warmMedianMs[0]/warmMedianMs[1]):null,
   };
   return {summary,spec,identity:report.gpu.identity,traceSha256:report.traceSha256,
