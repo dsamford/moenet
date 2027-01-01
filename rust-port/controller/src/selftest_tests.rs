@@ -62,7 +62,7 @@ fn a_pass_is_for_one_engine_model_card_and_driver() {
     let device = json!({"backend": "hip", "index": 0, "pci": "1"});
     let card = json!({"product": "Card", "free": 5, "driver": "1"});
     let id = |engine, model, device: &Value, card: &Value, system: &str| {
-        identity(&Subject { engine, model, device: device.clone(), skip: false }, card, &[system.into()]).unwrap()
+        identity(&Subject { engine, model, device: device.clone(), attention: None, skip: false }, card, &[system.into()]).unwrap()
     };
     let first = id(&a, &a, &device, &card, "6.1");
     assert_eq!(first, id(&a, &a, &device, &json!({"product": "Card", "free": 9, "driver": "1"}), "6.1"));
