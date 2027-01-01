@@ -13,6 +13,14 @@ const sha = f => createHash('sha256').update(readFileSync(f)).digest('hex');
 const words = (...v) => { const b = Buffer.alloc(4 * v.length); v.forEach((x, i) => b.writeUInt32LE(x, 4 * i)); return b; };
 const ROUTED = [3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37];
 const count = (first, end) => ROUTED.filter(b => b >= first && b < end).length;
+// Session version 2, see remote_control.rs of the engine.
+const OFFER = 0x32534553, CONTROL = 0x314c5443;
+const [TILE, SAVE, RESTORE, DROP, KEEP, LOAD, FORGET] = [1, 2, 3, 4, 5, 6, 7];
+/** Stands for the history on a card: each reply depends on all rows before it. */
+const history = (state, body) => createHash('sha256').update(state).update(body).digest();
+const EMPTY = Buffer.alloc(32);
+/** What a worker answers: the other bits, and its history in the first bytes. */
+const answer = (state, body) => { const b = Buffer.from(body.map(x => x ^ 255)); state.copy(b); return b; };
 const size = (network, rows) => 16 + rows * 3 * (network === 'wan' ? 3072 + 384 : 4 * 3072);
 
 /** Reads exactly n bytes, or null at a clean end. */
@@ -46,23 +54,49 @@ async function prefill(file) {
   assert.ok(device.budget_mib > 0);
   assert.ok(['auto', 'direct'].includes(device.path)); // without it, the engine takes its slow portable kernels
   process.stdout.write(Buffer.concat([words(0x33474452, count(first, end), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
-    words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0), Buffer.from(a.dflash2_target_sha256, 'hex')]));
+    words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0), Buffer.from(a.dflash2_target_sha256, 'hex'),
+    words(OFFER, a.tile_rows, a.states_mib === 64 ? 4 : 64, a.chats_mib === 0 ? 0 : 1024)]));
   console.error('admission_and_load_ns,5000000');
   const read = reader(process.stdin);
-  let last = 0, batches = 0, resets = 0, all = 0;
+  let last = 0, batches = 0, all = 0, resets = 0, tiles = 0, left = 0, state = EMPTY, last_row = 0, loaded;
+  const states = new Map(), chats = new Map(), controls = {};
   for (let h; (h = await read(16));) {
+    if (h.readUInt32LE(0) === CONTROL) {
+      const seq = h.readUInt32LE(4), what = h.readUInt32LE(8), op = what & 255, slot = what >>> 8, value = h.readUInt32LE(12);
+      assert.ok(seq > last && !left);
+      last = seq;
+      controls[op] = (controls[op] ?? 0) + 1;
+      if (op === TILE) { assert.ok(slot < 2 && value && value <= a.tile_rows); left = value; tiles++; }
+      else if (op === SAVE) { assert.ok(value === last_row && loaded === undefined); states.set(slot, {state, pos: value}); }
+      else if (op === RESTORE) {
+        // Only what this connection has kept.
+        assert.ok(states.get(slot)?.pos === value && !(loaded < value), 'refused control message');
+        ({state} = states.get(slot));
+        [last_row, loaded] = [value, undefined];
+      } else if (op === DROP) assert.ok(states.delete(slot));
+      else if (op === KEEP) { assert.ok(a.chats_mib !== 0 && value && value <= last_row); chats.set(slot, value); }
+      else if (op === LOAD) { assert.ok(value <= chats.get(slot), 'refused control message'); loaded = value; }
+      else { assert.equal(op, FORGET); assert.ok(chats.delete(slot)); }
+      continue;
+    }
     const seq = h.readUInt32LE(4), packed = h.readUInt32LE(12), pos = packed >>> 16, rows = packed & 65535;
     assert.ok(seq > last && h.readUInt32LE(8) === first);
     last = seq;
     batches++;
     all += rows;
-    if (!pos) resets++;
+    if (left) { assert.equal(rows, Math.min(left, 16)); left -= rows; }
+    if (!pos) { resets++; state = EMPTY; }
+    else assert.equal(pos, last_row);
+    assert.equal(loaded, undefined);
+    last_row = pos + rows;
+    // Fails in the middle of its second answer, each time.
+    if (json('cards.json').flaky === device.index && resets > 1) throw Error('a card fell over');
     const body = Buffer.from(await read(size(a.network, rows) - 16));
-    for (let i = 0; i < body.length; i++) body[i] ^= 255;
-    process.stdout.write(Buffer.concat([h, body]));
+    state = history(state, body);
+    process.stdout.write(Buffer.concat([h, answer(state, body)]));
   }
   console.error('segment_total,' + [batches, all, 1000 * batches, 0]);
-  appendFileSync('events', JSON.stringify({end: {first, batches, resets}}) + '\n');
+  appendFileSync('events', JSON.stringify({end: {first, batches, resets, tiles, controls}}) + '\n');
 }
 
 async function serve(file) {
@@ -89,35 +123,86 @@ async function serve(file) {
   const open = async () => {
     links = connect();
     for (const l of links) {
-    const b = await l.read(88);
+    const b = await l.read(104);
     if (!b) { lost = l; if (!served) gone(l, 'no link'); return false; }
     assert.equal(b.readUInt32LE(4), count(l.first, l.end));
     assert.equal(b.readUInt32LE(8), plan.capacity);
-    assert.equal(b.subarray(56).toString('hex'), plan.shards[0].sha256);
+    assert.equal(b.subarray(56, 88).toString('hex'), plan.shards[0].sha256);
+    assert.equal(b.readUInt32LE(88), OFFER);
+    [l.tile, l.slots, l.chunks] = [92, 96, 100].map(i => b.readUInt32LE(i));
     }
     return up = true;
   };
   const close = () => {
     up = false;
-    for (const l of links) console.error('remote_total,' + [l.first, l.end, l.seq, l.seq, 0, 100, 200]);
+    for (const l of links) console.error('remote_total,' + [l.first, l.end, l.frames, l.frames, 0, 100, 200]);
     for (const l of links) l.p.stdin.end(); return Promise.all(links.map(l => l.ended));
   };
   if (!await open()) return fail('no worker');
   served = true;
   console.error('serving,' + config.listen);
-  const once = async rows => {
-    for (let pos = 0; pos < 64; pos += rows) for (const l of links) {
-      const body = Buffer.alloc(size(l.network, rows) - 16, pos + 1), head = words(0x3147534d, ++l.seq, l.first, pos << 16 | rows);
-      l.p.stdin.write(Buffer.concat([head, body]));
+  const control = (l, op, slot, value) => l.p.stdin.write(words(CONTROL, ++l.seq, op | slot << 8, value));
+  /** Rows of text `text`, in frames that are all on their way together. */
+  const frames = async (l, text, from, rows) => {
+    const sent = [];
+    for (let pos = from; pos < from + rows; pos += 16) {
+      const n = Math.min(16, from + rows - pos), body = Buffer.alloc(size(l.network, n) - 16, text + pos);
+      sent.push([words(0x3147534d, ++l.seq, l.first, pos << 16 | n), body]);
+      l.p.stdin.write(Buffer.concat(sent.at(-1)));
+      l.frames = (l.frames ?? 0) + 1;
+    }
+    for (const [head, body] of sent) {
       const reply = await l.read(16 + body.length);
       if (!reply) return false;
       assert.deepEqual(reply.subarray(0, 16), head);
-      assert.ok(reply.subarray(16).every(x => x === (pos + 1 ^ 255)));
+      l.state = history(l.state, body);
+      assert.ok(reply.subarray(16).equals(answer(l.state, body)), 'another history');
+    }
+  };
+  const once = async rows => {
+    for (const l of links) l.state = EMPTY;
+    for (let pos = 0; pos < 64; pos += rows) for (const l of links) if (await frames(l, 1, pos, rows) === false) return false;
+  };
+  // Two chats take turns. Each one goes on from its state on the workers.
+  // That only works on one and the same connection.
+  const chats = async () => {
+    const tile = Math.min(...links.map(l => l.tile)), waiting = Math.min(...links.map(l => l.chunks)) > 0;
+    const read = async (chat, from, rows) => {
+      for (const l of links) { control(l, TILE, 0, rows); if (await frames(l, 100 * chat, from, rows) === false) return false; }
+    };
+    const change = (now, next, end) => links.forEach(l => {
+      if (now !== undefined && waiting) control(l, KEEP, now, end);
+      if (next === undefined) return;
+      if (waiting) control(l, LOAD, next, end);
+      control(l, RESTORE, next, end);
+      l.state = l.kept[next];
+    });
+    const save = (chat, pos) => links.forEach(l => { control(l, SAVE, chat, pos); (l.kept ??= [])[chat] = l.state; });
+    let end = tile + 16;
+    for (const chat of [0, 1]) {
+      links.forEach(l => { l.state = EMPTY; });
+      if (await read(chat, 0, tile) === false || await read(chat, tile, 16) === false) return false;
+      save(chat, end);
+      change(chat, undefined, end);
+    }
+    for (const chat of [0, 1, 0]) {
+      // Chat 0 is one answer longer at its second turn.
+      const from = chat ? tile + 16 : end;
+      change(undefined, chat, from);
+      for (const l of links) if (await frames(l, 100 * chat, from, 4) === false) return false;
+      if (!chat) end = from + 4;
+      save(chat, from + 4);
+      change(chat, undefined, from + 4);
+    }
+    for (const chat of [0, 1]) for (const l of links) {
+      control(l, DROP, chat, 0);
+      if (waiting) control(l, FORGET, chat, 0);
     }
   };
   // Several answers on the same connections.
   const three = async () => {
     for (const rows of [16, 4, 16]) if (await once(rows) === false) return;
+    if (await chats() === false) return;
     for (const n of [64, 32, 16]) console.error('answer,' + n + ',0,8,10,20,length\ndraft,4,8,' + n / 16);
     console.error('answered,3');
   };

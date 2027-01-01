@@ -100,6 +100,22 @@ pub struct Allowed {
     pub chats_mib: Option<u64>,
 }
 
+impl Allowed {
+    /// What an assignment may cost apart from the card, for the owner's log.
+    /// The engine sets the last two itself if they are missing.
+    pub fn memory(&self) -> String {
+        let chats = match self.chats_mib {
+            Some(n) => n.to_string(),
+            None => format!("a quarter of the free memory (at most {CHATS})"),
+        };
+        format!("{} for batches + {} for states + {chats} for waiting chats", self.available_mib, self.states_mib.unwrap_or(STATES))
+    }
+}
+
+/// The engine's own limits in MiB, see SERVICE.md.
+const STATES: u64 = 1024;
+const CHATS: u64 = 4096;
+
 pub fn rows() -> u32 {
     512
 }

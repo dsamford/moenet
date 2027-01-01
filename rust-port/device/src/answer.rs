@@ -139,6 +139,22 @@ pub(crate) struct Answer {
     pub(crate) prefixes: Vec<(usize, u32, String)>,
     pub(crate) decode_logits: String,
 }
+impl Answer {
+    /// The client left before any row was computed.
+    fn cancelled(since: Instant) -> Self {
+        Self {
+            tokens: vec![],
+            stop: Stop::Cancelled,
+            reused: 0,
+            end: 0,
+            prefilled: Duration::ZERO,
+            decoded: since.elapsed(),
+            tiles: None,
+            prefixes: vec![],
+            decode_logits: String::new(),
+        }
+    }
+}
 
 /// What the plan decides before anything is loaded.
 pub(crate) struct Setup {
@@ -575,21 +591,20 @@ impl Loaded {
         if turn.prompt.iter().any(|&id| id as usize >= VOCAB) {
             return Err("prompt ID outside the vocabulary".into());
         }
+        // From here on a cancelled answer finishes at least one tile. So a worker
+        // never copies chats back and forth without rows to compute.
+        if sink.cancelled() {
+            return Ok(Answer::cancelled(turn.clock));
+        }
         // Nothing counts as known while tiles run. An early return or an
         // unwinding panic leaves the empty line.
         let mut line = self.line.take();
-        let Some(new) = self.links.ready(&mut self.stages, || sink.cancelled())? else {
-            return Ok(Answer {
-                tokens: vec![],
-                stop: Stop::Cancelled,
-                reused: 0,
-                end: 0,
-                prefilled: Duration::ZERO,
-                decoded: turn.clock.elapsed(),
-                tiles: None,
-                prefixes: vec![],
-                decode_logits: String::new(),
-            });
+        let waiting = self.chats.waiting();
+        let links = self
+            .links
+            .ready(&mut self.stages, &waiting, || sink.cancelled());
+        let Some(new) = links? else {
+            return Ok(Answer::cancelled(turn.clock));
         };
         // A new worker knows nothing of the rows before.
         if new {
@@ -804,7 +819,7 @@ impl Loaded {
                 let still = audit || draft.is_some();
                 let next = |mut input: Vec<f32>| {
                     // No new tile after a cancel. The cards then run dry.
-                    if sink.cancelled() {
+                    if fed > from && sink.cancelled() {
                         return Ok(None);
                     }
                     let Some(to) = ends.next() else {
@@ -869,7 +884,7 @@ impl Loaded {
         let begin = pos;
         for &to in bounds.iter().filter(|&&n| n > begin) {
             let chunk = &prompt[pos..to];
-            if sink.cancelled() {
+            if pos > from && sink.cancelled() {
                 finish!(vec![], Stop::Cancelled, start.elapsed(), String::new());
             }
             if marks.contains(&pos) && !line.holds(pos) {
