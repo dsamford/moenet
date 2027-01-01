@@ -398,3 +398,15 @@ fn pauses_with_the_keep_awake_thread() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
+
+/// The keep-awake thread asks for residency after half a second.
+#[test]
+fn a_new_buffer_during_a_pause() {
+    let mut run = Run::open();
+    run.launch(false, 0, 1, 2, 3);
+    run.check();
+    run.gpu.alloc(64).unwrap();
+    std::thread::sleep(Duration::from_millis(900));
+    run.launch(false, 3, 2, 1, 0);
+    run.check();
+}

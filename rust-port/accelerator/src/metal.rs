@@ -194,15 +194,20 @@ impl Residency {
     }
     /// Before a command buffer is sent: make new buffers resident now.
     fn update(&mut self) {
-        if std::mem::take(&mut self.changed) {
-            // SAFETY: a live set. Changes count from commit on.
-            unsafe { msg!(self.set.0,"commit";()) }
+        if self.changed {
             self.request();
         }
     }
-    fn request(&self) {
-        // SAFETY: a live set.
-        unsafe { msg!(self.set.0,"requestResidency";()) }
+    /// Also for the keep-awake thread, which may come between a new buffer
+    /// and the next command buffer.
+    fn request(&mut self) {
+        // SAFETY: a live set. Changes count from commit on.
+        unsafe {
+            if std::mem::take(&mut self.changed) {
+                msg!(self.set.0,"commit";());
+            }
+            msg!(self.set.0,"requestResidency";())
+        }
     }
 }
 impl Drop for Residency {
