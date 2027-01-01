@@ -521,6 +521,13 @@ impl Device {
                 t.launches[index] += 1;
             }
         }
+        // The same dispatch for weights with BF16 scales has its own entry.
+        let name = match name {
+            "matrix_project" if packed[7] >= 40 => "matrix_project_bf16",
+            "matrix_bundle" if packed[7] >= 40 => "matrix_bundle_bf16",
+            "matrix_vocab16" if packed[7] >= 40 => "matrix_vocab16_bf16",
+            _ => name,
+        };
         let kernels = &mut self.kernels;
         let module = self.module;
         self.ctx.run(|api| {
@@ -534,7 +541,7 @@ impl Device {
                     (api.function)(&mut k, module, symbol.as_ptr())
                 })?;
                 kernels.insert(name.into(), k);
-                if name == "matrix_vocab16" {
+                if matches!(name, "matrix_vocab16" | "matrix_vocab16_bf16") {
                     eprintln!(
                         "cuda_vocab16,blocks,{},groups,{},threads,{threads}",
                         packed[4] / 32,
@@ -571,12 +578,15 @@ impl Device {
                     if matches!(
                         name,
                         "matrix_project"
+                            | "matrix_project_bf16"
                             | "matrix_project_sixteen"
                             | "matrix_pack"
                             | "matrix_bundle"
+                            | "matrix_bundle_bf16"
                             | "matrix_bundle16"
                             | "matrix_bundle_sixteen"
                             | "matrix_vocab16"
+                            | "matrix_vocab16_bf16"
                     ) {
                         0
                     } else {
