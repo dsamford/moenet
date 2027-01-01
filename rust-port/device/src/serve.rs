@@ -123,6 +123,8 @@ struct Usage {
     prefill: Duration,
     decode: Duration,
     rows: [u32; 3],
+    /// Only for an answer that reached a limit: which one.
+    limited_by: Option<&'static str>,
 }
 impl Usage {
     fn json(self) -> Value {
@@ -137,6 +139,9 @@ impl Usage {
         let ms = |t: Duration| t.as_micros() as f64 / 1000.;
         out["timings"] = json!({"prompt_ms":ms(self.prefill),"predicted_ms":ms(self.decode)});
         out["moenet"] = json!({"batch_rows":batch,"coordinator_rows":width,"pipeline":depth});
+        if let Some(limit) = self.limited_by {
+            out["moenet"]["limited_by"] = json!(limit);
+        }
     }
 }
 
@@ -258,6 +263,7 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         prefill: a.prefilled,
         decode: a.decoded - a.prefilled,
         rows: loaded.rows(),
+        limited_by: matches!(a.stop, Stop::Cap).then_some(ask.limit),
     };
     let (finish, event) = match a.stop {
         Stop::Eog if live.reply.calls() > 0 => ("tool_calls", None),
@@ -845,6 +851,7 @@ mod tests {
             prefill: Duration::from_micros(12_345),
             decode: Duration::from_secs(36_000),
             rows: [16, 64, 8],
+            limited_by: Some("max_output"),
         };
         send.send(Event::Done {
             finish: "length",
@@ -875,7 +882,7 @@ mod tests {
         );
         assert_eq!(
             body["moenet"],
-            json!({"batch_rows":16,"coordinator_rows":64,"pipeline":8})
+            json!({"batch_rows":16,"coordinator_rows":64,"pipeline":8,"limited_by":"max_output"})
         );
     }
 }

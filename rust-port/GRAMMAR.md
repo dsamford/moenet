@@ -58,6 +58,21 @@ The result can be a little narrower than the schema. Without `type`, `properties
 
 Between the parts of JSON up to 64 spaces, tabs or line breaks can stand. Raise `json_spaces` if you need very deep indentation. Numbers have up to 64 digits before the point. No key appears twice among the named ones. Repeated names are possible among other keys.
 
+## Limits for the length of an answer
+
+Limits can be large. They are counted, not written out: 950 and 100,000 words need the same small program and about 10 µs for a token. They hold for the answer. What the model thinks before it does not count, unless `constrain` is `all`.
+
+```
+root  ::= word (space word){649,949}
+word  ::= [^ \t\r\n]{1,40}
+space ::= [ \t\r\n]{1,4}
+```
+
+* This means 650 to 950 words. Give `word` and `space` an end as well. Otherwise a model that may not begin another word can go on with the last one, and nothing stops it but the context.
+* It must be clear where one word ends. With `(word space?){650,950}` every letter could begin a new word. Such an answer ends with an error after a few hundred characters.
+* In a schema use `minLength`, `maxLength` (characters), `minItems` and `maxItems`, or count words with `"pattern":"^\\S{1,40}(\\s\\S{1,40}){649,949}$"`. Together with several patterns, lengths of a few thousand characters are refused before the answer begins.
+* Tell the model the limit too. At the upper limit the answer ends in the middle of its thought, and below the lower one it has to go on when it wanted to stop.
+
 ## Tools
 
 A chat request can offer functions in `tools`, in the form of OpenAI's interface. The model is shown their names, descriptions and parameters in its own format. A call must name one of them, and its arguments follow the schema in `parameters`.
@@ -85,4 +100,4 @@ The service does not run anything. Check arguments before you use them: they hav
 
 ## Limits
 
-A grammar or schema has at most 256 KiB and 262,144 program states. The work for a token and for an answer is counted in steps, not in time, so the same request always ends in the same way.
+A grammar or schema has at most 256 KiB and 262,144 program states. The work for a token and for an answer is counted in steps, not in time, and grows with the length of the answer, so the same request always ends in the same way.

@@ -8,9 +8,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(super) const MAX_LIVE: usize = 1024;
-/// Steps for one position and for a whole answer. About 10 ns each.
+/// Steps for one position and for a whole answer. About 10 ns each. An answer
+/// gets more with each token, so its length alone never uses them up.
 pub(super) const POSITION_WORK: u64 = 2_000_000;
 pub(super) const ANSWER_WORK: u64 = 200_000_000;
+pub(super) const TOKEN_WORK: u64 = 2_000;
 /// Start again with the live states once this many sets or frames exist.
 const KEEP: usize = 1 << 18;
 
