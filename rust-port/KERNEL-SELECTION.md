@@ -17,5 +17,5 @@ On gfx1201, `wide` starts above 64 rows (router: above 32) and `ahead` ends at 1
 These choices stay off:
 
 - `online` and `precise` attention and the half-width split change the order of rounded additions. They need the paired 840-question run first.
-- `scan`, `short` and `pack` keep the bits, but no gain is proven. `turn` merges the end of a block with the reads of the next one. It keeps the bits and has not run on a card.
+- `scan`, `short` and `pack` keep the bits, but no gain is proven. `turn` merges the end of a block with the reads of the next one. It keeps the bits, but it was not faster on an R9700.
 - The 2-bit draft matrix is a file in the plan, not a kernel setting.
