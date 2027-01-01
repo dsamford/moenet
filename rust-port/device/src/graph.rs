@@ -1067,8 +1067,7 @@ impl Engine {
             tile[16] += start;
             tile[17] = count;
             tile[20] = parts;
-            // Measured on an R9700: no gain below four rows.
-            if end > top && count >= 4 && self.gpu.gfx1201(r9700::NEAR) && matches!(g, 4 | 8) {
+            if end > top && self.gpu.gfx1201(r9700::NEAR) && matches!(g, 4 | 8) {
                 let mut p = [0u32; 23];
                 p[..21].copy_from_slice(&tile);
                 p[21] = v["indexer.k_norm.weight"];
