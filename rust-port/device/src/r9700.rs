@@ -154,6 +154,41 @@ pub(crate) fn pack_requested() -> Result<bool, String> {
     Ok(false)
 }
 
+/// Set before the first device opens, see `scored_session`.
+#[cfg(feature = "hip")]
+static SCORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The caller's session is of the kind in which `online,precise` passed the
+/// paired 840 questions: Nano with its Q8_0 weights, every card an AMD card in
+/// this machine. The automatic choice then includes them. An explicit profile
+/// and `MOENET_KERNELS=baseline` are not changed.
+pub(crate) fn scored_session() -> Result<(), String> {
+    #[cfg(feature = "hip")]
+    {
+        use crate::driver::selection;
+        use std::sync::atomic::Ordering;
+        let automatic = selection::explicit("MOENET_GFX1201")?.is_none() && !selection::baseline()?;
+        // A later session of the same kind in this process changes nothing.
+        if automatic && !SCORED.load(Ordering::Acquire) {
+            if PROFILE.get().is_some() {
+                return Err("the gfx1201 kernels were chosen before the session".into());
+            }
+            SCORED.store(true, Ordering::Release);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "hip", test))]
+fn automatic(scored: bool) -> &'static str {
+    use crate::driver::selection;
+    if scored {
+        selection::GFX1201_SCORED
+    } else {
+        selection::GFX1201
+    }
+}
+
 #[cfg(feature = "hip")]
 pub(super) fn initialize() -> Result<(), String> {
     PROFILE
@@ -163,7 +198,7 @@ pub(super) fn initialize() -> Result<(), String> {
             let value = match &explicit {
                 Some(value) => value,
                 None if selection::baseline()? => "off",
-                None => selection::GFX1201,
+                None => automatic(SCORED.load(std::sync::atomic::Ordering::Acquire)),
             };
             let flags = parse_profile(value).ok_or("invalid MOENET_GFX1201 profile")?;
             if flags != 0 {
@@ -228,6 +263,12 @@ mod tests {
         let flags = parse_profile(crate::driver::selection::GFX1201).unwrap();
         assert_eq!(flags & (ONLINE | PRECISE | SHORT | PACK | TURN), 0);
         assert_ne!(flags & BESIDE, 0);
+        assert_eq!(automatic(false), crate::driver::selection::GFX1201);
+        // A scored session adds these two and nothing else.
+        assert_eq!(
+            parse_profile(automatic(true)),
+            Some(flags | ONLINE | PRECISE)
+        );
     }
 
     #[test]
