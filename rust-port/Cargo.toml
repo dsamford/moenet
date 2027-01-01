@@ -9,6 +9,7 @@ license = "MIT"
 # Used only by the standalone Rust GPU worker's checkpoint planner.
 device-rows = []
 cuda = ["dep:moenet-cuda-driver"]
+cuda-bounds = ["cuda", "moenet-cuda-driver/bounds"]
 parallel = ["dep:rayon"]
 simd = ["dep:wide", "dep:safe_arch"]
 mapped = ["dep:moenet-checkpoint-map"]

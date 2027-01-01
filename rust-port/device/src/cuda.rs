@@ -14,6 +14,8 @@ mod pinned;
 pub(crate) mod step;
 #[path = "../../cuda-driver/src/sys.rs"]
 mod sys;
+#[cfg(feature = "bounds")]
+pub(crate) use sys::guard;
 // The executable guards are written in the prover's subset.
 #[allow(clippy::manual_is_multiple_of, clippy::manual_range_contains)]
 #[path = "../../vocab_bounds.rs"]

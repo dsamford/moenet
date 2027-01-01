@@ -1,10 +1,13 @@
 //! Direct Rust GPU worker. No Moenet library or system compiler at runtime.
 #[cfg(feature = "cuda")]
 mod cuda;
+#[cfg(feature = "bounds")]
+mod bounds_check;
 // The proof statement and executable use the same remainder expression.
 #[allow(clippy::manual_is_multiple_of)]
 #[path = "../../device_bounds.rs"]
 mod device_bounds;
+mod arena_map;
 mod driver;
 #[path = "../../native-worker/src/lifetime.rs"]
 mod lifetime;
@@ -32,6 +35,10 @@ fn main() -> Result<()> {
     }
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
+        #[cfg(feature = "bounds")]
+        [cmd, model, widths @ ..] if cmd == "bounds" && widths.len() < 2 => {
+            bounds_check::run(Path::new(model), widths.first().map(String::as_str))
+        }
         [cmd, plan] if cmd=="prefill" => prefill::serve(Path::new(plan)),
         #[cfg(feature = "qualification")]
         [cmd,eager,paged,dir] if cmd=="resident-check"=>resident_check::run(Path::new(eager),Path::new(paged),Path::new(dir)),

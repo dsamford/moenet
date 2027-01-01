@@ -369,7 +369,7 @@ fn layout_sized(
     let mut alloc = |n: u32| -> Result<u32> {
         let (start, end) =
             reserve(cursor, u64::from(n)).ok_or("GPU arena exceeds 32-bit word index")?;
-        cursor = end;
+        cursor = crate::arena_map::after(cursor, start, end);
         Ok(start)
     };
     let group_words = if j > 160 {
@@ -790,6 +790,7 @@ impl Engine {
         }
         let fusion = graph::Fusion::select(&gpu, matrix)?;
         eprintln!("kernel_fusion,{fusion:?}");
+        crate::arena_map::publish(plan.words)?;
         let arena = gpu.alloc(plan.words as usize * 4)?;
         let dummy = gpu.alloc(4)?;
         Ok(Self {
@@ -1889,6 +1890,7 @@ mod tests {
             },
         )?;
         let s = plan.s;
+        crate::arena_map::publish(plan.words)?;
         let arena = gpu.alloc(plan.words as usize * 4)?;
         let dummy = gpu.alloc(4)?;
         let mut e = Engine {
