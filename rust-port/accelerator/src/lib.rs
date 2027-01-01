@@ -9,6 +9,8 @@ use std::ops::Range;
 #[macro_use]
 #[path = "../../log_line.rs"]
 mod log_line;
+#[cfg(any(target_os = "macos", test))]
+mod apple_grid;
 mod hip;
 pub use hip::watch::{enable_hip_worker_watchdog, set_hip_cancel_check};
 mod intel;

@@ -398,18 +398,8 @@ impl Driver for Host {
     fn enqueue(&mut self, call: Launch<'_>) -> Result<()> {
         if call.name == MATRIX_PROJECT {
             let (_, columns, threads) = self.matrix.ok_or("Metal matrix unavailable")?;
-            let p = call.params;
-            let batches = if p[8] == 0 { p[13].div_ceil(8) } else { p[13] };
             if call.threads != threads
-                || !matches!(p[7], 8 | 39)
-                || p[4] == 0
-                || !p[4].is_multiple_of(32)
-                || p[5] == 0
-                || p[6] < p[5]
-                || p[8] > 2
-                || p[10] >= p[11]
-                || !(1..=160).contains(&p[13])
-                || p[5].div_ceil(columns).checked_mul(batches) != Some(call.groups)
+                || !super::apple_grid::valid(call.params, columns, call.groups)
             {
                 return Err("invalid native Metal matrix geometry".into());
             }
