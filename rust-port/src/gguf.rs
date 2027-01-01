@@ -2,7 +2,7 @@
 //! Opening validates the directory, not the model identity or payload hashes.
 //! Selected payloads are either copied into vectors or borrowed from an
 //! immutable checkpoint whose mapping outlives every selected view.
-use crate::rad::Rad;
+use crate::rad::{Drafter, Listing, Rad};
 use crate::weights::{row_bytes, DType, Weight};
 use crate::{Family, Result, Weights};
 use std::collections::{BTreeMap, BTreeSet};
@@ -252,10 +252,19 @@ pub struct Gguf<R = File> {
 struct RadSource {
     rad: Rad,
     family: Family,
+    /// Holds the MTP drafter's block instead of the trunk.
+    mtp: bool,
     block: Option<(usize, Weights)>,
 }
 
 impl RadSource {
+    fn whole(&mut self, id: usize) -> Result<Weights> {
+        if self.mtp {
+            return self.rad.load_mtp(self.family);
+        }
+        self.rad.load_block(self.family, id, u64::MAX)
+    }
+
     fn load(&mut self, name: &str) -> Result<Weight> {
         let Some((id, short)) = name
             .strip_prefix("blk.")
@@ -273,7 +282,7 @@ impl RadSource {
         }
         // Free the previous block before reading the next one.
         self.block = None;
-        let mut weights = self.rad.load_block(self.family, id, u64::MAX)?;
+        let mut weights = self.whole(id)?;
         let w = weights
             .map
             .remove(short)
@@ -341,8 +350,50 @@ impl Gguf {
 
     /// Present a RAD file as the single checkpoint of its model.
     pub fn from_rad(rad: Rad, family: Family) -> Result<Self> {
+        let listing = rad.listing(family)?;
+        Self::over_rad(rad, family, listing, false)
+    }
+
+    /// The MTP drafter in the same RAD file, like a GGUF of its own.
+    pub fn mtp(&self) -> Result<Self> {
+        let source = self.rad.as_ref().ok_or("the drafter needs a RAD file")?;
+        let listing = source.rad.mtp_listing(source.family)?;
+        Self::over_rad(source.rad.share()?, source.family, listing, true)
+    }
+
+    fn container(&mut self) -> Result<&mut Rad> {
+        let r = self.rad.as_mut().ok_or("the drafter needs a RAD file")?;
+        Ok(&mut r.rad)
+    }
+
+    /// Whether this is a target that brings its own drafters.
+    pub fn has_drafters(&self) -> bool {
+        self.rad.as_ref().is_some_and(|r| !r.mtp)
+    }
+
+    /// Whether this is the MTP drafter from a target's file.
+    pub fn has_mtp(&self) -> bool {
+        self.rad.as_ref().is_some_and(|r| r.mtp)
+    }
+
+    /// The 2-bit matrix of the MTP drafter in the same file.
+    pub fn draft_head(&mut self, n: usize, k: usize) -> Result<Weight> {
+        self.container()?.draft_head(n, k)
+    }
+
+    /// The DFlash2 drafter in the same file, in the file's own names.
+    pub fn dflash_listing(&self) -> Result<Drafter> {
+        let r = self.rad.as_ref().ok_or("the drafter needs a RAD file")?;
+        r.rad.dflash_listing()
+    }
+
+    pub fn dflash(&mut self, name: &str) -> Result<Weight> {
+        self.container()?.dflash(name)
+    }
+
+    fn over_rad(rad: Rad, family: Family, listing: Listing, mtp: bool) -> Result<Self> {
         let mut tensors = BTreeMap::new();
-        for (name, (kind, [k, n, m])) in rad.listing(family)? {
+        for (name, (kind, [k, n, m])) in listing {
             let bytes = (row_bytes(kind, k)? as u64)
                 .checked_mul(n as u64)
                 .and_then(|b| b.checked_mul(m as u64))
@@ -363,10 +414,15 @@ impl Gguf {
             mapping: None,
             fields: BTreeMap::new(),
             tensors,
-            blocks: (0..family.blocks()).collect(),
+            blocks: if mtp {
+                BTreeSet::from([family.blocks()])
+            } else {
+                (0..family.blocks()).collect()
+            },
             rad: Some(Box::new(RadSource {
                 rad,
                 family,
+                mtp,
                 block: None,
             })),
         })
@@ -794,7 +850,7 @@ impl<R: Read + Seek> Gguf<R> {
             return Err("GGUF block exceeds weight budget".into());
         }
         if let Some(r) = &mut self.rad {
-            return r.rad.load_block(r.family, block, u64::MAX);
+            return r.whole(block);
         }
         let prefix = format!("blk.{block}.");
         let mut selected: Vec<_> = self
