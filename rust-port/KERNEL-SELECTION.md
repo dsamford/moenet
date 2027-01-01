@@ -21,4 +21,5 @@ These choices stay off:
 - `scan` keeps the bits. One launch does the convolution, normalization and
   update of a recurrent mixer. At 2,048 rows it takes 1.9 ms on an R9700
   instead of 3.6 ms in three launches. At 1 to 64 rows there is no clear gain.
+- `quads` (needs `many`) keeps the bits. It shortens the inner loop of `many`. Its gain is not measured yet.
 - The 2-bit draft matrix is a file in the plan, not a kernel setting.

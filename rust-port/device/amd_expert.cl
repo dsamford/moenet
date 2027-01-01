@@ -54,11 +54,11 @@ static inline __attribute__((always_inline)) uint amd_many_mx(uint v) {
 
 // Without p[22] the sums go to a[p[1]][job][p[6]]. With it the activated sums
 // are packed as inputs of the next product, p[20] codes and p[21] scales.
-MN_ENTRY void amd_expert_many(__global uint *a, __global const uint *w, mn_parameters params) {
-    __private const uint *p = params.words;
-    __local uint codes[2][1152]; // [step][job][MANY_PITCH]
-    __local float scales[2][128]; // [step][block][job]
-    __local uint job_ids[64];
+static inline __attribute__((always_inline)) void amd_expert_tile(
+    __global uint *a, __global const uint *w, __private const uint *p,
+    __local uint (*codes)[1152],  // [step][job][MANY_PITCH]
+    __local float (*scales)[128], // [step][block][job]
+    __local uint *job_ids, const bool quads) {
     uint tid = MN_LANE, gid = (uint)get_group_id(0), dim = MN_WIDTH;
     uint lane = tid & 31u, c = lane & 15u, h = lane >> 4, wave = tid >> 5;
     uint across = p[5] / MANY_COLS, tile = gid / across, left = gid % across * MANY_COLS;
@@ -96,20 +96,25 @@ MN_ENTRY void amd_expert_many(__global uint *a, __global const uint *w, mn_param
     }
 // A scale for all lanes of a quad. Exchanges within a quad take one cycle,
 // those within sixteen lanes two.
-#define MANY_SCALE(k) as_float(__builtin_amdgcn_update_dpp( \
+#define MANY_QUAD(k) as_float(__builtin_amdgcn_update_dpp( \
     0, as_int(dx[i][(k) / 4]), ((k) & 3) * 0x55, 15, 15, true))
 // The weight scale d is a power of two, so the first line is exact and the sum
-// has the same bits as with d * MANY_SCALE(k) as one factor.
+// has the same bits as with d * MANY_ROW(k) as one factor.
 #define MANY_ADD(k) { \
     float value = fma(as_float(dot[k]), d, zero); \
-    acc[j][k] = fma(MANY_SCALE(k), value, acc[j][k]); \
+    acc[j][k] = fma(MANY_QUAD(k), value, acc[j][k]); \
 }
+// The same with one exchange in sixteen lanes, for the earlier order of reads.
+#define MANY_ROW(k) \
+    as_float(__builtin_amdgcn_update_dpp(0, as_int(own_dx), 0x150 + k, 15, 15, true))
+#define MANY_ADD_ROW(k) \
+    acc[j][k] = fma(as_float(dot[k]) - 12582912.0f, d * MANY_ROW(k), acc[j][k])
 
     float8 acc[4];
 #pragma unroll
     for (uint j = 0u; j < 4u; ++j) acc[j] = (float8)(0.0f);
     int8 bias = (int8)(MANY_BIAS);
-    MN_KEEP(bias);
+    if (quads) MN_KEEP(bias);
     uint4 x;
     float dx0;
     uint2 now[2], next[2];
@@ -131,7 +136,7 @@ MN_ENTRY void amd_expert_many(__global uint *a, __global const uint *w, mn_param
 #pragma unroll
         for (uint i = 0u; i < 8u; ++i) {
             uint j = i / 2u, b = i & 1u;
-            if (j * 16u < count) {
+            if (quads && j * 16u < count) {
                 // Lane c holds job c; the dots of job h*8+k return in dot[k].
                 __local const uint *row = codes[t] + (j * 16u + c) * MANY_PITCH + b * 8u + h * 2u;
                 __local const float *scale = scales[t] + b * 64u + j * 16u + h * 8u + (c & 3u);
@@ -149,6 +154,18 @@ MN_ENTRY void amd_expert_many(__global uint *a, __global const uint *w, mn_param
 #pragma unroll
             for (uint j = 0u; j < 4u; ++j) {
                 if (j * 16u >= count) break;
+                if (!quads) {
+                    __local const uint *row = codes[t] + (j * 16u + c) * MANY_PITCH + b * 8u + h * 2u;
+                    int2 y0 = as_int2(vload2(0, row)), y1 = as_int2(vload2(2, row));
+                    float own_dx = scales[t][b * 64u + j * 16u + h * 8u + (c & 7u)];
+                    int8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        true, y0, true, w0, (int8)(MANY_BIAS), false);
+                    dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        true, y1, true, w1, dot, false);
+                    MANY_ADD_ROW(0); MANY_ADD_ROW(1); MANY_ADD_ROW(2); MANY_ADD_ROW(3);
+                    MANY_ADD_ROW(4); MANY_ADD_ROW(5); MANY_ADD_ROW(6); MANY_ADD_ROW(7);
+                    continue;
+                }
                 uint i = j * 2u + b;
                 int8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
                     true, x0[i], true, w0, bias, false);
@@ -168,7 +185,9 @@ MN_ENTRY void amd_expert_many(__global uint *a, __global const uint *w, mn_param
 #undef MANY_FETCH
 #undef MANY_PUT
 #undef MANY_WEIGHTS
-#undef MANY_SCALE
+#undef MANY_QUAD
+#undef MANY_ROW
+#undef MANY_ADD_ROW
 #undef MANY_ADD
     if (p[22] == 0u) {
 #pragma unroll
@@ -203,6 +222,21 @@ MN_ENTRY void amd_expert_many(__global uint *a, __global const uint *w, mn_param
                           block, p[20], p[21], p[22]);
         }
     }
+}
+
+MN_ENTRY void amd_expert_many(__global uint *a, __global const uint *w, mn_parameters params) {
+    __local uint codes[2][1152];
+    __local float scales[2][128];
+    __local uint job_ids[64];
+    amd_expert_tile(a, w, params.words, codes, scales, job_ids, false);
+}
+
+// Every read of a step before its arithmetic, and scales shared within quads.
+MN_ENTRY void amd_expert_quads(__global uint *a, __global const uint *w, mn_parameters params) {
+    __local uint codes[2][1152];
+    __local float scales[2][128];
+    __local uint job_ids[64];
+    amd_expert_tile(a, w, params.words, codes, scales, job_ids, true);
 }
 #undef MANY_JOBS
 #undef MANY_COLS

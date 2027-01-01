@@ -610,7 +610,12 @@ impl Engine {
                             let arena = s.expert.ok_or("missing expert output pack")?;
                             params[20..].copy_from_slice(&[arena.codes, arena.scales, blocks]);
                         }
-                        self.launch("amd_expert_many", groups, 256, bank.buffer, &params)?;
+                        let name = if self.gpu.gfx1201(r9700::QUADS) {
+                            "amd_expert_quads"
+                        } else {
+                            "amd_expert_many"
+                        };
+                        self.launch(name, groups, 256, bank.buffer, &params)?;
                         continue;
                     }
                     if let Some((_, _, output_blocks)) = src.expert_pack.filter(|_| mode == 1) {

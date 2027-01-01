@@ -27,12 +27,14 @@ pub(crate) const PRECISE: u32 = 16384;
 pub(crate) const BESIDE: u32 = 2048;
 // Load eight K32 blocks at a time in batches of up to 16 rows. Same bits, opt-in until qualified.
 pub(crate) const AHEAD: u32 = 65536;
-// Read the recurrent vectors eight rows ahead into shared memory. Same bits, opt-in until qualified.
+// Convolution, normalization and update of a recurrent mixer in one launch. Same bits, opt-in until qualified.
 pub(crate) const SCAN: u32 = 4096;
 // Pack activated MXFP4 expert outputs directly into down-projection inputs.
 pub(crate) const PACK: u32 = 131072;
 // Experts in tiles of 64 jobs for wide batches. Same bits, opt-in until qualified.
 pub(crate) const MANY: u32 = 1 << 18;
+// The `many` kernel with a shorter inner loop. Same bits, opt-in until qualified.
+pub(crate) const QUADS: u32 = 1 << 22;
 pub(crate) const MANY_ROWS: u32 = 64;
 const ALL: u32 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
@@ -59,6 +61,7 @@ fn items(value: &str) -> Option<u32> {
             "scan" => SCAN,
             "pack" => PACK,
             "many" => MANY,
+            "quads" => QUADS,
             _ => return None,
         };
         (flags & bit == 0).then_some(flags | bit)
@@ -74,10 +77,21 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
         _ if value.starts_with("all,") => {
             let extra = items(&value[4..])?;
             (extra
-                & !(SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE | AHEAD | SCAN | PACK | MANY)
+                & !(SHORT
+                    | JOINED
+                    | ONLINE
+                    | PRECISE
+                    | WIDE
+                    | BESIDE
+                    | AHEAD
+                    | SCAN
+                    | PACK
+                    | MANY
+                    | QUADS)
                 == 0)
                 .then_some(ALL | extra)
                 .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0)
+                .filter(|bits| bits & QUADS == 0 || bits & MANY != 0)
         }
         _ => items(value)
             .filter(|bits| bits & REUSE == 0 || bits & (DENSE | VOCAB) != 0)
@@ -88,6 +102,7 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
             .filter(|bits| bits & WIDE == 0 || bits & (DENSE | ROUTER) != 0)
             .filter(|bits| bits & AHEAD == 0 || bits & (DENSE | EXPERTS) != 0)
             .filter(|bits| bits & (PACK | MANY) == 0 || bits & EXPERTS != 0)
+            .filter(|bits| bits & QUADS == 0 || bits & MANY != 0)
             .filter(|bits| bits & SCAN == 0 || bits & RECURRENT != 0),
     }
 }
@@ -182,7 +197,7 @@ mod tests {
     #[test]
     fn the_gfx1201_default_keeps_the_bits() {
         let flags = parse_profile(crate::driver::selection::GFX1201).unwrap();
-        assert_eq!(flags & (ONLINE | PRECISE | SHORT | PACK | SCAN), 0);
+        assert_eq!(flags & (ONLINE | PRECISE | SHORT | PACK | SCAN | QUADS), 0);
         assert_ne!(flags & BESIDE, 0);
     }
 
@@ -236,9 +251,22 @@ mod tests {
         assert_eq!(parse_profile("all,many"), Some(ALL | MANY));
         assert_eq!(parse_profile("all,pack,many"), Some(ALL | PACK | MANY));
         assert_eq!(parse_profile("many"), None);
+        assert_eq!(parse_profile("all,many,quads"), Some(ALL | MANY | QUADS));
+        assert_eq!(parse_profile("all,quads"), None);
+        assert_eq!(parse_profile("experts,quads"), None);
         assert_eq!(parse_profile("dense,pack"), None);
         assert_eq!(
-            ALL & (SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE | AHEAD | SCAN | PACK | MANY),
+            ALL & (SHORT
+                | JOINED
+                | ONLINE
+                | PRECISE
+                | WIDE
+                | BESIDE
+                | AHEAD
+                | SCAN
+                | PACK
+                | MANY
+                | QUADS),
             0
         );
         for invalid in [
