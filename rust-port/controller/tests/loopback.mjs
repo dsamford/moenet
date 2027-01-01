@@ -683,7 +683,7 @@ const cases = {
     running[2].kill('SIGTERM');
     await running[2].done;
     running[2] = work(states[2], {args: allow(2)});
-    await run.line('moenet_session,changed', 90_000);
+    await run.line('moenet_session,changed', 180_000);
     await answers(2);
     const last = run.log.filter(l => l.startsWith('moenet_range,')).slice(-2).map(l => l.split(',')[1]);
     assert.deepEqual(last.sort(), [ids[0], ids[2]].sort());
@@ -699,7 +699,7 @@ const cases = {
     running[2].kill('SIGKILL');
     await running[2].done;
     running[2] = work(states[2], {args: allow(2, {capacity: 4096})});
-    await until(() => run.log.filter(l => l === 'moenet_session,changed').length === 2, 'another chain', 90_000);
+    await until(() => run.log.filter(l => l === 'moenet_session,changed').length === 2, 'another chain', 180_000);
     await answers(3);
     rmSync(join(root, 'both'));
     assert.match(run.log.join('\n'), /doesn't allow this assignment/);
@@ -770,7 +770,8 @@ const cases = {
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
     // Its engine starts now, but fails during every second answer. It comes
-    // back each time, and after three losses others take its layers.
+    // back each time, and after three losses others take its layers. After the
+    // third one it's away at each look, and the healthy worker for 8 s too.
     delete cards.broken;
     cards.flaky = 2;
     set();
@@ -779,12 +780,25 @@ const cases = {
     run = plan({required: []});
     await run.line('moenet_serving,');
     assert.ok(first(run), 'the fast worker takes part');
-    await run.line('moenet_session,changed', 120_000);
+    const [[, from], [healthy]] = run.log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).map(l => l.split(',').slice(1))
+      .sort(([id]) => id === ids[2] ? -1 : 1);
+    await until(() => run.log.filter(l => l.startsWith(`remote_lost,${from},`)).length >= 3, 'three losses', 60_000);
+    const at = ids.indexOf(healthy), third = Date.now();
+    for (const i of [2, at]) running[i].kill('SIGKILL');
+    for (const i of [2, at]) await running[i].done;
+    await new Promise(r => setTimeout(r, 8000));
+    running[at] = work(states[at], {args: allow(at)});
+    await run.line('moenet_session,changed', 180_000);
+    console.log(`  another chain ${((Date.now() - third) / 1000).toFixed(0)} s after the third loss`);
     await run.line('answered,3');
     assert.match(run.log.join('\n'), new RegExp('moenet_doubt,' + ids[2] + ',its part failed repeatedly,left out'));
+    assert.ok(!run.log.join('\n').includes('repeatedly,used'));
+    assert.ok(!first({log: run.log.slice(run.log.indexOf('moenet_session,changed'))}), 'the failing worker is left out');
     assert.ok(run.log.filter(l => l.startsWith('remote_back,')).length >= 2);
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
+    running[2] = work(states[2], {args: allow(2, {layer_ms: {prompt: 0.1, answer: 0.1}, states_mib: 64, chats_mib: 0})});
+    await ready(s, ids[2]);
     delete cards.flaky;
     cards.broken = 2;
     set();

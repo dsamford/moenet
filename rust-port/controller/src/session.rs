@@ -14,7 +14,7 @@ use moenet_transport::verify;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -369,6 +369,7 @@ fn file_digest(path: &Path) -> Result<String> {
 
 pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) -> Result<()> {
     let s = Session::open(path)?;
+    platform::one_engine(&folder)?;
     match s.link_format {
         Format::Float32 => eprintln!("moenet_format,float32"),
         Format::Int8 => eprintln!("moenet_format,int8,not yet proven by the 840 questions in this engine"),
@@ -475,8 +476,7 @@ async fn once(
     let config = write(folder, s, &chosen)?;
     let mut engine = Command::new(&s.engine.file);
     // Ctrl-C in a terminal is for this program only.
-    #[cfg(unix)]
-    engine.process_group(0);
+    let ask = platform::engine(&mut engine)?;
     let mut child = engine
         .arg("serve")
         .arg(&config)
@@ -512,7 +512,10 @@ async fn once(
         c = replacement(folder, s, &chosen, &broken, doubts) => Some(c),
     };
     let serving = serving.get().is_some();
-    if !finish(&mut child, stdin, serving).await? {
+    if serving {
+        starts.loads.clear();
+    }
+    if !finish(&mut child, stdin, &ask, serving).await? {
         // After a lost worker, and while it loads, an engine often can't end
         // without an error. It has ended, and that is enough here.
         if next.is_none() && serving {
@@ -567,11 +570,14 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
         let failing: Vec<&str> = chosen.failing(broken).collect();
         if failing.is_empty() && broken.lock().unwrap().down.is_empty() {
             since = None;
+            (pause, looks) = (LOOK, 0);
+            said.clear();
             continue;
         }
         let blamed: Vec<&str> = chosen.refusing(broken).chain(failing.iter().copied()).collect();
         match all_here(folder, chosen).await {
-            Ok(true) if !blamed.is_empty() => {
+            // One that fails again and again may be away at each look.
+            Ok(here) if here && !blamed.is_empty() || !failing.is_empty() => {
                 since = None;
                 blamed.iter().filter(|id| !doubts.about(id)).for_each(|id| doubts.add(id, 2));
             }
@@ -582,6 +588,7 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             Ok(false) if since.get_or_insert_with(Instant::now).elapsed() > AWAY => (),
             _ => continue,
         }
+        settled(folder, chosen, &failing).await;
         match prepare(folder, s, &chosen.all, doubts).await {
             // With fewer layers, a worker that refuses its part may take it.
             // One that fails again and again wouldn't get better. Another
@@ -596,15 +603,17 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             // Loading everything again for the same chain helps nobody.
             Ok(c) if c.chain() != chosen.chain() => return c,
             Ok(_) => eprintln!("moenet_waiting,there is no better chain than the present one"),
-            // Others may be connecting again right now. Each look measures
-            // their links, so the pauses grow.
+            // Each look measures the links, so later the pauses grow.
             Err(e) => {
                 let e = e.to_string();
                 if e != said {
                     eprintln!("moenet_waiting,{e}");
                     said = e;
                 }
-                pause = (pause * 2).min(AWAY);
+                looks += 1;
+                if looks > 6 {
+                    pause = (pause * 2).min(AWAY);
+                }
                 continue;
             }
         }
@@ -615,12 +624,35 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
     }
 }
 
-/// Whether every worker of the chain is connected.
-async fn all_here(folder: &Path, chosen: &Chosen) -> Result<bool> {
+/// The workers of the chain that are connected.
+async fn here(folder: &Path, chosen: &Chosen) -> Result<Vec<String>> {
     let (_, list) = call(folder, json!({"command": "list"})).await?;
     let workers = list["workers"].as_array().ok_or("no workers")?;
     let here = |id: &str| workers.iter().any(|w| w["id"] == id && ["ready", "running"].iter().any(|s| w["status"] == *s));
-    Ok(chosen.plan.ranges.iter().all(|r| here(&chosen.all[r.worker].id)))
+    let chain = chosen.plan.ranges.iter().map(|r| &chosen.all[r.worker].id);
+    Ok(chain.filter(|id| here(id)).cloned().collect())
+}
+
+async fn all_here(folder: &Path, chosen: &Chosen) -> Result<bool> {
+    Ok(here(folder, chosen).await?.len() == chosen.plan.ranges.len())
+}
+
+/// A lost link ends all links of a session, so for a moment healthy workers
+/// are away too. This waits until all that were seen meanwhile are here at
+/// the same time, for 10 s at most.
+async fn settled(folder: &Path, chosen: &Chosen, failing: &[&str]) {
+    let began = Instant::now();
+    let others = chosen.plan.ranges.len().saturating_sub(failing.len());
+    let mut seen = HashSet::new();
+    while began.elapsed() < LOOK * 2 {
+        let mut now: HashSet<String> = here(folder, chosen).await.unwrap_or_default().into_iter().collect();
+        now.retain(|id| !failing.contains(&id.as_str()));
+        seen.extend(now.iter().cloned());
+        if now.len() == others || began.elapsed() > LOOK && now == seen {
+            return;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
 }
 
 async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts) -> Result<Chosen> {
@@ -654,11 +686,11 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
 
 /// The engine ends its links in order. It is never killed: a card may be
 /// working. False if it reported an error.
-async fn finish(child: &mut Child, stdin: Option<ChildStdin>, serving: bool) -> Result<bool> {
+async fn finish(child: &mut Child, stdin: Option<ChildStdin>, ask: &platform::Stop, serving: bool) -> Result<bool> {
     drop(stdin);
     if !serving {
         // While it loads, it doesn't look at its input yet.
-        platform::stop(child)?;
+        ask.ask(child)?;
     }
     loop {
         match timeout(STABLE, child.wait()).await {
