@@ -134,7 +134,15 @@ impl Card {
         if self.product.is_empty() || self.product != gpu.name() {
             return Err("physical GPU product mismatch".into());
         }
-        if let Some(address) = &self.pci {
+        if self.backend == "metal" {
+            // A Mac has one GPU and no PCI address. The driver names it metal:0.
+            if multi {
+                return Err("a Metal plan has one device".into());
+            }
+            if self.index != 0 || self.pci.as_ref().is_some_and(|p| gpu.pci().as_ref() != Some(p)) {
+                return Err("mismatched Metal device".into());
+            }
+        } else if let Some(address) = &self.pci {
             let found = Pci::parse(&gpu.pci().ok_or("device has no PCI binding")?)?;
             if Pci::parse(address)? != found || !seen.insert(found) {
                 return Err("duplicate or mismatched PCI address".into());
