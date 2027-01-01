@@ -1,16 +1,16 @@
 //! One persistent residual worker. The caller owns network negotiation and
 //! supplies the authenticated local plan. Never infer a prompt from its width.
 use crate::driver::r9700::{self, Attention};
-use crate::{open_shards, stage, Artifact, Segment, Stage};
+use crate::{Artifact, Segment, Stage, open_shards, stage};
 use moenet_reference::{
+    Family, Result,
     load::Limits,
     prefill::{self, Offer, Pipeline, Window},
-    Family, Result,
 };
 use serde::Deserialize;
 use stage::generate::answer::{
-    chats::{self, Parked},
     Parts,
+    chats::{self, Parked},
 };
 use stage::remote_wire::control::{self, Control};
 use std::{
@@ -131,9 +131,9 @@ impl Admission {
         let end = self.more.last().unwrap_or(stage).end;
         let routes = f.routed();
         if !routes.contains(&stage.first)
-            || !self.chain().all(|s| {
-                s.end > s.first && (routes.contains(&s.end) || s.end == f.blocks() - 2)
-            })
+            || !self
+                .chain()
+                .all(|s| s.end > s.first && (routes.contains(&s.end) || s.end == f.blocks() - 2))
             || !self.chain().zip(&self.more).all(|(a, b)| a.end == b.first)
             || !matches!(self.rollback, 3 | 7)
             || (self.cross_batch && f == Family::Flash)
@@ -422,7 +422,9 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     )?];
     for s in &plan.more {
         let limits = settings.limits(width);
-        gpus.push(Segment::new(s, family, &mut files, limits, true, &mut used)?);
+        gpus.push(Segment::new(
+            s, family, &mut files, limits, true, &mut used,
+        )?);
     }
     Segment::connect(&mut gpus)?;
     drop(files);
@@ -446,7 +448,7 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     let mut states = Vec::new();
     let mut parked = Parked::default();
     if remote.is_some() {
-        let precise = gpu.precise()?;
+        let precise = stage::generate::remote::one_kind(gpus.iter().map(Segment::precise))?;
         if plan
             .attention
             .is_some_and(|kind| precise != (kind == Attention::Precise))
@@ -517,7 +519,8 @@ pub(super) fn serve(path: &Path) -> Result<()> {
             parked.active.cut(pos as usize);
             let remote = remote.map(|c| if frame.plain { c.plain() } else { c });
             if let Some(c) = remote {
-                gpus.iter_mut().for_each(|g| g.collect_readouts(c.mask != 0));
+                gpus.iter_mut()
+                    .for_each(|g| g.collect_readouts(c.mask != 0));
             }
             for gpu in &mut gpus {
                 match frame.action {
@@ -526,12 +529,8 @@ pub(super) fn serve(path: &Path) -> Result<()> {
                     wire::Action::Append => (),
                 }
             }
-            let (data, products) = Segment::border_pipeline(
-                &mut gpus,
-                pos as usize,
-                x,
-                frame.incoming.as_ref(),
-            )?;
+            let (data, products) =
+                Segment::border_pipeline(&mut gpus, pos as usize, x, frame.incoming.as_ref())?;
             let extra = match (&outgoing, products) {
                 (Some(session), Some(m)) => {
                     session.validate(frame.rows as usize, &m)?;
@@ -620,7 +619,7 @@ impl Admission {
         if kind == Attention::Exact {
             return Ok(());
         }
-        if family != Family::Nano || !self.stage.scored() {
+        if family != Family::Nano || !self.stage.scored() || !self.more.iter().all(Stage::scored) {
             return Err("precise attention needs Nano with whole layers on R9700s".into());
         }
         if contract.packed() {

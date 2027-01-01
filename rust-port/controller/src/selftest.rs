@@ -187,7 +187,7 @@ fn attends(block: usize) -> bool {
 /// The attention kernels that a session can ask this card for. None: an engine
 /// that can't be told.
 fn kinds(card: &Value, path: &str, owner: Option<Attention>) -> Vec<Option<&'static str>> {
-    match offer::attention(card, path, owner) {
+    match offer::attention(std::slice::from_ref(card), path, owner) {
         Some(Attention::Precise) => vec![Some("exact"), Some("precise")],
         Some(Attention::Exact) => vec![Some("exact")],
         None => vec![None],

@@ -361,7 +361,7 @@ impl Links {
     }
 }
 /// The kind of attention of all local layers.
-fn one_kind(mut all: impl Iterator<Item = Result<bool>>) -> Result<bool> {
+pub(crate) fn one_kind(mut all: impl Iterator<Item = Result<bool>>) -> Result<bool> {
     let first = all.next().ok_or("no local layers")??;
     for kind in all {
         if kind? != first {
