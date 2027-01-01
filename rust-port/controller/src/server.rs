@@ -7,6 +7,7 @@
 use crate::{
     crypto::{self, Channel, Role, Says, Secret},
     door::{self, network, source, Arrival, Go, Noise, Sock},
+    link,
     offer::Offer,
     plan::Link,
     platform,
@@ -883,8 +884,8 @@ fn open(hub: &Shared, c: Command, s: platform::Stream) -> std::result::Result<()
         let why = match h.registry.state(code) {
             None => "unknown worker",
             Some((_, _, true)) => "this worker was revoked",
-            Some((_, true, _)) => "this worker already runs a session",
-            Some((false, ..)) => "this worker isn't connected",
+            Some((_, true, _)) => link::BUSY,
+            Some((false, ..)) => link::AWAY,
             _ => "this worker has another identity",
         };
         return Err((s, why.into()));
@@ -895,6 +896,6 @@ fn open(hub: &Shared, c: Command, s: platform::Stream) -> std::result::Result<()
     };
     sent.map_err(|s| {
         h.registry.free(code, session);
-        (s, "this worker isn't connected".into())
+        (s, link::AWAY.into())
     })
 }

@@ -21,7 +21,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::{Child, ChildStdin, Command},
-    sync::watch,
+    sync::{mpsc, watch},
     time::{sleep, timeout},
 };
 
@@ -48,6 +48,9 @@ const FAMILY: &str = "nano";
 const TRIES: u32 = 5;
 /// A run of this length counts as a success.
 const STABLE: Duration = Duration::from_secs(60);
+/// A lost worker may come back for so long. Then others may take its layers.
+const AWAY: Duration = Duration::from_secs(30);
+const LOOK: Duration = Duration::from_secs(5);
 
 impl Session {
     fn open(path: &Path) -> Result<Self> {
@@ -89,6 +92,7 @@ impl Session {
     }
 }
 
+#[derive(Clone)]
 struct Candidate {
     id: String,
     fingerprint: String,
@@ -96,13 +100,25 @@ struct Candidate {
     link: Link,
 }
 
-/// Connected workers with a fitting offer. The others are named with a reason.
-async fn candidates(folder: &Path, s: &Session, engine: Option<u32>) -> Result<Vec<Candidate>> {
+/// A chosen chain. Its files are written only when no engine uses the old ones.
+struct Chosen {
+    all: Vec<Candidate>,
+    ranges: Vec<plan::Range>,
+}
+
+/// Connected workers with a fitting offer. The others are named with a reason,
+/// but only the first time. Workers that the running engine still uses can't
+/// answer now, so their last offer counts.
+async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Candidate]) -> Result<Vec<Candidate>> {
     let (_, list) = call(folder, json!({"command": "list"})).await?;
+    let quiet = !old.is_empty();
     let mut all = vec![];
     for w in list["workers"].as_array().into_iter().flatten() {
         let text = |k: &str| w[k].as_str().unwrap_or_default().to_string();
         let (id, fingerprint) = (text("id"), text("fingerprint"));
+        if text("status") == "running" {
+            all.extend(old.iter().find(|c| c.id == id && c.fingerprint == fingerprint).cloned());
+        }
         if text("status") != "ready" {
             continue;
         }
@@ -110,14 +126,14 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>) -> Result<V
         let answer = match call(folder, asked).await {
             Ok((_, v)) => v,
             Err(e) => {
-                eprintln!("moenet_skipped,{id},{e}");
+                skipped(quiet, &id, &e.to_string());
                 continue;
             }
         };
         let offer: Option<Offer> = serde_json::from_value(answer["offer"].clone())?;
         let link: Option<Link> = serde_json::from_value(answer["link"].clone())?;
         let (Some(offer), Some(link)) = (offer, link) else {
-            eprintln!("moenet_skipped,{id},no offer");
+            skipped(quiet, &id, "no offer");
             continue;
         };
         let why = if offer.model_sha256 != s.target()? {
@@ -127,20 +143,28 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>) -> Result<V
         } else if !offer::same_engine((engine, &s.engine.sha256), (offer.session, &offer.engine_sha256)) {
             "another engine version"
         } else {
-            eprintln!(
-                "moenet_offer,{id},{},{} MiB,{:.1} ms,{:.0} Mbit/s to it,{:.0} Mbit/s back",
-                offer.product, offer.budget_mib, link.rtt_ms, link.up_mbps, link.down_mbps
-            );
+            if !quiet {
+                eprintln!(
+                    "moenet_offer,{id},{},{} MiB,{:.1} ms,{:.0} Mbit/s to it,{:.0} Mbit/s back",
+                    offer.product, offer.budget_mib, link.rtt_ms, link.up_mbps, link.down_mbps
+                );
+            }
             all.push(Candidate { id, fingerprint, offer, link });
             continue;
         };
-        eprintln!("moenet_skipped,{id},{why}");
+        skipped(quiet, &id, why);
     }
     Ok(all)
 }
 
+fn skipped(quiet: bool, id: &str, why: &str) {
+    if !quiet {
+        eprintln!("moenet_skipped,{id},{why}");
+    }
+}
+
 /// Writes the files of one session and returns the engine's configuration.
-fn write(folder: &Path, s: &Session, all: &[Candidate], ranges: &[plan::Range]) -> Result<PathBuf> {
+fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<PathBuf> {
     let dir = std::path::absolute(state::folder(folder))?.join("session");
     platform::private_dir(&dir)?;
     let transport = std::env::current_exe()?;
@@ -171,6 +195,10 @@ fn write(folder: &Path, s: &Session, all: &[Candidate], ranges: &[plan::Range]) 
     }
     let mut config = s.serve.clone();
     config["remote"] = remote.into();
+    // Windows has no signal for this, so the engine gets the end of its input.
+    if cfg!(windows) {
+        config["stop_with_stdin"] = true.into();
+    }
     let file = dir.join("serve.json");
     state::save(&file, &config)?;
     Ok(file)
@@ -183,10 +211,16 @@ fn file_digest(path: &Path) -> Result<String> {
 pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) -> Result<()> {
     let s = Session::open(path)?;
     let mut failures = 0;
+    let mut next = None;
     loop {
         let began = Instant::now();
-        match once(&folder, &s, &mut stop).await {
-            Ok(()) => return Ok(()),
+        match once(&folder, &s, next.take(), &mut stop).await {
+            Ok(None) => return Ok(()),
+            Ok(chosen) => {
+                next = chosen;
+                failures = 0;
+                continue;
+            }
             Err(e) if e.is::<Final>() => return Err(e),
             Err(e) => eprintln!("moenet_session,failed,{e}"),
         }
@@ -202,12 +236,17 @@ pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) 
     }
 }
 
-/// Ok after the owner's stop. An engine that ends by itself is an error.
-async fn once(folder: &Path, s: &Session, stop: &mut watch::Receiver<bool>) -> Result<()> {
-    let config = tokio::select! {
-        r = prepare(folder, s) => r?,
-        _ = stop.wait_for(|s| *s) => return Ok(()),
+/// None after the owner's stop, or the chain for the next engine. An engine
+/// that ends by itself is an error.
+async fn once(folder: &Path, s: &Session, next: Option<Chosen>, stop: &mut watch::Receiver<bool>) -> Result<Option<Chosen>> {
+    let chosen = match next {
+        Some(c) => c,
+        None => tokio::select! {
+            r = prepare(folder, s, &[]) => r?,
+            _ = stop.wait_for(|s| *s) => return Ok(None),
+        },
     };
+    let config = write(folder, s, &chosen)?;
     let mut child = Command::new(&s.engine.file)
         .arg("serve")
         .arg(&config)
@@ -219,27 +258,61 @@ async fn once(folder: &Path, s: &Session, stop: &mut watch::Receiver<bool>) -> R
     // `wait` would close it, and on Windows that means stop.
     let stdin = child.stdin.take();
     let log = child.stderr.take().ok_or("no log from the engine")?;
-    let log = tokio::spawn(follow(log));
-    let ended = tokio::select! {
-        r = child.wait() => Some(r?),
+    let (lost, mut losses) = mpsc::channel(1);
+    let log = tokio::spawn(follow(log, lost));
+    let next = tokio::select! {
+        r = child.wait() => {
+            let _ = timeout(Duration::from_secs(5), log).await;
+            return Err(format!("the engine ended with {}", r?).into());
+        }
         _ = stop.wait_for(|s| *s) => None,
+        c = replacement(folder, s, &chosen, &mut losses) => Some(c),
     };
-    if let Some(status) = ended {
-        let _ = timeout(Duration::from_secs(5), log).await;
-        return Err(format!("the engine ended with {status}").into());
-    }
     finish(&mut child, stdin).await?;
     let _ = timeout(Duration::from_secs(5), log).await;
-    eprintln!("moenet_session,ok");
-    Ok(())
+    eprintln!("moenet_session,{}", if next.is_some() { "changed" } else { "ok" });
+    Ok(next)
 }
 
-async fn prepare(folder: &Path, s: &Session) -> Result<PathBuf> {
+/// Ends only with a better chain, after a worker was lost and stayed away.
+/// Until then the engine keeps its layers, and uses the old links again once
+/// the worker is back.
+async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, losses: &mut mpsc::Receiver<()>) -> Chosen {
+    loop {
+        if losses.recv().await.is_none() {
+            return std::future::pending().await;
+        }
+        let mut since = Instant::now();
+        loop {
+            match all_here(folder, chosen).await {
+                Ok(true) => break,
+                Ok(false) if since.elapsed() > AWAY => {
+                    if let Ok(c) = prepare(folder, s, &chosen.all).await {
+                        return c;
+                    }
+                    since = Instant::now();
+                }
+                _ => (),
+            }
+            sleep(LOOK).await;
+        }
+    }
+}
+
+/// Whether every worker of the chain is connected.
+async fn all_here(folder: &Path, chosen: &Chosen) -> Result<bool> {
+    let (_, list) = call(folder, json!({"command": "list"})).await?;
+    let workers = list["workers"].as_array().ok_or("no workers")?;
+    let here = |id: &str| workers.iter().any(|w| w["id"] == id && ["ready", "running"].iter().any(|s| w["status"] == *s));
+    Ok(chosen.ranges.iter().all(|r| here(&chosen.all[r.worker].id)))
+}
+
+async fn prepare(folder: &Path, s: &Session, old: &[Candidate]) -> Result<Chosen> {
     let e = s.engine.clone();
     tokio::task::spawn_blocking(move || verify(&e.file, moenet_transport::digest(&e.sha256)?))
         .await?
         .map_err(|_| Final("the engine is missing or changed".into()))?;
-    let all = candidates(folder, s, offer::version(&s.engine.file).await).await?;
+    let all = candidates(folder, s, offer::version(&s.engine.file).await, old).await?;
     if let Some(id) = s.required.iter().find(|id| !all.iter().any(|c| c.id == **id)) {
         return Err(format!("the required worker {id} isn't ready").into());
     }
@@ -258,7 +331,7 @@ async fn prepare(folder: &Path, s: &Session) -> Result<PathBuf> {
         eprintln!("moenet_range,{},{},{}", all[r.worker].id, r.first, r.end);
     }
     eprintln!("moenet_estimate,{:.0} ms per round,{:.1} ms per 16 prompt rows", plan.round_ms, plan.batch_ms);
-    write(folder, s, &all, &plan.ranges)
+    Ok(Chosen { all, ranges: plan.ranges })
 }
 
 /// The engine ends its links in order. It is never killed: a card may be
@@ -276,7 +349,7 @@ async fn finish(child: &mut Child, stdin: Option<ChildStdin>) -> Result<()> {
 }
 
 /// The engine's log goes to ours. Long lines are cut.
-async fn follow(log: impl tokio::io::AsyncRead + Unpin) {
+async fn follow(log: impl tokio::io::AsyncRead + Unpin, lost: mpsc::Sender<()>) {
     let mut log = BufReader::new(log);
     let mut line = vec![];
     while let Ok(1..) = (&mut log).take(4096).read_until(b'\n', &mut line).await {
@@ -284,6 +357,10 @@ async fn follow(log: impl tokio::io::AsyncRead + Unpin) {
         eprintln!("{}", text.trim_end());
         if let Some(address) = text.strip_prefix("serving,") {
             eprintln!("moenet_serving,{}", address.trim_end());
+        }
+        if text.starts_with("remote_lost,") {
+            // One waiting message is enough.
+            let _ = lost.try_send(());
         }
         line.clear();
     }

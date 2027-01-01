@@ -13,9 +13,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::{io, time::timeout};
+use tokio::{io, time::{sleep, timeout}};
 
 /// direction, protocol and the two digests are what the engine checks.
 #[derive(Deserialize)]
@@ -33,6 +33,14 @@ pub struct Link {
     /// For a worker with an offer. Without it the worker's owner has set the plan.
     assignment: Option<String>,
 }
+
+/// The coordinator's answers that may change by themselves.
+pub const BUSY: &str = "this worker already runs a session";
+pub const AWAY: &str = "this worker isn't connected";
+/// A worker connects again after each session. All links of a chain have to
+/// meet, so each waits instead of failing at once.
+const WAIT: Duration = Duration::from_secs(30);
+const AGAIN: Duration = Duration::from_millis(250);
 
 /// A worker may first have to ask its card.
 const ANSWER: Duration = Duration::from_secs(100);
@@ -60,19 +68,23 @@ pub async fn run(path: &Path) -> Result<()> {
     if !LIMITS.contains(&link.timeout_ms) {
         return Err("timeout_ms must be between 1000 and 600000".into());
     }
-    let (socket, _) = call(
-        &link.state,
-        json!({
-            "command": "open",
-            "id": link.worker,
-            "peer_sha256": link.peer_sha256,
-            "plan_sha256": link.plan_sha256,
-            "timeout_ms": link.timeout_ms,
-            "assignment": link.assignment,
-        }),
-    )
-    .await?;
     let idle = Duration::from_millis(link.timeout_ms);
+    let command = json!({
+        "command": "open",
+        "id": link.worker,
+        "peer_sha256": link.peer_sha256,
+        "plan_sha256": link.plan_sha256,
+        "timeout_ms": link.timeout_ms,
+        "assignment": link.assignment,
+    });
+    let end = Instant::now() + idle.min(WAIT);
+    let socket = loop {
+        match call(&link.state, command.clone()).await {
+            Ok((s, _)) => break s,
+            Err(e) if Instant::now() < end && [BUSY, AWAY].contains(&e.to_string().as_str()) => sleep(AGAIN).await,
+            Err(e) => return Err(e),
+        }
+    };
     let timing = relay::Timing { idle, heartbeat: Some(heartbeat(idle)) };
     relay::run(socket, io::stdin(), io::stdout(), timing, None).await
 }

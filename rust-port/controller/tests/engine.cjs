@@ -61,44 +61,67 @@ async function serve(file) {
   const config = json(file), {plan, remote} = config;
   let stopping = false;
   const fail = why => { console.error('stand-in: ' + why); process.exit(1); };
-  const links = remote.map(r => {
+  let links = [], lost = false;
+  const connect = () => remote.map(r => {
     const {transport, link} = r.endpoint, l = json(link.file);
     assert.ok(isAbsolute(transport.file) && sha(transport.file) === transport.sha256 && sha(link.file) === link.sha256);
     assert.equal(l.direction + ' ' + l.protocol, 'dial moenet-prefill/2');
     for (const k of ['plan_sha256', 'peer_sha256']) assert.match(l[k], /^[0-9a-f]{64}$/);
     const p = spawn(transport.file, [link.file], {stdio: ['pipe', 'pipe', 'inherit']});
     p.stdin.on('error', () => {});
-    const ended = new Promise(r => p.on('close', code => { if (!stopping) fail('lost a range'); r(code); }));
+    const ended = new Promise(done => p.on('close', code => {
+      if (!stopping && !lost && up) { lost = true; console.error('remote_lost,' + r.first + ',' + r.end + ',the link ended'); }
+      done(code);
+    }));
     return {...r, p, ended, read: reader(p.stdout), seq: 0};
   });
-  for (const l of links) {
+  /** False if a worker isn't there. Nothing is sent twice. */
+  let up = false;
+  const open = async () => {
+    links = connect();
+    for (const l of links) {
     const b = await l.read(88);
-    if (!b) return fail('no worker');
+    if (!b) return false;
     assert.equal(b.readUInt32LE(4), count(l.first, l.end));
     assert.equal(b.readUInt32LE(8), plan.capacity);
     assert.equal(b.subarray(56).toString('hex'), plan.shards[0].sha256);
-  }
+    }
+    return up = true;
+  };
+  const close = () => { up = false; for (const l of links) l.p.stdin.end(); return Promise.all(links.map(l => l.ended)); };
+  if (!await open()) return fail('no worker');
   console.error('serving,' + config.listen);
   const once = async rows => {
     for (let pos = 0; pos < 64; pos += rows) for (const l of links) {
       const body = Buffer.alloc(size(l.network, rows) - 16, pos + 1), head = words(0x3147534d, ++l.seq, l.first, pos << 16 | rows);
       l.p.stdin.write(Buffer.concat([head, body]));
       const reply = await l.read(16 + body.length);
-      if (!reply) return fail('lost a reply');
+      if (!reply) return false;
       assert.deepEqual(reply.subarray(0, 16), head);
       assert.ok(reply.subarray(16).every(x => x === (pos + 1 ^ 255)));
     }
   };
   // Several answers on the same connections.
-  for (const rows of [16, 4, 16]) await once(rows);
-  console.error('answered,3');
+  const three = async () => {
+    for (const rows of [16, 4, 16]) if (await once(rows) === false) return;
+    console.error('answered,3');
+  };
+  await three();
   process.on('SIGTERM', async () => {
     stopping = true;
-    for (const l of links) l.p.stdin.end();
-    const codes = await Promise.all(links.map(l => l.ended));
+    const codes = lost ? [] : await close();
     process.exit(codes.some(Boolean) ? 1 : 0);
   });
-  setInterval(() => {}, 1000);
+  // After a loss: other ranges are closed too, and the next request starts
+  // all links again.
+  for (;;) {
+    await new Promise(r => setTimeout(r, 1000));
+    if (!lost || stopping) continue;
+    await close();
+    if (stopping || !await open()) continue;
+    lost = false;
+    await three();
+  }
 }
 
 const bad = e => { console.error(e.message.split('\n')[0]); process.exit(1); };

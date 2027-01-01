@@ -229,7 +229,7 @@ const cases = {
     assert.match(await run('join', '--state', worker, '--server', host + ':' + s.port, '--pin', s.pin, ...cards), /already/);
     await refused(joining(s, worker, 'other', cards), /settings differ/);
 
-    await refused(await link(s, id, e), /isn't connected/);
+    await refused(await link(s, id, e, {timeout_ms: 1000}), /isn't connected/);
     const w = work(worker, e);
     await ready(s, id);
     await refused(await link(s, id, e, {plan_sha256: '1'.repeat(64)}), /hasn't chosen this plan/);
@@ -239,7 +239,7 @@ const cases = {
     assert.deepEqual(e.events(), []); // nothing started before admission
     const busy = await link(s, id, e);
     await ready(s, id, 'running');
-    await refused(await link(s, id, e), /already runs a session/);
+    await refused(await link(s, id, e, {timeout_ms: 1000}), /already runs a session/);
     // One folder, one program.
     await refused(work(worker, e), /another moenet program/);
     await refused(start('serve', '--state', state, '--listen', host + ':0'), /another moenet program/);
@@ -568,18 +568,37 @@ const cases = {
     await until(() => events().filter(e => e.end).length === 2, 'orderly end');
     for (const {end} of events().filter(e => e.end)) assert.deepEqual([end.batches, end.resets], [24, 3]);
 
-    // One worker disappears. The next session starts when it is back.
+    // One worker disappears and comes back. The engine keeps running, and
+    // uses the same links again.
     for (const id of ids.slice(0, 2)) await ready(s, id);
     run = plan();
     await run.line('answered,3');
     running[0].kill('SIGKILL');
     await running[0].done;
-    await run.line('moenet_session,failed,the engine ended');
-    await run.line('moenet_session,failed,the required worker');
+    await run.line('remote_lost,');
     running[0] = work(states[0], {args: allow(0)});
-    await until(() => run.log.filter(l => l === 'answered,3').length === 2, 'second start', 60_000);
+    const answers = n => until(() => run.log.filter(l => l === 'answered,3').length === n, 'answers ' + n, 90_000).catch(e => { throw Error(e.message + '\n' + run.log.join('\n')); });
+    await answers(2);
+    assert.equal(run.log.filter(l => l.startsWith('moenet_serving,')).length, 1);
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
+
+    // The other one stays away. A third worker takes its layers.
+    for (const id of ids.slice(0, 2)) await ready(s, id);
+    run = plan({required: []});
+    await run.line('answered,3');
+    running[1].kill('SIGKILL');
+    await running[1].done;
+    running[2].kill('SIGTERM');
+    await running[2].done;
+    running[2] = work(states[2], {args: allow(2)});
+    await run.line('moenet_session,changed', 90_000);
+    await answers(2);
+    const last = run.log.filter(l => l.startsWith('moenet_range,')).slice(-2).map(l => l.split(',')[1]);
+    assert.deepEqual(last.sort(), [ids[0], ids[2]].sort());
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+    running[1] = work(states[1], {args: allow(1)});
 
     // The worker decides itself. These requests don't come from our planner.
     const before = events().filter(e => e.start).length;

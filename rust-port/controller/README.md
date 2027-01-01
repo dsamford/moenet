@@ -76,11 +76,11 @@ Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is th
 2. It looks for the chain with the best mix of prompt and answer speed. Memory needs are estimates here. Each engine checks its own exactly, before it loads anything.
 3. It writes the engine's configuration and one link file per worker, and starts `moenet-gpu serve`. `moenet_serving,ADDRESS` means that all machines are ready.
 4. Each worker checks its part against the offer: same model, whole layers, a context that it allows, enough free memory now. Only then does it write the engine's start file.
-5. If a worker is lost, the engine ends and the program starts a new session with the workers that are left. Five failed starts in a row end it. No batch is sent twice.
+5. If a worker is lost, the running answer fails, and the engine keeps its own layers. For the next request it starts all links again. If the worker stays away for 30 s and the connected workers can hold all layers, the program ends the engine in order and starts it with a new plan. Otherwise it waits. Five failed starts in a row end it. No batch is sent twice.
 
 Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because a card may be working.
 
-**This needs an engine that isn't finished yet.** `moenet-gpu serve` doesn't accept `remote` so far. Everything here was tested with [a stand-in](tests/engine.cjs) without model and card.
+**Not yet run with the real engine.** This needs a `moenet-gpu` whose `serve` accepts `remote`. Everything here was tested with [a stand-in](tests/engine.cjs) without model and card.
 
 ## What protects a connection
 
