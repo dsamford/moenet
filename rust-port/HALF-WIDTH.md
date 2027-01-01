@@ -10,7 +10,7 @@ Give the stage exactly one helper:
 "helpers": [{"half_width": true, "blocks": {}, "device": {"backend": "hip", "path": "matrix", "index": 1, "...": "..."}}]
 ```
 
-The plan is refused for Flash, for other backends or paths, with a `transfer` setting, and together with column parallelism, expert shards, paged experts or border layers. Before they read any weights, `generate` and `serve` refuse a DFlash2 drafter, remote blocks, a wider coordinator, and other stages with `expert_slots` or other helpers in the same plan. Before every batch the program checks that both cards hold its input. `MOENET_LOCAL_OVERLAP=1` works with this layout, and `2` falls back to `1`. At `af9b0e0` and before, either setting gave wrong output here, because the second card never received the new input. Files with grouped int8 (IQ8R) are refused before loading. At `af9b0e0` and before they were accepted, gave wrong output and read past the end of the matrices. Joined prefill is refused when the stage runs. A batch has at most 128 rows, the largest size whose memory accesses have all been checked. An automatic `tile` stays below that by itself.
+The plan is refused for Flash, for other backends or paths, with a `transfer` setting, and together with column parallelism, expert shards, paged experts or border layers. Before they read any weights, `generate` and `serve` refuse a DFlash2 drafter, remote blocks, a wider coordinator, and other stages with `expert_slots` or other helpers in the same plan. Before every batch the program checks that both cards hold its input. `MOENET_LOCAL_OVERLAP=1` is accepted with this layout, and `2` falls back to `1`. See [what has been checked](#checked-so-far). At `af9b0e0` and before, either setting gave wrong output here, because the second card never received the new input. Files with grouped int8 (IQ8R) are refused before loading. At `af9b0e0` and before they were accepted, gave wrong output and read past the end of the matrices. Joined prefill is refused when the stage runs. A batch has at most 128 rows, the largest size whose memory accesses have all been checked. An automatic `tile` stays below that by itself.
 
 `MOENET_FUSION` works in this layout for the routed reads, the expert input and, where the head count allows it, the recurrent output. The mixer update and the feed-forward read stay separate, because the update adds both cards' results first.
 
@@ -77,6 +77,16 @@ Nano blocks 3–9, calibrated Q8_0 trunk, MXFP4 experts, 4,096 recorded rows. Tw
 1. Time it with `wide`, `ahead` and `many`.
 2. Run the paired 840-question comparison that the [handoff](R9700-HANDOFF.md) requires. The lower 95% bound must be above −2 percentage points.
 3. Keep the exact layouts selectable.
+
+## Checked so far
+
+On a CPU stand-in for the cards that reports every access outside a buffer, the split passed with 1, 4, 16 and 128 rows, with and without rejected MTP guesses. Overlapped prompts passed there with one split stage.
+
+Not run yet in this version:
+
+* the split on real cards. All card results on this page are from earlier versions
+* overlapped prompts on real cards, and on the stand-in with two split stages or with a split stage next to whole blocks
+* more than 128 rows per batch, IQ8R files and DFlash2, which are all refused
 
 ## Checks
 
