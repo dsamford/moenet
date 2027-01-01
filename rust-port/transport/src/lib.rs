@@ -3,6 +3,7 @@
 //! Shared by the one-session transport and the controller: the framed relay
 //! with heartbeats and the launcher that lets a GPU batch finish.
 pub mod relay;
+pub mod stop;
 pub mod worker;
 
 use serde::Deserialize;

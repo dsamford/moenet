@@ -7,6 +7,8 @@ mod crypto;
 mod door;
 mod farewell;
 mod former;
+#[cfg(any(windows, test))]
+mod framed;
 mod link;
 mod modules;
 mod offer;

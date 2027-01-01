@@ -1,5 +1,7 @@
 //! The launcher owns and reaps the worker. A link failure closes stdin first
 //! and drains stdout for a bounded grace period so a GPU batch may finish.
+//! On Windows a worker is never ended by force, because that can reset the
+//! display driver. It is left to finish, and no other one starts before.
 use crate::{relay, Result, Worker};
 use std::{
     process::{ExitStatus, Stdio},
@@ -8,8 +10,10 @@ use std::{
 use tokio::{
     io::{self, AsyncRead, AsyncWrite},
     process::{Child, ChildStdout, Command},
-    time::{sleep_until, timeout, timeout_at, Instant},
+    time::{sleep_until, timeout_at, Instant},
 };
+#[cfg(not(windows))]
+use tokio::time::timeout;
 
 pub async fn run(
     worker: &Worker,
@@ -17,12 +21,19 @@ pub async fn run(
     timing: relay::Timing,
     grace: Duration,
 ) -> Result<()> {
-    let mut child = Command::new(&worker.exe)
+    #[cfg(windows)]
+    left::check()?;
+    let mut command = Command::new(&worker.exe);
+    command
         .arg("prefill")
         .arg(&worker.plan)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
+        .stdout(Stdio::piped());
+    #[cfg(windows)]
+    let stop = crate::stop::engine(&mut command)?;
+    #[cfg(not(windows))]
+    let stop = ();
+    let mut child = command.spawn()?;
     // Both pipes are requested at spawn. Even a local pipe setup failure
     // must not bypass the bounded wait and reap path.
     let input = child.stdin.take();
@@ -68,7 +79,7 @@ pub async fn run(
     };
     if exited.is_none() {
         let by = end.at.get().unwrap_or_else(Instant::now) + grace;
-        let status = reap(&mut child, output, by, transfer.is_err()).await?;
+        let status = reap(child, output, by, transfer.is_err(), &stop).await?;
         if !status.success() {
             return Err(worker_failure(status));
         }
@@ -141,30 +152,50 @@ async fn signal_after_eof(
     Ok(None)
 }
 
+#[cfg(windows)]
+type Stop = crate::stop::Stop;
+#[cfg(not(windows))]
+type Stop = ();
+
 async fn reap(
-    child: &mut Child,
+    mut child: Child,
     mut output: Option<ChildStdout>,
     by: Instant,
     _lost: bool,
+    _stop: &Stop,
 ) -> Result<ExitStatus> {
     #[cfg(unix)]
     let by = if _lost {
-        signal_after_eof(child, &mut output, by)
+        signal_after_eof(&mut child, &mut output, by)
             .await?
             .map_or(by, |at| after_signal(by, at))
     } else {
         by
     };
-    match drain_until(child, &mut output, by).await {
+    // The same order: closed input, 5 s, then the request to stop.
+    #[cfg(windows)]
+    if _lost {
+        let first = by.min(Instant::now() + Duration::from_secs(5));
+        if let Ok(status) = drain_until(&mut child, &mut output, first).await {
+            return Ok(status?);
+        }
+        _stop.ask(&child)?;
+    }
+    match drain_until(&mut child, &mut output, by).await {
         Ok(Ok(status)) => return Ok(status),
         Ok(Err(e)) => return Err(format!("prefill worker wait failed: {e}").into()),
         Err(_) => (),
     }
-    // Check once more for an exit at the deadline. This is the only
-    // forced-stop path and is followed by an explicit, bounded reap.
+    // Check once more for an exit at the deadline.
     if let Some(status) = child.try_wait()? {
         return Ok(status);
     }
+    end(child, output, _stop).await
+}
+
+/// The only forced stop, followed by an explicit, bounded reap.
+#[cfg(not(windows))]
+async fn end(mut child: Child, _output: Option<ChildStdout>, _: &Stop) -> Result<ExitStatus> {
     let requested = child.start_kill();
     match timeout(Duration::from_secs(2), child.wait()).await {
         Ok(Ok(_)) => Err("prefill worker shutdown timeout, forced exit".into()),
@@ -173,6 +204,44 @@ async fn reap(
             Err("prefill worker shutdown timeout, cannot stop worker".into())
         }
         Err(_) => Err("prefill worker shutdown timeout, worker did not exit".into()),
+    }
+}
+
+#[cfg(windows)]
+async fn end(child: Child, output: Option<ChildStdout>, stop: &Stop) -> Result<ExitStatus> {
+    let asked = stop.ask(&child);
+    let id = child.id().unwrap_or_default();
+    left::keep(child, output);
+    asked?;
+    Err(format!("the engine still works (process {id}). It ends by itself after its batch").into())
+}
+
+/// A worker that outlived its time limit.
+#[cfg(windows)]
+mod left {
+    use super::*;
+    use std::sync::Mutex;
+
+    static LEFT: Mutex<Option<Child>> = Mutex::new(None);
+
+    pub fn keep(child: Child, output: Option<ChildStdout>) {
+        // A full pipe would keep it from ending.
+        if let Some(mut stdout) = output {
+            tokio::spawn(async move { io::copy(&mut stdout, &mut io::sink()).await });
+        }
+        *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+    }
+
+    pub fn check() -> Result<()> {
+        let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(child) = left.as_mut() {
+            if child.try_wait()?.is_none() {
+                let id = child.id().unwrap_or_default();
+                return Err(format!("the last engine still works (process {id})").into());
+            }
+            *left = None;
+        }
+        Ok(())
     }
 }
 

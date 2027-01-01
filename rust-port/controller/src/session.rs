@@ -301,6 +301,7 @@ fn file_digest(path: &Path) -> Result<String> {
 
 pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) -> Result<()> {
     let s = Session::open(path)?;
+    platform::one_engine(&folder)?;
     let mut failures = 0;
     let mut next = None;
     let doubts = Doubts::default();
@@ -349,8 +350,7 @@ async fn once(
     let config = write(folder, s, &chosen)?;
     let mut engine = Command::new(&s.engine.file);
     // Ctrl-C in a terminal is for this program only.
-    #[cfg(unix)]
-    engine.process_group(0);
+    let ask = platform::engine(&mut engine)?;
     let mut child = engine
         .arg("serve")
         .arg(&config)
@@ -382,7 +382,7 @@ async fn once(
         c = replacement(folder, s, &chosen, &broken, doubts) => Some(c),
     };
     let serving = serving.load(Ordering::Relaxed);
-    if !finish(&mut child, stdin, serving).await? {
+    if !finish(&mut child, stdin, &ask, serving).await? {
         // After a lost worker, and while it loads, an engine often can't end
         // without an error. It has ended, and that is enough here.
         if next.is_none() && serving {
@@ -494,11 +494,11 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
 
 /// The engine ends its links in order. It is never killed: a card may be
 /// working. False if it reported an error.
-async fn finish(child: &mut Child, stdin: Option<ChildStdin>, serving: bool) -> Result<bool> {
+async fn finish(child: &mut Child, stdin: Option<ChildStdin>, ask: &platform::Stop, serving: bool) -> Result<bool> {
     drop(stdin);
     if !serving {
         // While it loads, it doesn't look at its input yet.
-        platform::stop(child)?;
+        ask.ask(child)?;
     }
     loop {
         match timeout(STABLE, child.wait()).await {
