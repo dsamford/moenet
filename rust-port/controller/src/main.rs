@@ -2,6 +2,9 @@
 
 //! moenet's network controller. Workers dial out, the coordinator has the one
 //! open port, and its owner decides who joins. See README.md.
+mod class;
+#[path = "../../class_bounds.rs"]
+mod class_rules;
 mod client;
 mod crypto;
 mod door;
@@ -9,6 +12,7 @@ mod farewell;
 mod former;
 #[cfg(any(windows, test))]
 mod framed;
+mod limit;
 mod link;
 mod modules;
 mod offer;
@@ -53,6 +57,7 @@ On the coordinator:
   moenet-net why     --state DIR --worker CODE
   moenet-net stop    --state DIR
   moenet-net session --state DIR --plan SESSION.json
+  moenet-net links   --state DIR      (also on a worker, and to change the owner's rules)
 On a worker:
   moenet-net join --state DIR --server HOST:PORT --pin SHA256 [--name NAME] [--devices Vulkan0,Vulkan1]
   moenet-net work --state DIR --exe FILE --exe-sha256 SHA256 --plan FILE --plan-sha256 SHA256 [--once yes]
@@ -152,6 +157,18 @@ async fn run(args: Vec<String>) -> Result<()> {
             let message = json!({"command": "module", "module": farewell::NAME, "body": {"id": f.take("worker")?}});
             let (_, v) = link::call(&f.path("state")?, message).await?;
             println!("{}", v.as_str().unwrap_or_default());
+            Ok(())
+        }
+        "links" => {
+            let allowed: Vec<_> = class::FLAGS.into_iter().chain(["state"]).collect();
+            let mut f = Flags::parse(rest, &allowed)?;
+            let state = f.path("state")?;
+            println!("{}", serde_json::to_string_pretty(&class::change(&state, &f.0)?)?);
+            // Only a running coordinator knows its workers' links.
+            let message = json!({"command": "module", "module": class::NAME, "body": {}});
+            if let Ok((_, v)) = link::call(&state, message).await {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            }
             Ok(())
         }
         "join" => {

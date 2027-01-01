@@ -2,14 +2,16 @@
 //! the layers, and keeps one engine running with that plan. The interface
 //! between this program and the engine is described in README.md.
 use crate::{
+    class::{self, Class, Format, Way},
     crypto,
     link::{self, call},
-    offer::{self, Assignment, File, Offer, Speed},
-    plan::{self, Card, Format, Link, Remote},
+    offer::{self, Assignment, Attention, File, Offer, Speed},
+    plan::{self, Card, Link, Remote},
     platform,
     rules::pause,
     state, Final, Result,
 };
+use moenet_reference::{gguf::Gguf, weights::DType};
 use moenet_transport::verify;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -37,24 +39,21 @@ struct Session {
     /// The engine's own configuration for `serve`, without `remote`.
     serve: Value,
     layer_ms: Speed,
-    /// "wan" for the internet, "lan" for a local network.
-    network: String,
-    /// What the links send in both directions.
-    #[serde(default = "link_format")]
-    link_format: Format,
+    /// Without it, each link uses what its two sides agreed on, see class.rs.
+    /// "wan" makes all of them internet links, "lan" local ones.
+    network: Option<String>,
+    /// What all links send in both directions, whatever the owner has set for
+    /// their kind.
+    link_format: Option<Format>,
     timeout_ms: u64,
+    /// "exact" keeps the faster attention kernels out.
+    attention: Option<Attention>,
     /// Codes of workers that have to take part. Others may.
     #[serde(default)]
     required: Vec<String>,
     /// From older files, only to refuse it with a reason.
     #[serde(default)]
     layers_mib: Value,
-}
-
-/// Also over the internet. 8-bit values need their own paired 840 questions in
-/// this engine first. Then this is the line to change.
-fn link_format() -> Format {
-    Format::Float32
 }
 
 const FAMILY: &str = "nano";
@@ -90,11 +89,14 @@ impl Session {
         for id in &s.required {
             crypto::parse_code(id)?;
         }
-        if !["lan", "wan"].contains(&s.network.as_str()) {
+        if !matches!(s.network.as_deref(), None | Some("lan" | "wan")) {
             return Err("invalid network in the session file".into());
         }
         if s.serve.get("remote").is_some() {
             return Err("`serve` must not contain `remote`. This program writes it".into());
+        }
+        if s.serve.get("attention").is_some() {
+            return Err("write `attention` beside `serve`, not in it".into());
         }
         let p = &s.serve["plan"];
         let stages = p["stages"].as_array().map_or(0, Vec::len);
@@ -112,14 +114,6 @@ impl Session {
         Ok(s)
     }
 
-    /// The engine and the workers call 8-bit links "wan", and 32-bit links "lan".
-    fn wire(&self) -> &'static str {
-        match self.link_format {
-            Format::Int8 => "wan",
-            Format::Float32 => "lan",
-        }
-    }
-
     fn target(&self) -> Result<&str> {
         let sha = self.serve["plan"]["shards"][0]["sha256"].as_str().ok_or("`serve.plan` names no model")?;
         crypto::digest(sha)?;
@@ -130,6 +124,27 @@ impl Session {
     fn kernels(&self) -> &str {
         let p = &self.serve["plan"]["stages"][0]["device"]["path"];
         if p.is_null() { "auto" } else { p.as_str().unwrap_or_default() }
+    }
+
+    /// The best kind for this machine, or why it's the exact one. None for an
+    /// engine that can't be told.
+    async fn attention(&self) -> Result<Option<std::result::Result<(), &'static str>>> {
+        let p = &self.serve["plan"];
+        let (d, helpers) = (&p["stages"][0]["device"], &p["stages"][0]["helpers"]);
+        let (Some(backend), Some(index)) = (d["backend"].as_str(), d["index"].as_u64()) else { return Ok(None) };
+        let card = offer::probe(&self.engine.file, backend, index.try_into()?).await?;
+        let Some(best) = offer::attention(&card, self.kernels(), self.attention) else { return Ok(None) };
+        let model = PathBuf::from(p["shards"][0]["file"].as_str().ok_or("`serve.plan` names no model")?);
+        let eight = move || Gguf::open(&model).and_then(|m| m.tensor_shape("output.weight")).is_ok_and(|t| t.0 == DType::Q8_0);
+        Ok(Some(if best.is_exact() {
+            Err("this machine's card, owner or variables don't allow more")
+        } else if helpers.as_array().is_some_and(|h| !h.is_empty()) {
+            Err("several cards share this machine's layers")
+        } else if !tokio::task::spawn_blocking(eight).await? {
+            Err("the model isn't a Q8_0 file")
+        } else {
+            Ok(())
+        }))
     }
 
     /// Most prompt rows at once. The engine would choose them as if all layers
@@ -180,17 +195,43 @@ struct Candidate {
     fingerprint: String,
     offer: Offer,
     link: Link,
+    way: Way,
+}
+
+impl Candidate {
+    /// The engine's word for a format.
+    fn network(&self) -> &'static str {
+        match self.way.format {
+            Format::Int8 => "wan",
+            Format::Float32 => "lan",
+        }
+    }
 }
 
 /// A chosen chain. Its files are written only when no engine uses the old ones.
 struct Chosen {
     all: Vec<Candidate>,
     plan: plan::Plan,
+    /// What this machine may use, see `Session::attention`.
+    best: Option<std::result::Result<(), &'static str>>,
     /// Workers whose parts failed repeatedly, used or not.
     doubted: Vec<String>,
 }
 
 impl Chosen {
+    /// The kind that all machines use, and why it isn't the faster one.
+    fn attention(&self) -> (Attention, &'static str) {
+        let used = || self.plan.ranges.iter().map(|r| &self.all[r.worker]);
+        let why = match self.best {
+            None => "this machine's engine has no other",
+            Some(Err(why)) => why,
+            Some(Ok(())) if used().any(|w| w.offer.attention.is_exact()) => "a worker's card, owner or engine doesn't allow more",
+            Some(Ok(())) if used().any(|w| !Attention::Precise.fits(w.network())) => "not yet proven with this link's format",
+            Some(Ok(())) => return (Attention::Precise, ""),
+        };
+        (Attention::Exact, why)
+    }
+
     fn uses(&self, id: &str) -> bool {
         self.plan.ranges.iter().any(|r| self.all[r.worker].id == id)
     }
@@ -201,6 +242,17 @@ impl Chosen {
         }
         for (id, first, end) in self.chain() {
             eprintln!("moenet_range,{id},{first},{end}");
+        }
+        let uses = |f| self.plan.ranges.iter().any(|r| self.all[r.worker].way.format == f);
+        if uses(Format::Float32) {
+            eprintln!("moenet_format,float32");
+        }
+        if uses(Format::Int8) {
+            eprintln!("moenet_format,int8,not yet proven by the 840 questions in this engine");
+        }
+        match self.attention() {
+            (Attention::Precise, _) => eprintln!("moenet_attention,precise"),
+            (Attention::Exact, why) => eprintln!("moenet_attention,exact,{why}"),
         }
         eprintln!("moenet_estimate,{:.0} ms per round,{:.1} ms per 16 prompt rows", self.plan.round_ms, self.plan.batch_ms);
     }
@@ -300,18 +352,49 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
         } else if !offer.paths.iter().any(|p| p == s.kernels()) {
             "its owner doesn't allow these kernels"
         } else {
+            let way = way(folder, s, &id, old).await?;
             if !quiet {
+                let kind = if way.local { "local" } else { "internet" };
+                eprintln!("moenet_way,{id},{kind},{:?}", way.format);
                 eprintln!(
                     "moenet_offer,{id},{},{} MiB,{:.1} ms,{:.0} Mbit/s to it,{:.0} Mbit/s back",
                     offer.product, offer.budget_mib, link.rtt_ms, link.up_mbps, link.down_mbps
                 );
             }
-            all.push(Candidate { id, fingerprint, offer, link });
+            all.push(Candidate { id, fingerprint, offer, link, way });
             continue;
         };
         skipped(quiet, &id, why);
     }
     Ok(all)
+}
+
+/// The two sides agree within a few round trips after they connect. If the
+/// connection for notes is lost again and again, the last result counts.
+async fn way(folder: &Path, s: &Session, id: &str, old: &[Candidate]) -> Result<Way> {
+    let fixed = |class| {
+        let w = Way::of(class, class::Rules::open(folder)?.formats(class))?;
+        Ok(Way { format: s.link_format.unwrap_or(w.format), ..w })
+    };
+    match s.network.as_deref() {
+        Some("lan") => return fixed(Class::Local),
+        Some(_) => return fixed(Class::Internet),
+        None => (),
+    }
+    let asked = json!({"command": "module", "module": class::NAME, "body": {"id": id}});
+    for _ in 0..20 {
+        if let Ok((_, v)) = call(folder, asked.clone()).await {
+            if let Some(w) = Way::read(&v)? {
+                return Ok(Way { format: s.link_format.unwrap_or(w.format), ..w });
+            }
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    if let Some(c) = old.iter().find(|c| c.id == id) {
+        return Ok(c.way);
+    }
+    eprintln!("moenet_warning,{id} hasn't agreed on its kind of link. It counts as internet");
+    fixed(Class::Internet)
 }
 
 fn skipped(quiet: bool, id: &str, why: &str) {
@@ -321,7 +404,9 @@ fn skipped(quiet: bool, id: &str, why: &str) {
 }
 
 /// Writes the files of one session and returns the engine's configuration.
-fn write(folder: &Path, s: &Session, Chosen { all, plan, .. }: &Chosen) -> Result<PathBuf> {
+fn write(folder: &Path, s: &Session, chosen: &Chosen) -> Result<PathBuf> {
+    let Chosen { all, plan, .. } = chosen;
+    let (attention, _) = chosen.attention();
     let dir = std::path::absolute(state::folder(folder))?.join("session");
     platform::private_dir(&dir)?;
     let transport = std::env::current_exe()?;
@@ -337,9 +422,10 @@ fn write(folder: &Path, s: &Session, Chosen { all, plan, .. }: &Chosen) -> Resul
             first: r.first,
             end: r.end,
             capacity: s.capacity()?,
-            network: s.wire().into(),
+            network: w.network().into(),
             readouts,
             path: s.kernels().into(),
+            attention,
         };
         let text = serde_json::to_string(&a)?;
         let link = json!({
@@ -350,12 +436,15 @@ fn write(folder: &Path, s: &Session, Chosen { all, plan, .. }: &Chosen) -> Resul
         let file = dir.join(format!("link-{i}.json"));
         state::save(&file, &link)?;
         let link = json!({"file": file, "sha256": file_digest(&file)?});
-        remote.push(json!({"first": r.first, "end": r.end, "network": s.wire(), "residual_only": !readouts,
+        remote.push(json!({"first": r.first, "end": r.end, "network": w.network(), "residual_only": !readouts,
             "endpoint": {"transport": transport, "link": link, "timeout_ms": s.timeout_ms}}));
     }
     let mut config = s.serve.clone();
     config["remote"] = remote.into();
     config["plan"]["tile"] = s.rows().into();
+    if chosen.best.is_some() {
+        config["attention"] = json!(attention);
+    }
     // A signal would also cut its links, and it would report a failure.
     config["stop_with_stdin"] = true.into();
     let file = dir.join("serve.json");
@@ -370,10 +459,6 @@ fn file_digest(path: &Path) -> Result<String> {
 pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) -> Result<()> {
     let s = Session::open(path)?;
     platform::one_engine(&folder)?;
-    match s.link_format {
-        Format::Float32 => eprintln!("moenet_format,float32"),
-        Format::Int8 => eprintln!("moenet_format,int8,not yet proven by the 840 questions in this engine"),
-    }
     let mut failures = 0;
     let mut starts = Starts::default();
     let mut next = None;
@@ -601,7 +686,7 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
                 }
             }
             // Loading everything again for the same chain helps nobody.
-            Ok(c) if c.chain() != chosen.chain() => return c,
+            Ok(c) if (c.chain(), c.attention().0) != (chosen.chain(), chosen.attention().0) => return c,
             Ok(_) => eprintln!("moenet_waiting,there is no better chain than the present one"),
             // Each look measures the links, so later the pauses grow.
             Err(e) => {
@@ -675,13 +760,13 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
             let out = without && !required && doubts.about(&c.id);
             let ends = if out { None } else { c.offer.ends(capacity) };
             let speed = c.offer.layer_ms.unwrap_or(s.layer_ms);
-            Remote { card: Card { ends: ends.cloned().unwrap_or_default(), speed }, link: c.link, required }
+            Remote { card: Card { ends: ends.cloned().unwrap_or_default(), speed }, link: c.link, way: c.way, required }
         });
-        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.network == "wan", s.link_format, s.rows())
+        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.rows())
     };
     let plan = choose(true).or_else(|_| choose(false))?;
     // One that isn't connected at this moment is left out too.
-    Ok(Chosen { all, plan, doubted: doubts.all() })
+    Ok(Chosen { all, plan, best: s.attention().await?, doubted: doubts.all() })
 }
 
 /// The engine ends its links in order. It is never killed: a card may be
@@ -765,9 +850,10 @@ fn only_a_range_that_failed_twice_counts() {
         fingerprint: String::new(),
         offer: serde_json::from_value(json!({"engine_sha256": "", "session": 1, "model_sha256": "", "product": "", "budget_mib": 1, "capacity": 4096, "layer_ms": null, "paths": [], "reach": []})).unwrap(),
         link: Link { rtt_ms: 1., up_mbps: 100., down_mbps: 100. },
+        way: Way { local: true, format: Format::Float32 },
     };
     let ranges = vec![plan::Range { worker: 1, first: 3, end: 17 }, plan::Range { worker: 0, first: 17, end: 38 }];
-    let chosen = Chosen { all: vec![worker("a"), worker("b")], plan: plan::Plan { ranges, round_ms: 0., batch_ms: 0. }, doubted: vec![] };
+    let chosen = Chosen { all: vec![worker("a"), worker("b")], plan: plan::Plan { ranges, round_ms: 0., batch_ms: 0. }, best: None, doubted: vec![] };
     for (counts, want) in [(vec![], vec![]), (vec![(3, 1), (17, 1)], vec![]), (vec![(3, 1), (17, 2)], vec!["a"]), (vec![(3, 3), (17, 2)], vec!["b", "a"])] {
         let broken = Mutex::new(Troubles { down: counts.into_iter().collect(), ..Default::default() });
         assert_eq!(chosen.refusing(&broken).collect::<Vec<_>>(), want);

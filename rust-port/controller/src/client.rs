@@ -3,6 +3,7 @@
 use crate::{
     crypto::{self, Key, Says, Secret},
     farewell, former,
+    limit::Limited,
     modules::{self, Notes},
     platform,
     offer::Allowed,
@@ -230,7 +231,10 @@ async fn sessions(w: &Work, notes: &mut Option<Notes>, mut stop: watch::Receiver
         let e: Enrolment = state::load(&Enrolment::path(&w.state))?;
         let code = crypto::code_text(crypto::code(&e.request.check()?));
         let pin = crypto::digest(&e.pin)?;
-        let notes = notes.get_or_insert_with(|| modules::worker(w.state.clone(), e.server.clone(), pin));
+        let notes = match notes {
+            Some(n) => n,
+            None => notes.insert(modules::worker(w.state.clone(), e.server.clone(), pin)?),
+        };
         let mut welcome = false;
         let c = Credentials::load(&w.state)?;
         match crypto::days_left(&c.cert_der)? {
@@ -239,7 +243,7 @@ async fn sessions(w: &Work, notes: &mut Option<Notes>, mut stop: watch::Receiver
             n @ ..=7 => eprintln!("moenet_expires,{n} days. The coordinator renews this by itself once it is reachable"),
             _ => (),
         }
-        let result = session(w, &e.server, pin, &c, &code, &mut welcome, &mut stop).await;
+        let result = session(w, &e.server, pin, &c, notes, &code, &mut welcome, &mut stop).await;
         match result {
             Ok(End::Stopped) => return Ok(()),
             Ok(End::Session(r)) => {
@@ -347,11 +351,13 @@ async fn meanwhile<T>(out: &mut (impl AsyncWrite + Unpin), work: impl Future<Out
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session(
     w: &Work,
     server: &Address,
     pin: Digest,
     c: &Credentials,
+    notes: &Notes,
     code: &str,
     welcome: &mut bool,
     stop: &mut watch::Receiver<bool>,
@@ -362,7 +368,8 @@ async fn session(
     };
     *welcome = true;
     eprintln!("moenet_connected,{code}");
-    let (r, mut out) = io::split(tls);
+    let (r, out) = io::split(tls);
+    let mut out = Limited::new(out, notes.here.line.clone());
     let mut incoming = Box::pin(message(r));
     let mut beat = ticker();
     let end = stop.clone();
@@ -396,11 +403,7 @@ async fn session(
                 };
                 let idle = Duration::from_millis(timeout_ms);
                 let timing = relay::Timing { idle, heartbeat: Some(heartbeat(idle)) };
-                let mut stop = end.clone();
-                let r = Cut {
-                    inner: r,
-                    stop: Box::pin(async move { drop(stop.wait_for(|s| *s).await) }),
-                };
+                let (r, out) = (Cut::new(r, &end), Cut::new(out, &end));
                 let grace = Duration::from_secs(30);
                 return Ok(End::Session(worker::run(&engine, io::join(r, out), timing, grace).await));
             }
@@ -460,13 +463,36 @@ struct Cut<R> {
     stop: Pin<Box<dyn Future<Output = ()>>>,
 }
 
+impl<T> Cut<T> {
+    fn new(inner: T, stop: &watch::Receiver<bool>) -> Self {
+        let mut stop = stop.clone();
+        Self { inner, stop: Box::pin(async move { drop(stop.wait_for(|s| *s).await) }) }
+    }
+
+    // After this error the relay doesn't use either half again, so the
+    // finished future isn't polled twice.
+    fn check(&mut self, c: &mut Context<'_>) -> io::Result<()> {
+        if self.stop.as_mut().poll(c).is_ready() { Err(io::ErrorKind::ConnectionAborted.into()) } else { Ok(()) }
+    }
+}
+
+/// The stop also has to reach a worker that only waits for its limit.
+impl<W: AsyncWrite + Unpin> AsyncWrite for Cut<W> {
+    fn poll_write(mut self: Pin<&mut Self>, c: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        self.check(c)?;
+        Pin::new(&mut self.inner).poll_write(c, b)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, c: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(c)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, c: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(c)
+    }
+}
+
 impl<R: AsyncRead + Unpin> AsyncRead for Cut<R> {
     fn poll_read(mut self: Pin<&mut Self>, c: &mut Context<'_>, b: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        // After this error the relay doesn't read again, so the finished
-        // future isn't polled twice.
-        if self.stop.as_mut().poll(c).is_ready() {
-            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
-        }
+        self.check(c)?;
         Pin::new(&mut self.inner).poll_read(c, b)
     }
 }
