@@ -115,6 +115,7 @@ pub(super) fn place(plan: &mut Plan, family: Family, peers: &[Peer]) -> Result<(
             .find(|s| s.first <= peer.first && s.end >= peer.end)
             .ok_or("remote interval crosses a local device boundary")?;
         stage.offloaded.push(peer.first..peer.end);
+        stage.keep_helpers(|b| !(peer.first..peer.end).contains(&b));
         last = peer.end;
     }
     for stage in &plan.stages {
@@ -758,6 +759,13 @@ mod tests {
             (17..22).collect::<Vec<_>>()
         );
         assert!(local.words < original.words && local.state.len() < original.state.len());
+        let mut split = plan();
+        split.stages[1].helpers = serde_json::from_value(json!([
+            {"device":card,"blocks":{"12":[1],"13":[2,3],"18":[4]}}, {"device":card,"blocks":{"14":[5]}}
+        ]))
+        .unwrap();
+        place(&mut split, Family::Nano, &[peer(3, 12), peer(12, 17)]).unwrap();
+        assert_eq!(split.stages[1].helpers.len(), 1, "a card without work stays out");
         for cuts in [
             vec![peer(12, 22)],
             vec![peer(3, 17)],

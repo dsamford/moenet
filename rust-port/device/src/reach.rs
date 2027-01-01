@@ -51,7 +51,7 @@ fn ends(layers: usize, mut fits: impl FnMut(usize, usize) -> bool) -> Vec<usize>
 /// The question comes through standard input.
 pub(super) fn run() -> Result<()> {
     let text = io::stdin().take(1 << 20);
-    let mut q: Question =
+    let q: Question =
         serde_json::from_reader(text).map_err(|e| format!("invalid question: {e}"))?;
     let family = match q.family.as_str() {
         "nano" => Family::Nano,
@@ -78,13 +78,17 @@ pub(super) fn run() -> Result<()> {
             let mut why = String::new();
             let mut fits = |first: usize, end: usize| {
                 let begin = if q.front && first == 0 { 0 } else { cut(first) };
+                let mut part = q.stage.clone();
+                part.first = begin;
                 let fits = if q.tail {
-                    (q.stage.first, q.stage.end) = (begin, family.blocks());
+                    part.end = family.blocks();
+                    part.keep_helpers(|b| b >= begin);
                     let away = cut(end)..family.blocks() - 2;
-                    fits_without(&mut q.stage, away, family, &files, limits)
+                    fits_without(&mut part, away, family, &files, limits).map(drop)
                 } else {
-                    (q.stage.first, q.stage.end) = (begin, cut(end));
-                    stage::preflight(&q.stage, family, &files, limits).map(drop)
+                    part.end = cut(end);
+                    part.keep_helpers(|b| (begin..cut(end)).contains(&b));
+                    stage::preflight(&part, family, &files, limits).map(drop)
                 };
                 fits.map_err(|e| why = e).is_ok()
             };

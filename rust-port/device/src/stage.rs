@@ -138,7 +138,7 @@ impl Card {
         Ok(())
     }
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stage {
     // Set only by authenticated generate placement. Never read from a stage JSON.
@@ -170,6 +170,15 @@ impl Stage {
     /// The owner first, then its helpers, as in `footprint`.
     fn cards(&self) -> impl Iterator<Item = &Card> {
         std::iter::once(&self.device).chain(self.helpers.iter().map(|h| &h.device))
+    }
+    /// Drop the experts of all blocks but `kept`, for example because another
+    /// machine has the others. Helpers without any work left go too, so that
+    /// no card is charged or opened for nothing.
+    pub(crate) fn keep_helpers(&mut self, kept: impl Fn(usize) -> bool) {
+        self.helpers.retain_mut(|h| {
+            h.blocks.retain(|&b, _| kept(b));
+            h.tensor_parallel || h.half_width || !h.blocks.is_empty()
+        });
     }
     /// A local automatic plan may lower a CUDA card's budget to the live
     /// allowance. The engine checks product, binding and headroom again on open.
@@ -213,7 +222,7 @@ impl Stage {
         Ok(())
     }
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Helper {
     #[serde(default)]
