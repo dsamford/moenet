@@ -228,6 +228,7 @@ fn host(ordinal: i32) -> (Host, usize) {
         image: vec![],
         shared: vec![],
         bounce: bounce::Bounce::set(false),
+        blocks: vec![],
     };
     (host, size)
 }
@@ -237,6 +238,7 @@ fn device(ordinal: i32) -> Device {
     Device {
         driver: Box::new(host),
         sizes: vec![size],
+        blocks: vec![],
         pending: None,
         failed: false,
     }

@@ -31,6 +31,8 @@ pub(crate) mod draft;
 mod draft_weights;
 #[path = "../../exchange_bounds.rs"]
 mod exchange_bounds;
+#[path = "expert_store.rs"]
+mod expert_store;
 #[path = "fold.rs"]
 mod fold;
 #[path = "gate.rs"]
@@ -189,9 +191,15 @@ pub struct Stage {
     #[serde(default)]
     expert_pool_slots: Option<usize>,
     /// Page-locked system memory for paged experts, already in the card's
-    /// layout. Experts beyond it are read from the checkpoint. CUDA only.
-    #[serde(default)]
+    /// layout: at most this many MiB, or "auto" for what is free. It always
+    /// leaves 8 GiB of system memory. Experts beyond it are read from the
+    /// checkpoint.
+    #[serde(default, deserialize_with = "expert_store::limit")]
     expert_store_mib: Option<u64>,
+    /// Experts of a block by use, the most used first. The store keeps them
+    /// in this order. Blocks without a list keep the lowest numbers.
+    #[serde(default)]
+    expert_order: std::collections::BTreeMap<usize, Vec<u16>>,
     /// Prompt rows that pass through one layer before the next layer begins.
     /// A paged expert then crosses the link once per pass, not once per tile.
     #[serde(default)]
@@ -647,9 +655,21 @@ fn plan_segment(
         return Err("expert_slots must be between 1 and 512".into());
     }
     if stage.expert_store_mib.is_some()
-        && (stage.expert_slots.is_none() || stage.device.backend != "cuda")
+        && (stage.expert_slots.is_none()
+            || !matches!(&*stage.device.backend, "cuda" | "hip" | "intel"))
     {
-        return Err("expert_store_mib needs expert_slots on a CUDA card".into());
+        return Err("expert_store_mib needs expert_slots on a CUDA, HIP or Intel card".into());
+    }
+    if !stage.expert_order.is_empty() {
+        if stage.expert_store_mib.is_none() || stage.device.backend == "cuda" {
+            return Err("expert_order needs expert_store_mib on a HIP or Intel card".into());
+        }
+        for (block, order) in &stage.expert_order {
+            if !(stage.first..stage.end).contains(block) {
+                return Err("expert_order names a block outside the stage".into());
+            }
+            expert_store::choose(Some(order), 0)?;
+        }
     }
     edges.check(stage, f)?;
     if edges.active() && limits.max_rows > 16 {
@@ -1265,6 +1285,14 @@ impl Segment {
             gpu.reserve_host(stage.pending_host);
             gpu.store_limit(mib.checked_mul(1 << 20).ok_or("expert store overflow")?);
         }
+        let mut store = match stage.expert_store_mib {
+            Some(mib) if stage.device.backend != "cuda" => {
+                let paged = |l: &&Layer| l.block.ffn == Ffn::Routed && l.split.is_none();
+                let layers = plan.layers.iter().filter(paged).count();
+                Some((expert_store::Budget::new(mib, layers)?, 0))
+            }
+            _ => None,
+        };
         let mut paged_count = 0;
         for layer in plan.layers.iter_mut().filter(|_| !half) {
             if layer.block.ffn == Ffn::Routed && layer.split.is_none() {
@@ -1349,6 +1377,13 @@ impl Segment {
                     .matrices
                     .insert(t.name, engines[0].upload(&t, kind, data, None)?);
             }
+            if let (Some((budget, kept)), Some(pager)) = (&mut store, &mut layer.resident) {
+                let order = stage.expert_order.get(&layer.block.id);
+                *kept += pager.hold(&mut engines[0], budget, order)?;
+            }
+        }
+        if let Some((budget, kept)) = &store {
+            budget.report(*kept, paged_count * 512);
         }
         if stage.pass_rows.is_some() || stage.expert_pool_slots.is_some() {
             let mut paged = plan.layers.iter().filter_map(|l| l.resident.as_ref());
