@@ -381,7 +381,7 @@ async fn inform<R: AsyncRead + Unpin>(
                 Err(e) => eprintln!("moenet_not_renewed,{e}"),
             }
             // Otherwise the pause before the next connection grows.
-            *welcome = saved.is_ok();
+            *welcome = saved.is_ok() || c.in_force().is_ok();
             put(out, &Renewed { saved: saved.is_ok() }).await?;
         }
         Ask::Echo {} | Ask::Open { .. } => put(out, &Took { ms: 0. }).await?,
