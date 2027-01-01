@@ -222,6 +222,7 @@ fn native_resident_experts() -> Result<()> {
         dispatches: 0,
         fusion: Default::default(),
         chain: None,
+        carry: Default::default(),
         matrix: false,
     };
     for kind in [8, 39, 1] {

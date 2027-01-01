@@ -102,6 +102,7 @@ pub(super) fn engine(max_rows: usize) -> Result<Engine> {
         ggml: false,
         dispatches: 0,
         chain: None,
+        carry: Default::default(),
         fusion: super::graph::Fusion::All,
         matrix: native,
     })

@@ -34,6 +34,8 @@ pub(crate) const PACK: u32 = 131072;
 // Experts in tiles of 64 jobs for wide batches. Same bits, opt-in until qualified.
 pub(crate) const MANY: u32 = 1 << 18;
 pub(crate) const MANY_ROWS: u32 = 64;
+// One pass over the residual from the end of a block to the start of the next. Same bits.
+pub(crate) const TURN: u32 = 1 << 20;
 const ALL: u32 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
 #[cfg(any(feature = "hip", test))]
@@ -59,6 +61,7 @@ fn items(value: &str) -> Option<u32> {
             "scan" => SCAN,
             "pack" => PACK,
             "many" => MANY,
+            "turn" => TURN,
             _ => return None,
         };
         (flags & bit == 0).then_some(flags | bit)
@@ -74,7 +77,17 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
         _ if value.starts_with("all,") => {
             let extra = items(&value[4..])?;
             (extra
-                & !(SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE | AHEAD | SCAN | PACK | MANY)
+                & !(SHORT
+                    | JOINED
+                    | ONLINE
+                    | PRECISE
+                    | WIDE
+                    | BESIDE
+                    | AHEAD
+                    | SCAN
+                    | PACK
+                    | MANY
+                    | TURN)
                 == 0)
                 .then_some(ALL | extra)
                 .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0)
@@ -234,6 +247,7 @@ mod tests {
         assert_eq!(parse_profile("all,pack,pack"), None);
         assert_eq!(parse_profile("pack"), None);
         assert_eq!(parse_profile("all,many"), Some(ALL | MANY));
+        assert_eq!(parse_profile("all,turn"), Some(ALL | TURN));
         assert_eq!(parse_profile("all,pack,many"), Some(ALL | PACK | MANY));
         assert_eq!(parse_profile("many"), None);
         assert_eq!(parse_profile("dense,pack"), None);

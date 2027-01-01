@@ -691,6 +691,7 @@ struct Engine {
     matrix: bool,
     /// Launches go here instead of to the device while a block is planned.
     chain: Option<Vec<beside::Call>>,
+    carry: graph::Carry,
 }
 impl Engine {
     fn open(card: &Card, plan: &Layout, multi: bool, pci: &mut BTreeSet<Pci>) -> Result<Self> {
@@ -733,6 +734,7 @@ impl Engine {
             fusion,
             matrix,
             chain: None,
+            carry: Default::default(),
         })
     }
     /// One packed matrix instead of the mixer products that share an input,
@@ -1306,10 +1308,11 @@ impl Segment {
             return generate::remote::run(self, pos, rows, None);
         }
         let d = self.family.config();
-        for layer in &self.layers {
+        for (i, layer) in self.layers.iter().enumerate() {
             lifetime::boundary()?;
             self.ctx.block(
                 layer,
+                self.layers.get(i + 1),
                 &d,
                 pos as u32,
                 rows as u32,
@@ -1627,6 +1630,7 @@ mod tests {
             dispatches: 0,
             fusion: super::graph::Fusion::All,
             chain: None,
+            carry: Default::default(),
             matrix: false,
         };
         let x: Vec<_> = (0..16 * 128)

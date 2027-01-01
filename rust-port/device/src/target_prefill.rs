@@ -186,11 +186,18 @@ impl Tile<'_> {
         // reused from its start, and each layer retains its own full history.
         let result = schedule(span, self.batch, |range, at, rows| {
             stage.ctx.s.residual = base + (at - self.batch.position()) * self.stride as u32;
-            for layer in &stage.layers[range] {
+            let layers = &stage.layers[range];
+            for (i, layer) in layers.iter().enumerate() {
                 lifetime::boundary()?;
-                stage
-                    .ctx
-                    .block(layer, d, at, rows, &mut stage.helpers, None)?;
+                stage.ctx.block(
+                    layer,
+                    layers.get(i + 1),
+                    d,
+                    at,
+                    rows,
+                    &mut stage.helpers,
+                    None,
+                )?;
             }
             Ok(())
         });

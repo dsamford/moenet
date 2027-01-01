@@ -54,6 +54,19 @@ impl Fusion {
 // weight format. Float projections neither read nor change codes/scales.
 // Keep this local to a batch: the next tile can overwrite the same offsets.
 // The codes of a rotated matrix share the buffers and differ in `form`.
+/// What one pass over the residual already did for a later launch.
+#[derive(Default)]
+pub(super) struct Carry {
+    /// The mixer's write, still to be committed: mix, write and its input.
+    write: Option<[u32; 3]>,
+    /// The block whose inputs are ready.
+    fed: Option<usize>,
+    /// The codes of the mixer's input.
+    x: bool,
+    /// The codes of the routed branch's input.
+    q: bool,
+}
+
 struct ProjectionInput {
     base: u32,
     rows: u32,
@@ -718,6 +731,9 @@ impl Engine {
     fn pieces(&mut self, pieces: &[(&Matrix, u32)], rows: u32, stride: u32) -> Result<()> {
         let s = self.s;
         let mut x = ProjectionInput::new(s.x, rows);
+        if self.carry.x {
+            x.packed = Some((rows, pieces[0].0.k, 0));
+        }
         for &(m, dst) in pieces {
             self.project_input(
                 m,
@@ -762,7 +778,9 @@ impl Engine {
         let reuse = rows > 16 && self.gpu.gfx1201(r9700::REUSE);
         let groups = crate::matrix_bounds::packed_grid(m.n, rows, reuse)
             .ok_or("invalid packed Q8 extent")?;
-        self.pack_input(m, s.x, rows)?;
+        if !self.carry.x {
+            self.pack_input(m, s.x, rows)?;
+        }
         let mut p = [0; 28];
         p[..8].copy_from_slice(&[s.x, 0, s.codes, s.scales, m.k, m.n, 0, m.kind]);
         p[13] = rows;
@@ -818,7 +836,11 @@ impl Engine {
             return Err("recurrent projection layout mismatch".into());
         }
         if let Some((m, _)) = &l.joined {
-            self.project(m, s.x, s.mix, stride, rows, 0, false)?;
+            let mut x = ProjectionInput::new(s.x, rows);
+            if self.carry.x {
+                x.packed = Some((rows, m.k, 0));
+            }
+            self.project_input(m, &mut x, s.mix, stride, 0, false)?;
         }
         if !pieces.is_empty() {
             self.mixer(&pieces, rows, stride)?;
@@ -1270,6 +1292,9 @@ impl Engine {
         let v = &l.vectors;
         let mut q = ProjectionInput::new(s.q, rows);
         let gate = &l.matrices["ffn_gate_inp.weight"];
+        if std::mem::take(&mut self.carry.q) {
+            q.packed = Some((rows, d.width as u32, 0));
+        }
         self.project_input(gate, &mut q, s.logits, gate.n, 0, false)?;
         // Routing writes only ids/probs and does not invalidate q or its pack.
         let fast = self.gpu.gfx1201(r9700::ROUTER);
@@ -1448,9 +1473,11 @@ impl Engine {
         }
         Ok(paired)
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn block(
         &mut self,
         l: &Layer,
+        next: Option<&Layer>,
         d: &Config,
         pos: u32,
         rows: u32,
@@ -1461,7 +1488,12 @@ impl Engine {
         let e = d.width as u32;
         let v = &l.vectors;
         let routed = l.block.ffn == Ffn::Routed;
-        let paired = self.read_mixer(l, e, rows)?;
+        let paired = if self.carry.fed.take() == Some(l.block.id) {
+            true
+        } else {
+            self.carry = Carry::default();
+            self.read_mixer(l, e, rows)?
+        };
         #[cfg(feature = "qualification")]
         if self.taps.is_some() && draft::speculate::BLOCKS.contains(&l.block.id) {
             let x = self.read_floats(s.x, (rows * e) as usize)?;
@@ -1484,26 +1516,18 @@ impl Engine {
             self.mix(l, d, pos, rows, helpers)?;
             #[cfg(feature = "qualification")]
             self.trace_mixer(l, pos, rows, e)?;
-            return self.op(
-                "resid_write",
-                rows,
-                &[
-                    s.residual,
-                    v["hc_attn_mix.weight"],
-                    v["hc_attn_write.weight"],
-                    s.out,
-                    0,
-                    e,
-                    0,
-                ],
-            );
+            let write = [
+                s.residual,
+                v["hc_attn_mix.weight"],
+                v["hc_attn_write.weight"],
+                s.out,
+                0,
+                e,
+                0,
+            ];
+            return self.end_block(next, rows, write, helpers.is_empty());
         }
-        let alone = incoming.is_none()
-            && helpers.is_empty()
-            && l.split.is_none()
-            && l.parallel.is_none()
-            && l.resident.is_none()
-            && !self.ggml;
+        let alone = incoming.is_none() && helpers.is_empty() && self.alone(l);
         match self.beside() {
             Some(own) if routed && alone => {
                 self.both_chains(
@@ -1522,19 +1546,84 @@ impl Engine {
         }
         #[cfg(feature = "qualification")]
         self.trace_forward(l, d, pos, rows)?;
-        self.op(
-            "resid_write",
-            rows,
-            &[
-                s.residual,
-                v["hc_ffn_mix.weight"],
-                v["hc_ffn_write.weight"],
-                s.y,
-                s.more,
-                e,
-                u32::from(routed),
-            ],
-        )
+        let write = [
+            s.residual,
+            v["hc_ffn_mix.weight"],
+            v["hc_ffn_write.weight"],
+            s.y,
+            s.more,
+            e,
+            u32::from(routed),
+        ];
+        self.end_block(next, rows, write, helpers.is_empty())
+    }
+
+    // Whether this block needs nothing from another card or from the host.
+    fn alone(&self, l: &Layer) -> bool {
+        l.split.is_none() && l.parallel.is_none() && l.resident.is_none() && !self.ggml
+    }
+
+    // Whether a pass over the residual may serve two neighboring launches.
+    fn turns(&self, rows: u32) -> bool {
+        #[cfg(feature = "qualification")]
+        if super::halves::traced() {
+            return false;
+        }
+        !self.ggml && self.fusion.for_rows(rows) == Fusion::All && self.gpu.gfx1201(r9700::TURN)
+    }
+
+    // The last write of a block and, in the same pass, a mixer write that is
+    // still open and the first reads of the next block.
+    fn end_block(
+        &mut self,
+        next: Option<&Layer>,
+        rows: u32,
+        write: [u32; 7],
+        local: bool,
+    ) -> Result<()> {
+        self.carry.x = false;
+        let open = self.carry.write.take();
+        if !self.turns(rows) || (open.is_none() && next.is_none()) {
+            if open.is_some() {
+                return Err("open residual write".into());
+            }
+            return self.op("resid_write", rows, &write);
+        }
+        let (s, e) = (self.s, write[5]);
+        let mut p = [0; 23];
+        p[..7].copy_from_slice(&write);
+        if let Some(l) = next {
+            let v = &l.vectors;
+            let routed = l.block.ffn == Ffn::Routed;
+            p[7..10].copy_from_slice(&[v["hc_attn_read.weight"], v["attn_norm.weight"], s.x]);
+            if routed {
+                let (read, norm) = (v["hc_moe_read.weight"], v["ffn_pre_exp_norm.weight"]);
+                p[10..13].copy_from_slice(&[read, norm, s.q]);
+            }
+            p[13] = 1 + u32::from(routed);
+            // The two chains of a block keep their codes in two places.
+            let own = self.beside().filter(|_| routed && local && self.alone(l));
+            let codes = own.map_or([s.codes, s.scales], |[_, codes, scales]| [codes, scales]);
+            let first = match (&l.joined, l.block.mixer) {
+                (Some((m, _)), _) => m,
+                (None, MixerKind::Recurrent) => &l.matrices[RECURRENT_MIXER[0]],
+                (None, MixerKind::Attention) => &l.matrices[ATTENTION_MIXER[0]],
+            };
+            let fits = |m: &Matrix| matches!(m.kind, 8 | 39) && m.k == e;
+            // Without chains, the routed branch runs after the mixer or on
+            // another card, and would find the mixer's codes.
+            self.carry.x = fits(first) && (!routed || own.is_some());
+            self.carry.q = own.is_some() && fits(&l.matrices["ffn_latent_down.weight"]);
+            p[18] = u32::from(self.carry.x) | u32::from(self.carry.q) << 1;
+            p[19..21].copy_from_slice(&codes);
+            p[21..].copy_from_slice(&[s.codes, s.scales]);
+            self.carry.fed = Some(l.block.id);
+        }
+        if let Some(open) = open {
+            p[14] = 1;
+            p[15..18].copy_from_slice(&open);
+        }
+        self.op("resid_turn", rows, &p)
     }
 
     /// The mixer's own scratch, if both chains may run at the same time.
@@ -1636,6 +1725,25 @@ impl Engine {
                 "ffn_up.weight"
             };
             let pack = self.pack_for(l, up, rows, e).is_some();
+            if self.turns(rows) {
+                let p = [
+                    s.residual,
+                    write[1],
+                    write[2],
+                    s.out,
+                    0,
+                    e,
+                    u32::from(pack),
+                    read[0],
+                    read[1],
+                    s.f,
+                    s.codes,
+                    s.scales,
+                ];
+                self.op("resid_peek", rows, &p)?;
+                self.carry.write = Some([write[1], write[2], s.out]);
+                return Ok(pack);
+            }
             let mut p = [0; 12];
             p[..7].copy_from_slice(&write);
             p[7..10].copy_from_slice(&read);

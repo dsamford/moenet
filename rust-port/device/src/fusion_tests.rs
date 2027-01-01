@@ -56,17 +56,27 @@ impl Fixture {
     }
 
     fn check(
-        mut self,
+        self,
         gpu: &mut Gpu,
         control: &[Launch<'_>],
         fused: Launch<'_>,
+        scratch: Option<(u32, u32)>,
+    ) -> Result<()> {
+        self.check_all(gpu, control, &[fused], scratch)
+    }
+
+    fn check_all(
+        mut self,
+        gpu: &mut Gpu,
+        control: &[Launch<'_>],
+        fused: &[Launch<'_>],
         scratch: Option<(u32, u32)>,
     ) -> Result<()> {
         self.reserve(0);
         let initial = raw(&self.data);
         let arena = gpu.alloc(initial.len())?;
         let dummy = gpu.alloc(4)?;
-        let name = fused.0;
+        let name = fused[0].0;
         let mut capture = |ops: &[Launch<'_>]| -> Result<Vec<u8>> {
             gpu.write(arena, 0, initial)?;
             for &Launch(kernel, groups, threads, params) in ops {
@@ -92,7 +102,7 @@ impl Fixture {
             Ok(output)
         };
         let expected = capture(control)?;
-        let actual = capture(&[fused])?;
+        let actual = capture(fused)?;
         if expected != actual {
             let i = expected
                 .iter()
@@ -153,6 +163,82 @@ fn residual(gpu: &mut Gpu, rows: u32, width: u32, threads: u32) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+// A late write, the block's own write and up to two reads in one launch,
+// and the read of the dense part before the late write is committed.
+fn turn(gpu: &mut Gpu, rows: u32, width: u32, open: bool, reads: u32, packs: u32) -> Result<()> {
+    let n = rows * width;
+    let mut a = Fixture::default();
+    let src = a.values(n * 3);
+    let late = [src, a.values(9), a.values(3), a.values(n), 0, width, 0];
+    let own = [
+        src,
+        a.values(9),
+        a.values(3),
+        a.values(n),
+        a.values(n),
+        width,
+        1,
+    ];
+    let x = [src, a.values(3), a.values(width), a.reserve(n), width];
+    let q = [src, a.values(3), a.values(width), a.reserve(n), width];
+    let (cx, cq) = (a.pack(x[3], n), a.pack(q[3], n));
+    let mut p = [0; 23];
+    p[..7].copy_from_slice(&own);
+    p[7..10].copy_from_slice(&x[1..4]);
+    p[10..13].copy_from_slice(&q[1..4]);
+    p[13] = reads;
+    p[14] = u32::from(open);
+    p[15..18].copy_from_slice(&late[1..4]);
+    p[18] = packs;
+    p[19..21].copy_from_slice(&cx[1..3]);
+    p[21..].copy_from_slice(&cq[1..3]);
+    let mut ops = vec![];
+    if open {
+        ops.push(Launch("resid_write", rows, 256, &late));
+    }
+    ops.push(Launch("resid_write", rows, 256, &own));
+    for (i, (read, codes)) in [(&x, &cx), (&q, &cq)].into_iter().enumerate() {
+        if i < reads as usize {
+            ops.push(Launch("resid_read", rows, 256, read));
+        }
+        if packs >> i & 1 != 0 {
+            ops.push(Launch("pack_codes", codes[3] / 8, 256, codes));
+        }
+    }
+    a.check(gpu, &ops, Launch("resid_turn", rows, 256, &p), None)
+}
+
+// The streams stay as they are, so the control works on a copy of them.
+fn peek(gpu: &mut Gpu, rows: u32, width: u32, packed: bool) -> Result<()> {
+    let n = rows * width;
+    let mut a = Fixture::default();
+    let src = a.values(n * 3);
+    let write = [src, a.values(9), a.values(3), a.values(n), 0, width, 0];
+    let read = [src, a.values(3), a.values(width), a.reserve(n), width];
+    let pack = a.pack(read[3], n);
+    let mut p = [0; 12];
+    p[..6].copy_from_slice(&write[..6]);
+    p[6] = u32::from(packed);
+    p[7..10].copy_from_slice(&read[1..4]);
+    p[10..].copy_from_slice(&pack[1..3]);
+    let ops = [
+        Launch("resid_write", rows, 256, &write),
+        Launch("resid_read", rows, 256, &read),
+        Launch("pack_codes", pack[3] / 8, 256, &pack),
+    ];
+    // Commit afterwards, so both arenas end with the same streams.
+    let late = [
+        Launch("resid_peek", rows, 256, &p),
+        Launch("resid_write", rows, 256, &write),
+    ];
+    a.check_all(
+        gpu,
+        &ops[..2 + usize::from(packed)],
+        &late,
+        packed.then_some((read[3], n)),
+    )
 }
 
 fn recurrent(gpu: &mut Gpu, rows: u32, heads: u32) -> Result<()> {
@@ -256,6 +342,14 @@ fn native_fusion_exact() -> Result<()> {
             residual(&mut gpu, rows, d.width as u32, 256)?;
             if backend == "cuda" {
                 residual(&mut gpu, rows, d.width as u32, 1024)?;
+            }
+            for open in [false, true] {
+                for (reads, packs) in [(0, 0), (1, 0), (1, 1), (2, 0), (2, 1), (2, 2), (2, 3)] {
+                    turn(&mut gpu, rows, d.width as u32, open, reads, packs)?;
+                }
+            }
+            for packed in [false, true] {
+                peek(&mut gpu, rows, d.width as u32, packed)?;
             }
             recurrent(&mut gpu, rows, d.rnn_heads as u32)?;
             experts(&mut gpu, rows, d.latent as u32)?;
