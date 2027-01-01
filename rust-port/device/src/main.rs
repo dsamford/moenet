@@ -43,7 +43,11 @@ fn read_plan(plan: &str) -> Result<(Plan, Option<Attention>)> {
     let invalid = |e| format!("invalid plan: {e}");
     let mut all: serde_json::Map<String, serde_json::Value> =
         serde_json::from_reader(std::io::BufReader::new(f)).map_err(invalid)?;
-    let kind = all.remove("attention").map(serde_json::from_value).transpose().map_err(invalid)?;
+    let kind = all
+        .remove("attention")
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(invalid)?;
     Ok((serde_json::from_value(all.into()).map_err(invalid)?, kind))
 }
 
@@ -67,13 +71,16 @@ fn stamps(p: &Plan) -> Result<Vec<impl PartialEq + use<>>> {
 /// Separate runs over the same checkpoint. Its digests are checked once, as at
 /// every start, and the same open files serve all runs.
 fn run(pairs: &[String]) -> Result<()> {
-    let plans = pairs.chunks(2).map(|p| read_plan(&p[0])).collect::<Result<Vec<_>>>()?;
+    let plans = pairs
+        .chunks(2)
+        .map(|p| read_plan(&p[0]))
+        .collect::<Result<Vec<_>>>()?;
     let (first, attention) = &plans[0];
     let f = family(first)?;
     for (p, kind) in &plans {
         let same = |(a, b): (&Artifact, &Artifact)| a.file == b.file && a.sha256 == b.sha256;
-        let equal = p.shards.len() == first.shards.len()
-            && p.shards.iter().zip(&first.shards).all(same);
+        let equal =
+            p.shards.len() == first.shards.len() && p.shards.iter().zip(&first.shards).all(same);
         if p.family != first.family || !equal {
             return Err("several runs need the same checkpoint".into());
         }
