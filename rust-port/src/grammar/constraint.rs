@@ -46,8 +46,8 @@ pub struct Rules {
     /// Finds texts and patterns.
     search: Option<(Matcher, u32)>,
     pub(super) lazy: bool,
-    /// The grammar is a schema, so its text is JSON.
-    json: bool,
+    /// If the text of the grammar is JSON: the layout to expect at its start.
+    pub(super) layout: Option<Layout>,
     /// Keywords of the schema without an effect. Part of the request: for
     /// its sender, not for a log.
     pub ignored: Vec<String>,
@@ -135,7 +135,7 @@ impl Spec {
         }
         let mut r = Rules::free(grammar, v, ignored);
         r.think = r.think.filter(|_| !whole);
-        r.json = json;
+        r.layout = json.then(Layout::default);
         r.lazy = !self.grammar_triggers.is_empty();
         r.triggers(&self.grammar_triggers)?;
         Ok(Some(r))
@@ -152,7 +152,7 @@ impl Rules {
             tokens: vec![],
             search: None,
             lazy: false,
-            json: false,
+            layout: None,
             ignored,
         }
     }
@@ -200,9 +200,13 @@ impl Rules {
         }
         Ok(())
     }
+    /// Keep the layout up to date with a token that led to `now`.
     fn note(&self, layout: &mut Option<Layout>, now: &State, token: u32) {
-        if let (Some(l), State::Grammar(_), Some(t)) = (layout, now, self.v.text(token)) {
-            l.read(t);
+        if let (Some(l), State::Grammar(_)) = (&mut *layout, now) {
+            match self.v.text(token) {
+                Some(t) => l.read(t),
+                None => layout.clone_from(&self.layout),
+            }
         }
     }
     /// Start an answer to this prompt.
@@ -216,7 +220,7 @@ impl Rules {
             now: State::Over,
             ahead: None,
             counts: Counts::default(),
-            layout: (self.json && !self.lazy).then(Layout::default),
+            layout: self.layout.clone(),
         };
         c.now = match open {
             Some(true) => State::Thinking,
@@ -424,8 +428,9 @@ impl Constraint {
         let State::Grammar(at) = state else {
             return vec![];
         };
-        let m = &mut self.rules.grammar.matcher;
-        let mut out = guesses(m, at, layout, &*self.rules.v);
+        let r = &mut self.rules;
+        let m = &mut r.grammar.matcher;
+        let mut out = guesses(m, at, layout, &r.layout, &*r.v, most);
         out.truncate(most);
         // The text fits, so its tokens do too, unless the grammar also
         // names tokens.

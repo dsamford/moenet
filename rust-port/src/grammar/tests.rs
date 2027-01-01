@@ -1348,7 +1348,7 @@ fn guesses_from_the_grammar() {
         ",\"extra\":\"cd"
     );
     assert_eq!(draft("{\"name\":\"ab\",\"n", ""), "ear\":");
-    assert_eq!(draft("{\"name\":\"ab\",\"near\":1,", ""), "\"list\":[");
+    assert_eq!(draft("{\"name\":\"ab\",\"near\":1,", ""), "\"list\":[\"");
     assert_eq!(draft("{\"list\":[\"l", ""), "eft\"");
     assert_eq!(drafted(schema, "{\"", "", 3), "nam");
     assert_eq!(drafted(schema, "{\"", "name\"", 3), "nam");
@@ -1601,6 +1601,36 @@ fn tool_calls() {
     let auto = make(Choice::Auto, true).unwrap();
     assert_eq!(run(&auto, "plain text: add"), Some(true));
     assert_eq!(run(&auto, "ok!"), Some(false));
+    // Guesses go on behind the control tokens.
+    let guess = |r: &Rules, s: &str| {
+        let mut c = r.answer(&[302]);
+        for b in s.bytes() {
+            c.accept(match b {
+                b'!' => 303,
+                b'~' => 304,
+                b => b as u32,
+            })
+            .unwrap();
+        }
+        let byte = |&t: &u32| match t {
+            303 => '!',
+            304 => '~',
+            t => t as u8 as char,
+        };
+        c.draft(&[], 40)
+            .unwrap()
+            .iter()
+            .map(byte)
+            .collect::<String>()
+    };
+    assert_eq!(guess(&auto, "ok"), "");
+    assert_eq!(guess(&auto, "ok!"), "");
+    assert_eq!(guess(&auto, "ok!add_"), "all~{\"n\": [\"q\"");
+    assert_eq!(guess(&auto, "ok!add_all~{\"n\": [\"q\", "), "\"q\"");
+    assert_eq!(
+        guess(&make(Choice::Named("add"), true).unwrap(), ""),
+        "!add~{\"n\":"
+    );
     assert_eq!(run(&auto, r#"ok!add~{"n":12}"#), Some(true));
     assert_eq!(
         run(&auto, r#"!add~{"n":12}!now~{}!add_all~{"n":["q"]}"#),

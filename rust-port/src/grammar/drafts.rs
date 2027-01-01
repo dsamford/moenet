@@ -54,6 +54,16 @@ fn blank(b: u8) -> bool {
 }
 
 impl Layout {
+    /// What chat templates write, so calls of tools too.
+    pub(super) fn spaced() -> Self {
+        let same = |s: &str| Some(Gap::Same(s.into()));
+        Self {
+            colon: same(" "),
+            first: [same(""), same(""), same("")],
+            comma: [same(" "), same(" "), same(" ")],
+            ..Self::default()
+        }
+    }
     fn learn(&mut self, gap: Vec<u8>) -> Gap {
         let Some(at) = gap.iter().rposition(|&b| b == b'\n') else {
             return Gap::Same(gap);
@@ -170,8 +180,8 @@ impl Layout {
     }
 }
 
-/// Text that will probably follow in this state.
-fn ahead(m: &mut Matcher, mut at: u32, mut layout: Option<Layout>, most: usize) -> Vec<u8> {
+/// Text that will probably follow in this state, and the state after it.
+fn ahead(m: &mut Matcher, mut at: u32, mut layout: Option<Layout>, most: usize) -> (Vec<u8>, u32) {
     let mut out = vec![];
     while out.len() < most {
         let Some(next) = m.next(at) else { break };
@@ -183,7 +193,11 @@ fn ahead(m: &mut Matcher, mut at: u32, mut layout: Option<Layout>, most: usize) 
             Some(l) if !l.string => {
                 let inside = l.open.last().is_some_and(|o| o.kind == Kind::Object);
                 let key = inside && matches!(l.last, b'{' | b',') && next[b'"' as usize];
-                let Some(b) = only(&|b| !blank(b)).or(key.then_some(b'"')) else {
+                // Few lists are empty.
+                let begun = l.last == b'[';
+                let some = || only(&|b| !blank(b) && b != b']').filter(|_| begun);
+                let only = only(&|b| !blank(b));
+                let Some(b) = only.or(key.then_some(b'"')).or_else(some) else {
                     break;
                 };
                 // The first space decides the style of the whole answer.
@@ -211,7 +225,7 @@ fn ahead(m: &mut Matcher, mut at: u32, mut layout: Option<Layout>, most: usize) 
         for b in text {
             match m.step(at, b) {
                 Ok(to) if to != DEAD => at = to,
-                _ => return out,
+                _ => return (out, at),
             }
             if let Some(l) = &mut layout {
                 l.byte(b);
@@ -219,34 +233,56 @@ fn ahead(m: &mut Matcher, mut at: u32, mut layout: Option<Layout>, most: usize) 
             out.push(b);
         }
     }
-    out
+    (out, at)
 }
 
-/// The same as tokens. What follows may still change the last ones, so only
-/// those that stay the same with any continuation count.
+/// The same as tokens, at least `most` if there are so many. `fresh` is the
+/// layout after a control token.
 pub(super) fn guesses(
     m: &mut Matcher,
-    at: u32,
-    layout: Option<Layout>,
+    mut at: u32,
+    mut layout: Option<Layout>,
+    fresh: &Option<Layout>,
     v: &dyn Vocabulary,
+    most: usize,
 ) -> Vec<u32> {
     let left = std::mem::replace(&mut m.left, WORK);
-    let text = ahead(m, at, layout, BYTES);
+    let mut out = vec![];
+    while out.len() < most {
+        let (text, end) = ahead(m, at, layout.take(), BYTES);
+        let text = match std::str::from_utf8(&text) {
+            Ok(s) => s,
+            Err(e) => std::str::from_utf8(&text[..e.valid_up_to()]).unwrap_or(""),
+        };
+        let mut ids = if text.is_empty() {
+            vec![]
+        } else {
+            v.split(text)
+        };
+        // The only thing that can follow is a control token.
+        let control = m.control(end).filter(|&t| v.text(t).is_none());
+        let next = control.and_then(|t| Some((t, m.token(end, t, None).ok()?)));
+        if let Some((t, to)) = next.filter(|n| n.1 != DEAD) {
+            out.extend(ids);
+            out.push(t);
+            (at, layout) = (to, fresh.clone());
+            continue;
+        }
+        // What follows may still change the last ones, so only those that
+        // stay the same with any continuation count.
+        for more in ["a", "1", "\"", " ", "-", "["] {
+            if ids.is_empty() {
+                break;
+            }
+            let other = v.split(&format!("{text}{more}"));
+            let same = ids.iter().zip(&other).take_while(|(a, b)| a == b).count();
+            ids.truncate(same);
+        }
+        out.extend(ids);
+        break;
+    }
     m.left = left;
-    let text = match std::str::from_utf8(&text) {
-        Ok(s) => s,
-        Err(e) => std::str::from_utf8(&text[..e.valid_up_to()]).unwrap_or(""),
-    };
-    if text.is_empty() {
-        return vec![];
-    }
-    let mut ids = v.split(text);
-    for more in ["a", "1", "\"", " ", "-", "["] {
-        let other = v.split(&format!("{text}{more}"));
-        let same = ids.iter().zip(&other).take_while(|(a, b)| a == b).count();
-        ids.truncate(same);
-    }
-    ids
+    out
 }
 
 #[cfg(test)]

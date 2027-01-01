@@ -373,6 +373,20 @@ impl Matcher {
         }
         Some(out)
     }
+    /// The token that the grammar names here, if nothing else fits.
+    pub(super) fn control(&self, set: u32) -> Option<u32> {
+        let mut all = self.sets[set as usize].iter().map(|s| s.0);
+        let node = all.next().filter(|&n| all.all(|o| o == n))?;
+        match &self.program.nodes[node as usize] {
+            Node::Token {
+                ids, not: false, ..
+            } => match ids[..] {
+                [(a, b)] if a == b => Some(a),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
     /// Inside the name of a key: the byte of the one that comes next in the
     /// order of the schema, after the keys that the object already has.
     pub(super) fn key(&self, set: u32) -> Option<u8> {
