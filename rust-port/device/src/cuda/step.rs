@@ -182,6 +182,17 @@ impl Steps {
         })
     }
 
+    /// Called with the context current, after the last launch has ended.
+    pub(super) fn close(&mut self) {
+        for g in self.graphs.drain(..) {
+            // SAFETY: both handles belong to this graph and are used once.
+            unsafe {
+                (self.symbols.drop_exec)(g.exec);
+                (self.symbols.drop_graph)(g.raw);
+            }
+        }
+    }
+
     pub(super) fn push(&mut self, call: Call) {
         self.tape.push(call);
     }

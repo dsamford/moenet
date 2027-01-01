@@ -986,7 +986,8 @@ impl Engine {
         let share = |b: &Bank| {
             let buffer = owner.gpu.lend(b.buffer, &mut self.gpu)?;
             Ok(Bank {
-                buffer: buffer.ok_or("the matrix is not on the same HIP card")?,
+                buffer: buffer
+                    .ok_or("the matrix is not on the same card, or the card cannot share it")?,
                 ..*b
             })
         };

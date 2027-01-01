@@ -256,7 +256,7 @@ macro_rules! ok {
 ok! {
     cuCtxDestroy_v2(Handle);
     cuCtxSynchronize();
-    cuEventRecord(Handle, Handle); cuEventSynchronize(Handle); cuEventDestroy_v2(Handle);
+    cuEventRecord(Handle, Handle); cuEventSynchronize(Handle); cuEventDestroy_v2(Handle); cuStreamDestroy_v2(Handle);
     cuCtxEnablePeerAccess(Handle, c_uint); cuStreamWaitEvent(Handle, Handle, c_uint);
 }
 thread_local!(static STACK: std::cell::RefCell<Vec<Handle>> = const { std::cell::RefCell::new(vec![]) });
@@ -477,13 +477,33 @@ mod api {
         std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, n);
         0
     }
+    /// Mapped memory is one more checked buffer, at the same address for both.
     #[no_mangle]
-    pub unsafe extern "C" fn cuMemHostAlloc(p: *mut Handle, n: usize, _: c_uint) -> c_int {
+    pub unsafe extern "C" fn cuMemHostAlloc(p: *mut Handle, n: usize, flags: c_uint) -> c_int {
+        if flags & 2 != 0 {
+            let mut at = 0;
+            let status = cuMemAlloc_v2(&mut at, n);
+            *p = at as Handle;
+            return status;
+        }
         *p = std::alloc::alloc(std::alloc::Layout::from_size_align(n, 4096).unwrap()).cast();
         0
     }
     #[no_mangle]
-    pub unsafe extern "C" fn cuMemFreeHost(_: Handle) -> c_int {
+    pub unsafe extern "C" fn cuMemHostGetDevicePointer_v2(
+        p: *mut u64,
+        host: Handle,
+        _: c_uint,
+    ) -> c_int {
+        *p = host as u64;
+        0
+    }
+    #[no_mangle]
+    pub unsafe extern "C" fn cuMemFreeHost(p: Handle) -> c_int {
+        let mapped = DRIVER.lock().unwrap().memory.contains_key(&(p as u64));
+        if mapped {
+            return cuMemFree_v2(p as u64);
+        }
         0
     }
     #[no_mangle]

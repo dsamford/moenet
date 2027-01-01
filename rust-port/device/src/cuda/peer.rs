@@ -11,6 +11,7 @@ type Enable = unsafe extern "system" fn(Handle, u32) -> i32;
 type Create = unsafe extern "system" fn(*mut Handle, u32) -> i32;
 type Record = unsafe extern "system" fn(Handle, Handle) -> i32;
 type Wait = unsafe extern "system" fn(Handle, Handle, u32) -> i32;
+type Destroy = unsafe extern "system" fn(Handle) -> i32;
 type CopyPeer = unsafe extern "system" fn(u64, Handle, u64, Handle, usize, Handle) -> i32;
 
 #[derive(Clone, Copy)]
@@ -22,6 +23,8 @@ struct Symbols {
     record: Record,
     wait: Wait,
     copy: CopyPeer,
+    destroy_stream: Destroy,
+    destroy_event: Destroy,
 }
 impl Symbols {
     fn load(lib: &Library) -> Result<Self> {
@@ -42,6 +45,8 @@ impl Symbols {
                 record: load!("cuEventRecord", Record),
                 wait: load!("cuStreamWaitEvent", Wait),
                 copy: load!("cuMemcpyPeerAsync", CopyPeer),
+                destroy_stream: load!("cuStreamDestroy_v2", Destroy),
+                destroy_event: load!("cuEventDestroy_v2", Destroy),
             })
         }
     }
@@ -128,6 +133,8 @@ impl Endpoint {
                 (f.create_event)(&mut event, 2)
             })?;
             self.event = event;
+            // A source that never pulls has no symbols of its own.
+            self.symbols = Some(f);
         }
         Ok(self.event)
     }
@@ -140,6 +147,23 @@ impl Endpoint {
             api.check("finish peer transfers", unsafe { (api.sync)() })?;
         }
         Ok(())
+    }
+}
+
+impl Endpoint {
+    /// Called with the context current, once it is idle.
+    pub(super) fn close(&mut self) {
+        let Some(f) = self.symbols else { return };
+        // SAFETY: made in this context and used for the last time. CUDA keeps
+        // an event alive for streams of other contexts that still wait on it.
+        unsafe {
+            if !self.stream.is_null() {
+                (f.destroy_stream)(std::mem::replace(&mut self.stream, null_mut()));
+            }
+            if !self.event.is_null() {
+                (f.destroy_event)(std::mem::replace(&mut self.event, null_mut()));
+            }
+        }
     }
 }
 

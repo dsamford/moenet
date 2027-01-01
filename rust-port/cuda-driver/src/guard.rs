@@ -122,6 +122,23 @@ pub fn narrow(start: u64, parts: Vec<(u64, u64)>) {
     s.version += 1;
 }
 
+/// Mapped system memory that kernels may read too. It lives as long as the
+/// current context, or until `unmapped`.
+#[allow(dead_code)]
+pub fn mapped(at: u64, bytes: usize) {
+    let mut s = state();
+    // SAFETY: the driver is loaded.
+    let context = unsafe { context() };
+    s.live.insert(at, (bytes as u64, vec![], context));
+    s.version += 1;
+}
+#[allow(dead_code)]
+pub fn unmapped(at: u64) {
+    let mut s = state();
+    s.live.remove(&at);
+    s.version += 1;
+}
+
 /// The parts of an arena of this size, as `arena_map` lists them.
 fn parts(bytes: usize) -> Vec<(u64, u64)> {
     let Some(path) = std::env::var_os("MOENET_ARENA_MAP") else {
