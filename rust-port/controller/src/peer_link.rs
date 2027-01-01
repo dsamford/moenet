@@ -175,6 +175,8 @@ pub async fn meet(m: &Meeting, how: Approach, delay: Duration) -> End {
 /// the neighbour's own first packet has left.
 async fn dial(m: &Meeting, local: SocketAddr, to: SocketAddr, client: bool, until: Instant) -> End {
     while Instant::now() < until {
+        let noise = crypto::random::<1>().map_or(0, |b| b[0]);
+        let mut pause = 20 + u64::from(noise) / 4;
         let tcp = match socket(local) {
             Ok(s) => match timeout_at(until, s.connect(to)).await {
                 Ok(r) => r,
@@ -183,13 +185,14 @@ async fn dial(m: &Meeting, local: SocketAddr, to: SocketAddr, client: bool, unti
             Err(e) => Err(e),
         };
         if let Ok(tcp) = tcp {
+            // Somebody is there, so it isn't about the routers any more.
+            pause = 500;
             match check(m, tcp, client).await {
                 End::Missed => (),
                 e => return e,
             }
         }
-        let noise = crypto::random::<1>().map_or(0, |b| b[0]);
-        sleep(Duration::from_millis(20 + u64::from(noise) / 4)).await;
+        sleep(Duration::from_millis(pause)).await;
     }
     End::Missed
 }
@@ -428,4 +431,4 @@ impl AsyncWrite for Link {
 
 #[cfg(test)]
 #[path = "peer_link_tests.rs"]
-mod tests;
+pub mod tests;

@@ -110,6 +110,7 @@ impl Desk {
         let id = self.next.replace(self.next.get() + 1);
         // The old one's task ends with its sender.
         self.places.borrow_mut().insert(code, (id, send));
+        peers::back(&self, code);
         Place { desk: self, code, id, out }
     }
 }
@@ -131,6 +132,11 @@ impl Drop for Place {
 }
 
 impl Place {
+    #[cfg(test)]
+    pub async fn next(&mut self) -> Option<Note> {
+        self.out.recv().await
+    }
+
     pub async fn attend(mut self, tls: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
         let (desk, code) = (self.desk.clone(), self.code);
         carry(tls, &mut self.out, |note| receive(&desk, code, note)).await

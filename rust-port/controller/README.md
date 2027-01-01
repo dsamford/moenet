@@ -202,6 +202,7 @@ Links are not used by sessions yet. [`src/peers.rs`](src/peers.rs) offers them t
 
 ## Limits
 
+- The coordinator names the addresses that a worker dials for a direct link, and a member names its own IPv6 address. So a dishonest one can make a worker with `--direct` try connections to other public addresses, and learns whether they answer. With `--direct home` this includes **every address in the worker's own network**. Only addresses of the computer itself are always refused. A worker takes part in 20 sessions per hour, 4 of them at once, with at most 7 attempts of a few seconds per neighbour.
 - Direct links were tested with simulated routers only, never between real homes. Two workers behind one router need `--direct home` on both sides. If the coordinator's program is killed, unused links close after 30 minutes at most.
 
 - 16 requests may wait, 2 per address or IPv6 /48, and 256 workers may be members, revoked ones included. While enrolment is open, 8 strange addresses can take all places for requests. Close it, or open it for a short time only.

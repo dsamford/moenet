@@ -11,7 +11,7 @@ use crate::{
     modules::{Desk, Here},
     peer_link::{self, public_ipv6, Approach, Cut, End, Held, Link, Meeting, Port},
     peer_rules::{dialable, private, Ip, Met, Neighbours, Way},
-    rules::Digest,
+    rules::{Digest, Rate},
     state::Credentials,
     wire::{self, get, put, Address, Purpose, STEP, STRANGER},
     Result,
@@ -43,6 +43,10 @@ const GRACE: Duration = Duration::from_secs(60);
 /// For an answer to a note, and for one with a meeting in it.
 const ANSWER: Duration = Duration::from_secs(15);
 const MEETING: Duration = Duration::from_secs(35);
+/// Each session allows new attempts, and the coordinator names the addresses.
+/// So it gets 4 sessions at once and 20 per hour, in ms.
+const COST: u64 = 180_000;
+const FULL: u64 = 4 * COST;
 /// As many as a plan can have.
 const CHAIN: usize = 28;
 const SESSIONS: usize = 16;
@@ -207,6 +211,8 @@ pub struct Peers {
     server: Address,
     pin: Digest,
     now: Mutex<Now>,
+    began: Instant,
+    sessions: Mutex<Rate>,
     /// A coordinator can't start any number of tasks.
     tasks: Arc<Semaphore>,
 }
@@ -214,7 +220,7 @@ pub struct Peers {
 impl Peers {
     pub fn new(options: Options, state: PathBuf, server: Address, pin: Digest) -> Self {
         let now = Now { rules: Neighbours::new(), own: None, expected: vec![], places: HashMap::new() };
-        Self { options, state, server, pin, now: Mutex::new(now), tasks: Arc::new(Semaphore::new(8)) }
+        Self { options, state, server, pin, now: Mutex::new(now), began: Instant::now(), sessions: Mutex::new(Rate::new(0, FULL)), tasks: Arc::new(Semaphore::new(8)) }
     }
 
     fn now(&self) -> MutexGuard<'_, Now> {
@@ -238,11 +244,13 @@ impl Peers {
                 return Err(e);
             }
         };
-        // If the session ended meanwhile, `cut` is dropped and ends the link.
+        // The session or this link may have ended meanwhile. Then `cut` is
+        // dropped too.
         let mut now = self.now();
-        if now.rules.find(session, peer, false).is_some() {
-            now.places.entry(peer).or_default().cut = Some(cut);
+        if !now.step(session, peer, |l| l.is_taken()) {
+            return Err("this direct link was ended".into());
         }
+        now.places.entry(peer).or_default().cut = Some(cut);
         Ok(link)
     }
 }
@@ -348,6 +356,11 @@ impl Peers {
         if expected.is_empty() || expected.len() > 2 || expected.contains(&code) || expected.len() == 2 && expected[0] == expected[1] {
             return Err("invalid neighbours".into());
         }
+        let now = self.began.elapsed().as_millis() as u64;
+        if !self.sessions.lock().unwrap_or_else(|e| e.into_inner()).take(now, COST, FULL) {
+            eprintln!("moenet_direct,off,too many sessions in the last hour");
+            return Ok(Say::Off { session });
+        }
         let key = Key::new()?;
         let cert = crypto::for_session(&key)?;
         let card = Card {
@@ -395,8 +408,8 @@ impl Peers {
             (port, seen, own)
         };
         let mut now = self.now();
-        if now.rules.find(session, peer, false).is_none() {
-            return Err("the session is over".into());
+        if !now.step(session, peer, |l| !l.is_over()) {
+            return Err("the session or the link is over".into());
         }
         let place = now.places.entry(peer).or_default();
         (place.port, place.held) = (Some(port), None);
@@ -575,6 +588,9 @@ pub struct Broker {
     waits: RefCell<HashMap<Key2, oneshot::Sender<Say>>>,
     /// Addresses from which each worker just connected.
     seen: RefCell<HashMap<u128, VecDeque<SocketAddr>>>,
+    /// What each worker has to end. A note can get lost with its connection,
+    /// so the next one brings them again, until a new session began.
+    ends: RefCell<HashMap<u128, Vec<Ask>>>,
 }
 
 impl Broker {
@@ -604,6 +620,10 @@ pub fn receive(desk: &Desk, code: u128, body: Value) -> Result<()> {
         Say::Started { session, peer, .. } => (session, Some(peer), "start"),
         Say::Tested { session, peer, .. } => (session, Some(peer), "test"),
     };
+    if let (Say::Ready { .. }, Some(ends)) = (&say, desk.peers.ends.borrow_mut().get_mut(&code)) {
+        // The worker has ended everything of older sessions by itself.
+        ends.retain(|e| matches!(e, Ask::End { session: s, .. } if s == session));
+    }
     let key = (number(session)?, code, peer.map_or(Ok(0), |p| number(p))?, what);
     // A late answer finds nobody.
     if let Some(w) = desk.peers.waits.borrow_mut().remove(&key) {
@@ -612,15 +632,34 @@ pub fn receive(desk: &Desk, code: u128, body: Value) -> Result<()> {
     Ok(())
 }
 
-/// This worker was revoked, or is gone.
+/// Each one is for one session, so a late one does no harm. A worker knows at
+/// most one session and two neighbours that the coordinator ended since.
+fn say_end(desk: &Desk, code: u128, session: u128, peer: Option<u128>) {
+    let ask = Ask::End { session: crypto::code_text(session), peer: peer.map(crypto::code_text) };
+    desk.send(code, NAME, json!(ask));
+    let mut ends = desk.peers.ends.borrow_mut();
+    let own = ends.entry(code).or_default();
+    if own.len() < 3 {
+        own.push(ask);
+    }
+}
+
+/// This worker has a new connection for notes.
+pub fn back(desk: &Desk, code: u128) {
+    for ask in desk.peers.ends.borrow().get(&code).into_iter().flatten() {
+        desk.send(code, NAME, json!(ask));
+    }
+}
+
+/// This worker was revoked.
 pub fn gone(desk: &Desk, code: u128) {
     desk.peers.seen.borrow_mut().remove(&code);
+    desk.peers.ends.borrow_mut().remove(&code);
     let mut runs = desk.peers.runs.borrow_mut();
     runs.retain(|session, run| {
         let Some(i) = run.chain.iter().position(|c| *c == code) else { return true };
-        let ask = Ask::End { session: crypto::code_text(*session), peer: Some(crypto::code_text(code)) };
         for n in [i.checked_sub(1), Some(i + 1)].into_iter().flatten().filter_map(|i| run.chain.get(i)) {
-            desk.send(*n, NAME, json!(ask));
+            say_end(desk, *n, *session, Some(code));
         }
         desk.send(code, NAME, json!(Ask::End { session: crypto::code_text(*session), peer: None }));
         false
@@ -636,7 +675,7 @@ pub fn stop(desk: &Desk) {
 fn end(desk: &Desk, session: u128) {
     let Some(run) = desk.peers.runs.borrow_mut().remove(&session) else { return };
     for c in run.chain {
-        desk.send(c, NAME, json!(Ask::End { session: crypto::code_text(session), peer: None }));
+        say_end(desk, c, session, None);
     }
 }
 
@@ -882,15 +921,14 @@ async fn connect(desk: &Rc<Desk>, session: u128, chain: &[u128], test: bool) -> 
                 }
                 "the link was lost"
             }
-            None => "a worker's owner hasn't allowed it, or the worker didn't answer",
+            None => "a worker's owner hasn't allowed it, it had too many sessions in the last hour, or it didn't answer",
             Some(Status::Refused) => "refused",
             Some(Status::Routers) => "the routers don't let them through",
             Some(Status::Unreachable) => "the named address can't be reached",
             Some(Status::NoAddress) => "no usable address",
         };
         for (me, other) in [(i, i + 1), (i + 1, i)] {
-            let ask = Ask::End { session: text.clone(), peer: Some(crypto::code_text(chain[other])) };
-            desk.send(chain[me], NAME, json!(ask));
+            say_end(desk, chain[me], session, Some(chain[other]));
         }
         all.push((Hop::Relay { why: why.into() }, None));
     }

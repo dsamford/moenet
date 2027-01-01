@@ -32,7 +32,7 @@ async fn joined(ma: &Meeting, mb: &Meeting) -> (End, End) {
     tokio::join!(check(ma, x.unwrap(), true), check(mb, y.unwrap().0, false))
 }
 
-async fn pair() -> (Open, Open) {
+pub async fn pair() -> (Open, Open) {
     let (a, b, at) = (party(1), party(2), free());
     let (ma, mb) = (meeting(5, &a, &b), meeting(5, &b, &a));
     let (x, y) = tokio::join!(

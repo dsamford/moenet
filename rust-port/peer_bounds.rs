@@ -153,6 +153,20 @@ impl Link {
         if !matches!(self.stage, Stage::Refused) { self.stage = Stage::Lost; }
     }
 
+    /// Nobody ended the link since `take`.
+    pub fn is_taken(&self) -> (r: bool)
+        requires self.wf(),
+        ensures r == (self.at() is Taken), r ==> self.confirmed() && !self.over(),
+    {
+        matches!(self.stage, Stage::Taken)
+    }
+
+    pub fn is_over(&self) -> (r: bool)
+        ensures r == self.over(),
+    {
+        matches!(self.stage, Stage::Refused | Stage::Lost)
+    }
+
     pub fn is_refused(&self) -> (r: bool)
         ensures r == (self.at() is Refused),
     {
@@ -367,8 +381,9 @@ fn one_link() {
     assert!(!l.start() && !l.take() && !l.met(said(1, 1)));
     assert!(l.meet(Way::Ipv4) && !l.meet(Way::Ipv4) && !l.met(Met::Missed));
     assert!(l.meet(Way::Ipv4) && l.met(said(1, 1)) && !l.meet(Way::Ipv4) && !l.take() && l.start() && !l.start());
-    assert!(l.take() && !l.take());
+    assert!(!l.is_taken() && l.take() && !l.take() && l.is_taken() && !l.is_over());
     l.lose();
+    assert!(!l.is_taken() && l.is_over());
     assert!(!l.meet(Way::Named) && !l.start() && !l.take());
     let mut l = Link::new();
     assert!(l.meet(Way::Ipv6) && !l.met(said(1, 2)) && l.is_refused());

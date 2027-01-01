@@ -39,6 +39,7 @@ fn invitation(session: u128, peer: u128, card: Card, to: &str) -> Meet {
 
 async fn begun(p: &Arc<Peers>, peer: u128) {
     p.now().clear(false);
+    *p.sessions.lock().unwrap() = Rate::new(0, FULL);
     let say = p.work(Ask::Begin { session: crypto::code_text(S), neighbours: vec![crypto::code_text(peer)] }).await.unwrap();
     assert!(matches!(say, Some(Say::Ready { .. })));
     port(p, peer);
@@ -105,6 +106,60 @@ async fn only_invited_neighbours_of_the_current_session() {
         let neighbours = bad.into_iter().map(crypto::code_text).collect();
         assert!(p.work(Ask::Begin { session: crypto::code_text(S + 2), neighbours }).await.is_err());
     }
+}
+
+/// The end comes while `take` waits for the connection.
+#[tokio::test(flavor = "current_thread")]
+async fn a_link_that_ends_while_it_is_taken_stays_ended() {
+    let (_f, p, _) = worker(Allow::Internet);
+    for end in [Some(8), None, Some(9)] {
+        begun(&p, 8).await;
+        let (x, y) = crate::peer_link::tests::pair().await;
+        p.now().places.get_mut(&8).unwrap().held = Some(x.hold());
+        let same = Met::Said { hi: 1, lo: 1, their_hi: 1, their_lo: 1 };
+        assert!(p.now().step(S, 8, |l| l.meet(Way::Ipv4) && l.met(same) && l.start()));
+        let late = async { p.end(&crypto::code_text(S), end.map(crypto::code_text).as_deref()).unwrap() };
+        let (link, ()) = tokio::join!(p.take(S, 8), late);
+        // Only the end of another link changes nothing.
+        assert_eq!(link.is_ok(), end == Some(9), "{end:?}");
+        drop(y);
+    }
+}
+
+#[tokio::test]
+async fn sessions_are_limited() {
+    let (_f, p, _) = worker(Allow::Internet);
+    let begin = async |n: u128| p.work(Ask::Begin { session: crypto::code_text(n), neighbours: vec![crypto::code_text(8)] }).await.unwrap();
+    for n in 1..=4 {
+        assert!(matches!(begin(n).await, Some(Say::Ready { .. })));
+    }
+    for n in 5..=9 {
+        assert!(matches!(begin(n).await, Some(Say::Off { .. })));
+    }
+    // The last accepted one goes on.
+    assert!(p.now().rules.find(4, 8, true).is_some());
+    let mut r = Rate::new(0, FULL);
+    let hour = (0..3_600_000).step_by(1000).filter(|t| r.take(*t, COST, FULL)).count();
+    assert!(hour <= 24, "{hour}");
+}
+
+/// A worker whose connection for notes is away hears of it later.
+#[tokio::test(flavor = "current_thread")]
+async fn an_end_waits_for_the_worker() {
+    let desk = Rc::new(Desk::default());
+    let pair = Pair { from: crypto::code_text(1), to: crypto::code_text(2), hop: Hop::Pending, round_us: None };
+    desk.peers.runs.borrow_mut().insert(S, Run { chain: vec![1, 2], pairs: vec![pair], test: false, done: true });
+    gone(&desk, 2);
+    for _ in 0..2 {
+        // Also a second time, because the first connection may have died.
+        let mut place = desk.clone().enter(1);
+        let note = place.next().await.unwrap();
+        assert_eq!(note.body, json!({"op": "end", "session": crypto::code_text(S), "peer": crypto::code_text(2)}));
+    }
+    let card = card(&Key::new().unwrap(), S);
+    let ready = Say::Ready { session: crypto::code_text(S + 1), card: Box::new(card), ipv6: false, named: None, took_ms: 0 };
+    receive(&desk, 1, json!(ready)).unwrap();
+    assert!(desk.peers.ends.borrow()[&1].is_empty());
 }
 
 #[test]
