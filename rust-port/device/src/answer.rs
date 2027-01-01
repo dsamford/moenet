@@ -767,6 +767,17 @@ impl Loaded {
             cuts
         };
         let bounds = bounds(prompt, from, tile, cuts);
+        let widest = std::iter::once(&from)
+            .chain(&bounds)
+            .zip(&bounds)
+            .map(|(begin, end)| end - begin)
+            .max();
+        // The tiles as they run. The plan's own width says less.
+        eprintln!(
+            "prompt_tiles,{},widest,{}",
+            bounds.len(),
+            widest.unwrap_or(0)
+        );
         let marks = newest.map_or(vec![], |n| marks(&bounds, total, n));
         let last = bounds.iter().rev().nth(1).copied().unwrap_or(from);
         // A continued chat then reads only the last answer and what is new.

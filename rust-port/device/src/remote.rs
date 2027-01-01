@@ -328,10 +328,13 @@ impl Links {
         }
         Ok(Some(true))
     }
-    /// Most rows of a tile that every worker computes at once.
+    /// Most rows of a tile that every worker computes at once. Without workers
+    /// only the plan limits a tile.
     pub(super) fn tile(stages: &[Segment]) -> usize {
         let all = stages.iter().flat_map(|s| &s.remote);
-        all.map(|r| r.offer.tile).min().unwrap_or(MAX_TILE) as usize
+        all.map(|r| r.offer.tile as usize)
+            .min()
+            .unwrap_or(usize::MAX)
     }
     /// Most chunks of waiting chats on every worker.
     pub(super) fn chunks(stages: &[Segment]) -> usize {
@@ -814,6 +817,10 @@ mod tests {
         }
         (list[0].frames, list[0].rows, list[0].end) = (1, 16, 16);
         assert!(list[0].ended_at(12) && !list[0].ended_at(17) && !list[0].ended_at(8));
+    }
+    #[test]
+    fn without_workers_a_tile_keeps_the_width_of_the_plan() {
+        assert_eq!(2048.min(Links::tile(&[])), 2048);
     }
     #[test]
     fn local_cards_have_one_kind_of_attention() {
