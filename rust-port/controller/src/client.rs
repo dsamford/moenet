@@ -2,7 +2,7 @@
 //! from its owner: the coordinator can only name the plan it expects.
 use crate::{
     crypto::{self, Key, Says, Secret},
-    platform,
+    former, platform,
     offer::Allowed,
     rules::{pause, Digest},
     server::{collect, message, ticker},
@@ -55,14 +55,7 @@ pub async fn join(j: Join) -> Result<String> {
         }
         (e, Key::from_pem(&state::read(&file)?)?)
     } else {
-        // A key may be left by a crash before the request was saved.
-        let key = if file.exists() {
-            Key::from_pem(&state::read(&file)?)?
-        } else {
-            let key = Key::new()?;
-            state::write(&file, &key.pem())?;
-            key
-        };
+        let key = own_key(&j.state)?;
         let name = j.name.unwrap_or_else(platform::host);
         if !dns(&name) {
             return Err("give this worker a name with --name. Letters, digits, dots and hyphens".into());
@@ -118,6 +111,18 @@ pub async fn join(j: Join) -> Result<String> {
     Ok(format!("{code} is enrolled"))
 }
 
+/// A new one is saved before anybody hears of it. An earlier one may be left
+/// by a crash before the request was saved.
+fn own_key(state: &std::path::Path) -> Result<Key> {
+    let file = Credentials::key_path(state);
+    if file.exists() {
+        return Key::from_pem(&state::read(&file)?);
+    }
+    let key = Key::new()?;
+    state::write(&file, &key.pem())?;
+    Ok(key)
+}
+
 /// Connects as a member. Both sides prove the secret before anything else.
 pub async fn login(
     server: &Address,
@@ -149,12 +154,14 @@ pub async fn login(
     }
 }
 
+const UNKNOWN: &str = "the coordinator doesn't know this worker. If that stays so, enrol it again with `join`";
+
 /// Only a proven answer ends this program.
 fn refused(r: Refusal) -> crate::Error {
     match r {
         Refusal::Revoked => Final("the coordinator's owner revoked this worker".into()).into(),
         Refusal::Connected => "the coordinator still holds the earlier connection".into(),
-        Refusal::Unknown => "the coordinator doesn't know this worker. If that stays so, enrol it again with `join`".into(),
+        Refusal::Unknown => UNKNOWN.into(),
         Refusal::Proof => "the coordinator refused this worker's secret. If that stays so, enrol with a new --state folder".into(),
     }
 }
@@ -178,15 +185,36 @@ pub enum Plan {
 pub async fn work(w: Work, mut stop: watch::Receiver<bool>) -> Result<()> {
     check_files(&w.plan).await?;
     let _lock = Lock::take(&w.state)?;
-    let e: Enrolment = state::load(&Enrolment::path(&w.state))
-        .map_err(|_| "enrol this worker first with `join`")?;
-    let code = crypto::code_text(crypto::code(&e.request.check()?));
-    let pin = crypto::digest(&e.pin)?;
+    let mut older = older(&w.state)?;
+    let mut upgrade = !Credentials::path(&w.state).exists();
+    if upgrade && older.is_none() {
+        return Err("enrol this worker first with `join`".into());
+    }
     let mut failures = 0;
     loop {
         if *stop.borrow() {
             return Ok(());
         }
+        if let Some(old) = older.as_ref().filter(|_| upgrade) {
+            let moved = tokio::select! {
+                r = old.upgrade(&w.state, own_key(&w.state)?) => r,
+                _ = stop.wait_for(|s| *s) => return Ok(()),
+            };
+            // It may have been saved before the connection broke.
+            upgrade = !Credentials::path(&w.state).exists();
+            if let Err(e) = moved {
+                if e.is::<Final>() {
+                    return Err(e);
+                }
+                eprintln!("moenet_offline,{e}");
+                failures += 1;
+                rest(failures, &mut stop).await?;
+                continue;
+            }
+        }
+        let e: Enrolment = state::load(&Enrolment::path(&w.state))?;
+        let code = crypto::code_text(crypto::code(&e.request.check()?));
+        let pin = crypto::digest(&e.pin)?;
         let mut welcome = false;
         let c = Credentials::load(&w.state)?;
         match crypto::days_left(&c.cert_der)? {
@@ -208,14 +236,40 @@ pub async fn work(w: Work, mut stop: watch::Receiver<bool>) -> Result<()> {
                 }
             }
             Err(e) if e.is::<Final>() => return Err(e),
-            Err(e) => eprintln!("moenet_offline,{e}"),
+            Err(e) => {
+                // The connection broke before the coordinator had saved it.
+                upgrade = e.to_string() == UNKNOWN;
+                eprintln!("moenet_offline,{e}");
+            }
+        }
+        if welcome {
+            older = None;
         }
         failures = if welcome { 0 } else { failures + 1 };
-        let ms = pause(failures, u32::from_ne_bytes(crypto::random()?));
-        tokio::select! {
-            _ = sleep(Duration::from_millis(ms)) => (),
-            _ = stop.wait_for(|s| *s) => (),
-        }
+        rest(failures, &mut stop).await?;
+    }
+}
+
+async fn rest(failures: u32, stop: &mut watch::Receiver<bool>) -> Result<()> {
+    let ms = pause(failures, u32::from_ne_bytes(crypto::random()?));
+    tokio::select! {
+        _ = sleep(Duration::from_millis(ms)) => (),
+        _ = stop.wait_for(|s| *s) => (),
+    }
+    Ok(())
+}
+
+/// This worker's older enrolment, if it may still be needed. Not if its owner
+/// joined another coordinator since.
+fn older(state: &std::path::Path) -> Result<Option<former::Worker>> {
+    let path = Enrolment::path(state);
+    let new: Option<Enrolment> = if path.exists() { Some(state::load(&path)?) } else { None };
+    let member = Credentials::path(state).exists();
+    match former::Worker::open(state) {
+        Ok(old) => Ok(old.filter(|o| new.is_none_or(|e| e.server == o.server))),
+        // A member doesn't need it.
+        Err(_) if member => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -370,7 +424,7 @@ async fn inform<R: AsyncRead + Unpin>(
                 Err(e) => eprintln!("moenet_not_renewed,{e}"),
             }
             // Otherwise the pause before the next connection grows.
-            *welcome = saved.is_ok();
+            *welcome = saved.is_ok() || c.in_force().is_ok();
             put(out, &Renewed { saved: saved.is_ok() }).await?;
         }
         Ask::Echo {} | Ask::Open { .. } => put(out, &Took { ms: 0. }).await?,

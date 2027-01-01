@@ -291,6 +291,7 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
         fusion: super::graph::Fusion::select(&gpu, matrix)?,
         chain: None,
         carry: Default::default(),
+        fed: None,
         gpu,
         arena,
         dummy,

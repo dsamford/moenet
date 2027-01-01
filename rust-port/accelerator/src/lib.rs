@@ -6,6 +6,9 @@
 //! the device offsets and kernel-specific aliasing and lifetime contracts.
 use std::ops::Range;
 
+#[macro_use]
+#[path = "../../log_line.rs"]
+mod log_line;
 mod hip;
 pub use hip::watch::{enable_hip_worker_watchdog, set_hip_cancel_check};
 mod intel;

@@ -37,9 +37,12 @@ async function prefill(file) {
   if (a.mode) return require('./mock.cjs');
   appendFileSync('events', JSON.stringify({start: a}) + '\n');
   const {first, end, device} = a.stage;
+  // Like a damaged model file.
+  if (json('cards.json').broken === device.index) throw Error('invalid tensor');
   assert.equal(a.prompt_tokens, 0);
   assert.equal(a.rows, 16);
   assert.ok(device.budget_mib > 0);
+  assert.equal(device.path, 'auto'); // without it, the engine takes its slow portable kernels
   process.stdout.write(Buffer.concat([words(0x33474452, count(first, end), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
     words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0), Buffer.from(a.dflash2_target_sha256, 'hex')]));
   const read = reader(process.stdin);
@@ -61,7 +64,8 @@ async function serve(file) {
   const config = json(file), {plan, remote} = config;
   let stopping = false;
   const fail = why => { console.error('stand-in: ' + why); process.exit(1); };
-  let links = [], lost = false;
+  let links = [], lost;
+  const gone = (r, why) => { console.error(`remote_lost,${r.first},${r.end},${why}`); return r; };
   const connect = () => remote.map(r => {
     const {transport, link} = r.endpoint, l = json(link.file);
     assert.ok(isAbsolute(transport.file) && sha(transport.file) === transport.sha256 && sha(link.file) === link.sha256);
@@ -70,7 +74,7 @@ async function serve(file) {
     const p = spawn(transport.file, [link.file], {stdio: ['pipe', 'pipe', 'inherit']});
     p.stdin.on('error', () => {});
     const ended = new Promise(done => p.on('close', code => {
-      if (!stopping && !lost && up) { lost = true; console.error('remote_lost,' + r.first + ',' + r.end + ',the link ended'); }
+      if (!stopping && !lost && up) lost = gone(r, 'the link ended');
       done(code);
     }));
     return {...r, p, ended, read: reader(p.stdout), seq: 0};
@@ -81,7 +85,7 @@ async function serve(file) {
     links = connect();
     for (const l of links) {
     const b = await l.read(88);
-    if (!b) return false;
+    if (!b) { lost = l; return false; }
     assert.equal(b.readUInt32LE(4), count(l.first, l.end));
     assert.equal(b.readUInt32LE(8), plan.capacity);
     assert.equal(b.subarray(56).toString('hex'), plan.shards[0].sha256);
@@ -112,17 +116,26 @@ async function serve(file) {
   assert.equal(config.stop_with_stdin, true);
   process.stdin.resume().on('end', async () => {
     stopping = true;
-    const codes = lost ? [] : await close();
-    process.exit(codes.some(Boolean) ? 1 : 0);
+    const codes = await close();
+    // Like the real one after a loss: its counters don't match any more.
+    process.exit(lost || codes.some(Boolean) ? 1 : 0);
   });
   // After a loss: other ranges are closed too, and the next request starts
   // all links again.
-  for (;;) {
+  for (let since; ;) {
     await new Promise(r => setTimeout(r, 1000));
     if (!lost || stopping) continue;
     await close();
-    if (stopping || !await open()) continue;
-    lost = false;
+    since ??= Date.now();
+    const was = lost;
+    if (stopping) continue;
+    if (!await open()) {
+      // The real one tries for 30 s. Then this request fails too.
+      if (Date.now() - since > 5000) { gone(lost, 'no link'); since = undefined; }
+      continue;
+    }
+    console.error(`remote_back,${was.first},${was.end}`);
+    lost = since = undefined;
     await three();
   }
 }

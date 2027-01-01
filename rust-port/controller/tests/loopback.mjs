@@ -118,8 +118,9 @@ async function echo(s, id, e) {
   assert.deepEqual(r.out, Buffer.concat([greeting, payload]));
 }
 const refused = async (l, text) => {
-  l.p.stdin.end(); // an accepted session then ends with code 0
+  const end = setTimeout(() => l.p.stdin.end(), 15_000); // an accepted session then ends with code 0
   const r = await l.done;
+  clearTimeout(end);
   assert.equal(r.code, 1);
   assert.match(r.log, text);
   assert.equal(r.out.length, 0);
@@ -506,10 +507,23 @@ const cases = {
     // A changed plan file isn't started.
     w = work(worker, e);
     await ready(s, id);
+    const original = readFileSync(e.plan);
     writeFileSync(e.plan, '{"mode":"echo"}');
     await refused(await link(s, id, e), /missing or changed/);
+    // A link waits for a lost worker, but not without its engine.
+    w.kill('SIGTERM');
+    await w.done;
+    writeFileSync(e.plan, original);
+    const starts = e.events().length;
+    l = await link(s, id, e, {timeout_ms: 60_000});
+    await delay(500);
+    assert.equal(l.p.exitCode, null);
+    l.p.stdin.end();
+    await refused(l, /the engine has ended/);
+    w = work(worker, e);
     // An idle worker learns at once that it was revoked.
     await ready(s, id);
+    assert.equal(e.events().length, starts);
     await s.tell('revoke', id);
     assert.match((await w.done).log, /revoked this worker/);
     await s.stop();
@@ -569,6 +583,22 @@ const cases = {
     await until(() => events().filter(e => e.end).length === 2, 'orderly end');
     for (const {end} of events().filter(e => e.end)) assert.deepEqual([end.batches, end.resets], [24, 3]);
 
+    // With a DFlash2 file and no strategy, both sides know that it needs the
+    // states inside of the ranges.
+    for (const id of ids.slice(0, 2)) await ready(s, id);
+    const count = events().filter(e => e.start).length;
+    const drafted = {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
+      stages: [{first: 0, end: 40, device: {}}]}, listen: '127.0.0.1:1', draft: {dflash2: model, depth: 3, device: {}}};
+    run = plan({serve: drafted});
+    await until(() => events().filter(e => e.start).length === count + 2, 'two more parts');
+    for (const {start: a} of events().filter(e => e.start).slice(count)) assert.equal(a.residual_only, false);
+    const written = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json')));
+    assert.equal(written.draft.strategy, 'dflash2');
+    assert.ok(written.remote.every(r => r.residual_only === false));
+    await run.line('answered,3');
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+
     // One worker disappears and comes back. The engine keeps running, and
     // uses the same links again.
     for (const id of ids.slice(0, 2)) await ready(s, id);
@@ -597,9 +627,30 @@ const cases = {
     await answers(2);
     const last = run.log.filter(l => l.startsWith('moenet_range,')).slice(-2).map(l => l.split(',')[1]);
     assert.deepEqual(last.sort(), [ids[0], ids[2]].sort());
+    // That engine had lost a worker, so it ended with an error. The session goes on.
+    assert.match(run.log.join('\n'), /moenet_warning,the engine ended with an error/);
+
+    // This one comes back, but its owner allows less now. The second worker
+    // takes its layers.
+    running[1] = work(states[1], {args: allow(1)});
+    await ready(s, ids[1]);
+    running[2].kill('SIGKILL');
+    await running[2].done;
+    running[2] = work(states[2], {args: allow(2, {capacity: 4096})});
+    await until(() => run.log.filter(l => l === 'moenet_session,changed').length === 2, 'another chain', 90_000);
+    await answers(3);
+    assert.match(run.log.join('\n'), /doesn't allow this assignment/);
+    assert.deepEqual(run.log.filter(l => l.startsWith('moenet_range,')).slice(-2).map(l => l.split(',')[1]).sort(), ids.slice(0, 2).sort());
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
-    running[1] = work(states[1], {args: allow(1)});
+
+    // The owner stops it while it loads.
+    for (const id of ids.slice(0, 2)) await ready(s, id);
+    run = plan();
+    await run.line('moenet_estimate,');
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+    for (const id of ids.slice(0, 2)) await ready(s, id);
 
     // The worker decides itself. These requests don't come from our planner.
     const before = events().filter(e => e.start).length;
@@ -621,6 +672,7 @@ const cases = {
     cards.cards[0].free = 12 * GiB;
     set();
     const small = await ask({});
+    await until(() => events().filter(e => e.start).length > before, 'the smaller part');
     small.p.stdin.end();
     assert.equal((await small.done).code, 0);
     assert.equal(events().filter(e => e.start).at(-1).start.stage.device.budget_mib, 10 * 1024);
@@ -629,9 +681,28 @@ const cases = {
     await refused(await ask({}), /missing or full/);
     assert.equal(events().filter(e => e.start).length, before + 1);
 
+    // A fast worker with a good offer whose engine fails at every start.
+    for (const c of cards.cards) c.free = 32 * GiB;
+    cards.cards[0].pci = '0000:00:00.0';
+    cards.broken = 2;
+    set();
+    running[2].kill('SIGTERM');
+    assert.equal((await running[2].done).code, 0);
+    running[2] = work(states[2], {args: allow(2, {layer_ms: {prompt: 0.1, answer: 0.1}})});
+    for (const id of ids) await ready(s, id);
+    run = plan({required: []});
+    await run.line('moenet_serving,');
+    assert.match(run.log.join('\n'), new RegExp('moenet_doubt,' + ids[2] + ',its part failed twice,left out'));
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+    // If it has to take part, the reason names it.
+    const named = await plan({required: [ids[2]]}).done;
+    assert.equal(named.code, 1);
+    assert.match(named.log, new RegExp(`5 starts in a row failed, the last one: .*the part of worker ${ids[2]} failed`));
+
     // Sessions that can't work end with a reason.
     for (const [change, why] of [[{layers_mib: 2000}, /5 starts in a row/], [{engine: {file: process.execPath, sha256: '4'.repeat(64)}}, /missing or changed/],
-      [{serve: {remote: []}}, /must not contain/], [{network: 'x'}, /invalid network/], [{timeout_ms: 5}, /between 1000/]])
+      [{serve: {remote: []}}, /must not contain/], [{serve: {draft: {dflash2: '/missing'}}}, /drafter is missing/], [{network: 'x'}, /invalid network/], [{timeout_ms: 5}, /between 1000/]])
       assert.match((r = await plan(change).done).log + r.code, why);
     for (const w of running) w.kill('SIGTERM');
     for (const w of running) assert.equal((await w.done).code, 0);
@@ -856,6 +927,30 @@ const cases = {
     await s.stop();
     const private_ = [member(worker).secret, ...['ca', 'coordinator'].map(k => readFileSync(own(s.state, 'authority', k + '.key'), 'utf8').split('\n')[1])];
     for (const x of private_) assert.ok(!(s.log.join() + w.log.join()).includes(x));
+  },
+  /** Another 21 ms in each direction. The end of one direction must not end the other. */
+  async 'a session over a slow link ends in order'() {
+    const s = await serve(folder('far'));
+    const way = (a, b) => {
+      a.on('data', d => setTimeout(() => b.write(d), 21)).on('end', () => setTimeout(() => b.end(), 21));
+      a.on('error', () => b.destroy());
+    };
+    const relay = createServer({allowHalfOpen: true, noDelay: true}, c => {
+      const d = connect({port: s.port, host, allowHalfOpen: true, noDelay: true});
+      way(c, d);
+      way(d, c);
+    }).listen(0, host);
+    await new Promise(r => relay.once('listening', r));
+    const worker = folder('far-worker'), id = await enrol({...s, port: relay.address().port}, worker);
+    const e = engine('echo'), w = work(worker, e);
+    for (let i = 0; i < 5; i++) {
+      await ready(s, id);
+      await echo(s, id, e);
+    }
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+    relay.close();
   },
 };
 

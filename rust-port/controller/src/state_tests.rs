@@ -73,6 +73,7 @@ async fn a_code_lives_for_a_limited_time() {
         state: a.0.clone(),
         listen: Address { host: "127.0.0.1".into(), port: 0 },
         ttl: Duration::from_millis(700),
+        upgrade: true,
     };
     let set = LocalSet::new();
     set.spawn_local(server::serve(options, move |port| tx.send(port).unwrap()));
@@ -155,6 +156,10 @@ struct Aged {
 
 impl Aged {
     fn new(mine: i64, theirs: i64) -> Self {
+        Self::lasting(time::Duration::days(mine), time::Duration::days(theirs))
+    }
+
+    fn lasting(mine: time::Duration, theirs: time::Duration) -> Self {
         let (a, b) = (Folder::new(), Folder::new());
         Lock::take(&a.0).unwrap();
         Lock::take(&b.0).unwrap();
@@ -162,7 +167,7 @@ impl Aged {
         let key = Key::new().unwrap();
         let spki = key.spki();
         let request = Request::new(&spki, "w", &["gpu0".into()]).unwrap();
-        let cert = |days| id.authority.issue_for(days, Role::Worker, &spki).unwrap();
+        let cert = |life| id.authority.issue_for(life, Role::Worker, &spki).unwrap();
         let old = Granted { ca: id.authority.ca.clone(), certificate: cert(mine) };
         let secret = Secret::from_text(&"5".repeat(64)).unwrap();
         write(&Credentials::key_path(&b.0), &key.pem()).unwrap();
@@ -170,7 +175,7 @@ impl Aged {
         platform::private_dir(&folder(&a.0).join("workers")).unwrap();
         let member = Member { certificate: cert(theirs), secret: secret.text(), address: None };
         let path = record_path(&a.0, crypto::code(&spki));
-        save(&path, &Record { request: request.clone(), member: Some(member), farewell: None }).unwrap();
+        save(&path, &Record { request: request.clone(), member: Some(member), farewell: None, upgraded: None }).unwrap();
         Self { ours: a, its: b, id, request, secret }
     }
 }
@@ -182,7 +187,7 @@ async fn renewal(mine: i64, theirs: i64, read_only: bool, end: impl Fn([i64; 2],
     let set = LocalSet::new();
     let (tx, rx) = oneshot::channel();
     let listen = Address { host: "127.0.0.1".into(), port: 0 };
-    let options = server::Options { state: a.0.clone(), listen, ttl: Duration::from_secs(1) };
+    let options = server::Options { state: a.0.clone(), listen, ttl: Duration::from_secs(1), upgrade: true };
     set.spawn_local(server::serve(options, move |port| tx.send(port).unwrap()));
     let days = set.run_until(async {
         // A way in between that counts the connections.
@@ -294,7 +299,7 @@ async fn a_silent_expired_worker_is_dropped() {
     let set = LocalSet::new();
     let (tx, rx) = oneshot::channel();
     let listen = Address { host: "127.0.0.1".into(), port: 0 };
-    let options = server::Options { state: old.ours.0.clone(), listen, ttl: Duration::from_secs(1) };
+    let options = server::Options { state: old.ours.0.clone(), listen, ttl: Duration::from_secs(1), upgrade: true };
     set.spawn_local(server::serve(options, move |port| tx.send(port).unwrap()));
     let test = set.run_until(async {
         let server = Address { host: "127.0.0.1".into(), port: rx.await.unwrap() };
@@ -312,6 +317,44 @@ async fn a_silent_expired_worker_is_dropped() {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         assert!((9..15).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
+        link::call(&old.ours.0, json!({"command": "stop"})).await.unwrap();
+    });
+    test.await;
+    set.await;
+}
+
+/// It logs in with seconds left, says that it can't save the new one, and
+/// waits. Then it gets no work either.
+#[tokio::test(flavor = "current_thread")]
+async fn a_certificate_can_expire_during_a_connection() {
+    let life = time::Duration::seconds(5);
+    let old = Aged::lasting(life, life);
+    let set = LocalSet::new();
+    let (tx, rx) = oneshot::channel();
+    let listen = Address { host: "127.0.0.1".into(), port: 0 };
+    let options = server::Options { state: old.ours.0.clone(), listen, ttl: Duration::from_secs(1), upgrade: true };
+    set.spawn_local(server::serve(options, move |port| tx.send(port).unwrap()));
+    let test = set.run_until(async {
+        let server = Address { host: "127.0.0.1".into(), port: rx.await.unwrap() };
+        let c = Credentials::load(&old.its.0).unwrap();
+        let mut tls = client::login(&server, old.id.pin(), &c).await.unwrap().ok().unwrap();
+        let _: Value = crate::wire::get(&mut tls, crate::wire::MEMBER).await.unwrap();
+        crate::wire::put(&mut tls, &json!({"saved": false})).await.unwrap();
+        let list = async || link::call(&old.ours.0, json!({"command": "list"})).await.unwrap().1["workers"][0].clone();
+        while list().await["status"] != "ready" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        while c.in_force().is_ok() {
+            assert!(crate::wire::beat(&mut tls).await.is_ok());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // No order of events gets it work now.
+        let w = list().await;
+        let open = json!({"command": "open", "id": w["id"], "peer_sha256": w["fingerprint"], "plan_sha256": "0".repeat(64), "timeout_ms": 5000});
+        let e = link::call(&old.ours.0, open).await.err().unwrap().to_string();
+        assert!([link::RENEWING, link::AWAY].contains(&e.as_str()), "{e}");
+        let more: Result<Value> = crate::wire::get(&mut tls, crate::wire::MEMBER).await;
+        assert!(more.is_err() || more.unwrap().to_string().contains("certificate"));
         link::call(&old.ours.0, json!({"command": "stop"})).await.unwrap();
     });
     test.await;

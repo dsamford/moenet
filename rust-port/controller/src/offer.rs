@@ -206,7 +206,7 @@ impl Allowed {
             "family": "nano",
             "shards": [self.model],
             "stage": {"first": a.first, "end": a.end, "device": {"backend": d.backend, "index": d.index,
-                "product": d.product, "pci": d.pci, "budget_mib": self.budget().await?}},
+                "product": d.product, "pci": d.pci, "path": "auto", "budget_mib": self.budget().await?}},
             "capacity": a.capacity, "rows": 16, "rollback": 7, "prompt_tokens": 0,
             "depth": "auto", "prefillWindowRows": 2048, "peers": [{"v": 1, "rows": 2048}],
             "host_cards": 1, "available_bytes": self.available_mib << 20,
