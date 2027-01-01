@@ -274,6 +274,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
                 family,
                 &mut files,
                 &mut stages,
+                &matrix,
                 p.capacity,
                 policy.width,
             )

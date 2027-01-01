@@ -265,12 +265,12 @@ struct Scratch {
     /// Residual rows on their way in and out while the card computes.
     boxes: Option<[u32; 2]>,
 }
-struct Bank {
+pub(crate) struct Bank {
     buffer: u32,
     first: u32,
     end: u32,
 }
-struct Matrix {
+pub(crate) struct Matrix {
     amd_packed: bool,
     intel_packed: bool,
     k: u32,
@@ -944,6 +944,25 @@ impl Engine {
             first = end;
         }
         Ok(m)
+    }
+    /// Use a matrix that `owner` holds on the same card, without a copy.
+    fn borrow(&mut self, owner: &mut Self, m: &Matrix, t: &Shape) -> Result<Matrix> {
+        if (m.k as usize, m.n as usize, 1) != (t.k, t.n, t.m)
+            || (self.matrix, self.ggml) != (owner.matrix, owner.ggml)
+        {
+            return Err("the shared matrix has another shape or kernel path".into());
+        }
+        let share = |b: &Bank| {
+            let buffer = owner.gpu.lend(b.buffer, &mut self.gpu)?;
+            Ok(Bank {
+                buffer: buffer.ok_or("the matrix is not on the same HIP card")?,
+                ..*b
+            })
+        };
+        Ok(Matrix {
+            banks: m.banks.iter().map(share).collect::<Result<_>>()?,
+            ..*m
+        })
     }
 }
 pub struct Segment {

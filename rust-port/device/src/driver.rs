@@ -127,6 +127,19 @@ impl Gpu {
             }
         }
     }
+    /// The id of a finished weight buffer on another queue of this card.
+    /// None when the two cannot share it. See `Device::lend`.
+    pub fn lend(&mut self, buf: u32, other: &mut Self) -> Result<Option<u32>> {
+        match (self, other) {
+            #[cfg(feature = "hip")]
+            (Self::Other(a), Self::Other(b)) => a.lend(buf, b),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = buf;
+                Ok(None)
+            }
+        }
+    }
     /// One host buffer that kernels on both devices use in place, with its
     /// id here and there. None when this pair cannot share memory.
     pub fn shared_host(&mut self, other: &mut Self, bytes: usize) -> Result<Option<(u32, u32)>> {

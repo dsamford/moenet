@@ -73,6 +73,9 @@ struct Plan {
     /// one row of them.
     #[serde(default)]
     host_embeddings: bool,
+    /// Use the target's output matrix. Only for a drafter inside `generate`.
+    #[serde(skip)]
+    target_head: bool,
     device: Card,
     #[serde(default)]
     helpers: Vec<Helper>,
@@ -165,8 +168,12 @@ impl Plan {
         if !enabled && !self.inside && self.checkpoint.as_os_str().is_empty() {
             return Err("supply an MTP checkpoint for this target".into());
         }
-        if self.host_embeddings && (enabled || self.ggml || self.device.backend != "hip") {
-            return Err("host_embeddings needs the native MTP drafter on HIP".into());
+        if (self.host_embeddings || self.target_head)
+            && (enabled || self.ggml || self.device.backend != "hip")
+        {
+            return Err(
+                "host_embeddings and target_head need the native MTP drafter on HIP".into(),
+            );
         }
         self.strategy = if enabled {
             Strategy::Dflash2
@@ -356,6 +363,16 @@ impl Session {
         f: Family,
         p: &Plan,
         file: &mut Gguf,
+        open: impl FnMut(&Card, &Layout, bool, &mut BTreeSet<Pci>) -> Result<Engine>,
+    ) -> Result<Self> {
+        Self::load_beside(f, p, file, None, open)
+    }
+    /// `lent` is the target's output matrix on its card, for `target_head`.
+    fn load_beside(
+        f: Family,
+        p: &Plan,
+        file: &mut Gguf,
+        mut lent: Option<(&mut Engine, &Matrix)>,
         mut open: impl FnMut(&Card, &Layout, bool, &mut BTreeSet<Pci>) -> Result<Engine>,
     ) -> Result<Self> {
         if !(4096..=1048576).contains(&p.capacity) {
@@ -421,7 +438,9 @@ impl Session {
                 let name = draft_weights::name(f, t.name);
                 let size = file.tensor_bytes(&name)?;
                 max_tensor = max_tensor.max(size);
-                if p.host_embeddings && t.name == "token_embd.weight" {
+                if p.host_embeddings && t.name == "token_embd.weight"
+                    || p.target_head && t.name == "output.weight"
+                {
                     continue;
                 }
                 let size = device_bytes(file.tensor_shape(&name)?.0, size);
@@ -485,6 +504,12 @@ impl Session {
         let mut embeddings = None;
         for t in &shapes {
             lifetime::boundary()?;
+            if p.target_head && t.name == "output.weight" {
+                let (owner, full) = lent.take().ok_or("no target matrix to share")?;
+                let m = engines[0].borrow(owner, full, t)?;
+                layer.matrices.insert(t.name, m);
+                continue;
+            }
             let w = file.load_tensor(&draft_weights::name(f, t.name), max_tensor)?;
             let (kind, rows) = device_rows(&w)?;
             if t.m == 512 {

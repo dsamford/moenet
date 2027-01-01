@@ -77,6 +77,11 @@ trait Driver: std::any::Any {
     fn host_buffer(&mut self, _bytes: usize) -> Result<bool> {
         Ok(false)
     }
+    /// Add a finished weight buffer to the list of another queue of this
+    /// device.
+    fn lend(&mut self, _id: usize, _other: &mut dyn Driver) -> Result<bool> {
+        Ok(false)
+    }
     /// Add one zeroed host allocation to both devices' buffer lists.
     fn shared_host(&mut self, _other: &mut dyn Driver, _bytes: usize) -> Result<bool> {
         Ok(false)
@@ -338,6 +343,25 @@ impl Device {
             return Ok(None);
         }
         self.sizes.push(bytes);
+        Ok(Some(id))
+    }
+    /// Let `other`, a second queue of the same physical device, read a
+    /// finished weight buffer. Returns its id there. Neither side can write
+    /// it from now on. The one that closes last frees it.
+    /// None if the two are not on one device that supports this.
+    pub fn lend(&mut self, buf: u32, other: &mut Self) -> Result<Option<u32>> {
+        if self.pending.is_some() || other.pending.is_some() {
+            return Err("incomplete device weight bank".into());
+        }
+        let bytes = *self
+            .sizes
+            .get(buf as usize)
+            .ok_or("unknown device buffer")?;
+        let id = u32::try_from(other.sizes.len()).map_err(|_| "too many GPU allocations")?;
+        if !self.both(other, |a, b| a.lend(buf as usize, b))? {
+            return Ok(None);
+        }
+        other.sizes.push(bytes);
         Ok(Some(id))
     }
     /// One zeroed, page-locked host buffer that kernels on both devices
