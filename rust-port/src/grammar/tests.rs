@@ -367,8 +367,8 @@ fn requests() {
     }
     let none: Spec = serde_json::from_str(r#"{"response_format":{"type":"text"}}"#).unwrap();
     assert!(none.rules(Arc::new(Small::new())).unwrap().is_none());
-    let r = rules(r#"{"json_schema":{"if":{},"type":"null"},"lenient":true}"#).unwrap();
-    assert_eq!(r.ignored, ["if"]);
+    let r = rules(r#"{"json_schema":{"contains":{},"type":"null"},"lenient":true}"#).unwrap();
+    assert_eq!(r.ignored, ["contains"]);
 }
 #[test]
 fn hostile_grammars_hit_a_limit() {
@@ -780,10 +780,13 @@ fn schemas_are_refused_by_name() {
     for (text, why) in [
         ("{", "not valid JSON at line 1, column 1"),
         (r#"{"type":"text"}"#, "unknown type"),
-        (r#"{"if":{}}"#, "if is not supported here"),
+        (
+            r#"{"if":{"uniqueItems":true},"then":{"minItems":1}}"#,
+            "if is not supported here",
+        ),
         (r#"{"contains":{}}"#, "contains is not supported here"),
         (
-            r#"{"oneOf":[{"type":"integer"},{"type":"number"}]}"#,
+            r#"{"oneOf":[{"type":"integer"},{"type":"number","multipleOf":1}]}"#,
             "oneOf with parts that can both hold is not supported here",
         ),
         (r##"{"$ref":"#/$defs/x"}"##, "$ref names nothing"),
@@ -825,12 +828,12 @@ fn schemas_are_refused_by_name() {
         ..Schema::default()
     };
     let (_, ignored) = Grammar::schema(
-        r#"{"if":{},"zz":1,"type":"string","format":"regex"}"#,
+        r#"{"contains":{},"zz":1,"type":"string","format":"regex"}"#,
         lenient,
         &v,
     )
     .unwrap();
-    assert_eq!(ignored, ["if", "this format", "zz"]);
+    assert_eq!(ignored, ["contains", "this format", "zz"]);
     // Unknown ones are notes, and only so many come back.
     let many: Vec<_> = (0..99).map(|i| format!("\"k{i:050}\":1")).collect();
     let text = format!("{{\"requierd\":[\"a\"],\"x-note\":1,{}}}", many.join(","));
@@ -1358,11 +1361,17 @@ fn schemas_of_a_benchmark() {
                             .map_err(|_| Error::Grammar("unreadable".into()))
                             .and_then(|c| Ok((Grammar::json(&c.schema, options, &v)?.0, c.tests)));
                         let took = began.elapsed().as_secs_f64();
+                        if took > 0.5 {
+                            eprintln!("limit slow {took:.2} {name}");
+                        }
                         if took > slow.lock().unwrap().0 {
                             *slow.lock().unwrap() = (took, name.into());
                         }
                         match made {
-                            Err(e) => *why.lock().unwrap().entry(String::from(e)).or_default() += 1,
+                            Err(e) => {
+                                eprintln!("refused {name} {e}");
+                                *why.lock().unwrap().entry(String::from(e)).or_default() += 1
+                            }
                             Ok((g, tests)) => {
                                 n[1] = 1;
                                 for t in &tests {
@@ -1515,4 +1524,148 @@ fn tool_calls() {
     };
     assert!(odd(true).is_err());
     assert_eq!(odd(false).unwrap().ignored, ["contains"]);
+}
+
+#[test]
+fn what_is_forbidden_is_turned_around() {
+    let standard = Schema {
+        standard: true,
+        ..Schema::default()
+    };
+    let schema = |text: &str, yes: &[&str], no: &[&str]| checked(text, standard, yes, no);
+    schema(r#"{"not":false,"type":"integer"}"#, &["1"], &["x"]);
+    schema(
+        r#"{"type":"object","not":{"required":["a","b"]}}"#,
+        &["{}", r#"{"a":1}"#, r#"{"b":1,"c":2}"#],
+        &[r#"{"a":1,"b":2}"#, r#"{"b":1,"c":1,"a":1}"#],
+    );
+    schema(
+        r#"{"type":"string","not":{"enum":["ab","c",5]}}"#,
+        &[r#""a""#, r#""abc""#, r#""""#, r#""x""#],
+        &[r#""ab""#, r#""c""#, r#""\u0063""#, r#""a\u0062""#],
+    );
+    schema(
+        r#"{"type":["string","null"],"not":{"pattern":"^a|b$"}}"#,
+        &[r#""ba""#, r#""""#],
+        // A pattern holds for everything that is no text.
+        &["null", r#""a""#, r#""cb""#, r#""ab""#],
+    );
+    schema(
+        r#"{"enum":["a","b",1,2],"not":{"anyOf":[{"const":"a"},{"const":2.0}]}}"#,
+        &[r#""b""#, "1"],
+        &[r#""a""#, "2"],
+    );
+    schema(
+        r#"{"type":"integer","not":{"minimum":3,"maximum":5}}"#,
+        &["2", "6", "-9"],
+        &["3", "4", "5"],
+    );
+    schema(r#"{"not":{"not":{"type":"null"}}}"#, &["null"], &["1"]);
+    schema(
+        r##"{"type":"object","properties":{"k":{"not":{"$ref":"#/$defs/x"}}},"$defs":{"x":{"type":"string","minLength":2}}}"##,
+        &[r#"{"k":"a"}"#, r#"{"k":1}"#, "{}"],
+        &[r#"{"k":"ab"}"#],
+    );
+    // Parts of oneOf that can both hold.
+    schema(
+        r#"{"type":"object","oneOf":[{"required":["a"]},{"required":["b"]}]}"#,
+        &[r#"{"a":1}"#, r#"{"c":0,"b":1}"#],
+        &["{}", r#"{"a":1,"b":1}"#],
+    );
+    schema(
+        r#"{"oneOf":[{"type":"string","minLength":2},{"type":"string","maxLength":3}]}"#,
+        &[r#""a""#, r#""abcd""#],
+        &[r#""ab""#, r#""abc""#],
+    );
+    for key in ["dependencies", "dependentRequired"] {
+        schema(
+            &format!(r#"{{"type":"object","{key}":{{"a":["b","c"]}}}}"#),
+            &["{}", r#"{"b":1}"#, r#"{"a":1,"c":1,"b":1}"#],
+            &[r#"{"a":1}"#, r#"{"a":1,"b":1}"#],
+        );
+    }
+    schema(
+        r#"{"type":"object","dependentSchemas":{"a":{"properties":{"b":{"type":"null"}}}}}"#,
+        &[r#"{"b":1}"#, r#"{"a":1,"b":null}"#, r#"{"a":1}"#],
+        &[r#"{"a":1,"b":1}"#],
+    );
+    schema(
+        r#"{"type":"object","properties":{"t":{"enum":["x","y"]}},"required":["t"],"if":{"properties":{"t":{"const":"x"}}},"then":{"required":["n"]},"else":{"properties":{"n":{"type":"null"}}}}"#,
+        &[
+            r#"{"t":"x","n":1}"#,
+            r#"{"t":"y"}"#,
+            r#"{"n":null,"t":"y"}"#,
+        ],
+        &[r#"{"t":"x"}"#, r#"{"t":"y","n":1}"#, r#"{"n":1,"t":"y"}"#],
+    );
+    // A property with the name of a keyword, and a key that looks internal.
+    schema(
+        r#"{"type":"object","properties":{"not":{"type":"null"},"if":{}}}"#,
+        &[r#"{"not":null,"if":1}"#],
+        &[r#"{"not":1}"#],
+    );
+    let v = Small::new();
+    for text in [
+        r#"{"\u0000all":[false]}"#,
+        r#"{"items":{"\u0000done":["not"]}}"#,
+    ] {
+        assert!(Grammar::schema(text, standard, &v).is_err(), "{text}");
+    }
+    // Every level doubles the work, so this must stop early.
+    let mut deep = r#"{"type":"null"}"#.to_string();
+    for _ in 0..40 {
+        deep = format!(r#"{{"if":{deep},"then":{deep}}}"#)
+            .chars()
+            .take(200_000)
+            .collect();
+        if deep.len() == 200_000 {
+            break;
+        }
+        let _ = Grammar::schema(&deep, standard, &v);
+    }
+}
+#[test]
+fn several_conditions_on_a_text() {
+    let schema = |text: &str, yes: &[&str], no: &[&str]| checked(text, Schema::default(), yes, no);
+    schema(
+        r#"{"type":"string","pattern":"^(a|bc)*$","minLength":2,"maxLength":4}"#,
+        &[r#""aa""#, r#""bc""#, r#""abca""#],
+        &[r#""a""#, r#""ab""#, r#""bcbca""#],
+    );
+    schema(
+        r#"{"allOf":[{"type":"string","pattern":"a"},{"pattern":"b"},{"maxLength":3}]}"#,
+        &[r#""ab""#, r#""bca""#, r#""b\u0061""#],
+        &[r#""aa""#, r#""bccc""#, r#""cbca""#],
+    );
+    schema(
+        r#"{"type":"object","properties":{"a":{"type":"null"}},"patternProperties":{"^x-":{}},"additionalProperties":false}"#,
+        &[r#"{"a":null}"#, r#"{"x-":1,"a":null,"x-y":[]}"#],
+        &[r#"{"x":1}"#, r#"{"a":1}"#, r#"{"b":1}"#],
+    );
+    schema(
+        r#"{"type":"object","properties":{"ab":{"enum":[1,2]}},"patternProperties":{"^a":{"enum":[2,3]},"b$":{"enum":[3,2,4]}},"additionalProperties":{"type":"null"}}"#,
+        &[
+            r#"{"ab":2}"#,
+            r#"{"a":3}"#,
+            r#"{"b":4}"#,
+            r#"{"acb":3}"#,
+            r#"{"c":null}"#,
+            r#"{"c":null,"a":2,"b":3}"#,
+        ],
+        &[
+            r#"{"ab":1}"#,
+            r#"{"ab":3}"#,
+            r#"{"a":4}"#,
+            r#"{"acb":4}"#,
+            r#"{"c":2}"#,
+            r#"{"\u0061":null}"#,
+        ],
+    );
+    let (_, ignored) = Grammar::schema(
+        r#"{"type":"string","format":"int32"}"#,
+        Schema::default(),
+        &Small::new(),
+    )
+    .unwrap();
+    assert_eq!(ignored, ["format int32"]);
 }

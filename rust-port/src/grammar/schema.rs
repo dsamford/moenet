@@ -1,8 +1,10 @@
 //! JSON Schema (draft 2020-12 and the older forms of it) as a grammar. What
 //! can't be enforced is refused by name. Keys may come in any order.
 use super::json::{quote, Json};
+use super::language::{self, Language};
 use super::matcher::{Matcher, POSITION_WORK};
 use super::number::{between, stricter, Bound, DIGITS};
+use super::positive::{Rewriter, ABSENT, ALL, APART, DONE, HAS, OTHERS, TYPES, UNLIKE};
 use super::program::{
     compile, complement, intersect, normal, Class, Expr, Object, Source, UNLIMITED,
 };
@@ -28,7 +30,9 @@ const REAL: u8 = 8;
 const STRING: u8 = 16;
 const ARRAY: u8 = 32;
 const OBJECT: u8 = 64;
-const ANY: u8 = 127;
+pub(super) const ANY: u8 = 127;
+/// Values that the rewritten parts of a schema may have.
+const ADDED: usize = 1 << 18;
 
 /// What only describes a value.
 const NOTES: &[&str] = &[
@@ -103,6 +107,18 @@ const OTHER: &[&str] = &[
     "$recursiveRef",
     "nullable",
 ];
+/// Formats of the standard that are not enforced here. Other names are notes.
+const FORMATS: &[&str] = &[
+    "idn-email",
+    "idn-hostname",
+    "uri-reference",
+    "iri",
+    "iri-reference",
+    "uri-template",
+    "json-pointer",
+    "relative-json-pointer",
+    "regex",
+];
 const HOST: &str = "[A-Za-z0-9](?:[A-Za-z0-9-]{0,28}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,28}[A-Za-z0-9])?){0,7}";
 const BYTE: &str = "(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])";
 const DATE: &str = "(?:[0-9]{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|3[01])|(?:0[469]|11)-(?:0[1-9]|[12][0-9]|30)|02-(?:0[1-9]|1[0-9]|2[0-8]))|(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26])|(?:[02468][048]|[13579][26])00)-02-29)";
@@ -158,7 +174,7 @@ fn format(name: &str) -> Option<String> {
 fn bad<T>(what: impl Into<String>) -> Result<T, Error> {
     Err(Error::Grammar(format!("schema: {}", what.into())))
 }
-fn get<'a>(s: &'a Json, key: &str) -> Option<&'a Json> {
+pub(super) fn get<'a>(s: &'a Json, key: &str) -> Option<&'a Json> {
     match s {
         Json::Object(all) => all.iter().find(|m| m.0 == key).map(|m| &m.1),
         _ => None,
@@ -224,7 +240,7 @@ fn named(t: &Json) -> Result<u8, Error> {
         _ => return bad("unknown type"),
     })
 }
-fn kinds(s: &Json) -> Result<Option<u8>, Error> {
+pub(super) fn kinds(s: &Json) -> Result<Option<u8>, Error> {
     Ok(match get(s, "type") {
         None => None,
         Some(Json::List(l)) => {
@@ -271,7 +287,11 @@ pub(super) fn text(v: &Json) -> String {
         }
     }
 }
-fn is_true(s: &Json) -> bool {
+/// Without an effect on what is valid, as far as is known here.
+pub(super) fn is_note(key: &str) -> bool {
+    NOTES.contains(&key) || !(RULE.contains(&key) || OTHER.contains(&key))
+}
+pub(super) fn is_true(s: &Json) -> bool {
     match s {
         Json::Bool(b) => *b,
         Json::Object(o) => o.iter().all(|m| NOTES.contains(&&m.0[..])),
@@ -279,6 +299,32 @@ fn is_true(s: &Json) -> bool {
     }
 }
 
+/// The part that a $ref names.
+pub(super) fn resolve<'a>(root: &'a Json, name: &Json) -> Result<&'a Json, Error> {
+    let Json::Text(name) = name else {
+        return bad("$ref is not a name");
+    };
+    let Some(path) = name.strip_prefix('#') else {
+        return bad("$ref can only name a part of the same schema");
+    };
+    let missing = || Error::Grammar("schema: $ref names nothing".into());
+    let mut at = root;
+    if path.is_empty() {
+        return Ok(at);
+    }
+    for part in path.strip_prefix('/').ok_or_else(missing)?.split('/') {
+        let part = percent(part)
+            .ok_or_else(missing)?
+            .replace("~1", "/")
+            .replace("~0", "~");
+        at = match at {
+            Json::List(l) => part.parse().ok().and_then(|i: usize| l.get(i)),
+            at => get(at, &part),
+        }
+        .ok_or_else(missing)?;
+    }
+    Ok(at)
+}
 /// Every schema of the list must hold.
 type All<'a> = Vec<&'a Json>;
 
@@ -296,6 +342,8 @@ struct Builder<'a> {
     checks: u32,
     /// The lengths of texts are checked elsewhere.
     any_length: bool,
+    /// What the automata of texts may still cost.
+    work: usize,
 }
 struct Members<'a> {
     named: Vec<(&'a str, All<'a>, bool)>,
@@ -304,6 +352,9 @@ struct Members<'a> {
     /// What the names of other keys must follow, if no key is named.
     names: All<'a>,
     pattern: Option<&'a str>,
+    /// Groups of other keys by the patterns that they fit, each a part of
+    /// the schema with its pattern. Empty: `other` tells everything.
+    patterns: Vec<&'a str>,
 }
 
 fn seq(all: Vec<Expr>) -> Expr {
@@ -332,6 +383,7 @@ impl<'a> Builder<'a> {
             literals: HashMap::new(),
             checks: 0,
             any_length: false,
+            work: language::WORK,
         }
     }
     fn rule(&mut self, e: Expr) -> Result<usize, Error> {
@@ -413,6 +465,31 @@ impl<'a> Builder<'a> {
         }
         let inside = pattern::parse(text, count, &|c| made[c].clone(), &any)?;
         Ok(seq(vec![one('"'), inside, one('"')]))
+    }
+    /// A string for which `wanted` holds.
+    fn language(&mut self, l: &Language, wanted: &dyn Fn(u32) -> bool) -> Result<Expr, Error> {
+        let useful = l.useful(wanted);
+        if !useful[0] {
+            return Ok(Expr::Alt(vec![]));
+        }
+        let mut rules = vec![0; useful.len()];
+        for (i, rule) in rules.iter_mut().enumerate() {
+            if useful[i] {
+                *rule = self.rule(Expr::Empty)?;
+            }
+        }
+        for (i, next) in l.next.iter().enumerate().filter(|n| useful[n.0]) {
+            let mut all = vec![];
+            if wanted(l.fits[i]) {
+                all.push(one('"'));
+            }
+            for (class, to) in next.iter().filter(|n| useful[n.1 as usize]) {
+                let c = self.char(class)?;
+                all.push(seq(vec![c, Expr::Rule(rules[*to as usize])]));
+            }
+            self.source.rules[rules[i]] = Expr::Alt(all);
+        }
+        Ok(seq(vec![one('"'), Expr::Rule(rules[0])]))
     }
     /// A string that is none of these names.
     fn other_name(&mut self, names: &mut [Vec<char>], at: usize) -> Result<Expr, Error> {
@@ -522,29 +599,7 @@ impl<'a> Builder<'a> {
         Ok(())
     }
     fn target(&self, name: &Json) -> Result<&'a Json, Error> {
-        let Json::Text(name) = name else {
-            return bad("$ref is not a name");
-        };
-        let Some(path) = name.strip_prefix('#') else {
-            return bad("$ref can only name a part of the same schema");
-        };
-        let missing = || Error::Grammar("schema: $ref names nothing".into());
-        let mut at = self.root;
-        if path.is_empty() {
-            return Ok(at);
-        }
-        for part in path.strip_prefix('/').ok_or_else(missing)?.split('/') {
-            let part = percent(part)
-                .ok_or_else(missing)?
-                .replace("~1", "/")
-                .replace("~0", "~");
-            at = match at {
-                Json::List(l) => part.parse().ok().and_then(|i: usize| l.get(i)),
-                at => get(at, &part),
-            }
-            .ok_or_else(missing)?;
-        }
-        Ok(at)
+        resolve(self.root, name)
     }
     /// Resolve $ref, allOf, anyOf and oneOf. Returns lists of which one must
     /// hold. `strict`: overlapping parts of oneOf are an error.
@@ -588,21 +643,36 @@ impl<'a> Builder<'a> {
                 if let Some(name) = get(s, "$ref") {
                     todo.push((self.target(name)?, from));
                 }
-                todo.extend(list(s, "allOf")?.unwrap_or(&[]).iter().map(|s| (s, from)));
+                for key in ["allOf", ALL] {
+                    todo.extend(list(s, key)?.unwrap_or(&[]).iter().map(|s| (s, from)));
+                }
                 let (any, one) = (list(s, "anyOf")?, list(s, "oneOf")?);
+                let mut apart = None;
                 if let (Some(one), true) = (one, strict) {
                     if !self.exclusive(one)? {
-                        self.without("oneOf with parts that can both hold")?;
+                        apart = list(s, APART)?;
+                        if apart.is_none() {
+                            self.without("oneOf with parts that can both hold")?;
+                        }
                     }
                 }
                 let mut ways: Vec<All<'a>> = vec![vec![]];
-                for choice in [any, one].into_iter().flatten() {
+                let with = |apart: Option<&'a [Json]>, i: usize| apart.and_then(|a| a.get(i));
+                for (choice, apart) in [(any, None), (one, apart)] {
+                    let Some(choice) = choice else { continue };
                     if ways.len() * choice.len() > WAYS {
                         return Err(Error::Limit("the schema has too many combinations"));
                     }
                     ways = ways
                         .iter()
-                        .flat_map(|w| choice.iter().map(|c| [&w[..], &[c]].concat()))
+                        .flat_map(|w| {
+                            choice.iter().enumerate().map(move |(i, c)| {
+                                let mut w = w.clone();
+                                w.push(c);
+                                w.extend(with(apart, i));
+                                w
+                            })
+                        })
                         .collect();
                 }
                 if any.is_some() || one.is_some() {
@@ -619,10 +689,13 @@ impl<'a> Builder<'a> {
     }
     fn keywords(&mut self, s: &'a Json) -> Result<(), Error> {
         let Json::Object(all) = s else { return Ok(()) };
+        let done = list(s, DONE)?.unwrap_or(&[]);
+        let done = |key: &str| done.iter().any(|d| matches!(d, Json::Text(d) if d == key));
         for (key, value) in all {
             let key = &key[..];
             // Extensions begin with x-.
-            if NOTES.contains(&key) || RULE.contains(&key) || key.starts_with("x-") {
+            let skip = key.starts_with("x-") || key.starts_with('\0');
+            if NOTES.contains(&key) || RULE.contains(&key) || skip || done(key) {
                 continue;
             }
             match OTHER.iter().find(|k| **k == key) {
@@ -634,13 +707,16 @@ impl<'a> Builder<'a> {
                 Some(key) => self.without(key)?,
                 // To the standard, a note. The caller gets the name back,
                 // since it can be a typing error.
-                None if self.ignored.len() < NAMES => {
-                    self.ignored.insert(key.chars().take(40).collect());
-                }
-                None => {}
+                None => self.note(key),
             }
         }
         Ok(())
+    }
+    /// Something unknown, without an effect.
+    fn note(&mut self, name: &str) {
+        if self.ignored.len() < NAMES {
+            self.ignored.insert(name.chars().take(40).collect());
+        }
     }
     /// Whether no value fits two of these.
     fn exclusive(&mut self, parts: &'a [Json]) -> Result<bool, Error> {
@@ -668,7 +744,9 @@ impl<'a> Builder<'a> {
     fn possible_way(&mut self, way: &[&'a Json], depth: u32) -> Result<bool, Error> {
         let mut types = self.types(way)?;
         if let Some(values) = values(way)? {
-            return Ok(values.iter().any(|v| kind(v) & types != 0));
+            let others = others(way)?;
+            let left = |v: &&&Json| kind(v) & types != 0 && !others.iter().any(|o| equal(o, v));
+            return Ok(values.iter().any(|v| left(&v)));
         }
         if types & OBJECT != 0 {
             let m = self.members(way)?;
@@ -689,22 +767,17 @@ impl<'a> Builder<'a> {
                 told = true;
             }
             told |= get(s, "enum").or(get(s, "const")).is_some();
-            if let Some(not) = get(s, "not") {
-                if is_true(not) {
-                    all = 0;
-                } else if let (Json::Object(o), Some(k)) = (not, kinds(not)?) {
-                    // "not an integer" would need the other numbers only.
-                    if o.iter().all(|m| m.0 == "type" || NOTES.contains(&&m.0[..]))
-                        && k & (INTEGER | REAL) != INTEGER
-                    {
-                        all &= !k;
-                    } else {
-                        self.without("not")?;
-                    }
-                } else if *not != Json::Bool(false) {
-                    self.without("not")?;
-                }
+            if let Some(Json::Number(left)) = get(s, TYPES) {
+                all &= left.parse().unwrap_or(ANY);
             }
+            let done = list(s, DONE)?.unwrap_or(&[]);
+            if get(s, "not").is_some() && !done.contains(&Json::Text("not".into())) {
+                self.without("not")?;
+            }
+        }
+        if all & (INTEGER | REAL) == REAL {
+            // "Not an integer" would need the other numbers only.
+            self.without("not")?;
         }
         if told {
             return Ok(all);
@@ -762,9 +835,16 @@ impl<'a> Builder<'a> {
         if let (Some(values), true) = (values(way)?, look) {
             return self.choose(way, types, values);
         }
+        let others = others(way)?;
+        if others
+            .iter()
+            .any(|v| kind(v) & types & (INTEGER | REAL | ARRAY | OBJECT) != 0)
+        {
+            self.without("not")?;
+        }
         let mut out = vec![];
         for (t, name) in [(NULL, "null"), (BOOL, "true"), (BOOL, "false")] {
-            if types & t != 0 {
+            if types & t != 0 && !others.iter().any(|v| text(v) == name) {
                 out.push(word(name));
             }
         }
@@ -783,13 +863,15 @@ impl<'a> Builder<'a> {
         Ok(Expr::Alt(out))
     }
     fn choose(&mut self, way: &[&'a Json], types: u8, mut values: All<'a>) -> Result<Expr, Error> {
-        values.retain(|v| kind(v) & types != 0);
+        let others = others(way)?;
+        values.retain(|v| kind(v) & types != 0 && !others.iter().any(|o| equal(o, v)));
         let more = |m: &(String, Json)| {
-            RULE.contains(&&m.0[..])
-                && !matches!(
-                    &m.0[..],
-                    "type" | "enum" | "const" | "$ref" | "allOf" | "anyOf" | "oneOf" | "not"
-                )
+            [UNLIKE, ABSENT, HAS].contains(&&m.0[..])
+                || RULE.contains(&&m.0[..])
+                    && !matches!(
+                        &m.0[..],
+                        "type" | "enum" | "const" | "$ref" | "allOf" | "anyOf" | "oneOf" | "not"
+                    )
         };
         if !values.is_empty()
             && way
@@ -806,10 +888,12 @@ impl<'a> Builder<'a> {
             let mut rest = Builder::new(self.root, self.options);
             rest.checks = self.checks + 64;
             rest.any_length = true;
+            rest.work = self.work;
             let e = rest.way(way, false)?;
             let root = rest.rule(e)?;
             rest.run()?;
             self.checks = rest.checks;
+            self.work = rest.work;
             self.ignored.append(&mut rest.ignored);
             let program = match compile(&rest.source, root) {
                 Err(Error::Grammar(_)) => return Ok(Expr::Alt(vec![])),
@@ -977,8 +1061,7 @@ impl<'a> Builder<'a> {
             match get(s, "pattern") {
                 None => {}
                 Some(Json::Text(p)) if patterns.contains(p) => {}
-                Some(Json::Text(p)) if patterns.is_empty() => patterns.push(p.clone()),
-                Some(Json::Text(_)) => self.without("a second pattern for the same text")?,
+                Some(Json::Text(p)) => patterns.push(p.clone()),
                 _ => return bad("pattern is not text"),
             }
         }
@@ -988,12 +1071,12 @@ impl<'a> Builder<'a> {
                 None => {}
                 Some(Json::Text(f)) if formats.contains(&&f[..]) => {}
                 Some(Json::Text(f)) => match format(f) {
-                    None => self.without("this format")?,
-                    Some(p) if patterns.is_empty() => {
+                    None if FORMATS.contains(&&f[..]) => self.without("this format")?,
+                    None => self.note(&format!("format {f}")),
+                    Some(p) => {
                         formats.push(f);
                         patterns.push(p);
                     }
-                    Some(_) => self.without("format together with pattern")?,
                 },
                 _ => return bad("format is not text"),
             }
@@ -1001,15 +1084,48 @@ impl<'a> Builder<'a> {
         if min > max {
             return Ok(Expr::Alt(vec![]));
         }
-        let Some(p) = patterns.first() else {
-            return self.string(min, max);
-        };
-        match self.pattern(p, (min, max)) {
-            Err(Error::Grammar(_)) if self.options.lenient && (min, max) != (0, UNLIMITED) => {
-                self.without("minLength and maxLength with this pattern")?;
-                self.pattern(p, (0, UNLIMITED))
+        let mut unlike = vec![];
+        for s in way {
+            for p in list(s, UNLIKE)?.unwrap_or(&[]) {
+                if let Json::Text(p) = p {
+                    unlike.push(language::of(p)?);
+                }
             }
-            e => e,
+        }
+        for v in others(way)? {
+            if let Json::Text(t) = v {
+                unlike.push(Expr::Text(t.clone()));
+            }
+        }
+        match (&patterns[..], unlike.is_empty()) {
+            ([], true) => return self.string(min, max),
+            ([p], true) => match self.pattern(p, (min, max)) {
+                // The automaton below can count the characters.
+                Err(Error::Grammar(_)) if (min, max) != (0, UNLIMITED) => {}
+                e => return e,
+            },
+            _ => {}
+        }
+        let mut all = patterns
+            .iter()
+            .map(|p| language::of(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !unlike.is_empty() {
+            all.push(Expr::Alt(unlike));
+        }
+        let wanted = (1 << patterns.len()) - 1;
+        let counted = (min, max) != (0, UNLIMITED);
+        if counted {
+            all.insert(patterns.len(), language::any(min, max));
+        }
+        let wanted = if counted { wanted * 2 + 1 } else { wanted };
+        match Language::new(&all, &mut self.work) {
+            Ok(l) => self.language(&l, &|fits| fits == wanted),
+            Err(Error::Limit(_)) if self.options.lenient && counted && patterns.len() == 1 => {
+                self.without("minLength and maxLength with this pattern")?;
+                self.pattern(&patterns[0], (0, UNLIMITED))
+            }
+            Err(e) => Err(e),
         }
     }
     fn array(&mut self, way: &[&'a Json]) -> Result<Expr, Error> {
@@ -1121,12 +1237,15 @@ impl<'a> Builder<'a> {
         let mut seen = HashSet::new();
         let mut required = HashSet::new();
         for s in way {
-            names.extend(
-                object(s, "properties")?
-                    .iter()
-                    .map(|m| &m.0[..])
-                    .filter(|n| seen.insert(*n)),
-            );
+            for key in ["properties", HAS] {
+                let all = object(s, key)?.iter().map(|m| &m.0[..]);
+                names.extend(all.filter(|n| seen.insert(*n)));
+            }
+            for n in list(s, ABSENT)?.unwrap_or(&[]) {
+                if let Json::Text(n) = n {
+                    names.extend(Some(&n[..]).filter(|n| seen.insert(*n)));
+                }
+            }
         }
         for s in way {
             // Draft 3 has true or false here, about the value itself.
@@ -1167,6 +1286,7 @@ impl<'a> Builder<'a> {
                         other: None,
                         names: vec![],
                         pattern: None,
+                        patterns: vec![],
                     });
                 }
                 names.extend(allowed.into_iter().filter(|n| seen.insert(n)));
@@ -1175,12 +1295,13 @@ impl<'a> Builder<'a> {
             }
         }
         let mut pattern = None;
+        let mut patterns: Vec<&'a str> = vec![];
         let mut other = vec![];
         for s in way {
-            let patterns = object(s, "patternProperties")?;
+            let own = object(s, "patternProperties")?;
             let more = get(s, "additionalProperties");
             other.extend(more);
-            match patterns {
+            match own {
                 [] => {}
                 [(p, value)]
                     if names.is_empty()
@@ -1191,22 +1312,39 @@ impl<'a> Builder<'a> {
                     other.push(value);
                     pattern = Some(&p[..]);
                 }
-                _ => self.without("patternProperties beside other keys")?,
+                all => patterns.extend(all.iter().map(|m| &m.0[..])),
             }
         }
-        if !keys.is_empty() && (!names.is_empty() || pattern.is_some()) {
+        if !patterns.is_empty() {
+            // One that was alone in its part of the schema, too.
+            patterns.extend(pattern.take());
+            patterns.sort_unstable();
+            patterns.dedup();
+            if patterns.len() > 16 {
+                return Err(Error::Limit("an object has too many patternProperties"));
+            }
+        }
+        let plain = names.is_empty() && pattern.is_none() && patterns.is_empty();
+        if !keys.is_empty() && !plain {
             self.without("propertyNames beside other keys")?;
             keys.clear();
         }
+        let parts = patterns.iter().map(|p| language::of(p));
+        let language = Language::new(&parts.collect::<Result<Vec<_>, _>>()?, &mut self.work)?;
         let mut named = vec![];
         for n in names {
-            let mut all = vec![];
+            let fits = language.read(n);
+            let fits: Vec<&str> = (0..patterns.len())
+                .filter(|i| fits >> i & 1 == 1)
+                .map(|i| patterns[i])
+                .collect();
+            let mut all = key_values(way, &fits, Some(n))?;
             for s in way {
-                let own = object(s, "properties")?
-                    .iter()
-                    .find(|m| m.0 == n)
-                    .map(|m| &m.1);
-                all.extend(own.or(get(s, "additionalProperties")));
+                all.extend(get(s, HAS).and_then(|h| get(h, n)));
+                let gone = list(s, ABSENT)?.unwrap_or(&[]);
+                if gone.iter().any(|g| matches!(g, Json::Text(g) if g == n)) {
+                    all.push(&Json::Bool(false));
+                }
             }
             named.push((n, all, required.contains(n)));
         }
@@ -1218,12 +1356,14 @@ impl<'a> Builder<'a> {
             get(s, "additionalProperties").is_some() || get(s, "patternProperties").is_some()
         };
         closed |= listed && !self.options.standard && !way.iter().any(open);
-        let none = closed || other.iter().any(|s| **s == Json::Bool(false));
+        let no = other.iter().any(|s| **s == Json::Bool(false));
+        let none = closed || no && patterns.is_empty();
         Ok(Members {
             named,
             other: (!none).then_some(other),
             names: keys,
             pattern,
+            patterns,
         })
     }
     fn object(&mut self, way: &[&'a Json]) -> Result<Expr, Error> {
@@ -1233,7 +1373,17 @@ impl<'a> Builder<'a> {
             return Ok(Expr::Alt(vec![]));
         }
         let space = self.space()?;
+        let mut split = None;
+        if !m.patterns.is_empty() && m.other.is_some() {
+            let named: Vec<&str> = m.named.iter().map(|n| n.0).collect();
+            split = Some(self.split(way, &m.patterns, &named)?);
+        }
         if m.named.is_empty() {
+            if let Some(e) = split {
+                let comma = seq(vec![space.clone(), one(','), space.clone()]);
+                let all = listed(e, &comma, min, max);
+                return Ok(seq(vec![one('{'), space.clone(), all, space, one('}')]));
+            }
             let Some(value) = m.other else {
                 let e = seq(vec![one('{'), space, one('}')]);
                 return Ok(if min == 0 { e } else { Expr::Alt(vec![]) });
@@ -1272,6 +1422,7 @@ impl<'a> Builder<'a> {
         }
         // Other keys are not counted, so an upper limit leaves them out.
         let other = match m.other {
+            Some(_) if max == UNLIMITED && split.is_some() => split,
             Some(all) if max == UNLIMITED => {
                 let name = seq(vec![one('"'), self.other_name(&mut names, 0)?]);
                 Some(self.member(name, Some(all), |_| Ok(Expr::Empty))?)
@@ -1285,8 +1436,73 @@ impl<'a> Builder<'a> {
             ..Object::default()
         })
     }
+    /// The keys without a name of their own, each with the values that its
+    /// patterns ask for.
+    fn split(
+        &mut self,
+        way: &[&'a Json],
+        patterns: &[&'a str],
+        named: &[&str],
+    ) -> Result<Expr, Error> {
+        let mut all = patterns
+            .iter()
+            .map(|p| language::of(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        all.push(Expr::Alt(named.iter().map(|n| word(n)).collect()));
+        let l = Language::new(&all, &mut self.work)?;
+        let mut kinds = l.fits.clone();
+        kinds.retain(|f| f >> patterns.len() == 0);
+        kinds.sort_unstable();
+        kinds.dedup();
+        let mut groups: Vec<(All<'a>, Vec<u32>)> = vec![];
+        for k in kinds {
+            let fits = (0..patterns.len()).filter(|i| k >> i & 1 == 1);
+            let fits: Vec<&str> = fits.map(|i| patterns[i]).collect();
+            let values = key_values(way, &fits, None)?;
+            if values.contains(&&Json::Bool(false)) {
+                continue;
+            }
+            let same = |g: &&mut (All<'a>, Vec<u32>)| {
+                g.0.len() == values.len()
+                    && g.0.iter().zip(&values).all(|(a, b)| std::ptr::eq(*a, *b))
+            };
+            match groups.iter_mut().find(same) {
+                Some(g) => g.1.push(k),
+                None => groups.push((values, vec![k])),
+            }
+        }
+        let mut out = vec![];
+        for (values, kinds) in groups {
+            let name = self.language(&l, &|fits| kinds.contains(&fits))?;
+            out.push(self.member(name, Some(values), |_| Ok(Expr::Empty))?);
+        }
+        Ok(Expr::Alt(out))
+    }
 }
 
+/// What the value of a key must follow, if the key fits these patterns.
+fn key_values<'a>(way: &[&'a Json], fits: &[&str], name: Option<&str>) -> Result<All<'a>, Error> {
+    let mut all = vec![];
+    for s in way {
+        let before = all.len();
+        let own = object(s, "properties")?.iter();
+        all.extend(own.filter(|m| Some(&m.0[..]) == name).map(|m| &m.1));
+        let more = object(s, "patternProperties")?.iter();
+        all.extend(more.filter(|m| fits.contains(&&m.0[..])).map(|m| &m.1));
+        if all.len() == before {
+            all.extend(get(s, "additionalProperties"));
+        }
+    }
+    Ok(all)
+}
+/// Values that `not` excludes.
+fn others<'a>(way: &[&'a Json]) -> Result<All<'a>, Error> {
+    let mut out = vec![];
+    for s in way {
+        out.extend(list(s, OTHERS)?.unwrap_or(&[]));
+    }
+    Ok(out)
+}
 /// The values that enum and const leave, if there are any of these.
 fn values<'a>(way: &[&'a Json]) -> Result<Option<All<'a>>, Error> {
     let mut out: Option<All<'a>> = None;
@@ -1436,6 +1652,8 @@ fn percent(s: &str) -> Option<String> {
 }
 
 pub(super) fn parse(root: &Json, options: Schema) -> Result<(Source, usize, Vec<String>), Error> {
+    let mut r = Rewriter { root, left: ADDED };
+    let root = &r.schema(root, 0)?;
     let mut b = Builder::new(root, options);
     let space = b.space()?;
     let value = b.value(vec![root])?;
