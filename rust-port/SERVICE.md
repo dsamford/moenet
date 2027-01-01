@@ -74,6 +74,15 @@ The worker checks every message against these limits before it computes or alloc
 
 Both programs need the same session version, which `moenet-gpu version` prints.
 
+`moenet-gpu reach` says which layers fit on a card. It reads a question from standard input and only the headers of the model files, and opens no card:
+
+```json
+{"family":"nano","shards":["/models/nano.gguf"],"stage":{"first":0,"end":1,"device":{"backend":"hip","index":0,"product":"...","budget_mib":28000}},
+ "capacities":[32768,65536],"rows":[512],"rollback":7}
+```
+
+For each context, `ends` has one number per routed layer: where the longest range that begins there ends. It is the layer's own number if not even this layer fits.
+
 ## Continued conversations
 
 The worker keeps the newest conversation on the cards and earlier ones in host memory. A prompt that begins with the same tokens continues from the last saved boundary instead of row 0. `usage.prompt_tokens_details.cached_tokens` shows how many rows were not read again.
