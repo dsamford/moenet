@@ -249,12 +249,5 @@ if (command === 'probe') {
   const {session} = json('cards.json');
   if (!session) process.exit(1);
   console.log(JSON.stringify({session}));
-} else if (command === 'prefill') {
-  // Some cards need long to give their memory back. The failing one is quick.
-  const end = async () => {
-    const {lingers = 0, flaky} = json('cards.json');
-    if (json(args[0]).stage?.device.index !== flaky) await new Promise(r => setTimeout(r, lingers));
-  };
-  prefill(args[0]).then(end, async e => { await end(); bad(e); });
-}
+} else if (command === 'prefill') prefill(args[0]).catch(bad);
 else if (command === 'serve') serve(args[0]).catch(bad);
