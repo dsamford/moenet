@@ -39,5 +39,13 @@ moenet-windows = { path = "../windows" }
 # For tests under Wine only. See ../windows/Cargo.toml.
 wine = ["moenet-windows/wine"]
 
+[dev-dependencies]
+libc = "=0.2.192"
+
+# Goes into the packages, for the computer's owner.
+[[test]]
+name = "check"
+harness = false
+
 [profile.release]
 overflow-checks = true

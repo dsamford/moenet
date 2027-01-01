@@ -18,10 +18,20 @@ const BATCH: Duration = Duration::from_millis(400);
 
 /// The engine never looks at its input, like an engine that loads. With
 /// `stuck:N` it doesn't even look for a stop during N batches, like a card that hangs.
-fn engine(plan: &Path) -> Result<(), Box<dyn std::error::Error>> {
+pub fn engine(plan: &Path) -> Result<(), Box<dyn std::error::Error>> {
     lifetime::start()?;
     let mode = fs::read_to_string(plan)?;
     let mut log = fs::OpenOptions::new().append(true).create(true).open(plan.with_extension("log"))?;
+    if mode == "echo" {
+        // A session without a card: a greeting, then everything comes back.
+        let (mut input, mut out) = (std::io::stdin().lock(), std::io::stdout().lock());
+        out.write_all(&[19; 24])?;
+        out.flush()?;
+        write!(log, "<")?;
+        let end = std::io::copy(&mut input, &mut out).and_then(|_| out.flush());
+        write!(log, ">")?; // also if nobody reads any more
+        return Ok(end?);
+    }
     let stuck = mode.strip_prefix("stuck:").map_or(0, |n| n.parse().unwrap());
     for n in 0..75 {
         if n >= stuck {
@@ -75,7 +85,7 @@ async fn session(case: &Case, link: Duration, grace: Duration) -> (String, Durat
     (r.expect_err("a lost link is an error").to_string(), at.elapsed())
 }
 
-async fn tests() {
+pub async fn tests() {
     let second = Duration::from_secs(1);
 
     let case = Case::new("deaf", "deaf");
@@ -119,6 +129,7 @@ async fn tests() {
     println!("stop: ok");
 }
 
+#[allow(dead_code)] // another test includes this file
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     if args.get(1).is_some_and(|a| a == "prefill") {

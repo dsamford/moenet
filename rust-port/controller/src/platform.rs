@@ -93,6 +93,7 @@ mod system {
 #[cfg(windows)]
 mod system {
     use super::*;
+    use crate::framed::Framed;
     use moenet_windows as calls;
     use std::{
         pin::Pin,
@@ -136,7 +137,7 @@ mod system {
         Ok(())
     }
 
-    pub enum Stream {
+    pub enum Pipe {
         Server(NamedPipeServer),
         Client(NamedPipeClient),
     }
@@ -144,19 +145,19 @@ mod system {
     macro_rules! either {
         ($self:ident, $s:ident => $e:expr) => {
             match $self.get_mut() {
-                Stream::Server($s) => $e,
-                Stream::Client($s) => $e,
+                Pipe::Server($s) => $e,
+                Pipe::Client($s) => $e,
             }
         };
     }
 
-    impl AsyncRead for Stream {
+    impl AsyncRead for Pipe {
         fn poll_read(self: Pin<&mut Self>, c: &mut Context<'_>, b: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
             either!(self, s => Pin::new(s).poll_read(c, b))
         }
     }
 
-    impl AsyncWrite for Stream {
+    impl AsyncWrite for Pipe {
         fn poll_write(self: Pin<&mut Self>, c: &mut Context<'_>, b: &[u8]) -> Poll<std::io::Result<usize>> {
             either!(self, s => Pin::new(s).poll_write(c, b))
         }
@@ -167,6 +168,8 @@ mod system {
             either!(self, s => Pin::new(s).poll_shutdown(c))
         }
     }
+
+    pub type Stream = Framed<Pipe>;
 
     pub struct Listener(NamedPipeServer, String);
 
@@ -186,7 +189,7 @@ mod system {
         pub async fn accept(&mut self) -> Result<Stream> {
             self.0.connect().await?;
             let next = calls::pipe(&self.1, false)?;
-            Ok(Stream::Server(std::mem::replace(&mut self.0, next)))
+            Ok(Framed::new(Pipe::Server(std::mem::replace(&mut self.0, next))))
         }
     }
 
@@ -195,7 +198,7 @@ mod system {
         for _ in 0..40 {
             match ClientOptions::new().open(path) {
                 Err(e) if e.raw_os_error() == Some(BUSY) => tokio::time::sleep(Duration::from_millis(50)).await,
-                other => return other.map(Stream::Client),
+                other => return other.map(|c| Framed::new(Pipe::Client(c))),
             }
         }
         Err(std::io::ErrorKind::TimedOut.into())
