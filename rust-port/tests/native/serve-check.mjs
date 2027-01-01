@@ -159,7 +159,11 @@ async function edgeCases() {
     const line = /^answer,(?:\d+,){5}(\w+)/m;
     await until(() => line.test(log.slice(from)), `end of "${name}"`);
     check(name, line.exec(log.slice(from))[1] === 'cancelled');
-    await expect(`${name}, asked again`, prompt, key);
+    // The service names the row where it kept a state for the cancelled prompt.
+    const stopped = /^prompt_stopped,(\d+)/m.exec(log.slice(from));
+    const other = prompt.with(0, prompt[0] + 1);
+    await expect(`${name}, asked again`, prompt, key, stopped ? Number(stopped[1]) : undefined);
+    await expect(`${name}, then another beginning`, other, key, 0);
   }
   await leave('cancel in a prompt', words(4, long), 'c', /^prefill_progress,/m);
   await leave('cancel in an answer', words(5, 2049), 'd', /^generation_progress,/m);

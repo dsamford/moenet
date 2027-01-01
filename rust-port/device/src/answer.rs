@@ -861,12 +861,11 @@ impl Loaded {
             let v = head.readout(rows)?;
             sampling::project(ctx, &head.matrix, &v, at, sampling, audit, logits, check)
         };
-        let save = |line: &mut Line,
-                    stages: &mut [Segment],
-                    draft: &mut Option<draft::speculate::Coordinator>,
-                    pos: usize|
-         -> Result<()> {
-            line.add(Point {
+        let state = |stages: &mut [Segment],
+                     draft: &mut Option<draft::speculate::Coordinator>,
+                     pos: usize|
+         -> Result<Point> {
+            Ok(Point {
                 pos,
                 stages: stages
                     .iter_mut()
@@ -877,6 +876,19 @@ impl Loaded {
         };
         let far = *window > 1 && !policy.framed() && remote::line::fits(stages);
         let swept = !far && Segment::sweeps(stages);
+        // The same prompt sent again goes on where a cancel ended it. A stopped
+        // pass leaves the layers at different rows, so nothing is kept there.
+        let keep_stopped = newest.is_some() && !swept && stages.iter().all(|s| s.remote.is_empty());
+        macro_rules! cancelled {
+            () => {
+                if keep_stopped && pos > from && !line.holds(pos) {
+                    let began = Instant::now();
+                    line.add_stopped(state(stages, draft, pos)?)?;
+                    eprintln!("prompt_stopped,{pos},{}", began.elapsed().as_millis());
+                }
+                finish!(vec![], Stop::Cancelled, start.elapsed(), String::new())
+            };
+        }
         let mut pooled_rows = 0;
         if *overlapped || far || swept {
             // Only the overlap paths and remote lines need a serial tail. A local
@@ -989,10 +1001,10 @@ impl Loaded {
                     }
                 }
                 if pos < stop || (swept && sink.cancelled()) {
-                    finish!(vec![], Stop::Cancelled, start.elapsed(), String::new());
+                    cancelled!();
                 }
                 if marks.contains(&pos) && !line.holds(pos) {
-                    save(&mut line, stages, draft, pos)?;
+                    line.add(state(stages, draft, pos)?)?;
                 }
             }
             if let Some(c) = draft.as_mut().filter(|c| !swept && c.window().is_some()) {
@@ -1010,10 +1022,10 @@ impl Loaded {
         for &to in bounds.iter().filter(|&&n| n > begin) {
             let chunk = &prompt[pos..to];
             if pos > from && sink.cancelled() {
-                finish!(vec![], Stop::Cancelled, start.elapsed(), String::new());
+                cancelled!();
             }
             if marks.contains(&pos) && !line.holds(pos) {
-                save(&mut line, stages, draft, pos)?;
+                line.add(state(stages, draft, pos)?)?;
             }
             let began = tiles.as_ref().map(|_| start.elapsed());
             let batch = policy.batch(pos, chunk.len())?;
@@ -1133,7 +1145,7 @@ impl Loaded {
             }
             // Only now has the drafter read the whole prompt too.
             if std::mem::take(&mut keep_end) {
-                save(&mut line, stages, draft, pos)?;
+                line.add(state(stages, draft, pos)?)?;
             }
             residual = evaluate(&batch, stages, pos, None)?;
             let mut target = vec![];
