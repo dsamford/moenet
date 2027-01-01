@@ -36,7 +36,8 @@ async function prefill(file) {
   const a = json(file);
   if (a.mode) return require('./mock.cjs');
   appendFileSync('events', JSON.stringify({start: a}) + '\n');
-  const {first, end, device} = a.stage;
+  const {first, device} = a.stage, {end} = [a.stage, ...a.more].at(-1);
+  assert.equal(a.host_cards, 1 + a.more.length);
   // Like a damaged model file.
   if (json('cards.json').broken === device.index) throw Error('invalid tensor');
   assert.ok(a.tile_rows >= 16);
@@ -150,11 +151,11 @@ if (command === 'probe') {
 } else if (command === 'reach') {
   const q = JSON.parse(readFileSync(0, 'utf8'));
   assert.ok(q.shards.every(isAbsolute) && q.rollback === 7);
-  // The coordinator's card also holds the blocks around the routed layers.
-  const room = q.stage.device.budget_mib - (q.whole ? 7024 : 1024);
-  assert.ok(!q.whole || room >= 0, 'insufficient device budget');
+  // The coordinator's last card also holds the blocks after the routed layers.
+  const room = q.stage.device.budget_mib - (q.tail ? 7024 : 1024);
+  assert.ok(!q.tail || room >= 0, 'insufficient device budget');
   const most = Math.max(Math.floor(room / 1700), 0);
-  const ends = ROUTED.map((_, l) => q.whole && l ? l : Math.min(l + most, 28));
+  const ends = ROUTED.map((_, l) => Math.min(l + most, 28));
   console.log(JSON.stringify({reach: q.capacities.flatMap(capacity => q.rows.map(rows => ({capacity, rows, ends})))}));
 } else if (command === 'version') {
   const {session} = json('cards.json');

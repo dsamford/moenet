@@ -31,7 +31,8 @@ pub struct Card {
 }
 
 pub struct Remote {
-    pub card: Card,
+    /// The chain uses all of them or none.
+    pub cards: Vec<Card>,
     pub link: Link,
     pub required: bool,
 }
@@ -42,19 +43,23 @@ pub struct Range {
     pub worker: usize,
     pub first: usize,
     pub end: usize,
+    /// Where each next card of the worker begins.
+    pub cuts: Vec<usize>,
 }
 
 pub struct Plan {
+    /// Where each next card of the coordinator begins.
+    pub cuts: Vec<usize>,
     pub ranges: Vec<Range>,
     pub round_ms: f64,
     pub batch_ms: f64,
 }
 
 /// The same input gives the same plan.
-pub fn choose(local: &Card, remotes: &[Remote], wan: bool) -> Result<Plan> {
+pub fn choose(local: &[Card], remotes: &[Remote], wan: bool) -> Result<Plan> {
     let format = if wan { Format::Int8 } else { Format::Float32 };
     let formats = Formats { prefill: format, decode: format };
-    let card = |id: u32| if id == 0 { local } else { &remotes[id as usize - 1].card };
+    let cards = |id: u32| if id == 0 { local } else { &remotes[id as usize - 1].cards };
     let most = |c: &Card, first: usize| c.ends.get(first).copied().unwrap_or(0);
     let mut links = vec![];
     let mut machines = vec![];
@@ -62,13 +67,13 @@ pub fn choose(local: &Card, remotes: &[Remote], wan: bool) -> Result<Plan> {
     for (id, r) in (1..).zip(remotes) {
         let Link { rtt_ms, up_mbps, down_mbps } = r.link;
         links.push(Endpoint { id, local: !wan, rtt_ms, up_mbps, down_mbps, formats });
-        machines.push(Machine { id, cards: 1, tail: false });
+        machines.push(Machine { id, cards: r.cards.len(), tail: false });
         if r.required {
             required.push(id);
         }
     }
     let request = NanoRequest {
-        coordinator: Machine { id: 0, cards: 1, tail: false },
+        coordinator: Machine { id: 0, cards: local.len(), tail: false },
         machines: &machines,
         required: &required,
         fixed: None,
@@ -76,8 +81,8 @@ pub fn choose(local: &Card, remotes: &[Remote], wan: bool) -> Result<Plan> {
         most: MOST,
         pipeline: Pipeline { rows: 16, tile: 4, depth: 16, head: false },
     };
-    let quote = |id: u32, _, r: std::ops::Range<usize>| {
-        let (c, n) = (card(id), r.len() as f64);
+    let quote = |id: u32, at: usize, r: std::ops::Range<usize>| {
+        let (c, n) = (&cards(id)[at], r.len() as f64);
         let prefill_ms = n * c.speed.prompt;
         Some(Quote {
             // Only whether it fits. The engine has compared the bytes.
@@ -90,24 +95,36 @@ pub fn choose(local: &Card, remotes: &[Remote], wan: bool) -> Result<Plan> {
     let chain = Topology::new(&links, &[])?
         .choose_nano(&request, quote, |_| true)
         .map_err(|_| "the layers don't fit on the connected cards")?;
-    let mut parts = vec![];
+    let each = std::iter::once(0).chain(chain.route.iter().copied());
+    let each: Vec<(u32, &Card)> = each.flat_map(|id| cards(id).iter().map(move |c| (id, c))).collect();
     let mut at = 0;
-    for (id, n) in std::iter::once(0).chain(chain.route.iter().copied()).zip(&chain.counts) {
-        let end = at + n;
-        let part = Part { first: at, end, most: most(card(id), at) };
-        parts.push((id, part));
-        at = end;
+    let mut parts = vec![];
+    for ((_, card), n) in each.iter().zip(&chain.counts) {
+        parts.push(Part { first: at, end: at + n, most: most(card, at) });
+        at += n;
     }
-    let cards: Vec<u32> = parts.iter().map(|(id, _)| *id).collect();
-    let parts: Vec<Part> = parts.into_iter().map(|(_, p)| p).collect();
-    if chain.counts.len() != chain.route.len() + 1 || !complete(&parts, Family::Nano.routed().len()) {
+    if chain.counts.len() != each.len() || !complete(&parts, Family::Nano.routed().len()) {
         return Err("the planner's result is not a complete chain".into());
     }
     let cut = |l| block(l).ok_or("a cut outside the model");
-    let ranges = cards.iter().zip(&parts).skip(1);
-    let ranges = ranges.map(|(id, p)| Ok(Range { worker: *id as usize - 1, first: cut(p.first)?, end: cut(p.end)? }));
+    let (mut cuts, mut ranges) = (vec![], Vec::<Range>::new());
+    for (i, ((id, _), p)) in each.iter().zip(&parts).enumerate() {
+        let (first, end) = (cut(p.first)?, cut(p.end)?);
+        if *id == 0 {
+            if i > 0 {
+                cuts.push(first);
+            }
+        } else if each[i - 1].0 == *id {
+            let r = ranges.last_mut().ok_or("no range")?;
+            r.cuts.push(first);
+            r.end = end;
+        } else {
+            ranges.push(Range { worker: *id as usize - 1, first, end, cuts: vec![] });
+        }
+    }
     Ok(Plan {
-        ranges: ranges.collect::<Result<_>>()?,
+        cuts,
+        ranges,
         round_ms: chain.timing.round_ms,
         batch_ms: chain.timing.batch_ms,
     })

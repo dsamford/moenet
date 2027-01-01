@@ -20,6 +20,8 @@ const json = f => JSON.parse(readFileSync(f, 'utf8'));
 const root = mkdtempSync(join(tmpdir(), 'moenet-net-'));
 const children = new Set();
 let count = 0;
+/** What the stand-in of the engine noted, in all cases so far. */
+const events = () => existsSync(join(root, 'events')) ? readFileSync(join(root, 'events'), 'utf8').trim().split('\n').map(JSON.parse) : [];
 const folder = name => join(root, name + '-' + count++);
 const own = (state, ...f) => join(state, 'enrolment-2', ...f);
 
@@ -573,7 +575,6 @@ const cases = {
           stages: [{first: 0, end: 40, device: {budget_mib: 22_000, ...device}}]}, listen: '127.0.0.1:1'}, ...change}));
       return start('session', '--state', s.state, '--plan', file);
     };
-    const events = () => existsSync(join(root, 'events')) ? readFileSync(join(root, 'events'), 'utf8').trim().split('\n').map(JSON.parse) : [];
     let run = plan();
     await run.line('moenet_serving,127.0.0.1:1');
     await run.line('answered,3');
@@ -731,6 +732,72 @@ const cases = {
       assert.match((r = await plan(change).done).log + r.code, why);
     for (const w of running) w.kill('SIGTERM');
     for (const w of running) assert.equal((await w.done).code, 0);
+    await s.stop();
+  },
+
+  async 'several cards in each computer'() {
+    const s = await serve(folder('server')), GiB = 2 ** 30;
+    const model = join(root, 'model.gguf'), target = sha('the model'), pci = i => '0000:0' + i + ':00.0';
+    writeFileSync(model, 'not a model');
+    const cards = {session: 2, cards: [0, 1].map(i => ({backend: 'hip', product: 'Test card ' + i, pci: pci(i), free: 32 * GiB}))};
+    const set = () => writeFileSync(join(root, 'cards.json'), JSON.stringify(cards));
+    set();
+    const offer = (...device) => {
+      const file = folder('offer') + '.json';
+      writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
+        device, capacity: 32768, available_mib: 4096, layer_ms: {prompt: 0.8, answer: 0.6}}));
+      return {args: ['--offer', file]};
+    };
+    const card = (i, change = {}) => ({backend: 'hip', index: i, product: 'Test card ' + i, pci: pci(i), budget_mib: 20_000, ...change});
+    const state = folder('worker'), id = await enrol(s, state, 'pair');
+    for (const [list, why] of [[[card(0), card(1, {pci: pci(0).toUpperCase()})], /names a card twice/], [[], /expected 1 to 8 cards/],
+      [[card(0), card(1, {paths: ['direct']})], /no kernels in common/], [[card(0), card(1, {paths: ['x']})], /may name auto/]]) {
+      const r = await work(state, offer(...list)).done;
+      assert.ok(r.code === 1 && why.test(r.log), r.log);
+    }
+    const w = work(state, offer(card(0), card(1, {layer_ms: {prompt: 1.6, answer: 1.2}})));
+    await ready(s, id);
+
+    const config = folder('session') + '.json', device = (budget_mib, change) => ({device: {budget_mib, ...change}});
+    const run = stages => {
+      writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layer_ms: {prompt: 0.8, answer: 0.6},
+        network: 'lan', timeout_ms: 15_000, required: [id], serve: {plan: {family: 'nano', capacity: 32768, tokens: [], logits: true,
+          shards: [{file: model, sha256: target}], stages}, listen: '127.0.0.1:1'}}));
+      return start('session', '--state', s.state, '--plan', config);
+    };
+    for (const [stages, why] of [[[], /one stage for each card/], [Array(9).fill(device(1)), /one stage for each card/],
+      [[device(9000), device(9000, {path: 'direct'})], /the same for all/]])
+      assert.match((await run(stages).done).log, why);
+
+    const before = events().length, r = run([device(16_000), device(16_000)]);
+    await r.line('answered,3');
+    assert.match(r.log.join('\n'), /moenet_offer,\w+,Test card 0 \+ Test card 1,40000 MiB/);
+    const [{start: part}] = events().slice(before).filter(e => e.start);
+    assert.deepEqual([part.stage.device.index, part.more.length, part.more[0].device.index, part.more[0].first], [0, 1, 1, part.stage.end]);
+    assert.ok(part.stage.end > part.stage.first && part.more[0].end === 38 && part.more[0].end > part.more[0].first);
+    // The engine gets one stage for each card here, and no choice of its own.
+    const {plan: {stages: here, tile}, remote} = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json')));
+    assert.deepEqual([here[0].first, here[0].end, here[1].end, tile, remote.length], [0, here[1].first, 40, 512, 1]);
+    assert.ok(here[1].first < part.stage.first);
+    r.kill('SIGTERM');
+    assert.equal((await r.done).code, 0);
+
+    // Cuts outside of the range or through a layer, none, or too many.
+    const good = {version: 1, family: 'nano', target_sha256: target, first: 17, end: 38, cuts: [25], capacity: 32768, network: 'lan', readouts: false, path: 'auto'};
+    const ask = async (cuts, why) => {
+      await ready(s, id);
+      const assignment = JSON.stringify({...good, cuts});
+      await refused(await link(s, id, {sha: sha(assignment)}, {assignment}), why);
+    };
+    for (const cuts of [undefined, [], [17], [38], [16], [39], [26], [25, 30]]) await ask(cuts, /doesn't allow this assignment/);
+    // Too much for the second card.
+    await ask([18], /card is missing or full/);
+    // One of two cards has too little free memory now.
+    cards.cards[1].free = 3 * GiB;
+    set();
+    await ask([25], /card is missing or full/);
+    w.kill('SIGTERM');
+    assert.equal((await w.done).code, 0);
     await s.stop();
   },
 

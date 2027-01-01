@@ -70,6 +70,8 @@ A worker computes the same tiles as the cards here. The coordinator names each o
 | `states_mib` | 1024 | Host memory for conversation states, at most 64 of them. With less than two states, every prompt is read in full |
 | `chats_mib` | a quarter of the free memory, at most 4096 | Host memory for the attention rows of waiting conversations. 0 turns them off for the whole service |
 
+A worker can use several cards of its computer. `stage` is the first one, and `more` lists those that follow, without a gap. Each has its own `device` with its own limit, and every batch passes them in this order, through the computer's memory. They share the connection and the three limits above, and `tile_rows` has to fit on all of them. The `GPU_US` of such a worker is the sum of its cards.
+
 The worker checks every message against these limits before it computes or allocates anything. A wrong one ends the session. After a lost connection all states are gone, and the next prompt is read in full.
 
 Both programs need the same session version, which `moenet-gpu version` prints.
@@ -81,7 +83,7 @@ Both programs need the same session version, which `moenet-gpu version` prints.
  "capacities":[32768,65536],"rows":[512],"rollback":7}
 ```
 
-For each context, `ends` has one number per routed layer: where the longest range that begins there ends. It is the layer's own number if not even this layer fits.
+For each context, `ends` has one number per routed layer: where the longest range that begins there ends. It is the layer's own number if not even this layer fits. With `"front":true`, the card also holds the blocks before the routed layers, as the coordinator's first card does. With `"tail":true`, it also holds the blocks after them and the output matrix, and the layers in between are on other machines.
 
 ## Continued conversations
 

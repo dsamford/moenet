@@ -4,12 +4,13 @@
 use crate::{
     crypto,
     link::{self, call},
-    offer::{self, Assignment, File, Offer, Speed},
+    offer::{self, Assignment, File, Offer, Place, Speed},
     plan::{self, Card, Link, Remote},
     platform,
     rules::pause,
     state, Final, Result,
 };
+use moenet_reference::Family;
 use moenet_transport::verify;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -77,15 +78,17 @@ impl Session {
         if s.serve.get("remote").is_some() {
             return Err("`serve` must not contain `remote`. This program writes it".into());
         }
-        let p = &s.serve["plan"];
-        let stages = p["stages"].as_array().map_or(0, Vec::len);
-        if p["family"] != FAMILY || stages != 1 || p["stages"][0]["first"] != 0 || p["stages"][0]["end"] != 40 {
-            return Err("`serve.plan` needs family nano and one stage with all 40 blocks".into());
+        if s.serve["plan"]["family"] != FAMILY || !(1..=offer::CARDS).contains(&s.stages().len()) {
+            return Err("`serve.plan` needs family nano and one stage for each card of this computer".into());
+        }
+        // The planner decides which blocks each one gets.
+        for stage in s.serve["plan"]["stages"].as_array_mut().into_iter().flatten() {
+            let stage = stage.as_object_mut().ok_or("invalid stage in `serve.plan`")?;
+            stage.insert("first".into(), 0.into());
+            stage.insert("end".into(), Family::Nano.blocks().into());
         }
         s.target()?;
-        if !offer::known_path(s.kernels()) {
-            return Err("`path` of the stage's device must be auto, matrix or direct".into());
-        }
+        s.kernels()?;
         let c = s.capacity()?;
         if c < 4096 || !c.is_power_of_two() {
             return Err("the context has to be a power of two from 4096".into());
@@ -99,19 +102,42 @@ impl Session {
         Ok(sha)
     }
 
-    /// What every card of the chain calculates with.
-    fn kernels(&self) -> &str {
-        let p = &self.serve["plan"]["stages"][0]["device"]["path"];
-        if p.is_null() { "auto" } else { p.as_str().unwrap_or_default() }
+    /// This machine's cards, one stage each.
+    fn stages(&self) -> &[Value] {
+        self.serve["plan"]["stages"].as_array().map_or(&[], Vec::as_slice)
     }
 
-    /// Which layers fit beside the rest on this machine's card.
-    async fn ends(&self) -> Result<Vec<usize>> {
+    /// What every card of the chain calculates with.
+    fn kernels(&self) -> Result<&str> {
+        let mut all = self.stages().iter().map(|s| match &s["device"]["path"] {
+            Value::Null => Some("auto"),
+            p => p.as_str(),
+        });
+        match all.next().flatten().filter(|k| offer::known_path(k)) {
+            Some(k) if all.all(|p| p == Some(k)) => Ok(k),
+            _ => Err("`path` of each stage's device must be auto, matrix or direct, and the same for all".into()),
+        }
+    }
+
+    /// Most prompt rows at once. The engine would choose them as if all layers
+    /// were here, so this program does.
+    fn rows(&self) -> u32 {
+        let rows = self.serve["plan"]["tile"].as_u64().and_then(|n| n.try_into().ok());
+        rows.filter(|n| *n > 0).unwrap_or_else(offer::rows)
+    }
+
+    /// Which layers fit beside the rest on each of this machine's cards.
+    async fn cards(&self) -> Result<Vec<Card>> {
         let p = &self.serve["plan"];
-        let rows = p["tile"].as_u64().and_then(|n| n.try_into().ok()).filter(|n| *n > 0).unwrap_or_else(offer::rows);
         let model = p["shards"][0]["file"].as_str().ok_or("`serve.plan` names no model")?;
-        let mut all = offer::reach(&self.engine.file, Path::new(model), p["stages"][0].clone(), &[self.capacity()?], rows, true).await?;
-        all.pop().ok_or_else(|| "no answer from the engine".into())
+        let mut cards = vec![];
+        for (i, stage) in self.stages().iter().enumerate() {
+            let place = Place::Coordinator { front: i == 0, tail: i + 1 == self.stages().len() };
+            let mut all = offer::reach(&self.engine.file, Path::new(model), stage.clone(), &[self.capacity()?], self.rows(), place).await?;
+            let ends = all.pop().ok_or("no answer from the engine")?;
+            cards.push(Card { ends, speed: self.layer_ms });
+        }
+        Ok(cards)
     }
 
     fn capacity(&self) -> Result<u32> {
@@ -152,12 +178,15 @@ struct Candidate {
 /// A chosen chain. Its files are written only when no engine uses the old ones.
 struct Chosen {
     all: Vec<Candidate>,
+    /// Where each next card of this machine begins.
+    cuts: Vec<usize>,
     ranges: Vec<plan::Range>,
 }
 
 impl Chosen {
-    fn chain(&self) -> Vec<(&str, usize, usize)> {
-        self.ranges.iter().map(|r| (self.all[r.worker].id.as_str(), r.first, r.end)).collect()
+    fn chain(&self) -> Value {
+        let ranges = self.ranges.iter().map(|r| json!([self.all[r.worker].id, r.first, r.end, r.cuts]));
+        json!([self.cuts, ranges.collect::<Vec<_>>()])
     }
 
     /// The workers of these ranges.
@@ -192,6 +221,7 @@ impl Doubts {
 async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Candidate]) -> Result<Vec<Candidate>> {
     let (_, list) = call(folder, json!({"command": "list"})).await?;
     let quiet = !old.is_empty();
+    let kernels = s.kernels()?;
     let mut all = vec![];
     for w in list["workers"].as_array().into_iter().flatten() {
         let text = |k: &str| w[k].as_str().unwrap_or_default().to_string();
@@ -222,13 +252,13 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
             "a smaller context"
         } else if !offer::same_engine((engine, &s.engine.sha256), (offer.session, &offer.engine_sha256)) {
             "another engine version"
-        } else if !offer.paths.iter().any(|p| p == s.kernels()) {
+        } else if !offer.paths.iter().any(|p| p == kernels) {
             "its owner doesn't allow these kernels"
         } else {
             if !quiet {
                 eprintln!(
                     "moenet_offer,{id},{},{} MiB,{:.1} ms,{:.0} Mbit/s to it,{:.0} Mbit/s back",
-                    offer.product, offer.budget_mib, link.rtt_ms, link.up_mbps, link.down_mbps
+                    offer.products(), offer.cards.iter().map(|c| c.budget_mib).sum::<u64>(), link.rtt_ms, link.up_mbps, link.down_mbps
                 );
             }
             all.push(Candidate { id, fingerprint, offer, link });
@@ -246,7 +276,7 @@ fn skipped(quiet: bool, id: &str, why: &str) {
 }
 
 /// Writes the files of one session and returns the engine's configuration.
-fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<PathBuf> {
+fn write(folder: &Path, s: &Session, Chosen { all, cuts, ranges }: &Chosen) -> Result<PathBuf> {
     let dir = std::path::absolute(state::folder(folder))?.join("session");
     platform::private_dir(&dir)?;
     let transport = std::env::current_exe()?;
@@ -261,10 +291,11 @@ fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<
             target_sha256: s.target()?.into(),
             first: r.first,
             end: r.end,
+            cuts: r.cuts.clone(),
             capacity: s.capacity()?,
             network: s.network.clone(),
             readouts,
-            path: s.kernels().into(),
+            path: s.kernels()?.into(),
         };
         let text = serde_json::to_string(&a)?;
         let link = json!({
@@ -280,6 +311,12 @@ fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<
     }
     let mut config = s.serve.clone();
     config["remote"] = remote.into();
+    config["plan"]["tile"] = s.rows().into();
+    let stages = config["plan"]["stages"].as_array_mut().ok_or("`serve.plan` has no stages")?;
+    for (i, stage) in stages.iter_mut().enumerate() {
+        stage["first"] = i.checked_sub(1).map_or(0, |i| cuts[i]).into();
+        stage["end"] = cuts.get(i).copied().unwrap_or(Family::Nano.blocks()).into();
+    }
     // A signal would also cut its links, and it would report a failure.
     config["stop_with_stdin"] = true.into();
     let file = dir.join("serve.json");
@@ -463,14 +500,17 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
         return Err("no worker is ready".into());
     }
     let capacity = s.capacity()?;
-    let local = Card { ends: s.ends().await?, speed: s.layer_ms };
+    let local = s.cards().await?;
     let choose = |without: bool| {
         let remotes = all.iter().map(|c| {
             let required = s.required.contains(&c.id);
             let out = without && !required && doubts.about(&c.id);
-            let ends = if out { None } else { c.offer.ends(capacity) };
-            let speed = c.offer.layer_ms.unwrap_or(s.layer_ms);
-            Remote { card: Card { ends: ends.cloned().unwrap_or_default(), speed }, link: c.link, required }
+            let ends = c.offer.ends(capacity).filter(|_| !out).unwrap_or_default();
+            let card = |(i, card): (usize, &offer::Card)| {
+                let ends = ends.get(i).map(|e| e.to_vec()).unwrap_or_default();
+                Card { ends, speed: card.layer_ms.unwrap_or(s.layer_ms) }
+            };
+            Remote { cards: c.offer.cards.iter().enumerate().map(card).collect(), link: c.link, required }
         });
         plan::choose(&local, &remotes.collect::<Vec<_>>(), s.network == "wan")
     };
@@ -483,7 +523,7 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
         eprintln!("moenet_range,{},{},{}", all[r.worker].id, r.first, r.end);
     }
     eprintln!("moenet_estimate,{:.0} ms per round,{:.1} ms per 16 prompt rows", plan.round_ms, plan.batch_ms);
-    Ok(Chosen { all, ranges: plan.ranges })
+    Ok(Chosen { all, cuts: plan.cuts, ranges: plan.ranges })
 }
 
 /// The engine ends its links in order. It is never killed: a card may be
