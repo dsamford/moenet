@@ -126,8 +126,14 @@ unsafe fn text(s: Id) -> String {
 
 unsafe fn failure(error: Id, what: &str) -> String {
     // SAFETY: the out parameter or command error is an NSError or nil.
-    let detail = unsafe { text(msg!(error,"localizedDescription";Id)) };
-    format!("{what} failed. {detail}")
+    let (detail, code) = unsafe {
+        (
+            text(msg!(error,"localizedDescription";Id)),
+            msg!(error,"code";isize),
+        )
+    };
+    let detail = super::apple_text::brief(&detail);
+    format!("{what} failed (code {code}). {detail}")
 }
 
 /// Whether macOS is at least this version.
