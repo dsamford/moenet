@@ -35,6 +35,7 @@ pub use cpu_pool::CpuPool;
 mod experts;
 mod ggml_dot;
 pub mod gguf;
+pub mod grouped;
 mod iq2;
 #[path = "../iqdot.rs"]
 mod iqdot;
@@ -51,15 +52,16 @@ mod paging;
 mod pipeline;
 pub use pipeline::{verified_block, verified_rows, Window};
 pub mod placement;
+mod prefetch;
+pub mod prefill;
 #[path = "../prefill_bounds.rs"]
 mod prefill_bounds;
-pub mod prefill;
-mod prefetch;
 pub mod pricing;
 mod profile;
 pub use profile::DecodeProfile;
 #[path = "../quant.rs"]
 mod quant;
+pub mod rad;
 mod residency;
 #[path = "../resident.rs"]
 mod resident;

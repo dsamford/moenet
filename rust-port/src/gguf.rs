@@ -2,8 +2,9 @@
 //! Opening validates the directory, not the model identity or payload hashes.
 //! Selected payloads are either copied into vectors or borrowed from an
 //! immutable checkpoint whose mapping outlives every selected view.
+use crate::rad::Rad;
 use crate::weights::{row_bytes, DType, Weight};
-use crate::{Result, Weights};
+use crate::{Family, Result, Weights};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Take};
@@ -243,6 +244,43 @@ pub struct Gguf<R = File> {
     fields: BTreeMap<String, Field>,
     tensors: BTreeMap<String, Tensor>,
     blocks: BTreeSet<usize>,
+    rad: Option<Box<RadSource>>,
+}
+
+/// A RAD file behind the directory of a GGUF. Blocks are converted whole, so
+/// the tensors of the last one wait here until they are asked for.
+struct RadSource {
+    rad: Rad,
+    family: Family,
+    block: Option<(usize, Weights)>,
+}
+
+impl RadSource {
+    fn load(&mut self, name: &str) -> Result<Weight> {
+        let Some((id, short)) = name
+            .strip_prefix("blk.")
+            .and_then(|s| s.split_once('.'))
+            .and_then(|(id, short)| Some((id.parse::<usize>().ok()?, short)))
+        else {
+            return self.rad.global(self.family, name);
+        };
+        if let Some((held, weights)) = &mut self.block {
+            if *held == id {
+                if let Some(w) = weights.map.remove(short) {
+                    return Ok(w);
+                }
+            }
+        }
+        // Free the previous block before reading the next one.
+        self.block = None;
+        let mut weights = self.rad.load_block(self.family, id, u64::MAX)?;
+        let w = weights
+            .map
+            .remove(short)
+            .ok_or_else(|| format!("missing RAD tensor {name}"))?;
+        self.block = Some((id, weights));
+        Ok(w)
+    }
 }
 
 /// Raw GGUF v3 directory ranges for offline, byte-preserving repacking.
@@ -283,6 +321,7 @@ impl Gguf {
             tensors: index.tensors,
             blocks: index.blocks,
             mapping: Some(Arc::new(map)),
+            rad: None,
         })
     }
     /// Discard resident pages without re-opening the checkpoint by name.
@@ -298,6 +337,39 @@ impl Gguf {
 
     pub fn open(path: &Path) -> Result<Self> {
         Self::parse(File::open(path).map_err(|e| e.to_string())?)
+    }
+
+    /// Present a RAD file as the single checkpoint of its model.
+    pub fn from_rad(rad: Rad, family: Family) -> Result<Self> {
+        let mut tensors = BTreeMap::new();
+        for (name, (kind, [k, n, m])) in rad.listing(family)? {
+            let bytes = (row_bytes(kind, k)? as u64)
+                .checked_mul(n as u64)
+                .and_then(|b| b.checked_mul(m as u64))
+                .ok_or("RAD tensor size overflow")?;
+            let tensor = Tensor {
+                kind,
+                k,
+                n,
+                m,
+                offset: 0,
+                bytes,
+            };
+            tensors.insert(name, tensor);
+        }
+        Ok(Self {
+            file: None,
+            #[cfg(feature = "mapped")]
+            mapping: None,
+            fields: BTreeMap::new(),
+            tensors,
+            blocks: (0..family.blocks()).collect(),
+            rad: Some(Box::new(RadSource {
+                rad,
+                family,
+                block: None,
+            })),
+        })
     }
 
     pub(crate) fn header_image(path: &Path, header_bytes: u64, full_bytes: u64) -> Result<Self> {
@@ -601,6 +673,7 @@ impl<R: Read + Seek> Gguf<R> {
             fields,
             tensors,
             blocks,
+            rad: None,
         })
     }
 
@@ -611,6 +684,11 @@ impl<R: Read + Seek> Gguf<R> {
         } else {
             self.fields.get(&format!("nemochonk.{key}"))
         }
+    }
+
+    /// The family whose geometry a RAD file was checked against on opening.
+    pub(crate) fn rad_family(&self) -> Option<Family> {
+        self.rad.as_ref().map(|r| r.family)
     }
 
     pub fn text(&self, key: &str) -> Result<&str> {
@@ -677,6 +755,14 @@ impl<R: Read + Seek> Gguf<R> {
         if t.bytes > limit_bytes {
             return Err("GGUF tensor exceeds weight budget".into());
         }
+        if let Some(rad) = &mut self.rad {
+            let w = rad.load(name)?;
+            // Device and host budgets rest on the directory.
+            if (w.kind(), w.shape()) != (t.kind, (t.k, t.n, t.m)) {
+                return Err(format!("RAD directory differs from tensor {name}"));
+            }
+            return Ok(w);
+        }
         #[cfg(feature = "mapped")]
         if let Some(owner) = &self.mapping {
             return Weight::mapped(t.kind, (t.k, t.n, t.m), owner, t.offset, t.bytes);
@@ -706,6 +792,9 @@ impl<R: Read + Seek> Gguf<R> {
     pub fn load_block(&mut self, block: usize, limit_bytes: u64) -> Result<Weights> {
         if self.block_bytes(block)? > limit_bytes {
             return Err("GGUF block exceeds weight budget".into());
+        }
+        if let Some(r) = &mut self.rad {
+            return r.rad.load_block(r.family, block, u64::MAX);
         }
         let prefix = format!("blk.{block}.");
         let mut selected: Vec<_> = self

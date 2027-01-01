@@ -19,7 +19,7 @@ impl Thread {
         let (s2, s3) = (scales[2] as usize, scales[3] as usize);
         let load = |j: usize| {
             let lo =
-                self.matrix_read::<false, HALF>(tile + j, other + j, c0 + j * 8, s0 + j, s1 + j);
+                self.matrix_read::<8, HALF>(tile + j, other + j, c0 + j * 8, s0 + j, s1 + j);
             let hi = Operands {
                 a: lo.a,
                 d: lo.d,
@@ -34,8 +34,8 @@ impl Thread {
         let mut lower = [0.; 4];
         let mut upper = [0.; 4];
         let mut consume = |(lo, hi)| {
-            self.matrix_dot::<false>(lo, &mut lower);
-            self.matrix_dot::<false>(hi, &mut upper);
+            self.matrix_dot::<8>(lo, &mut lower);
+            self.matrix_dot::<8>(hi, &mut upper);
         };
         let mut b = 0;
         while b + 4 <= blocks {

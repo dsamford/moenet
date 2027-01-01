@@ -318,7 +318,8 @@ pub(super) fn price(card: &Card, files: &[Gguf]) -> Result<()> {
 }
 fn matrices(files: &[Gguf]) -> Result<u64> {
     let size = |name| load::global_bytes(files, name, [3072, VOCAB as usize, 1]);
-    size("output.weight")?
+    let head = load::global_kind(files, "output.weight")?;
+    device_bytes(head, size("output.weight")?)
         .checked_add(size("token_embd.weight")?)
         .ok_or("DFlash2 size overflow".into())
 }
@@ -348,12 +349,10 @@ impl Session {
             linear: true,
         };
         let matrices = matrices(files)?;
+        let head_kind = f.tensor_shape("output.weight")?.0;
         let target_kind = f.tensor_shape("token_embd.weight")?.0;
         if !matches!(target_kind, DType::Q8_0 | DType::BF16)
-            || !matches!(
-                f.tensor_shape("output.weight")?.0,
-                DType::Q8_0 | DType::BF16
-            )
+            || !matches!(head_kind, DType::Q8_0 | DType::BF16 | DType::Int8Group)
         {
             return Err("unsupported target encoding for Nano DFlash2".into());
         }
@@ -377,7 +376,8 @@ impl Session {
             load::global(files, "token_embd.weight", 2 << 30)?.encoded(),
         )?;
         let head = load::global(files, "output.weight", 2 << 30)?;
-        let head = ctx.upload(&shape, dtype(head.kind())?, head.encoded(), None)?;
+        let (kind, rows) = device_rows(&head)?;
+        let head = ctx.upload(&shape, kind, &rows, None)?;
         let inv: Vec<_> = (0..64)
             .map(|i| 10000f64.powf(-f64::from(i) / 64.) as f32)
             .collect();

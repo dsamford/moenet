@@ -11,6 +11,8 @@ pub(crate) struct Options {
     strategy: Strategy,
     #[serde(default)]
     checkpoint: PathBuf,
+    #[serde(default)]
+    draft_head: Option<PathBuf>,
     dflash2: Option<PathBuf>,
     device: Card,
     depth: u32,
@@ -44,6 +46,7 @@ impl Options {
             family: String::new(),
             strategy: self.strategy,
             checkpoint: self.checkpoint.clone(),
+            draft_head: self.draft_head.clone(),
             dflash2: self.dflash2.clone().map(|checkpoint| dflash::Model {
                 checkpoint,
                 target: vec![],
@@ -255,7 +258,8 @@ impl Coordinator {
             Active::Mtp(s) => s.device_bytes,
             Active::Dflash(s) => s.device_bytes,
         };
-        json!({"draft_device_bytes_upper_bound":bytes,"drafter":if self.width==dflash::FEATURES{"dflash2"}else{"mtp"},"depth":self.depth,"guesses":self.guesses,"accepted":self.accepted,"rounds":self.rounds,"rewound":self.rollback,"draft_ns":self.nanos})
+        let rough = matches!(&self.active, Active::Mtp(s) if s.rough.is_some());
+        json!({"two_bit_head":rough,"draft_device_bytes_upper_bound":bytes,"drafter":if self.width==dflash::FEATURES{"dflash2"}else{"mtp"},"depth":self.depth,"guesses":self.guesses,"accepted":self.accepted,"rounds":self.rounds,"rewound":self.rollback,"draft_ns":self.nanos})
     }
 }
 

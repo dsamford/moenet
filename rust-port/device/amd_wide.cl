@@ -40,7 +40,7 @@ static inline __attribute__((always_inline)) void amd_wide_run(
     lo = vload4(0, a + p[2] + (row_block + (s) * 2u) * 8u); \
     hi = vload4(1, a + p[2] + (row_block + (s) * 2u) * 8u); \
     x = as_float(a[p[3] + row_block + (s) * 2u]); \
-    y = mn_widen((w[scale_at + (s) * 272u] >> scale_shift) & 65535u)
+    y = mn_scale(p[7], (w[scale_at + (s) * 272u] >> scale_shift) & 65535u)
 #define WIDE_PUT(t, lo, hi, x, y) \
     vstore4(lo, 0, codes[t] + sr * WIDE_PITCH + sb * 8u); \
     vstore4(hi, 1, codes[t] + sr * WIDE_PITCH + sb * 8u); \

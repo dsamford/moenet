@@ -33,7 +33,7 @@ impl Upload {
         #[cfg(feature = "cuda")]
         let packed = engine.matrix
             && matches!(&engine.gpu, Gpu::Cuda(_))
-            && matches!(kind, 8 | 39)
+            && (is_int8(kind) || kind == 39)
             && t.n.is_multiple_of(8);
         #[cfg(not(feature = "cuda"))]
         let packed = false;
@@ -46,7 +46,7 @@ impl Upload {
         };
         let amd_q8 = engine.matrix
             && engine.gpu.gfx1201(profile)
-            && kind == 8
+            && is_int8(kind)
             && !paging
             && t.m == 1
             && t.k > 0
@@ -379,6 +379,10 @@ impl Resident {
         }
         let size = usize::try_from(bytes / 512).map_err(|_| "oversized expert")?;
         let kind = dtype(kind)?;
+        // The pager copies file bytes. Converted rows never pass through it.
+        if kind >= GROUPED {
+            return Err("unsupported paged expert encoding".into());
+        }
         let upload = Upload::new(engine, t, kind, size, true)?;
         let mut matrix = Matrix {
             k: k as u32,

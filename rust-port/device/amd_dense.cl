@@ -56,7 +56,7 @@ static inline __attribute__((always_inline)) void amd_dense_run(
         int2 lower = as_int2(vload2(0, w + off + lane * 2u));
         int2 upper = as_int2(vload2(0, w + off + 64u + lane * 2u));
         uint scales = w[off + 128u + col / 2u];
-        float d = mn_widen((scales >> ((col & 1u) * 16u)) & 65535u);
+        float d = mn_scale(p[7], (scales >> ((col & 1u) * 16u)) & 65535u);
         acc0 = amd_dense_step(a, p[2], p[3], q0 + b, part, lower, upper, d, acc0, 8u);
         if (paired) {
             acc1 = amd_dense_step(a, p[2], p[3], q1 + b, part, lower, upper, d, acc1, 8u);
@@ -143,7 +143,7 @@ static inline __attribute__((always_inline)) void amd_dense_ahead_run(
         }
 #pragma unroll
         for (uint j = 0u; j < AMD_AHEAD; ++j) {
-            float d = mn_widen((v[j].scales >> ((col & 1u) * 16u)) & 65535u);
+            float d = mn_scale(p[7], (v[j].scales >> ((col & 1u) * 16u)) & 65535u);
             acc = amd_ahead_step(v[j], d, part, acc);
         }
     }
@@ -252,8 +252,8 @@ static inline __attribute__((always_inline)) void amd_vocab_rows(
         int2 h1 = as_int2(vload2(0, w + codes + 200u));
         uint s1 = w[scales + 136u];
         uint shift = (col & 1u) * 16u;
-        float d0 = mn_widen((s0 >> shift) & 65535u);
-        float d1 = mn_widen((s1 >> shift) & 65535u);
+        float d0 = mn_scale(p[7], (s0 >> shift) & 65535u);
+        float d1 = mn_scale(p[7], (s1 >> shift) & 65535u);
         acc = amd_dense_step(a, p[2], p[3], q + b, part, l0, h0, d0, acc, live);
         acc = amd_dense_step(a, p[2], p[3], q + b + 1u, part, l1, h1, d1, acc, live);
     }

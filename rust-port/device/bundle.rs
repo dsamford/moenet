@@ -1,5 +1,6 @@
 // All mixer projections in one Q8_0 family see the same activation.
 // Each CTA selects one matrix, producing an independent 8x64 or 16x64 tile.
+// Word 7 is the kind they share, always 8 for the 16-row form.
 // Words 8..32 hold up to six (width, output, address_lo, address_hi)
 // descriptors. Only the CUDA host driver can supply device addresses.
 #[no_mangle]
@@ -85,10 +86,20 @@ unsafe fn bundle_run<const PAIRED: bool>(arena: *mut u32, weights: *const u32, a
     let s0 = t.param(3) + row.min(last) * blocks;
     let s1 = t.param(3) + (row + 1).min(last) * blocks;
     let [y00, y01, y10, y11] = if n % 16 == 0 {
-        t.matrix_run::<false, false>(blocks, start / 16 * blocks, 0, codes, s0, s1)
+        let tile = start / 16 * blocks;
+        if t.param(7) == 8 {
+            t.matrix_run::<8, false>(blocks, tile, 0, codes, s0, s1)
+        } else {
+            t.matrix_run::<40, false>(blocks, tile, 0, codes, s0, s1)
+        }
     } else {
+        let tile = start / 8 * blocks;
         let other = (start + 8).min(n - 8) / 8 * blocks;
-        t.matrix_run::<false, true>(blocks, start / 8 * blocks, other, codes, s0, s1)
+        if t.param(7) == 8 {
+            t.matrix_run::<8, true>(blocks, tile, other, codes, s0, s1)
+        } else {
+            t.matrix_run::<40, true>(blocks, tile, other, codes, s0, s1)
+        }
     };
     let out = dst + row * stride + col;
     if row <= last {
@@ -121,7 +132,7 @@ impl Thread {
         let load = |j: usize| {
             let c = codes as usize + j * 8;
             let s = scale as usize + j;
-            let lo = self.matrix_read::<false, HALF>(
+            let lo = self.matrix_read::<8, HALF>(
                 tile as usize + j, other as usize + j, c, s, s + blocks,
             );
             let c = c + 8 * blocks * 8;
@@ -147,8 +158,8 @@ impl Thread {
             let y = load(b + 2);
             let z = load(b + 3);
             let mut consume = |(lo, hi)| {
-                self.matrix_dot::<false>(lo, &mut lower);
-                self.matrix_dot::<false>(hi, &mut upper);
+                self.matrix_dot::<8>(lo, &mut lower);
+                self.matrix_dot::<8>(hi, &mut upper);
             };
             consume(w);
             consume(x);

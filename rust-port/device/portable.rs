@@ -141,6 +141,10 @@ static inline float mn_sum(float x, uint tid, MN_SHARED float *s) {
     x += mn_xor(x, 8u, tid, s);
     return x + mn_xor(x, 16u, tid, s);
 }
+// The scale of one int8 block. See proj_scale for the kinds.
+static inline float mn_scale(uint kind, uint x) {
+    return kind >= 40u ? MN_AS_F(x << 16u) : mn_widen(x);
+}
 static inline uint mn_round8(float x) {
     return (uint)((int)rint(clamp(x, -127.0f, 127.0f))) & 255u;
 }

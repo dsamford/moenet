@@ -147,7 +147,7 @@ static inline __attribute__((always_inline)) void amd_project_body(
 #endif
         } else {
             uint off = addr * 34u;
-            d = mn_widen(AMD_WORD(off) & 65535u);
+            d = mn_scale(p[7], AMD_WORD(off) & 65535u);
 #if defined(AMD_MFMA16)
             uint bytes = off + 2u + sub;
             weights = as_int(AMD_WORD(bytes));

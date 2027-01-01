@@ -28,6 +28,7 @@ mod stage;
 use moenet_reference::{
     gguf::Gguf,
     load::{self, Limits},
+    rad::Rad,
     readout,
     tokenizer::Tokenizer,
     Family, Ffn, MixerKind, Result, Target,

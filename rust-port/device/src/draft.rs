@@ -12,6 +12,9 @@ use std::{
 
 #[path = "dflash.rs"]
 mod dflash;
+#[path = "rough_head.rs"]
+mod rough_head;
+use rough_head::RoughHead;
 #[cfg(unix)]
 #[path = "draft_pipe.rs"]
 mod draft_pipe;
@@ -55,6 +58,9 @@ struct Plan {
     state_digest: bool,
     #[serde(default)]
     checkpoint: PathBuf,
+    /// Radiance file with a 2-bit output matrix for the MTP drafter.
+    #[serde(default)]
+    draft_head: Option<PathBuf>,
     device: Card,
     #[serde(default)]
     helpers: Vec<Helper>,
@@ -289,6 +295,7 @@ struct Session {
     hidden: u32,
     totals: u32,
     logits: u32,
+    rough: Option<RoughHead>,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -410,6 +417,15 @@ impl Session {
             }
         }
         sizes[0] += 4 * plan.words as u64;
+        let rough = match &p.draft_head {
+            Some(_) if p.ggml => return Err("GGML has no 2-bit draft matrix".into()),
+            Some(path) => {
+                let w = rough_head::read(path, VOCAB as usize, config.width)?;
+                sizes[0] += w.len() as u64 * 4;
+                Some(w)
+            }
+            None => None,
+        };
         let cards = std::iter::once(&p.device).chain(p.helpers.iter().map(|h| &h.device));
         for (size, card) in sizes.iter().zip(cards.clone()) {
             if p.ggml && card.backend != "cuda" {
@@ -479,6 +495,9 @@ impl Session {
             }
         }
         let mut ctx = engines.remove(0);
+        let rough = rough
+            .map(|w| RoughHead::new(&mut ctx, &layer.matrices["output.weight"], &w))
+            .transpose()?;
         for h in &mut engines {
             h.gpu.finish()?;
         }
@@ -508,6 +527,7 @@ impl Session {
             hidden,
             totals,
             logits,
+            rough,
         })
     }
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<()> {
@@ -639,6 +659,10 @@ impl Session {
         )
     }
     fn head(&mut self, rows: u32, input: u32, dst: u32) -> Result<()> {
+        if let (1, Some(r)) = (rows, &self.rough) {
+            let m = &self.layer.matrices["output.weight"];
+            return r.pick(&mut self.ctx, m, input, self.logits, dst, self.tokens);
+        }
         let tmp = self.ctx.s.hidden;
         self.ctx
             .linear(&self.layer, "output.weight", input, self.logits, rows)?;

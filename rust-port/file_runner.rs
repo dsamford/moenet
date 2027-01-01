@@ -1,6 +1,7 @@
 use moenet_reference::{
     gguf::Gguf,
     load::{self, Limits},
+    rad::Rad,
     readout, Family, Result,
 };
 use serde::Deserialize;

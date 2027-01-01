@@ -229,7 +229,7 @@ impl Twin {
                         data.extend_from_slice(part);
                         (k, n) = (*input, n + columns);
                     }
-                    l.joined = Some(e.join_columns(k, n, &data)?);
+                    l.joined = Some((e.join_columns(k, n, 8, &data)?, mixer.len()));
                 }
             }
             twin.layers.push(other);
