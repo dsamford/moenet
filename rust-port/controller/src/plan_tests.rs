@@ -61,9 +61,10 @@ fn two_real_cards_hold_nano() {
     // 22,500 and 23,300 MiB of a 24 GB card, 30,700 and 31,400 of a 32 GB card.
     let (small, smaller) = (|| real(11, 0, 0), || real(0, 12, 16));
     let link = Link { rtt_ms: 0.2, up_mbps: 9000., down_mbps: 9000. };
+    let way = Way { local: true, format: class::Format::Float32 };
     let split = |local: Card, card: Card| {
-        let remote = Remote { card, link, required: true };
-        choose(&local, &[remote], false, 512).map(|p| layers(&p)).map_err(|e| e.to_string())
+        let remote = Remote { card, link, way, required: true };
+        choose(&local, &[remote], 512).map(|p| layers(&p)).map_err(|e| e.to_string())
     };
     // Counted in blocks: 15 is the block after 10 routed layers, and so on.
     for (local, card, most_here) in [(whole(), worker(), 15), (drafted(), worker(), 12), (small(), real(0, 17, 11), 11), (real(16, 0, 0), smaller(), 16)] {
@@ -77,8 +78,8 @@ fn two_real_cards_hold_nano() {
     assert!(why.contains("the first 11 of 28") && why.contains("at most 16."), "{why}");
     assert!(split(whole(), smaller()).is_err());
     // A third machine closes the gap.
-    let all = [worker(), smaller()].map(|card| Remote { card, link, required: false });
-    assert_eq!(choose(&small(), &all, false, 512).unwrap().ranges.len(), 2);
+    let all = [worker(), smaller()].map(|card| Remote { card, link, way, required: false });
+    assert_eq!(choose(&small(), &all, 512).unwrap().ranges.len(), 2);
 }
 
 #[test]
