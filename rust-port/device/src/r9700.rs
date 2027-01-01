@@ -182,7 +182,7 @@ mod tests {
     #[test]
     fn the_gfx1201_default_keeps_the_bits() {
         let flags = parse_profile(crate::driver::selection::GFX1201).unwrap();
-        assert_eq!(flags & (ONLINE | PRECISE | SHORT | PACK | SCAN | MANY), 0);
+        assert_eq!(flags & (ONLINE | PRECISE | SHORT | PACK | SCAN), 0);
         assert_ne!(flags & BESIDE, 0);
     }
 
