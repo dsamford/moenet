@@ -407,7 +407,7 @@ mod tests {
             for end in [newest, prompt.len()] {
                 if end > self.line.rows.len() {
                     let from = self.line.rows.len();
-                    self.line.rows.extend(&prompt[from..end]);
+                    self.line.rows.extend_from_slice(&prompt[from..end]);
                     for (row, &id) in self.cards.rows[from..end]
                         .iter_mut()
                         .zip(&prompt[from..end])
@@ -500,11 +500,14 @@ mod tests {
             chunks: 10,
             ..Parked::default()
         };
-        let mut guard = Guard::new(Offer {
-            tile: 1024,
-            slots: 4,
-            chunks: 10,
-        });
+        let mut guard = Guard::new(
+            Offer {
+                tile: 1024,
+                slots: 4,
+                chunks: 10,
+            },
+            4096,
+        );
         let (mut other, mut loads, mut end) = (fake(0), 0, None);
         for round in 0..200u32 {
             let size = 700 + (round as usize * 977) % 3000;
