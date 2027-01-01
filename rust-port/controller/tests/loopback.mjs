@@ -630,7 +630,7 @@ const cases = {
 
     // The other one stays away. A third worker takes its layers.
     for (const id of ids.slice(0, 2)) await ready(s, id);
-    run = plan({required: []});
+    run = plan({required: [ids[0]]});
     await run.line('answered,3');
     running[1].kill('SIGKILL');
     await running[1].done;
@@ -645,7 +645,9 @@ const cases = {
     assert.match(run.log.join('\n'), /moenet_warning,the engine ended with an error/);
 
     // This one comes back, but its owner allows less now. The second worker
-    // takes its layers.
+    // takes its layers. The first worker's link ends once at the same time.
+    // That says nothing about this worker, so it stays.
+    writeFileSync(join(root, 'both'), '');
     running[1] = work(states[1], {args: allow(1)});
     await ready(s, ids[1]);
     running[2].kill('SIGKILL');
@@ -653,7 +655,9 @@ const cases = {
     running[2] = work(states[2], {args: allow(2, {capacity: 4096})});
     await until(() => run.log.filter(l => l === 'moenet_session,changed').length === 2, 'another chain', 90_000);
     await answers(3);
+    rmSync(join(root, 'both'));
     assert.match(run.log.join('\n'), /doesn't allow this assignment/);
+    assert.deepEqual(run.log.filter(l => l.startsWith('moenet_doubt,') && l.includes(ids[0])), []);
     assert.deepEqual(run.log.filter(l => l.startsWith('moenet_range,')).slice(-2).map(l => l.split(',')[1]).sort(), ids.slice(0, 2).sort());
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
