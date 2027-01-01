@@ -5,7 +5,7 @@ permissions: {}
 jobs:
   metal:
     runs-on: macos-26
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
@@ -26,7 +26,36 @@ jobs:
         run: cargo test --locked --features driver-tests --manifest-path rust-port/accelerator/Cargo.toml
       - name: Engine
         run: cargo build --locked --release --features metal --manifest-path rust-port/device/Cargo.toml
+      # Real kernels with made-up weights, on a virtual GPU without matrix units.
+      # mxfp4 may differ in the last bits, because its scale is an exp2.
+      - name: Expert products on the GPU, general kernels
+        run: |
+          cargo build --locked --release --features metal,qualification,moenet-accelerator/driver-tests --target-dir "$RUNNER_TEMP/engine" --manifest-path rust-port/device/Cargo.toml --bin moenet-gpu
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/tools" --manifest-path rust-port/Cargo.toml --example expert_fixture
+          good=0
+          for family in nano flash; do for type in q8_0 f16 mxfp4; do for shape in '8 8 15' '16 10 10' '16 1 1'; do
+            rm -f "$RUNNER_TEMP"/in.bin "$RUNNER_TEMP"/out.f32
+            "$RUNNER_TEMP/tools/release/examples/expert_fixture" $family $type $shape "$RUNNER_TEMP/in.bin"
+            if "$RUNNER_TEMP/engine/release/moenet-gpu" check metal $family direct $shape 2 "$RUNNER_TEMP/in.bin" "$RUNNER_TEMP/out.f32" 0 $type > "$RUNNER_TEMP/log" 2>&1; then
+              good=$((good + 1)); echo "$family $type $shape: the pinned bytes"
+            else
+              echo "$family $type $shape: $(tail -1 "$RUNNER_TEMP/log")"
+              [ $type = mxfp4 ] && grep -q 'differs from the pinned fork' "$RUNNER_TEMP/log" || { cat "$RUNNER_TEMP/log"; exit 1; }
+            fi
+          done; done; done
+          echo "$good of 18 with the pinned bytes"
+      # Programs for a Mac without Rust. They aren't kept.
+      - name: First-session programs and their signatures
+        if: ${{ !cancelled() }}
+        run: |
+          sh rust-port/package/build-macos.sh --tests "$RUNNER_TEMP/session"
+          cd "$RUNNER_TEMP/session"
+          shasum -a 256 -c SHA256SUMS
+          for file in moenet-gpu moenet-net moenet-check apple_driver block_check expert_fixture; do codesign --verify "$file"; done
+          ./moenet-check > "$RUNNER_TEMP/check.log" || { cat "$RUNNER_TEMP/check.log"; exit 1; }
+          tail -5 "$RUNNER_TEMP/check.log"
       - name: Shaders, general and both matrix forms
+        if: ${{ !cancelled() }}
         run: |
           f=$(find rust-port -name segment.metal | head -1)
           m() { xcrun -sdk macosx metal -Wall -fno-fast-math -c "$f" -o "$RUNNER_TEMP/$1.air" "${@:2}"; }
