@@ -222,9 +222,18 @@ pub struct Allowed {
     /// "exact" keeps the faster attention kernels out.
     #[serde(default)]
     pub attention: Option<Attention>,
+    /// How many seconds the model stays on the card after a lost connection.
+    /// 0: not at all.
+    #[serde(default)]
+    pub keep_s: Option<u64>,
 }
 
 impl Allowed {
+    /// How long the engine waits for its coordinator after a lost connection.
+    pub fn keep(&self) -> Duration {
+        Duration::from_secs(self.keep_s.unwrap_or(crate::keep::SECONDS).min(3600))
+    }
+
     /// What an assignment may cost apart from the card, for the owner's log.
     /// The engine sets the last two itself if they are missing.
     pub fn memory(&self) -> String {
@@ -551,7 +560,8 @@ impl Allowed {
     }
 
     /// The engine's start file, or a refusal before it reads the whole model.
-    pub async fn admission(&self, a: &Assignment) -> Result<Value> {
+    /// Also whether the engine can outlive a lost connection.
+    pub async fn admission(&self, a: &Assignment) -> Result<(Value, bool)> {
         let bounds: Vec<usize> = [a.first].into_iter().chain(a.cuts.iter().copied()).chain([a.end]).collect();
         let mut stages = vec![];
         let mut cards = vec![];
@@ -566,6 +576,7 @@ impl Allowed {
             place(&mut stage, r[0], r[1]);
             stages.push(stage);
         }
+        let keeps = cards.iter().all(|c| c["keep"] == true);
         let best = attention(&cards, &a.path, self.attention());
         if a.attention != Attention::Exact && best != Some(a.attention) {
             return Err("the assignment asks for attention kernels that these cards or their owner don't allow".into());
@@ -589,7 +600,7 @@ impl Allowed {
         if best.is_some() {
             v["attention"] = json!(a.attention);
         }
-        Ok(v)
+        Ok((v, keeps))
     }
 }
 

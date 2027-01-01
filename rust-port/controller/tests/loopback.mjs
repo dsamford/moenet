@@ -1063,6 +1063,158 @@ const cases = {
     await s.stop();
   },
 
+  async 'an engine outlives a lost link, but only for the same request'() {
+    const s = await serve(folder('server')), open = new Set();
+    const proxy = createServer({allowHalfOpen: true}, c => {
+      const d = connect({host, port: s.port, allowHalfOpen: true});
+      for (const [x, y] of [[c, d], [d, c]]) {
+        open.add(x);
+        x.on('error', () => y.destroy()).on('close', () => open.delete(x));
+        x.pipe(y);
+      }
+    }).listen(0, host);
+    await new Promise(r => proxy.once('listening', r));
+    const cut = () => { for (const c of [...open]) c.resetAndDestroy(); };
+    const state = folder('worker'), id = await enrol({...s, port: proxy.address().port}, state);
+    const model = join(root, 'kept.gguf'), target = sha('the model');
+    writeFileSync(model, 'weights');
+    const cards = change => writeFileSync(join(root, 'cards.json'),
+      JSON.stringify({session: 2, cards: [{backend: 'hip', product: 'Test card', pci: 'x', free: 2 ** 35, ...change}]}));
+    cards();
+    const allow = change => {
+      const file = folder('offer') + '.json';
+      writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
+        device: {backend: 'hip', index: 0, product: 'Test card', pci: 'x', budget_mib: 24_000}, capacity: 65536, available_mib: 4096, skip_selftest: true, ...change}));
+      return {args: ['--offer', file]};
+    };
+    let w = work(state, allow());
+    const said = (...all) => all.map(x => x.log.slice(-20).join('\n')).join('\n--\n');
+    const starts = () => events().filter(e => e.start).length, count = text => w.log.filter(l => l.startsWith(text)).length;
+    const connected = async change => {
+      await ready(s, id);
+      const assignment = JSON.stringify({version: 1, family: 'nano', target_sha256: target, first: 32, end: 38, capacity: 32768, network: 'lan', readouts: false, path: 'auto', ...change});
+      const l = await link(s, id, {sha: sha(assignment)}, {assignment});
+      let got = Buffer.alloc(0);
+      l.p.stdout.on('data', b => { got = Buffer.concat([got, b]); });
+      const bytes = async n => { await until(() => got.length >= n, n + ' bytes'); return got; };
+      await bytes(104);
+      return {...l, bytes};
+    };
+    const words = (...v) => Buffer.from(Uint32Array.from(v).buffer);
+    const frame = (seq, pos, rows) => Buffer.concat([words(0x3147534d, seq, 32, pos << 16 | rows), Buffer.alloc(rows * 3 * 4 * 3072, seq)]);
+    // A tile of 24 rows, then short batches. The stand-in's answers depend on everything before them.
+    const all = [Buffer.concat([words(0x314c5443, 1, 1, 24), frame(2, 0, 16)]), frame(3, 16, 8), frame(4, 24, 4), frame(5, 28, 1)];
+    const whole = Buffer.concat(all), full = 104 + whole.length - 16;
+    const answer = async l => {
+      l.p.stdin.write(whole);
+      return sha(await l.bytes(full));
+    };
+    let l = await connected();
+    const expected = await answer(l);
+    l.p.stdin.end();
+    assert.equal((await l.done).code, 0, said(l, w));
+    await until(() => events().at(-1).end, 'an orderly end');
+    assert.equal(count('moenet_held'), 0); // ended in order, so the card is free
+
+    const before = starts(), lost = events().length;
+    const ways = [
+      async l => { l.p.stdin.write(Buffer.concat(all.slice(0, 2))); await l.bytes(104 + 24 * 3 * 4 * 3072 + 32); },
+      async l => { l.p.stdin.write(whole.subarray(0, 100_000)); await delay(100); }, // half a frame
+      async l => { l.p.stdin.write(whole); }, // on its way in all places
+      async () => {}, // nothing but the greeting
+      async l => { l.p.stdin.write(whole.subarray(0, 16)); await delay(50); }, // an open tile
+      async l => { await answer(l); },
+    ];
+    for (const [i, way] of ways.entries()) {
+      l = await connected();
+      await way(l);
+      cut();
+      assert.notEqual((await l.done).code, 0);
+      await until(() => count('moenet_held') === i + 1, 'the engine stays');
+    }
+    l = await connected();
+    assert.equal(await answer(l), expected);
+    l.p.stdin.end();
+    assert.equal((await l.done).code, 0, said(l, w));
+    assert.equal(starts(), before + 1);
+    assert.equal(count('moenet_kept'), ways.length);
+    await until(() => events().at(-1).end, 'an orderly end');
+    assert.deepEqual(events().slice(lost).filter(e => e.lost).map(e => e.lost.n), ways.map((_, i) => i + 1));
+
+    // Loses one link, and gives back how often engines had started by then.
+    const hold = async () => {
+      const held = count('moenet_held');
+      l = await connected();
+      cut();
+      await l.done;
+      await until(() => count('moenet_held') === held + 1, 'the engine stays');
+      return starts();
+    };
+    const fresh = async (n, change) => {
+      l = await connected(change);
+      assert.equal(starts(), n + 1);
+      assert.equal(events().filter(e => e.start).at(-1).start.capacity, change?.capacity ?? 32768);
+      if (!change) assert.equal(await answer(l), expected);
+      l.p.stdin.end();
+      assert.equal((await l.done).code, 0, said(l, w));
+    };
+    await fresh(await hold(), {capacity: 16384});
+    assert.equal(count('moenet_released,another request or a changed file'), 1);
+    const n = await hold();
+    writeFileSync(model, 'WEIGHTS');
+    await fresh(n);
+    assert.equal(count('moenet_released,another request or a changed file'), 2);
+    // The owner's stop doesn't wait.
+    await hold();
+    const t = performance.now();
+    w.kill('SIGTERM');
+    assert.equal((await w.done).code, 0);
+    assert.ok(performance.now() - t < 5000);
+    assert.equal(count('moenet_released,stopped'), 1);
+
+    w = work(state, allow({keep_s: 1}));
+    const late = await hold();
+    await w.line('moenet_released,the time is up');
+    await fresh(late);
+    w.kill('SIGTERM');
+    await w.done;
+    // A whole session. Its next answer comes from the same engine.
+    w = work(state, allow({device: {backend: 'hip', index: 0, product: 'Test card', pci: 'x', budget_mib: 32_000}}));
+    await ready(s, id);
+    const config = folder('session') + '.json', two = starts();
+    writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layer_ms: {prompt: 1, answer: 1}, network: 'wan', timeout_ms: 15_000, skip_selftest: true, required: [id],
+      serve: {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40, device: {budget_mib: 30_000}}]}, listen: '127.0.0.1:1'}}));
+    const run = start('session', '--state', s.state, '--plan', config), answers = n => until(() => run.log.filter(l => l === 'answered,3').length === n, 'answers ' + n, 60_000);
+    await answers(1);
+    for (const n of [2, 3]) {
+      cut();
+      await answers(n);
+    }
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0, said(run, w));
+    assert.equal(starts(), two + 1);
+    assert.equal(count('moenet_kept'), 2);
+    const session = await run.line('moenet_reported,'), {coordinator, workers: [{part}]} = JSON.parse(readFileSync(own(s.state, 'reports', 'report-' + session + '.json')));
+    assert.deepEqual([part.reason, part.links, part.kernels, part.load_us, coordinator.ranges[0].lost], ['done', 3, 'matrix', 5000, 2]);
+    w.kill('SIGTERM');
+    await w.done;
+    // An owner who doesn't want it, and an engine that can't.
+    for (const no of [() => allow({keep_s: 0}), () => { cards({keep: false}); return allow(); }]) {
+      w = work(state, no());
+      const n = starts();
+      l = await connected();
+      cut();
+      await l.done;
+      await fresh(n + 1);
+      assert.equal(count('moenet_held'), 0);
+      w.kill('SIGTERM');
+      await w.done;
+    }
+    await s.stop();
+    for (const c of open) c.destroy();
+    await new Promise(r => proxy.close(r));
+  },
+
   async 'the measured link'() {
     // A way with 20 ms in each direction and 80 Mbit/s back to the coordinator.
     const s = await serve(folder('server')), open = new Set();
