@@ -92,13 +92,13 @@ pub async fn check(folder: &Path, s: Subject<'_>, stop: watch::Receiver<bool>) -
         return passed(p);
     }
     let began = Instant::now();
-    eprintln!("moenet_selftest,{},first use with this version. It takes a minute or two, 4 GiB on the card and 6 GiB of memory", text("product"));
+    eprintln!("moenet_selftest,{},first use with this version. It takes a minute or two, 4 GiB on the card and 6 GiB of memory. It covers short contexts only, up to {} rows", text("product"), ROWS);
     let pass = match examine(&dir, &s, stop).await {
         Ok(Some(p)) => p,
         Ok(None) => return Ok(None),
         Err(e) => return Err(Final(format!("this card failed its self-test and isn't used: {e}. Its owner can use it anyway, with \"skip_selftest\": true, but its answers may be wrong")).into()),
     };
-    eprintln!("moenet_selftest,passed,{} kernels,{:.0} s,error {:.1e} at most {:.1e}", report::word(&pass.kernels), began.elapsed().as_secs_f64(), pass.middle_error, pass.worst_error);
+    eprintln!("moenet_selftest,passed,{} kernels,{:.0} s,error {:.1e} at most {:.1e},contexts up to {ROWS} rows only: errors that appear only in longer ones stay unnoticed", report::word(&pass.kernels), began.elapsed().as_secs_f64(), pass.middle_error, pass.worst_error);
     state::save(&file, &pass)?;
     thin(&dir);
     passed(pass)
@@ -191,7 +191,7 @@ fn reference(model: &Path, block: usize, x: &[f32], stop: &AtomicBool) -> Result
 
 /// The middle and the largest error of a row.
 fn judge(x: &[f32], right: &[f32], got: &[f32]) -> Result<(f64, f64)> {
-    if got.len() != right.len() || x.len() < got.len() || got.is_empty() || got.len() % ROW != 0 {
+    if got.len() != right.len() || x.len() < got.len() || got.is_empty() || !got.len().is_multiple_of(ROW) {
         return Err("rows are missing in the card's result".into());
     }
     let length = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2)).sum::<f64>().sqrt();
