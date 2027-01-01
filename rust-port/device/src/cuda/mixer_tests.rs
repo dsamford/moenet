@@ -167,6 +167,29 @@ fn dense(q: &mut Queue, rows: u32, k: u32, n: u32) -> Result<()> {
     })
 }
 
+fn router(q: &mut Queue, rows: u32, k: u32) -> Result<()> {
+    let bank = inputs(512 * k, 512 * k);
+    let weights = q.gpu.alloc(bank.len())?;
+    q.gpu.write(weights, 0, &bank)?;
+    let mut p = [0u32; 32];
+    p[1] = rows * k;
+    p[4..7].copy_from_slice(&[k, 512, 512]);
+    p[11] = 1;
+    p[13] = rows;
+    q.write(0, &inputs(p[1], p[1]))?;
+    compare(&format!("router {rows} {k}"), |wide| {
+        q.write(p[1], &vec![0xa5; (rows * 512 * 4) as usize])?;
+        let (name, tiles) = if wide {
+            ("router_project_eight", rows.div_ceil(8))
+        } else {
+            ("router_project", rows.div_ceil(4))
+        };
+        let buffers = [q.buffers[0], weights];
+        q.gpu.launch(name, [tiles * 128, 1, 1], 128, &buffers, &p)?;
+        q.read(p[1], rows * 512)
+    })
+}
+
 #[test]
 #[ignore = "requires an available CUDA GPU"]
 fn cuda_wide_mixer_kernels() -> Result<()> {
@@ -206,6 +229,9 @@ fn cuda_wide_mixer_kernels() -> Result<()> {
         (64, 5632, 512),
     ] {
         dense(&mut q, rows, k, n)?;
+    }
+    for (rows, k) in [(5, 3072), (16, 3072), (43, 5632)] {
+        router(&mut q, rows, k)?;
     }
     q.gpu.finish()
 }

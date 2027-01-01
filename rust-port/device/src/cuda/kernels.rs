@@ -7,11 +7,13 @@ use std::sync::OnceLock;
 pub(crate) const ATTENTION: u8 = 1;
 pub(crate) const RECURRENT: u8 = 2;
 pub(crate) const DENSE: u8 = 4;
-const ALL: u8 = ATTENTION | RECURRENT | DENSE;
-const NAMES: [(&str, u8); 3] = [
+pub(crate) const ROUTER: u8 = 8;
+const ALL: u8 = ATTENTION | RECURRENT | DENSE | ROUTER;
+const NAMES: [(&str, u8); 4] = [
     ("attention", ATTENTION),
     ("recurrent", RECURRENT),
     ("dense", DENSE),
+    ("router", ROUTER),
 ];
 
 fn parse(value: &str) -> Option<u8> {

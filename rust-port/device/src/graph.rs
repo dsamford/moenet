@@ -364,13 +364,12 @@ impl Engine {
                 }
                 #[cfg(feature = "cuda")]
                 if matches!(&self.gpu, Gpu::Cuda(_)) {
-                    self.launch(
-                        "router_project",
-                        jobs.div_ceil(4) * 128,
-                        128,
-                        bank.buffer,
-                        &p,
-                    )?;
+                    let (name, tile) = if jobs >= 32 && self.wide(crate::cuda::kernels::ROUTER) {
+                        ("router_project_eight", 8)
+                    } else {
+                        ("router_project", 4)
+                    };
+                    self.launch(name, jobs.div_ceil(tile) * 128, 128, bank.buffer, &p)?;
                     continue;
                 }
             }

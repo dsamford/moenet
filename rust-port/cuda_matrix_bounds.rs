@@ -239,6 +239,17 @@ pub proof fn router_stripe(width:int, col:int, lane:int, step:int, rows:int, fir
     if width == 3072 {} else {}
 }
 
+/// router_project_eight: the same columns, eight positions a group.
+pub proof fn router_eight(rows:int,row:int,col:int)
+    requires 1 <= rows <= 4096, 0 <= row < rows, 0 <= col < 512,
+    ensures ({
+        let group = row/8*128 + col/4;
+        &&& 0 <= group < (rows+7)/8*128
+        &&& group%128*4 + col%4 == col && group/128*8 + row%8 == row
+        &&& 0 <= row*512+col < rows*512
+    }),
+{}
+
 /// The sixteen-row dense kernels: 64 columns and sixteen rows a group. Each
 /// warp leader quad writes the lower and the upper eight rows of its tile.
 pub proof fn sixteen_owner(n:int,rows:int,row:int,col:int)
