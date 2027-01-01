@@ -26,6 +26,8 @@ Keep the state folder on an NTFS disk, outside of folders that you share or sync
 .\moenet-net.exe serve --state "$env:LOCALAPPDATA\moenet" --listen 0.0.0.0:18442
 ```
 
+If you already coordinate with the older moenet program, end it and use its `--state` folder and port here. The workers then move by themselves, and you can skip the three commands below.
+
 Windows asks once whether `moenet-net` may be reached. Your router has to pass TCP port 18442 to this computer. In a second window:
 
 ```powershell
@@ -35,6 +37,14 @@ Windows asks once whether `moenet-net` may be reached. Your router has to pass T
 ```
 
 Give the worker's owner your address and the pin that `serve` prints. Approve a code only if the owner sees the same one.
+
+When a worker is `ready` in the list, start the model. The section "Live plans" in the README describes `session.json`:
+
+```powershell
+.\moenet-net.exe session --state "$env:LOCALAPPDATA\moenet" --plan session.json
+```
+
+`moenet_serving,ADDRESS` means that all machines are ready for requests at this address, on your computer only.
 
 ## 3. Stop
 

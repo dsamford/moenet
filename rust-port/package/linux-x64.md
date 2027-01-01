@@ -20,6 +20,8 @@ Compare the hash of `SHA256SUMS` with the one that the sender gives you elsewher
 ./moenet-net join --state ~/.moenet --server HOST:18442 --pin PIN --name NAME --devices gpu0
 ```
 
+If you already work for this coordinator with the older moenet program, skip this and use its `--state` folder below.
+
 Compare the code that it prints with the coordinator's owner. Then write your limits into an offer and wait for sessions. No port has to be open:
 
 ```
