@@ -243,9 +243,17 @@ impl Doubts {
         of.extend(vec![Instant::now(); times]);
     }
 
-    fn about(&self, id: &str) -> bool {
+    /// The workers whose parts failed repeatedly.
+    fn all(&self) -> Vec<String> {
         let all = self.0.lock().unwrap();
-        all.get(id).is_some_and(|of| of.iter().filter(|t| t.elapsed() < DOUBT).count() > 1)
+        let often = all.iter().filter(|(_, of)| of.iter().filter(|t| t.elapsed() < DOUBT).count() > 1);
+        let mut ids: Vec<String> = often.map(|(id, _)| id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    fn about(&self, id: &str) -> bool {
+        self.all().iter().any(|d| d == id)
     }
 }
 
@@ -660,10 +668,7 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
     };
     let plan = choose(true).or_else(|_| choose(false))?;
     // One that isn't connected at this moment is left out too.
-    let mut doubted: Vec<String> = all.iter().chain(old).map(|c| c.id.clone()).filter(|id| doubts.about(id)).collect();
-    doubted.sort();
-    doubted.dedup();
-    Ok(Chosen { all, plan, doubted })
+    Ok(Chosen { all, plan, doubted: doubts.all() })
 }
 
 /// The engine ends its links in order. It is never killed: a card may be
