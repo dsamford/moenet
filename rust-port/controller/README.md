@@ -174,6 +174,12 @@ The program also turns off crash files, and keeps secrets in memory that is wipe
 - The coordinator and the workers need engines with the same message version (`moenet-gpu version`). Engines without this command have to be the same file.
 - If `moenet-net session` is killed, its engine goes on. End that engine before the next start.
 
+## Known faults
+
+1. Ending a session over a link with 42 ms of delay can report an error, although all answers were complete. We are looking for the cause.
+2. Workers started from an offer use the slow portable kernels. The fix follows.
+3. Taking over existing moenet enrolments is not built yet. It follows.
+
 ## Checks
 
 The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. Memory estimates, TLS, files, JSON and timing are outside the proofs.
