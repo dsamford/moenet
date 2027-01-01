@@ -75,10 +75,29 @@ impl Characters {
 pub(super) struct Delta {
     pub(super) reasoning: String,
     pub(super) content: String,
+    pub(super) calls: Vec<Part>,
+}
+/// More of the tool call with this number.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Part {
+    pub(super) call: usize,
+    /// Only in the first part.
+    pub(super) name: Option<String>,
+    pub(super) arguments: String,
 }
 impl Delta {
     pub(super) fn is_empty(&self) -> bool {
-        self.reasoning.is_empty() && self.content.is_empty()
+        self.reasoning.is_empty() && self.content.is_empty() && self.calls.is_empty()
+    }
+    pub(super) fn add(&mut self, more: Delta) {
+        self.reasoning += &more.reasoning;
+        self.content += &more.content;
+        for p in more.calls {
+            match self.calls.last_mut() {
+                Some(c) if c.call == p.call => c.arguments += &p.arguments,
+                _ => self.calls.push(p),
+            }
+        }
     }
 }
 /// IDs of `[THINK]` and `[/THINK]`.
@@ -86,11 +105,21 @@ impl Delta {
 pub(super) struct Marks {
     pub(super) open: u32,
     pub(super) close: u32,
+    /// `[TOOL_CALLS]` and `[ARGS]`, if the request has tools.
+    pub(super) call: Option<(u32, u32)>,
+}
+/// Where the next text belongs.
+enum Place {
+    Answer,
+    Name(String),
+    Arguments,
 }
 pub(super) struct Reply {
     /// None: everything is content.
     marks: Option<Marks>,
     thinking: bool,
+    place: Place,
+    calls: usize,
     characters: Characters,
     cut: Cut,
 }
@@ -101,6 +130,8 @@ impl Reply {
         Self {
             marks,
             thinking,
+            place: Place::Answer,
+            calls: 0,
             characters: Characters::default(),
             cut: Cut {
                 stops,
@@ -109,11 +140,41 @@ impl Reply {
         }
     }
     fn place(&mut self, text: String, out: &mut Delta) {
-        if self.thinking {
-            out.reasoning += &text;
-        } else {
-            out.content += &self.cut.push(&text);
+        match &mut self.place {
+            _ if self.thinking => out.reasoning += &text,
+            Place::Answer => out.content += &self.cut.push(&text),
+            Place::Name(name) => *name += &text,
+            Place::Arguments if text.is_empty() => {}
+            Place::Arguments => out.add(Delta {
+                calls: vec![Part {
+                    call: self.calls - 1,
+                    name: None,
+                    arguments: text,
+                }],
+                ..Delta::default()
+            }),
         }
+    }
+    /// A control token of a call.
+    fn call(&mut self, begins: bool, out: &mut Delta) {
+        let rest = self.characters.end();
+        self.place(rest, out);
+        if begins {
+            // Nothing of the text before it can become a stop text now.
+            out.content += &std::mem::take(&mut self.cut.held);
+            self.place = Place::Name(String::new());
+        } else if let Place::Name(name) = &mut self.place {
+            out.calls.push(Part {
+                call: self.calls,
+                name: Some(std::mem::take(name)),
+                arguments: String::new(),
+            });
+            self.calls += 1;
+            self.place = Place::Arguments;
+        }
+    }
+    pub(super) fn calls(&self) -> usize {
+        self.calls
     }
     /// `bytes` is the plain text of `id`, empty for a control token.
     pub(super) fn push(&mut self, id: u32, bytes: &[u8], out: &mut Delta) {
@@ -122,6 +183,10 @@ impl Reply {
             self.place(rest, out);
             self.thinking = id == m.open;
             return;
+        }
+        let call = self.marks.and_then(|m| m.call).filter(|_| !self.thinking);
+        if let Some((begin, _)) = call.filter(|c| id == c.0 || id == c.1) {
+            return self.call(id == begin, out);
         }
         let text = self.characters.push(bytes);
         self.place(text, out);
@@ -188,10 +253,59 @@ mod tests {
     }
 
     #[test]
+    fn calls_are_split_into_names_and_arguments() {
+        let call = Some((9, 32));
+        let marks = Marks {
+            open: 34,
+            close: 35,
+            call,
+        };
+        let mut r = Reply::new(Some(marks), false, vec!["{\"".into(), "up!".into()]);
+        let (mut d, mut first) = (Delta::default(), None);
+        let all = [
+            (34, ""),
+            (1000, "hm"),
+            (9, ""),
+            (1000, "no"),
+            (35, ""),
+            (1000, "I look up"),
+        ];
+        let calls = [
+            (9, ""),
+            (1000, "a_"),
+            (1000, "b"),
+            (32, ""),
+            (1000, "{\"x\":"),
+            (1000, "1}"),
+        ];
+        let more = [(9, ""), (1000, "c"), (32, ""), (1000, "{}")];
+        for (id, text) in all.iter().chain(&calls).chain(&more) {
+            let mut new = Delta::default();
+            r.push(*id, text.as_bytes(), &mut new);
+            first = first.or(new
+                .calls
+                .first()
+                .map(|p| (p.name.clone(), p.arguments.clone())));
+            d.add(new);
+        }
+        r.end(&mut d);
+        assert_eq!((&*d.reasoning, &*d.content), ("hmno", "I look up"));
+        assert_eq!(first, Some((Some("a_b".into()), String::new())));
+        let part = |call, name: &str, arguments: &str| Part {
+            call,
+            name: Some(name.into()),
+            arguments: arguments.into(),
+        };
+        assert_eq!(d.calls, [part(0, "a_b", "{\"x\":1}"), part(1, "c", "{}")]);
+        assert!(!r.stopped() && r.calls() == 2);
+    }
+
+    #[test]
     fn thinking_is_separate_and_ignores_stop_texts() {
         let marks = Marks {
             open: 34,
             close: 35,
+            call: None,
         };
         let mut r = Reply::new(Some(marks), false, vec!["x".into()]);
         let mut d = Delta::default();

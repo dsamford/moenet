@@ -39,10 +39,10 @@ pub struct Rules {
     v: Arc<dyn Vocabulary>,
     /// IDs of [THINK] and [/THINK], None if they are not free.
     think: Option<(u32, u32)>,
-    tokens: Vec<u32>,
+    pub(super) tokens: Vec<u32>,
     /// Finds texts and patterns.
     search: Option<(Matcher, u32)>,
-    lazy: bool,
+    pub(super) lazy: bool,
     /// Keywords of the schema without an effect. Part of the request: for
     /// its sender, not for a log.
     pub ignored: Vec<String>,
@@ -68,6 +68,12 @@ impl Spec {
             )
         };
         Some(self.json_schema.as_ref().or_else(inside)?.spaced())
+    }
+    pub fn any(&self) -> bool {
+        let text = |f: &Json| get(f, "type") == Some(&Json::Text("text".into()));
+        self.grammar.is_some()
+            || self.json_schema.is_some()
+            || self.response_format.as_ref().is_some_and(|f| !text(f))
     }
     /// None if the request has no constraint.
     pub fn rules(&self, v: Arc<dyn Vocabulary>) -> Result<Option<Rules>, Error> {
@@ -113,25 +119,27 @@ impl Spec {
         if !json && of_schema {
             return bad("lenient, ordered_keys and standard_defaults belong to a schema");
         }
-        let think = v
-            .named("[THINK]")
-            .zip(v.named("[/THINK]"))
-            .filter(|_| !whole);
-        let mut r = Rules {
-            grammar,
-            v,
-            think,
-            tokens: vec![],
-            search: None,
-            lazy: !self.grammar_triggers.is_empty(),
-            ignored,
-        };
+        let mut r = Rules::free(grammar, v, ignored);
+        r.think = r.think.filter(|_| !whole);
+        r.lazy = !self.grammar_triggers.is_empty();
         r.triggers(&self.grammar_triggers)?;
         Ok(Some(r))
     }
 }
 
 impl Rules {
+    /// For everything after the thinking part.
+    pub(super) fn free(grammar: Grammar, v: Arc<dyn Vocabulary>, ignored: Vec<String>) -> Self {
+        Self {
+            grammar,
+            think: v.named("[THINK]").zip(v.named("[/THINK]")),
+            v,
+            tokens: vec![],
+            search: None,
+            lazy: false,
+            ignored,
+        }
+    }
     fn triggers(&mut self, all: &[Json]) -> Result<(), Error> {
         if all.len() > TRIGGERS {
             return bad("more than 64 triggers");

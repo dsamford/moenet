@@ -64,7 +64,7 @@ impl<'de> Deserialize<'de> for Json {
 /// A string as JSON text, other scripts unescaped.
 impl Json {
     /// As chat templates write it: a space after every comma and colon.
-    pub(super) fn spaced(&self) -> String {
+    pub fn spaced(&self) -> String {
         match self {
             Json::Null => "null".into(),
             Json::Bool(b) => b.to_string(),

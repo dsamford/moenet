@@ -190,6 +190,7 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         output: a.tokens.len(),
     };
     let (finish, event) = match a.stop {
+        Stop::Eog if live.reply.calls() > 0 => ("tool_calls", None),
         Stop::Eog | Stop::Sink => ("stop", None),
         Stop::Cap => ("length", None),
         Stop::Cancelled => ("cancelled", Some("the answer was cancelled")),
@@ -531,8 +532,7 @@ impl Out<'_> {
                     if c.closed() {
                         return Ok(());
                     }
-                    all.reasoning += &delta.reasoning;
-                    all.content += &delta.content;
+                    all.add(delta);
                     all_ids.extend(ids);
                 }
                 Event::Done { finish, usage } if self.stream => {
@@ -571,6 +571,9 @@ impl Out<'_> {
             if !delta.content.is_empty() {
                 d["content"] = json!(delta.content);
             }
+            if !delta.calls.is_empty() {
+                d["tool_calls"] = self.calls(&delta.calls, true);
+            }
             choice["delta"] = d;
         } else {
             choice["text"] = json!(delta.content);
@@ -600,6 +603,12 @@ impl Out<'_> {
             if !all.reasoning.is_empty() {
                 m["reasoning_content"] = json!(all.reasoning);
             }
+            if !all.calls.is_empty() {
+                m["tool_calls"] = self.calls(&all.calls, false);
+                if all.content.is_empty() {
+                    m["content"] = Value::Null;
+                }
+            }
             choice["message"] = m;
         } else {
             choice["text"] = json!(all.content);
@@ -616,6 +625,23 @@ impl Out<'_> {
         out["usage"] = usage.json();
         self.note(&mut out);
         out
+    }
+    fn calls(&self, parts: &[text::Part], stream: bool) -> Value {
+        let one = |p: &text::Part| {
+            let mut call = json!({"function":{"arguments":p.arguments}});
+            if let Some(name) = &p.name {
+                // The name of a call stays unique in a conversation.
+                let id = self.id.replace("chatcmpl-", "call-");
+                call["id"] = json!(format!("{id}-{}", p.call));
+                call["type"] = json!("function");
+                call["function"]["name"] = json!(name);
+            }
+            if stream {
+                call["index"] = json!(p.call);
+            }
+            call
+        };
+        parts.iter().map(one).collect()
     }
     fn note(&self, out: &mut Value) {
         if !self.ignored.is_empty() {

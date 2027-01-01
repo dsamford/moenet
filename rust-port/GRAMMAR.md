@@ -55,6 +55,20 @@ The result can be a little narrower than the schema. Without `type`, `properties
 
 Between the parts of JSON up to 256 spaces, tabs or line breaks can stand. Numbers have up to 64 digits before the point. No key appears twice among the named ones. Repeated names are possible among other keys.
 
+## Tools
+
+A chat request can offer functions in `tools`, in the form of OpenAI's interface. The model is shown their names, descriptions and parameters in its own format. A call must name one of them, and its arguments follow the schema in `parameters`.
+
+| Field | Meaning |
+|---|---|
+| `tool_choice` | `auto` (default): text or calls. `required`: at least one call. `{"type":"function","function":{"name":...}}`: a call of this function. `none`: no calls, and the tools are not shown |
+| `parallel_tool_calls` | `false`: at most one call in an answer. Default `true` |
+| `strict` in a function | Refuse the request if its schema has keywords that cannot be enforced. Otherwise they are ignored and named in `ignored_schema_keywords` |
+
+Calls arrive in `tool_calls` with `finish_reason` `tool_calls`. In a stream, the first part of a call has its name and the others add to its arguments. Send the results back as messages with the role `tool` and the `tool_call_id` of the call. Tools cannot be combined with a grammar or a schema in one request.
+
+The service does not run anything. Check arguments before you use them: they have the right form, but the model chose their contents.
+
 ## Differences from llama.cpp
 
 * Control tokens appear only where the grammar names them by ID or `<name>`. They are not text, and `!<[ID]>` does not include them. It does include tokens with only a part of a character.

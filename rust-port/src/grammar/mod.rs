@@ -9,10 +9,13 @@ mod number;
 mod pattern;
 mod program;
 mod schema;
+mod tools;
 
 pub use constraint::{values, Constraint, Counts, Rules, Spec};
+pub use json::Json;
 use matcher::{Matcher, DEAD, POSITION_WORK};
 use std::sync::Arc;
+pub use tools::{Choice, Tool};
 
 pub const MAX_TEXT: usize = 256 << 10;
 

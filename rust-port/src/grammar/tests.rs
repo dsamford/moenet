@@ -24,7 +24,13 @@ impl Small {
             texts.push(s.into());
         }
         texts.push(vec![0xf0, 0x9f]);
-        let controls = [("</s>", 300), ("[THINK]", 301), ("[/THINK]", 302)];
+        let controls = [
+            ("</s>", 300),
+            ("[THINK]", 301),
+            ("[/THINK]", 302),
+            ("[TOOL_CALLS]", 303),
+            ("[ARGS]", 304),
+        ];
         Self {
             texts,
             controls: controls.map(|(s, i)| (s.to_string(), i)).into(),
@@ -33,7 +39,7 @@ impl Small {
 }
 impl Vocabulary for Small {
     fn size(&self) -> usize {
-        303
+        305
     }
     fn text(&self, id: u32) -> Option<&[u8]> {
         self.texts.get(id as usize).map(|t| &t[..])
@@ -1414,4 +1420,99 @@ fn schemas_of_a_benchmark() {
             loose.len()
         );
     }
+}
+
+#[test]
+fn tool_calls() {
+    let tool = |name: &str, parameters: &str| Tool {
+        name: name.into(),
+        parameters: (!parameters.is_empty()).then(|| serde_json::from_str(parameters).unwrap()),
+        strict: false,
+    };
+    let all = [
+        tool(
+            "add",
+            r##"{"properties":{"n":{"$ref":"#/$defs/n"}},"required":["n"],"$defs":{"n":{"type":"integer"}}}"##,
+        ),
+        tool("now", ""),
+        tool(
+            "add_all",
+            r#"{"type":"object","properties":{"n":{"type":"array","items":{"enum":["q"]}}},"required":["n"]}"#,
+        ),
+    ];
+    let make = |choice, parallel| Rules::tools(&all, choice, parallel, Arc::new(Small::new()));
+    // `!` and `:` stand for the two control tokens in front of name and arguments.
+    let run = |r: &Rules, s: &str| {
+        let mut c = r.answer(&[]);
+        for b in s.bytes() {
+            let t = match b {
+                b'!' => 303,
+                b'~' => 304,
+                b => b as u32,
+            };
+            if c.accept(t).is_err() {
+                return None;
+            }
+        }
+        Some(c.fits(END).unwrap())
+    };
+    let auto = make(Choice::Auto, true).unwrap();
+    assert_eq!(run(&auto, "plain text: add"), Some(true));
+    assert_eq!(run(&auto, "ok!"), Some(false));
+    assert_eq!(run(&auto, r#"ok!add~{"n":12}"#), Some(true));
+    assert_eq!(
+        run(&auto, r#"!add~{"n":12}!now~{}!add_all~{"n":["q"]}"#),
+        Some(true)
+    );
+    for bad in [
+        r#"!sub"#,
+        r#"!add~{"n":"#.trim(),
+        r#"!now~{"a"#,
+        r#"!add~{"n":"q"#,
+        r#"!add_all~{"n":1"#,
+        "!now~{}x",
+        "!now~[",
+    ] {
+        assert_ne!(run(&auto, bad), Some(true), "{bad}");
+    }
+    assert_eq!(run(&auto, r#"!add~{"n":"q"#), None);
+    let one = make(Choice::Required, false).unwrap();
+    assert_eq!(run(&one, "x"), None);
+    assert_eq!(run(&one, ""), Some(false));
+    assert_eq!(run(&one, "!now~{}"), Some(true));
+    assert_eq!(run(&one, "!now~{}!"), None);
+    let named = make(Choice::Named("now"), true).unwrap();
+    assert_eq!(run(&named, "!a"), None);
+    assert_eq!(run(&named, "!now~{}"), Some(true));
+    assert!(make(Choice::Named("none"), true).is_err());
+    for bad in [
+        vec![],
+        vec![tool("a", ""), tool("a", "")],
+        vec![tool("a b", "")],
+        vec![tool("a", "[]")],
+        vec![tool("a", r#"{"type":"string"}"#)],
+    ] {
+        let strict = bad.into_iter().map(|t| Tool { strict: true, ..t });
+        let r = Rules::tools(
+            &strict.collect::<Vec<_>>(),
+            Choice::Auto,
+            true,
+            Arc::new(Small::new()),
+        );
+        // A schema whose arguments cannot be an object has no text.
+        assert!(r.is_err());
+    }
+    // Not enforceable: refused if strict, otherwise left out and named.
+    let odd = |strict| {
+        let t = Tool {
+            strict,
+            ..tool(
+                "f",
+                r#"{"properties":{"a":{"type":"array","contains":{}}}}"#,
+            )
+        };
+        Rules::tools(&[t], Choice::Auto, true, Arc::new(Small::new()))
+    };
+    assert!(odd(true).is_err());
+    assert_eq!(odd(false).unwrap().ignored, ["contains"]);
 }
