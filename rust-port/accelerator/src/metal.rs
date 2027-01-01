@@ -118,6 +118,78 @@ unsafe fn failure(error: Id, what: &str) -> String {
     format!("{what} failed. {detail}")
 }
 
+/// Whether macOS is at least this version.
+fn at_least(major: isize, minor: isize) -> bool {
+    // SAFETY: the process information object lives as long as the process.
+    unsafe {
+        let info = msg!(objc_getClass(c"NSProcessInfo".as_ptr()),"processInfo";Id);
+        msg!(info,"isOperatingSystemAtLeastVersion:",Version(major,minor,0)=>Version;ObjcBool)
+            != ObjcBool::default()
+    }
+}
+
+/// The buffers of one queue, which Metal keeps ready for the GPU. Without
+/// it, every command buffer names its buffers and macOS may take the memory
+/// back in pauses. It changes no result.
+struct Residency {
+    set: Owned,
+    queue: Id,
+    /// Added since the last commit.
+    changed: bool,
+}
+impl Residency {
+    /// None before macOS 15, or if Metal refuses. Every GPU that the driver
+    /// accepts is of a family that has residency sets.
+    fn new(raw: Id, queue: &Owned) -> Option<Self> {
+        if !at_least(15, 0) {
+            return None;
+        }
+        // SAFETY: the class and the methods exist since macOS 15. The host
+        // drops the set before the queue.
+        unsafe {
+            let class = objc_getClass(c"MTLResidencySetDescriptor".as_ptr());
+            let descriptor = Owned::take(msg!(class,"new";Id), "residency").ok()?;
+            let mut error = null_mut();
+            let set = msg!(raw,"newResidencySetWithDescriptor:error:",descriptor.0=>Id,&mut error=>*mut Id;Id);
+            if set.is_null() {
+                eprintln!("{}", failure(error, "Metal residency set"));
+                return None;
+            }
+            let set = Owned(set);
+            msg!(queue.0,"addResidencySet:",set.0=>Id;());
+            Some(Self {
+                set,
+                queue: queue.0,
+                changed: false,
+            })
+        }
+    }
+    fn add(&mut self, buffer: &Buffer) {
+        // SAFETY: both are live objects of one device.
+        unsafe { msg!(self.set.0,"addAllocation:",buffer.raw.0=>Id;()) }
+        self.changed = true;
+    }
+    /// Before a command buffer is sent: make new buffers resident now.
+    fn update(&mut self) {
+        if std::mem::take(&mut self.changed) {
+            // SAFETY: a live set. Changes count from commit on.
+            unsafe {
+                msg!(self.set.0,"commit";());
+                msg!(self.set.0,"requestResidency";());
+            }
+        }
+    }
+}
+impl Drop for Residency {
+    fn drop(&mut self) {
+        // SAFETY: the queue is still alive, see `Host`.
+        unsafe {
+            msg!(self.set.0,"endResidency";());
+            msg!(self.queue,"removeResidencySet:",self.set.0=>Id;());
+        }
+    }
+}
+
 struct Device {
     _devices: Owned,
     raw: Id,
@@ -183,10 +255,7 @@ impl Device {
             // functions on systems with the newer mathMode properties.
             msg!(options.0,"setFastMathEnabled:",ObjcBool::default()=>ObjcBool;());
             if metal4 {
-                let info = msg!(objc_getClass(c"NSProcessInfo".as_ptr()),"processInfo";Id);
-                if msg!(info,"isOperatingSystemAtLeastVersion:",Version(26,4,0)=>Version;ObjcBool)
-                    == ObjcBool::default()
-                {
+                if !at_least(26, 4) {
                     return Err("Apple10 INT8 tensor operations require macOS 26.4".into());
                 }
                 msg!(options.0,"setLanguageVersion:",4usize<<16=>usize;());
@@ -390,7 +459,9 @@ struct Dispatch {
     beside: bool,
 }
 
+// Fields are dropped in this order: the set needs the queue in `device`.
 pub(super) struct Host {
+    residency: Option<Residency>,
     device: Device,
     matrix: Option<Matrix>,
     index: BTreeMap<String, usize>,
@@ -413,8 +484,10 @@ impl Host {
     pub(super) fn open(index: usize, source: &[u8]) -> Result<Self> {
         let _pool = Pool::new()?;
         let source = std::str::from_utf8(source).map_err(|_| "invalid MSL text")?;
+        let device = Device::open(index, source)?;
         let mut host = Self {
-            device: Device::open(index, source)?,
+            residency: Residency::new(device.raw, &device.queue),
+            device,
             matrix: None,
             index: BTreeMap::new(),
             entries: vec![],
@@ -447,6 +520,13 @@ impl Host {
             .push(self.device.pipeline(&self.device.library, name)?);
         self.index.insert(name.to_string(), i);
         Ok(i)
+    }
+
+    fn add(&mut self, buffer: Buffer) {
+        if let Some(residency) = &mut self.residency {
+            residency.add(&buffer);
+        }
+        self.buffers.push(buffer);
     }
 
     fn record(&mut self, call: Launch<'_>, beside: bool) -> Result<()> {
@@ -489,6 +569,9 @@ impl Host {
         }
         let _pool = Pool::new()?;
         self.line.room()?;
+        if let Some(residency) = &mut self.residency {
+            residency.update();
+        }
         // SAFETY: the host keeps all referenced buffers and pipeline states
         // until `line` has seen this command buffer end. A serial encoder runs
         // its launches in order, and a concurrent one only holds launches
@@ -578,7 +661,8 @@ impl Driver for Host {
     fn allocate(&mut self, bytes: usize, _clear: bool) -> Result<()> {
         let _pool = Pool::new()?;
         self.device.admit(bytes)?;
-        self.buffers.push(Buffer::new(&self.device, bytes)?);
+        let buffer = Buffer::new(&self.device, bytes)?;
+        self.add(buffer);
         Ok(())
     }
     fn write(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
@@ -603,7 +687,7 @@ impl Driver for Host {
             return Ok(false);
         }
         self.finish()?;
-        other.buffers.push(self.buffers[id].lend());
+        other.add(self.buffers[id].lend());
         Ok(true)
     }
     fn transfers_beside(&self) -> bool {
