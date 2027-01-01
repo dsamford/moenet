@@ -14,7 +14,7 @@ pub open spec fn visible(end:int) -> int {
 #[allow(clippy::manual_div_ceil)]
 pub fn attention_window(pos:u32,rows:u32,start:u32,heads:u32) -> (out:Option<(u32,u32,u32)>)
     ensures
-        out.is_some() == (pos+rows<=1048576 && 1<=rows<=4096 && start<rows && (heads==16 || heads==32)),
+        out.is_some() == (pos+rows<=1048576 && 1<=rows<=4096 && start<rows && (heads==8 || heads==16 || heads==32)),
         out.is_some() ==> {
             let (count,end,parts)=out.unwrap();
             &&& 1<=count<=256 && start+count<=rows
@@ -24,7 +24,7 @@ pub fn attention_window(pos:u32,rows:u32,start:u32,heads:u32) -> (out:Option<(u3
             &&& (parts-1)*64<visible(end as int)<=parts*64
         },
 {
-    if pos>1048576 || rows>4096 || rows>1048576-pos || start>=rows || (heads!=16 && heads!=32) {
+    if pos>1048576 || rows>4096 || rows>1048576-pos || start>=rows || (heads!=8 && heads!=16 && heads!=32) {
         return None;
     }
     let left=rows-start;
@@ -87,7 +87,7 @@ proof fn flatten(row:int,rows:int,col:int,stride:int)
 pub proof fn quartet(start:int,count:int,row:int,heads:int,head:int,d:int)
     requires
         0<=start, start+count<=4096, 0<=row<count<=256,
-        heads==16 || heads==32, 0<=head<heads, 0<=d<256,
+        heads==8 || heads==16 || heads==32, 0<=head<heads, 0<=d<256,
     ensures ({
         let q=row*(heads/4)+head/4;
         let unit=q*4+head%4;
@@ -105,7 +105,9 @@ pub proof fn quartet(start:int,count:int,row:int,heads:int,head:int,d:int)
     let unit=q*4+head%4;
     flatten(row,count,head/4,heads/4);
     flatten(row,count,head,heads);
-    if heads==16 {
+    if heads==8 {
+        assert(q==row*2+head/4 && unit==row*8+head);
+    } else if heads==16 {
         assert(q==row*4+head/4 && unit==row*16+head);
     } else {
         assert(q==row*8+head/4 && unit==row*32+head);
@@ -142,6 +144,9 @@ pub proof fn launch_inverse(groups:int,stride:int,group:int,tid:int)
     let block=group%stride;
     assert(0<=q<groups) by (nonlinear_arith)
         requires group==stride*q+block, 0<=block<stride, 0<=group<groups*stride;
+    assert(q*stride+block==group) by (nonlinear_arith) requires group==stride*q+block;
+    let key=block*8+tid/32;
+    assert(key/8==block && key%8==tid/32);
 }
 
 /// Each selected key has a score writer. The score address uniquely
@@ -214,16 +219,19 @@ pub proof fn value_shared(q:int,slot:int,keys:int,chunk:int,i:int)
 
 /// Prompt recurrence uses one 32-lane warp per 128-word vector.
 /// Eight warps in each workgroup cover one query and three keys per
-/// head with no partial workgroup for either supported model.
+/// head with no partial workgroup for either supported model, or for
+/// one of two cards that hold half of the Nano heads each.
 pub proof fn rnn_grid(rows:int,heads:int)
-    requires 1<=rows<=4096, heads==24 || heads==40,
+    requires 1<=rows<=4096, heads==12 || heads==24 || heads==40,
     ensures
         1<=rows*heads/2<=81920,
         (rows*heads/2)*8==rows*(4*heads),
         (rows*heads/2)*256<=20971520,
         rows*(heads*704)<=115343360,
 {
-    if heads==24 {
+    if heads==12 {
+        assert(rows*heads/2==rows*6);
+    } else if heads==24 {
         assert(rows*heads/2==rows*12);
     } else {
         assert(rows*heads/2==rows*20);
@@ -239,7 +247,7 @@ pub proof fn rnn_grid(rows:int,heads:int)
 /// row has a 512-word-per-head prefix followed by three value banks.
 pub proof fn rnn_prepare_owner(rows:int,heads:int,row:int,bank:int,head:int,d:int)
     requires
-        0<=row<rows<=4096, heads==24 || heads==40,
+        0<=row<rows<=4096, heads==12 || heads==24 || heads==40,
         0<=bank<4, 0<=head<heads, 0<=d<128,
     ensures ({
         let local=bank*heads+head;
@@ -268,7 +276,7 @@ pub proof fn rnn_prepare_owner(rows:int,heads:int,row:int,bank:int,head:int,d:in
 /// Every dispatched thread/register reconstructs a live source. The
 /// value suffix used by rnn_update begins strictly after these words.
 pub proof fn rnn_prepare_inverse(rows:int,heads:int,group:int,tid:int,reg:int)
-    requires 1<=rows<=4096, heads==24 || heads==40,
+    requires 1<=rows<=4096, heads==12 || heads==24 || heads==40,
         0<=group<rows*heads/2, 0<=tid<256, 0<=reg<4,
     ensures ({
         let vector=group*8+tid/32;
@@ -300,7 +308,7 @@ pub proof fn rnn_prepare_inverse(rows:int,heads:int,group:int,tid:int,reg:int)
 }
 
 pub proof fn rnn_value_suffix(rows:int,heads:int,row:int,step:int,unit:int)
-    requires 0<=row<rows<=4096, heads==24 || heads==40,
+    requires 0<=row<rows<=4096, heads==12 || heads==24 || heads==40,
         0<=step<3, 0<=unit<heads*64,
     ensures ({
         let stride=heads*704;

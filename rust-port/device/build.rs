@@ -297,6 +297,7 @@ fn main() {
                     "amd_recurrent.cl",
                     "amd_router.cl",
                     "amd_verify.cl",
+                    "amd_halves.cl",
                 ] {
                     println!("cargo:rerun-if-changed={kernel}");
                     source.push('\n');

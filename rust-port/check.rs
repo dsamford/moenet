@@ -12,6 +12,7 @@ mod gpu_bounds;
 mod cuda_matrix_bounds;
 mod dma_bounds;
 mod hip_peer_bounds;
+mod hip_fence_bounds;
 mod remote_bounds;
 mod remote_frame_bounds;
 mod transport_bounds;
@@ -934,7 +935,7 @@ fn check_device_bounds() {
 
 fn check_rnn_prepare() {
     let mut writes=0;
-    for heads in [24usize,40] {
+    for heads in [12usize,24,40] {
         for rows in [17usize,255,256,257,2048,4095,4096] {
             let stride=heads*704;
             let groups=rows*heads/2;
@@ -980,7 +981,7 @@ fn check_attention() {
     let mut windows=0;
     let mut scores=0;
     let mut values=0;
-    for heads in [16u32,32] {
+    for heads in [8u32,16,32] {
         for rows in 1..=4096 {
             for pos in [0,4096-rows] {
                 let mut covered=0;
@@ -1047,7 +1048,7 @@ fn check_attention() {
         }
     }
     for (pos,rows,start,heads) in [(0,0,0,16),(0,4097,0,16),(1048576,1,0,32),(1048575,2,0,32),
-        (1,32,0,8),(0,1,0,64),(u32::MAX,2,1,16),(2,u32::MAX,0,32),(0,1,u32::MAX,16)] {
+        (1,32,0,4),(0,1,0,64),(u32::MAX,2,1,16),(2,u32::MAX,0,32),(0,1,u32::MAX,16)] {
         assert_eq!(attention_window(pos,rows,start,heads),None);
     }
     assert_eq!(attention_window(1,4095,17,16),Some((256,274,5)));
@@ -1533,6 +1534,7 @@ fn main() {
     check_cuda_bundle();
     check_dma();
     hip_peer_bounds::check();
+    hip_fence_bounds::check();
     amd_vocab_bounds::check();
     check_fusion();
     transport_bounds::check();

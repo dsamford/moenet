@@ -10,6 +10,7 @@ pub(crate) struct Call {
     pub name: Box<str>,
     pub groups: u32,
     pub threads: u32,
+    pub arena: u32,
     pub weights: u32,
     pub params: [u32; 32],
 }

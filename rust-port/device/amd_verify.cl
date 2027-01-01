@@ -33,3 +33,11 @@ MN_ENTRY void peer_verify(__global uint *a, __global const uint *w, mn_parameter
         a[gid * 2u + 1u] = failures[0] ? 0u : p[8];
     }
 }
+
+// Hardware test only. One step of a chain across two devices: read words
+// in place from `w`, change every one and write them to `a`.
+MN_ENTRY void peer_step(__global uint *a, __global const uint *w, mn_parameters params) {
+    __private const uint *p = params.words;
+    const uint i = (uint)get_group_id(0) * 256u + MN_LANE;
+    if (i < p[2]) a[p[0] + i] = w[p[1] + i] * 0x9e3779b1u + p[3];
+}

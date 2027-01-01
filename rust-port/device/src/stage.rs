@@ -32,6 +32,8 @@ mod exchange_bounds;
 #[cfg(feature = "qualification")]
 #[path = "generate.rs"]
 pub(crate) mod generate;
+#[path = "halves.rs"]
+mod halves;
 #[path = "operators.rs"]
 pub(crate) mod operators;
 #[cfg(feature = "qualification")]
@@ -189,6 +191,9 @@ impl Stage {
 pub struct Helper {
     #[serde(default)]
     tensor_parallel: bool,
+    /// Run every block on both cards, each with half of the hidden channels.
+    #[serde(default)]
+    half_width: bool,
     #[serde(default)]
     transfer: split::Transfer,
     device: Card,
@@ -305,7 +310,17 @@ fn layout_except(
     edges: &Borders,
     offloaded: &[std::ops::Range<usize>],
 ) -> Result<Layout> {
-    let d = family.config();
+    layout_sized(span, family, family.config(), limits, edges, offloaded)
+}
+
+fn layout_sized(
+    span: std::ops::Range<usize>,
+    family: Family,
+    d: Config,
+    limits: Limits,
+    edges: &Borders,
+    offloaded: &[std::ops::Range<usize>],
+) -> Result<Layout> {
     let r = u32::try_from(limits.max_rows).map_err(|_| "tile too large")?;
     let (slots, columns) = history(
         r,
@@ -466,6 +481,9 @@ fn plan_segment(
     }
     let extra = usize::from(edges.outgoing.is_some());
     load::segment_bytes(f, files, stage.first..stage.end + extra, limits)?;
+    if halves::requested(stage, f, edges)? {
+        return plan_halves(stage, f, files, limits, edges);
+    }
     let mut splits = Split::prepare(stage, f, edges)?;
     let scratch = layout(0..0, f, limits)?;
     let mut owner = layout_except(stage.first..stage.end, f, limits, edges, &stage.offloaded)?;
@@ -525,6 +543,43 @@ fn plan_segment(
 /// Bytes on every card of a stage, in the order of `Stage::cards`.
 fn footprint(stage: &Stage, f: Family, files: &[Gguf], limits: Limits) -> Result<Vec<u64>> {
     Ok(plan_segment(stage, f, files, limits, &Borders::default())?.1)
+}
+// Both cards get the same arena, and their own half of every split matrix.
+fn plan_halves(
+    stage: &Stage,
+    f: Family,
+    files: &[Gguf],
+    limits: Limits,
+    edges: &Borders,
+) -> Result<(Layout, u64)> {
+    let span = stage.first..stage.end;
+    let plan = layout_sized(span, f, halves::config(f), limits, edges, &[])?;
+    let mut bytes = 4 + 4 * u64::from(plan.words);
+    for layer in &plan.layers {
+        for (full, half) in halves::shapes(f, layer.block)? {
+            if !full.linear {
+                continue;
+            }
+            let name = format!("blk.{}.{}", layer.block.id, full.name);
+            let file = files
+                .iter()
+                .find(|file| file.tensor_bytes(&name).is_ok())
+                .ok_or("missing planned tensor")?;
+            dtype(file.tensor_shape(&name)?.0)?;
+            let split = (full.k, full.n) != (half.k, half.n);
+            let size = file.tensor_bytes(&name)? / if split { 2 } else { 1 };
+            if !size.is_multiple_of(4 * full.m as u64) {
+                return Err("invalid native weight alignment".into());
+            }
+            bytes = bytes.checked_add(size).ok_or("segment size overflow")?;
+        }
+    }
+    for card in std::iter::once(&stage.device).chain(stage.helpers.iter().map(|h| &h.device)) {
+        if bytes > card.budget()? {
+            return Err("insufficient device budget".into());
+        }
+    }
+    Ok((plan, bytes))
 }
 pub fn preflight(stage: &Stage, f: Family, files: &[Gguf], limits: Limits) -> Result<u64> {
     border_preflight(stage, f, files, limits, &Borders::default())
@@ -657,6 +712,10 @@ impl Engine {
             data.extend_from_slice(weight.encoded());
             (k, n) = (t.k, n + t.n);
         }
+        self.join_columns(k, n, &data).map(Some)
+    }
+    /// Encoded Q8_0 columns with the same input as one packed matrix.
+    fn join_columns(&mut self, k: usize, n: usize, data: &[u8]) -> Result<Matrix> {
         let t = Shape {
             name: "mixer.weight",
             k,
@@ -664,11 +723,11 @@ impl Engine {
             m: 1,
             linear: true,
         };
-        let m = self.upload(&t, 8, &data, None)?;
+        let m = self.upload(&t, 8, data, None)?;
         if !m.amd_packed || m.banks.len() != 1 {
             return Err("joined mixer needs one packed bank".into());
         }
-        Ok(Some(m))
+        Ok(m)
     }
     fn upload(
         &mut self,
@@ -741,6 +800,7 @@ pub struct Segment {
     borders: Borders,
     sender: Option<Layer>,
     helpers: Vec<Engine>,
+    twin: Option<halves::Twin>,
     multi: bool,
     incoming: split::Transfer,
     relay_bytes: u64,
@@ -824,16 +884,24 @@ impl Segment {
             pci,
             probe,
         )?];
+        let half = halves::requested(stage, f, &borders)?;
         let scratch = layout(0..0, f, limits)?;
         for h in &stage.helpers {
-            engines.push(Engine::open(&h.device, &scratch, true, pci)?);
+            let plan = if half { &plan } else { &scratch };
+            engines.push(Engine::open(&h.device, plan, true, pci)?);
         }
         if borders.active() && engines.iter().any(|engine| !engine.matrix) {
             return Err("border requires an admitted native matrix path".into());
         }
         Engine::admit_helpers(&mut engines, &stage.helpers)?;
         let ready = std::time::Instant::now();
-        for layer in &mut plan.layers {
+        let twin = if half {
+            let layers = &mut plan.layers;
+            Some(halves::Twin::load(&mut engines, layers, f, files, limits)?)
+        } else {
+            None
+        };
+        for layer in plan.layers.iter_mut().filter(|_| !half) {
             if layer.block.ffn == Ffn::Routed && layer.split.is_none() {
                 if let Some(slots) = stage.expert_slots {
                     layer.resident = Some(resident::Resident::new(slots)?);
@@ -930,6 +998,7 @@ impl Segment {
             sender,
             ctx,
             helpers: engines,
+            twin,
             multi,
             incoming: stage.transfer,
             relay_bytes: 0,
@@ -986,6 +1055,9 @@ impl Segment {
                 pager.audit(layer.block.id);
             }
         }
+        if let Some(twin) = &self.twin {
+            twin.audit();
+        }
         if let Some([a, b, c]) = self.ctx.gpu.tile_counts() {
             eprintln!("cuda_tiles,{a},{b},{c}");
         }
@@ -1022,6 +1094,11 @@ impl Segment {
                 offset as usize * 4,
                 &vec![0; n as usize * 4],
             )?;
+            if self.twin.is_some() {
+                let h = &mut self.helpers[0];
+                h.gpu
+                    .write(h.arena, offset as usize * 4, &vec![0; n as usize * 4])?;
+            }
         }
         self.window = Window::seek(0, self.window.capacity, self.rollback);
         Ok(())
@@ -1032,6 +1109,16 @@ impl Segment {
             .rewind(u32::try_from(pos).map_err(|_| "position overflow")?)
         {
             return Err("rollback exceeds window".into());
+        }
+        Ok(())
+    }
+    // Both halves start a stage from the same residual.
+    fn upload_input(&mut self, input: &[f32]) -> Result<()> {
+        let (arena, offset) = self.residual();
+        self.ctx.gpu.write(arena, offset, raw(input))?;
+        if self.twin.is_some() {
+            let h = &mut self.helpers[0];
+            h.gpu.write(h.arena, offset, raw(input))?;
         }
         Ok(())
     }
@@ -1118,6 +1205,9 @@ impl Segment {
             if src.family != dst.family || src.max_rows != dst.max_rows {
                 return Err("incompatible residual geometry".into());
             }
+            if dst.twin.is_some() && dst.incoming == split::Transfer::Peer {
+                return Err("half_width stages cannot receive a peer residual".into());
+            }
             let policy = dst.incoming.between(&src.ctx.gpu, &dst.ctx.gpu);
             dst.incoming = Self::resolve(policy, || dst.probe(src))?;
             src = dst;
@@ -1131,6 +1221,19 @@ impl Segment {
         rows: usize,
         mut incoming: Option<&Message>,
     ) -> Result<()> {
+        if let Some(twin) = &mut self.twin {
+            if incoming.is_some() {
+                return Err("half_width stages have no border".into());
+            }
+            #[cfg(feature = "qualification")]
+            if !self.remote.is_empty() || self.ctx.taps.is_some() {
+                return Err("half_width supports neither remote peers nor DFlash2 yet".into());
+            }
+            let [h] = self.helpers.as_mut_slice() else {
+                return Err("missing second half".into());
+            };
+            return twin.run(&mut self.ctx, h, &self.layers, pos as u32, rows as u32);
+        }
         #[cfg(feature = "qualification")]
         if !self.remote.is_empty() {
             return generate::remote::run(self, pos, rows, None);
@@ -1329,8 +1432,7 @@ impl Segment {
         stages[0].borders.check_message(rows, incoming)?;
         let bytes = std::mem::size_of_val(input);
         let (mut src, tail) = stages.split_first_mut().ok_or("missing stage")?;
-        let (arena, offset) = src.residual();
-        src.ctx.gpu.write(arena, offset, raw(input))?;
+        src.upload_input(input)?;
         src.run_layers(pos, rows, incoming)?;
         for dst in tail {
             lifetime::boundary()?;
@@ -1349,8 +1451,7 @@ impl Segment {
                 }
                 split::Transfer::Staged => {
                     let host = src.download(input.len())?;
-                    let (arena, offset) = dst.residual();
-                    dst.ctx.gpu.write(arena, offset, raw(&host))?;
+                    dst.upload_input(&host)?;
                     dst.run_layers(pos, rows, None)?;
                 }
                 split::Transfer::Auto => return Err("stage link was not admitted".into()),

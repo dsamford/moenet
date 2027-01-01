@@ -124,6 +124,7 @@ impl Engine {
                 name: name.into(),
                 groups: g,
                 threads: t,
+                arena: self.arena,
                 weights: w,
                 params: args,
             });
@@ -650,7 +651,7 @@ impl Engine {
         };
         self.launch(name, groups, 128, m.banks[0].buffer, &p)
     }
-    fn recurrent(
+    pub(super) fn recurrent(
         &mut self,
         l: &Layer,
         d: &Config,
@@ -716,14 +717,23 @@ impl Engine {
         } else {
             self.op("rnn_update", h * 8, &p)?;
         }
-        if let Some(blocks) = self.pack_for(l, "attn_output.weight", rows, h * 64) {
+        // One warp per row and head. Half of the Nano heads leave a group of
+        // four for odd row counts, which the fused kernel does not have.
+        let warps = rows * h;
+        if !warps.is_multiple_of(4) {
+            return Err("invalid recurrent normalization grid".into());
+        }
+        let whole = warps.is_multiple_of(8);
+        let pack = self.pack_for(l, "attn_output.weight", rows, h * 64);
+        if let Some(blocks) = pack.filter(|_| whole) {
             let mut packed = [0; 20];
             packed[..17].copy_from_slice(&p);
             packed[17..].copy_from_slice(&[s.codes, s.scales, blocks]);
-            self.op("rnn_norm_pack", rows * h / 8, &packed)?;
+            self.op("rnn_norm_pack", warps / 8, &packed)?;
             return self.project_packed(&l.matrices["attn_output.weight"], rows, s.out, 0, false);
         }
-        self.op("rnn_norm", rows * h / 8, &p)?;
+        let threads = if whole { 256 } else { 128 };
+        self.launch("rnn_norm", warps * 32 / threads, threads, self.dummy, &p)?;
         self.distribute(l, "attn_output.weight", s.norm, s.out, rows, false, helpers)
     }
     pub(super) fn attention(
@@ -1192,21 +1202,14 @@ impl Engine {
         )?;
         Ok(())
     }
-    pub(super) fn block(
-        &mut self,
-        l: &Layer,
-        d: &Config,
-        pos: u32,
-        rows: u32,
-        helpers: &mut [Engine],
-        incoming: Option<&Message>,
-    ) -> Result<()> {
+    // The mixer's input and, when fused, the routed branch's too. Returns
+    // whether it has read both.
+    pub(super) fn read_mixer(&mut self, l: &Layer, e: u32, rows: u32) -> Result<bool> {
         let s = self.s;
-        let e = d.width as u32;
         let v = &l.vectors;
-        let routed = l.block.ffn == Ffn::Routed;
-        let fused = self.fusion.for_rows(rows) != Fusion::Off && !self.ggml;
-        if routed && fused {
+        let paired =
+            l.block.ffn == Ffn::Routed && self.fusion.for_rows(rows) != Fusion::Off && !self.ggml;
+        if paired {
             let groups = bounds::dual_read_groups(rows, e).ok_or("invalid dual read shape")?;
             self.op(
                 "resid_pair",
@@ -1236,6 +1239,22 @@ impl Engine {
                 ],
             )?;
         }
+        Ok(paired)
+    }
+    pub(super) fn block(
+        &mut self,
+        l: &Layer,
+        d: &Config,
+        pos: u32,
+        rows: u32,
+        helpers: &mut [Engine],
+        incoming: Option<&Message>,
+    ) -> Result<()> {
+        let s = self.s;
+        let e = d.width as u32;
+        let v = &l.vectors;
+        let routed = l.block.ffn == Ffn::Routed;
+        let paired = self.read_mixer(l, e, rows)?;
         #[cfg(feature = "qualification")]
         if self.taps.is_some() && draft::speculate::BLOCKS.contains(&l.block.id) {
             let x = self.read_floats(s.x, (rows * e) as usize)?;
@@ -1243,7 +1262,7 @@ impl Engine {
                 taps.push((l.block.id, pos as usize, x));
             }
         }
-        if routed && !fused {
+        if routed && !paired {
             self.moe_read(l, e, rows)?;
         }
         let pending = if let Some(message) = incoming {
@@ -1256,6 +1275,8 @@ impl Engine {
         };
         if l.block.ffn == Ffn::None {
             self.mix(l, d, pos, rows, helpers)?;
+            #[cfg(feature = "qualification")]
+            self.trace_mixer(l, pos, rows, e)?;
             return self.op(
                 "resid_write",
                 rows,
@@ -1276,15 +1297,24 @@ impl Engine {
             && l.parallel.is_none()
             && l.resident.is_none()
             && !self.ggml;
-        match s.beside {
-            Some(own) if routed && alone && self.gpu.gfx1201(r9700::BESIDE) => {
-                self.both_chains(l, d, pos, rows, own)?;
+        match self.beside() {
+            Some(own) if routed && alone => {
+                self.both_chains(
+                    own,
+                    |x| x.routed_part(l, d, rows, &mut [], None),
+                    |x| {
+                        let packed = x.mix_and_read(l, d, pos, rows, &mut [])?;
+                        x.dense_part(l, rows, &mut [], packed)
+                    },
+                )?;
             }
             _ => {
                 let packed = self.mix_and_read(l, d, pos, rows, helpers)?;
                 self.feed_forward(l, d, rows, helpers, pending, packed)?;
             }
         }
+        #[cfg(feature = "qualification")]
+        self.trace_forward(l, d, pos, rows)?;
         self.op(
             "resid_write",
             rows,
@@ -1300,20 +1330,27 @@ impl Engine {
         )
     }
 
+    /// The mixer's own scratch, if both chains may run at the same time.
+    pub(super) fn beside(&self) -> Option<[u32; 3]> {
+        #[cfg(feature = "qualification")]
+        if super::halves::traced() {
+            return None;
+        }
+        self.s.beside.filter(|_| self.gpu.gfx1201(r9700::BESIDE))
+    }
+
     // The experts read s.q, which no mixer step writes, and the residual is
     // not read again before both chains have ended. Everything else that
     // both would write has a second place for the mixer's chain.
-    fn both_chains(
+    pub(super) fn both_chains(
         &mut self,
-        l: &Layer,
-        d: &Config,
-        pos: u32,
-        rows: u32,
         [hidden, codes, scales]: [u32; 3],
+        experts: impl FnOnce(&mut Self) -> Result<()>,
+        mixer: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let s = self.s;
         self.chain = Some(vec![]);
-        let experts = self.routed_part(l, d, rows, &mut [], None);
+        let experts = experts(self);
         let experts = experts.map(|()| self.chain.replace(vec![]).unwrap_or_default());
         self.s = Scratch {
             hidden,
@@ -1321,9 +1358,7 @@ impl Engine {
             scales,
             ..s
         };
-        let mixer = self
-            .mix_and_read(l, d, pos, rows, &mut [])
-            .and_then(|packed| self.dense_part(l, rows, &mut [], packed));
+        let mixer = mixer(self);
         self.s = s;
         let chain = self.chain.take().unwrap_or_default();
         mixer?;
@@ -1331,7 +1366,7 @@ impl Engine {
         for (i, j) in beside::plan(&beside::costs(&a), &beside::costs(&b)) {
             let calls = [i.map(|i| &a[i]), j.map(|j| &b[j])];
             for (n, c) in calls.into_iter().flatten().enumerate() {
-                let (name, arena) = (&c.name, self.arena);
+                let (name, arena) = (&c.name, c.arena);
                 if n == 0 {
                     self.gpu
                         .launch(name, c.groups, c.threads, arena, c.weights, &c.params)?;
@@ -1375,6 +1410,8 @@ impl Engine {
         let routed = l.block.ffn == Ffn::Routed;
         let fused = self.fusion.for_rows(rows) != Fusion::Off && !self.ggml;
         self.mix(l, d, pos, rows, helpers)?;
+        #[cfg(feature = "qualification")]
+        self.trace_mixer(l, pos, rows, e)?;
         let write = [
             s.residual,
             v["hc_attn_mix.weight"],

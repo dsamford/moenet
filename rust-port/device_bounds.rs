@@ -26,7 +26,7 @@ pub proof fn rdna4_output(row:int, col:int)
 /// In the paired FP32 recurrence each column is written by one
 /// lane of one wave. No state row can straddle a head boundary.
 pub proof fn paired_state(heads:int, unit:int, col:int)
-    requires heads==24 || heads==40, 0<=unit<heads*64, 0<=col<128,
+    requires heads==12 || heads==24 || heads==40, 0<=unit<heads*64, 0<=col<128,
     ensures ({
         let group=unit/16;
         let tid=(unit%16)/2*32+col%32;
@@ -37,7 +37,7 @@ pub proof fn paired_state(heads:int, unit:int, col:int)
         &&& 0<=unit*128+col<heads*64*128
     }),
 {
-    if heads==24 {} else {}
+    if heads==12 {} else if heads==24 {} else {}
 }
 
 /// Independent limits for context length and the live attention tile.
