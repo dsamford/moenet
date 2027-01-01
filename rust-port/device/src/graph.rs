@@ -284,6 +284,16 @@ impl Engine {
                 s.groups,
                 0,
             ];
+            if m.intel_packed && m.kind == 8 {
+                if !self.matrix || self.ggml || mode != 0 || (bank.first, bank.end) != (0, 1) {
+                    return Err("invalid packed Intel projection".into());
+                }
+                let groups = crate::driver::intel::dense_grid(m.n, rows)
+                    .ok_or("invalid packed Intel extent")?;
+                let threads = crate::driver::intel::THREADS;
+                self.launch("intel_dense", groups, threads, bank.buffer, &p)?;
+                continue;
+            }
             if m.amd_packed && m.kind == 8 {
                 if !self.matrix
                     || self.ggml

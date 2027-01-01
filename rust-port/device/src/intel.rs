@@ -1,0 +1,114 @@
+//! Products on Intel's matrix unit from weights rearranged once at loading.
+//! Values, integer sums and the order of the rounded sums are those of
+//! `matrix_project`, so outputs are bit-identical. `MOENET_INTEL=off` keeps
+//! the file layout and the earlier kernel.
+use moenet_reference::Result;
+
+pub(crate) const DENSE: u8 = 1;
+/// Work items per group: two subgroups of 32 outputs each.
+pub(crate) const THREADS: u32 = 32;
+
+fn parse(value: &str, qualified: bool) -> Option<u8> {
+    match value {
+        "auto" => Some(if qualified { DENSE } else { 0 }),
+        "off" => Some(0),
+        "all" | "dense" => Some(DENSE),
+        _ => None,
+    }
+}
+
+static PROFILE: std::sync::OnceLock<std::result::Result<[u8; 2], String>> =
+    std::sync::OnceLock::new();
+
+/// Read once per process, before any Intel device is used.
+pub(super) fn initialize() -> Result<()> {
+    PROFILE
+        .get_or_init(|| {
+            let value = std::env::var_os("MOENET_INTEL").unwrap_or_else(|| "auto".into());
+            let value = value.to_str().ok_or("invalid MOENET_INTEL profile")?;
+            let flags = [parse(value, false), parse(value, true)];
+            let [Some(other), Some(tested)] = flags else {
+                return Err("MOENET_INTEL must be auto, off, all or dense".into());
+            };
+            eprintln!("rust_intel,{value}");
+            Ok([other, tested])
+        })
+        .clone()
+        .map(|_| ())
+}
+
+impl super::Gpu {
+    /// Whether this Intel device uses the packed kernels in `bit`. SIMD16
+    /// matrix units only. `auto` selects them on Battlemage, where they
+    /// have run. Other architectures need an explicit setting.
+    pub(crate) fn intel(&self, bit: u8) -> bool {
+        #[cfg(feature = "intel")]
+        if let (Some(Ok(flags)), Self::Other(d)) = (PROFILE.get(), self) {
+            return match d.architecture() {
+                Some("xe2-bmg") => flags[1] & bit != 0,
+                Some("xe-hpc-pvc" | "xe2-lnl") => flags[0] & bit != 0,
+                _ => false,
+            };
+        }
+        let _ = bit;
+        false
+    }
+}
+
+/// One group computes 64 outputs for up to 16 rows.
+pub(crate) fn dense_grid(n: u32, rows: u32) -> Option<u32> {
+    if n == 0 || n > 262144 || !n.is_multiple_of(64) || rows == 0 || rows > 4096 {
+        return None;
+    }
+    let groups = (n / 64).checked_mul(rows.div_ceil(16))?;
+    groups.checked_mul(THREADS).is_some().then_some(groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn profile_is_explicit_and_bounded() {
+        assert_eq!(parse("auto", false), Some(0));
+        assert_eq!(parse("auto", true), Some(DENSE));
+        assert_eq!(parse("off", true), Some(0));
+        assert_eq!(parse("dense", false), Some(DENSE));
+        for bad in ["", "dense,", "on", "all,dense"] {
+            assert_eq!(parse(bad, true), None);
+        }
+    }
+    #[test]
+    fn dense_groups_cover_every_output_once() {
+        for n in [64, 128, 512, 768, 3072, 9216, 262144] {
+            for rows in [1, 2, 3, 4, 8, 9, 16, 17, 512, 4096] {
+                let g = dense_grid(n, rows).unwrap();
+                let tiles = n / 64;
+                let mut seen = vec![0u8; rows as usize];
+                for batch in 0..g / tiles {
+                    for r in batch * 16..rows.min(batch * 16 + 16) {
+                        seen[r as usize] += 1;
+                    }
+                }
+                assert!(g % tiles == 0 && seen.iter().all(|&x| x == 1));
+            }
+        }
+        for (n, rows) in [(0, 1), (96, 1), (262208, 1), (64, 0), (64, 4097)] {
+            assert_eq!(dense_grid(n, rows), None);
+        }
+    }
+    /// The byte positions the packer writes are those the kernel reads.
+    #[test]
+    fn panels_keep_every_code_and_scale() {
+        let mut seen = [false; 544];
+        for lane in 0..16usize {
+            for k in 0..32usize {
+                let at = (k / 4 * 16 + lane) * 4 + k % 4;
+                assert!(!std::mem::replace(&mut seen[at], true));
+            }
+            for byte in 0..2 {
+                assert!(!std::mem::replace(&mut seen[512 + lane * 2 + byte], true));
+            }
+        }
+        assert!(seen.iter().all(|&x| x));
+    }
+}

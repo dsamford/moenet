@@ -286,6 +286,11 @@ fn main() {
         if enabled {
             source.push('\n');
             source.push_str(&fs::read_to_string(shader).expect("native matrix shader"));
+            if target == "intel" {
+                println!("cargo:rerun-if-changed=intel_packed.cl");
+                source
+                    .push_str(&fs::read_to_string("intel_packed.cl").expect("packed Intel shader"));
+            }
             if target == "hip" {
                 for kernel in [
                     "amd_pack.cl",
