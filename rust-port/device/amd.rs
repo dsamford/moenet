@@ -64,7 +64,8 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
         // Count only entries that survive the architecture guards.
         .filter(|line| {
             let name = line.trim_start().trim_start_matches("MN_ENTRY void ");
-            target == "gfx1201" || !(name.starts_with("amd_") || name.starts_with("resid_turn("))
+            let only_gfx1201 = ["amd_", "resid_turn(", "half_write_read(", "half_norm_pack("];
+            target == "gfx1201" || !only_gfx1201.iter().any(|n| name.starts_with(n))
         })
         .filter(|line| {
             arch.has_matrix()
@@ -122,7 +123,7 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
     let symbols = if !arch.has_matrix() {
         "--disassemble-symbols=quant_project"
     } else if target == "gfx1201" {
-        "--disassemble-symbols=quant_project,matrix_project,amd_dense,amd_dense_joined,amd_dense_wide,amd_joined_wide,amd_vocab_short,amd_dense_ahead,amd_joined_ahead,amd_expert_ahead,amd_expert_pack,amd_expert_many"
+        "--disassemble-symbols=quant_project,matrix_project,amd_dense,amd_dense_joined,amd_dense_wide,amd_joined_wide,amd_vocab_short,amd_dense_ahead,amd_joined_ahead,amd_expert_ahead,amd_expert_pack,amd_expert_many,amd_dense_fold,amd_expert_fold"
     } else {
         "--disassemble-symbols=quant_project,matrix_project"
     };
@@ -179,6 +180,8 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
             "amd_dense_ahead",
             "amd_joined_ahead",
             "amd_expert_ahead",
+            "amd_dense_fold",
+            "amd_expert_fold",
         ] {
             let mut dense = body(name)
                 .lines()

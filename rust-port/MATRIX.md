@@ -6,7 +6,7 @@ See [CUDA cold loading](LOADING.md), [the previous CUDA qualification](CUDA-RESU
 
 ## Device selection
 
-The default remains `direct`. See [wide prompts and automatic tile selection](NATIVE-PREFILL.md) for `auto` and the expanded target list. Set the Rust device's `path` to `matrix` to request native grouped projections. The Rust driver rejects an unsupported request. Each backend has its own compiler and instruction family. A GPU product name alone does not qualify the path. `moenet-gpu probe BACKEND ORDINAL` returns a `matrix` field with the instruction family, output columns per workgroup and workgroup size. A null field means the device cannot run this matrix path. Check the effective kernel in each operator report.
+The default is `auto`, which uses `matrix` where the card supports it. See [wide prompts and automatic tile selection](NATIVE-PREFILL.md) for `auto` and the expanded target list. Set the Rust device's `path` to `matrix` to request native grouped projections. The Rust driver rejects an unsupported request. Each backend has its own compiler and instruction family. A GPU product name alone does not qualify the path. `moenet-gpu probe BACKEND ORDINAL` returns a `matrix` field with the instruction family, output columns per workgroup and workgroup size. A null field means the device cannot run this matrix path. Check the effective kernel in each operator report.
 
 | Device | Matrix label | Threads | Operation per 32 codes |
 | --- | --- | ---: | --- |

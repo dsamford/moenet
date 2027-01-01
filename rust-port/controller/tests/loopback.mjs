@@ -81,7 +81,7 @@ async function enrol(s, state, ...rest) {
 
 // The stand-in from the transport's tests, started as `prefill PLAN`.
 copyFileSync(new URL('../../transport/tests/mock-worker.cjs', import.meta.url), join(root, 'mock.cjs'));
-for (const command of ['prefill', 'probe', 'version', 'serve']) copyFileSync(new URL('engine.cjs', import.meta.url), join(root, command));
+for (const command of ['prefill', 'probe', 'reach', 'version', 'serve']) copyFileSync(new URL('engine.cjs', import.meta.url), join(root, command));
 const exeSha = sha(readFileSync(process.execPath));
 function engine(mode) {
   const plan = folder(mode) + '.json', bytes = JSON.stringify({mode});
@@ -684,7 +684,12 @@ const cases = {
       .map(f => JSON.parse(readFileSync(own(state, 'reports', f), 'utf8'))).filter(r => r.coordinator.reason === 'changed');
     await until(() => changed(states[1]).length === 1 && changed(states[2]).length === 1, 'no late report');
     assert.equal(changed(s.state).length, 2);
-    for (const r of changed(s.state)) assert.deepEqual(r.workers.map(w => w.part.reason).sort(), ['done', 'running']);
+    for (const r of changed(s.state)) {
+      const reasons = r.workers.map(w => w.part.reason);
+      assert.equal(reasons.filter(x => x === 'running').length, 1);
+      // The coordinator's engine ended with an error, so the other link may have been cut.
+      assert.ok(reasons.every(x => ['running', 'done', 'failed'].includes(x)), String(reasons));
+    }
 
     // The owner stops it while it loads.
     for (const id of ids.slice(0, 2)) await ready(s, id);
@@ -713,7 +718,8 @@ const cases = {
     await refused(await ask({}), /missing or full/);
     cards.cards[0].free = 12 * GiB;
     set();
-    const small = await ask({});
+    await refused(await ask({}), /missing or full/); // 17 layers don't fit, 5 do
+    const small = await ask({first: 32});
     await until(() => events().filter(e => e.start).length > before, 'the smaller part');
     small.p.stdin.end();
     assert.equal((await small.done).code, 0);
@@ -722,6 +728,34 @@ const cases = {
     set();
     await refused(await ask({}), /missing or full/);
     assert.equal(events().filter(e => e.start).length, before + 1);
+
+    // A part that can't fit is refused before the engine starts.
+    cards.cards[0].pci = '0000:00:00.0';
+    cards.cards[0].free = 4 * GiB;
+    set();
+    await refused(await ask({}), /missing or full/);
+    assert.equal(events().filter(e => e.start).length, before + 1);
+
+    // A fast worker with a good offer whose engine fails at every start.
+    for (const c of cards.cards) c.free = 32 * GiB;
+    cards.broken = 2;
+    set();
+    running[2].kill('SIGTERM');
+    assert.equal((await running[2].done).code, 0);
+    running[2] = work(states[2], {args: allow(2, {layer_ms: {prompt: 0.1, answer: 0.1}, states_mib: 64, chats_mib: 0})});
+    for (const id of ids) await ready(s, id);
+    const others = events().length;
+    run = plan({required: []});
+    await run.line('moenet_serving,');
+    const tried = events().slice(others).filter(e => e.start?.stage.device.index === 2);
+    assert.ok(tried.length >= 2 && tried.every(({start: a}) => a.states_mib === 64 && a.chats_mib === 0 && a.tile_rows === 512));
+    assert.match(run.log.join('\n'), new RegExp('moenet_doubt,' + ids[2] + ',its part failed twice,left out'));
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+    // If it has to take part, the reason names it.
+    const named = await plan({required: [ids[2]]}).done;
+    assert.equal(named.code, 1);
+    assert.match(named.log, new RegExp(`5 starts in a row failed, the last one: .*the part of worker ${ids[2]} failed`));
 
     // Sessions that can't work end with a reason.
     for (const [change, why] of [[{layers_mib: 2000}, /5 starts in a row/], [{engine: {file: process.execPath, sha256: '4'.repeat(64)}}, /missing or changed/],
@@ -951,6 +985,30 @@ const cases = {
     const private_ = [member(worker).secret, ...['ca', 'coordinator'].map(k => readFileSync(own(s.state, 'authority', k + '.key'), 'utf8').split('\n')[1])];
     for (const x of private_) assert.ok(!(s.log.join() + w.log.join()).includes(x));
   },
+  /** Another 21 ms in each direction. The end of one direction must not end the other. */
+  async 'a session over a slow link ends in order'() {
+    const s = await serve(folder('far'));
+    const way = (a, b) => {
+      a.on('data', d => setTimeout(() => b.write(d), 21)).on('end', () => setTimeout(() => b.end(), 21));
+      a.on('error', () => b.destroy());
+    };
+    const relay = createServer({allowHalfOpen: true, noDelay: true}, c => {
+      const d = connect({port: s.port, host, allowHalfOpen: true, noDelay: true});
+      way(c, d);
+      way(d, c);
+    }).listen(0, host);
+    await new Promise(r => relay.once('listening', r));
+    const worker = folder('far-worker'), id = await enrol({...s, port: relay.address().port}, worker);
+    const e = engine('echo'), w = work(worker, e);
+    for (let i = 0; i < 5; i++) {
+      await ready(s, id);
+      await echo(s, id, e);
+    }
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+    relay.close();
+  },
 };
 
 try {
@@ -958,7 +1016,7 @@ try {
     if (!name.includes(process.env.ONLY ?? '')) continue;
     const t = performance.now();
     const end = new AbortController();
-    const late = delay(200_000, null, {signal: end.signal}).then(() => assert.fail(name + ' takes too long'));
+    const late = delay(400_000, null, {signal: end.signal}).then(() => assert.fail(name + ' takes too long'));
     late.catch(() => {});
     await Promise.race([test(), late]);
     end.abort();

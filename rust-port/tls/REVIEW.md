@@ -53,6 +53,21 @@ Every line under `src/` was read against the standards named in the comments, an
 - Signing needs a varying number of attempts. That is part of ML-DSA and reveals nothing about the key according to FIPS 204. It wasn't measured.
 - `ml-dsa` panics after about 13,000 failed attempts in a row. With a chance of roughly 1 in 5 for each attempt, that doesn't happen by accident.
 
+## src/former.rs (new, P-256 for one purpose)
+
+A provider of its own for taking an older enrolment over. The usual provider doesn't know it, and the controller uses it only for the protocol `moenet-upgrade/1`.
+
+**Checked**
+
+- It adds ECDSA P-256 with SHA-256 and nothing else. Key exchange, cipher and random numbers are the same as above (test).
+- The usual configuration still refuses P-256 certificates and signatures (OpenSSL).
+- Signatures work in both directions between this crate and Node with OpenSSL (the controller's upgrade test).
+
+**Not checked**
+
+- The arithmetic inside `p256`, `ecdsa` and `elliptic-curve`. Their authors say that it takes constant time, and that no one has audited it.
+- P-256 doesn't protect from quantum computers. Here it only proves who somebody is, at the moment of the upgrade. The exchange that protects the new secret is X25519MLKEM768.
+
 ## src/lib.rs (new, random numbers from rustls-pure)
 
 **Checked:** one suite, one exchange, one signature (test). Random numbers come from `getrandom`, and an error is never ignored. Encoded private keys can't reach rustls by accident. `unsafe` is forbidden in this crate.
@@ -61,7 +76,7 @@ Every line under `src/` was read against the standards named in the comments, an
 
 ## Dependencies
 
-- `aes-gcm`, `getrandom`, `hmac`, `ml-dsa`, `ml-kem`, `rustls`, `sha2`, `x25519-dalek` and `zeroize` have exact versions in `Cargo.toml`, and all others in `Cargo.lock`. Only the functions called from here were read.
+- `aes-gcm`, `getrandom`, `hmac`, `ml-dsa`, `ml-kem`, `p256`, `rustls`, `sha2`, `x25519-dalek` and `zeroize` have exact versions in `Cargo.toml`, and all others in `Cargo.lock`. Only the functions called from here were read.
 - RustSec database 1b4cf146 (2027-01-01): no known fault after an update. It found three in `serde_json` 1.0.149, one of them a stack overflow through crafted input. The controller and the transport now have 1.0.158, and the controller has a test for it.
 - rustls itself was not reviewed.
 
