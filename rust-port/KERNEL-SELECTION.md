@@ -1,0 +1,21 @@
+# Kernel selection
+
+A device picks its kernels by family, operation and row count. No setting is needed. The default uses a faster kernel only if it writes the same bits as the earlier one and was faster on a card of that kind. A card without such a measurement keeps the earlier kernels.
+
+`MOENET_KERNELS=baseline` returns every backend to the earlier kernels. It cannot be combined with one of the variables below.
+
+| Device | Default | Variable for comparisons |
+|---|---|---|
+| R9700 (gfx1201) | `all,joined,beside,wide,ahead`, residual and decode fusion at every row count | `MOENET_GFX1201`, `MOENET_FUSION` |
+| RTX 40 series (SM89) | Packing from 1 row, attention and recurrence from 4, dense products above 16 rows and from 256 groups, router from 32 | `MOENET_CUDA_KERNELS` |
+| Battlemage (Xe2) | Packed dense, expert and mixer products, attention, recurrence | `MOENET_INTEL` |
+| RTX 5090 (SM120) | Earlier kernels, fusion at one row | `MOENET_CUDA_KERNELS`, `MOENET_CUDA_MIXER16`, `MOENET_FUSION` |
+| Other cards | Earlier kernels | The same variables |
+
+On gfx1201, `wide` starts above 64 rows (router: above 32) and `ahead` ends at 16. Setting `MOENET_GFX1201` to any value, also `off`, leaves fusion to `MOENET_FUSION`.
+
+These choices stay off:
+
+- `online` and `precise` attention and the half-width split change the order of rounded additions. They need the paired 840-question run first.
+- `scan`, `short` and `pack` keep the bits, but no gain is proven. `many` keeps the bits and has not run on a card.
+- The 2-bit draft matrix is a file in the plan, not a kernel setting.
