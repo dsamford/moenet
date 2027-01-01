@@ -294,6 +294,7 @@ fn main() {
                     "amd_attention.cl",
                     "amd_online.cl",
                     "amd_index.cl",
+                    "amd_near.cl",
                     "amd_recurrent.cl",
                     "amd_router.cl",
                     "amd_verify.cl",
