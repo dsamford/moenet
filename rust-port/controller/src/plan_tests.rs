@@ -120,7 +120,7 @@ fn the_estimate_counts_the_bytes_that_are_sent() {
     // with 32-bit values and 165,904 with 8-bit values, and goes both ways.
     let time = |format| {
         let way = Way { local: false, format };
-        choose(&card(30, FAST), &[Remote { way, ..remote(30, FAST, 42.) }], 16).unwrap()
+        choose(&[card(30, FAST)], &[Remote { way, ..remote(30, FAST, 42.) }], 16).unwrap()
     };
     let (float32, int8) = (time(class::Format::Float32), time(class::Format::Int8));
     assert!((float32.batch_ms - int8.batch_ms - 2. * (589_840. - 165_904.) / 25_000.).abs() < 0.01);
