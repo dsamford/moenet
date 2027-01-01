@@ -134,7 +134,7 @@ async function serve(file) {
   };
   const close = () => {
     up = false;
-    for (const l of links) console.error('remote_total,' + [l.first, l.end, l.seq, l.seq, 0, 100, 200]);
+    for (const l of links) console.error('remote_total,' + [l.first, l.end, l.frames, l.frames, 0, 100, 200]);
     for (const l of links) l.p.stdin.end(); return Promise.all(links.map(l => l.ended));
   };
   if (!await open()) return fail('no worker');
@@ -148,6 +148,7 @@ async function serve(file) {
       const n = Math.min(16, from + rows - pos), body = Buffer.alloc(size(l.network, n) - 16, text + pos);
       sent.push([words(0x3147534d, ++l.seq, l.first, pos << 16 | n), body]);
       l.p.stdin.write(Buffer.concat(sent.at(-1)));
+      l.frames = (l.frames ?? 0) + 1;
     }
     for (const [head, body] of sent) {
       const reply = await l.read(16 + body.length);
