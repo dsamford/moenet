@@ -386,7 +386,7 @@ impl Memory {
         let mut alloc = |words: u32| -> Result<u32> {
             let (base, next) =
                 reserve(arena.words, words as u64).ok_or("DFlash2 arena overflow")?;
-            arena.words = next;
+            arena.words = crate::arena_map::after(arena.words, base, next);
             Ok(base)
         };
         let ring = alloc(10 * CACHE)?;

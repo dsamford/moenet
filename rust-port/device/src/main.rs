@@ -5,6 +5,7 @@ mod cuda;
 #[allow(clippy::manual_is_multiple_of)]
 #[path = "../../device_bounds.rs"]
 mod device_bounds;
+mod arena_map;
 mod driver;
 #[path = "../../native-worker/src/lifetime.rs"]
 mod lifetime;

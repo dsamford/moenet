@@ -9,6 +9,8 @@ license="MIT"
 [features]
 cuda=["dep:rayon"]
 qualification=[]
+# Test builds: checks every memory access of the kernels on the card.
+bounds=["cuda","qualification"]
 hip=["dep:moenet-accelerator"]
 intel=["dep:moenet-accelerator"]
 metal=["dep:moenet-accelerator"]

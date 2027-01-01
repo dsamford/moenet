@@ -611,6 +611,7 @@ mod tests {
             if gpu.free_bytes().unwrap_or(0) < 3 << 30 {
                 return Err("insufficient headroom".into());
             }
+            crate::arena_map::publish(plan.words)?;
             let arena = gpu.alloc(plan.words as usize * 4)?;
             let dummy = gpu.alloc(4)?;
             Ok(Engine {
