@@ -115,16 +115,8 @@ impl Link {
     fn open(&self, capacity: usize, prompt: Option<usize>, depth: u32) -> Result<Session> {
         let c = self.contract;
         let io = self.endpoint.open(c)?;
-        Ok(Session {
-            depth: admit(&io.read()?, c, capacity, prompt, depth)?,
-            contract: c,
-            io,
-            sequence: 0,
-            end: 0,
-            capacity,
-            rows: 0,
-            rewinds: 0,
-        })
+        let depth = admit(&io.read()?, c, capacity, prompt, depth)?;
+        Ok(Session::new(c, io, depth, capacity))
     }
 }
 /// How to reach every remote interval, in layer order.
@@ -178,22 +170,33 @@ impl Links {
     pub(super) fn ready(
         &self,
         stages: &mut [Segment],
-        mut cancelled: impl FnMut() -> bool,
+        cancelled: impl FnMut() -> bool,
     ) -> Result<bool> {
-        for s in stages.iter_mut() {
-            s.remote.retain_mut(|r| r.io.idle());
+        let mut lists: Vec<_> = stages.iter_mut().map(|s| &mut s.remote).collect();
+        let open = |l: &Link| l.open(self.capacity, None, self.depth);
+        self.reopen(&mut lists, open, cancelled, RETURN)
+    }
+    fn reopen(
+        &self,
+        lists: &mut [&mut Vec<Session>],
+        open: impl Fn(&Link) -> Result<Session>,
+        mut cancelled: impl FnMut() -> bool,
+        patience: Duration,
+    ) -> Result<bool> {
+        for list in lists.iter_mut() {
+            list.retain_mut(|r| r.io.idle());
         }
         for l in &self.links {
-            let list = &mut stages[l.stage].remote;
+            let list = &mut *lists[l.stage];
             let first = l.contract.first;
             let at = list.partition_point(|r| r.contract.first < first);
             if list.get(at).is_some_and(|r| r.contract.first == first) {
                 continue;
             }
             // A worker needs a moment to connect again after a session.
-            let until = Instant::now() + RETURN;
+            let until = Instant::now() + patience;
             let session = loop {
-                match l.open(self.capacity, None, self.depth) {
+                match open(l) {
                     Ok(session) => break session,
                     Err(e) if Instant::now() >= until || lifetime::cancelled() => {
                         return Err(lost(l.contract, &e));
@@ -220,6 +223,25 @@ fn lost(c: Contract, e: &str) -> String {
 }
 
 impl Session {
+    fn new(contract: Contract, io: pipe::Pipe, depth: usize, capacity: usize) -> Self {
+        Self {
+            contract,
+            io,
+            depth,
+            sequence: 0,
+            end: 0,
+            capacity,
+            rows: 0,
+            rewinds: 0,
+        }
+    }
+    /// Whether the final position fits that of the cards here. A link that came
+    /// back while another one didn't may end before any answer used it.
+    fn ended_at(&self, retained: usize) -> bool {
+        self.sequence == 0
+            || (retained..=retained + 7).contains(&self.end)
+                && self.rows == self.rewinds + self.end as u64
+    }
     fn exchange(
         &mut self,
         pos: usize,
@@ -346,12 +368,12 @@ pub(super) fn close(stages: &mut [Segment]) -> Result<Vec<Value>> {
             // No final commit is needed for the rejected suffix of the last
             // speculative batch. It cannot be observed after the peer exits.
             let retained = s.window.end as usize;
-            if r.end < retained || r.end - retained > 7 || r.rows != r.rewinds + r.end as u64 {
+            if !r.ended_at(retained) {
                 return Err("remote final position mismatch".into());
             }
             output.push(
                 json!({"first":c.first,"end":c.end,"tap_mask":c.mask,"frames":r.sequence,
-                "rows":r.rows,"rewound":r.rewinds,"discarded":r.end-retained,"retained":retained,
+                "rows":r.rows,"rewound":r.rewinds,"discarded":r.end.saturating_sub(retained),"retained":retained,
                 "feature_bytes":r.rows*u64::from(c.mask.count_ones())*c.feature_format.bytes() as u64,
                 "feature_format":c.feature_format.label(),"link_format":c.link_format.label(),
                 "residual_bytes_each_way":r.rows*3*c.link_format.bytes() as u64,
@@ -369,6 +391,56 @@ pub(crate) mod fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A link to a program that only waits for the end of its input.
+    #[cfg(unix)]
+    fn idle(first: u32) -> Session {
+        let c = Contract::new(first as usize, first as usize + 1, &"ab".repeat(32)).unwrap();
+        let child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let io = pipe::Pipe::start(child, c, Duration::from_secs(5)).unwrap();
+        Session::new(c, io, 2, 4096)
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_is_back_may_end_unused() {
+        let link = |first: u32| {
+            Link {
+            stage: 0,
+            contract: Contract::new(first as usize, first as usize + 1, &"ab".repeat(32)).unwrap(),
+            endpoint: serde_json::from_value(json!({
+                "transport":{"file":"/x","sha256":"ab"},"link":{"file":"/y","sha256":"cd"},"timeout_ms":5000
+            }))
+            .unwrap(),
+        }
+        };
+        let links = Links {
+            links: vec![link(4), link(8)],
+            capacity: 4096,
+            depth: 2,
+        };
+        let mut list = vec![];
+        let away = |l: &Link| match l.contract.first {
+            4 => Ok(idle(4)),
+            _ => Err("not connected".into()),
+        };
+        // The second one fails, then a client leaves while it is away.
+        let now = Duration::ZERO;
+        let got = links.reopen(&mut [&mut list], away, || false, now);
+        assert!(got.unwrap_err().starts_with(LOST) && list.len() == 1);
+        let long = Duration::from_secs(9);
+        let got = links.reopen(&mut [&mut list], away, || true, long);
+        assert!(got == Ok(false) && list.len() == 1);
+        assert!(list[0].ended_at(700), "unused, so its end doesn't matter");
+        // Both are here, and an answer has used the first one.
+        let back = |l: &Link| Ok(idle(l.contract.first));
+        let got = links.reopen(&mut [&mut list], back, || false, now);
+        assert!(got == Ok(true) && list.len() == 2);
+        (list[0].sequence, list[0].rows, list[0].end) = (1, 16, 16);
+        assert!(list[0].ended_at(12) && !list[0].ended_at(17) && !list[0].ended_at(8));
+    }
     #[test]
     fn feature_suppression_is_pinned_even_for_intervals_without_taps() {
         for (first, end) in [(3, 38), (7, 12)] {

@@ -114,7 +114,7 @@ pub(super) fn fields<const N: usize>(b: &[u8]) -> [u32; N] {
     std::array::from_fn(|i| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))
 }
 impl Pipe {
-    fn start(child: Child, c: Contract, timeout: Duration) -> Result<Self> {
+    pub(super) fn start(child: Child, c: Contract, timeout: Duration) -> Result<Self> {
         // One coordinator call can emit at most 16 frames. Permit a
         // replacement after each reply even while the first write drains.
         // Session limits outstanding frames to the negotiated depth.
