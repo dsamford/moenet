@@ -35,11 +35,11 @@ MN_ENTRY void amd_pack_q8(__global uint *a, __global const uint *w, mn_parameter
 }
 
 // MXFP4. Eight K32 blocks of 16 columns. Keep each pair of nibbles
-// together, then write 16 E8M0 exponents. p[5] selects dedicated dead
-// attention scratch on a paging miss, or the arena prefix at load time.
+// together, then write 16 E8M0 exponents. p[5] selects staging memory.
 MN_ENTRY void amd_pack_mx(__global uint *a, __global const uint *w, mn_parameters params) {
     __private const uint *p = params.words;
     uint tid = MN_LANE, tile = (uint)get_group_id(0) * 8u, blocks = p[1];
+    if (tile >= p[0]) return;
     uint first = (tile / blocks) * 16u * blocks + tile % blocks;
     __local uchar src[16 * 8 * 17];
     for (uint j = tid; j < 544u; j += 256u) {
