@@ -342,6 +342,7 @@ pub(crate) struct Bank {
 pub(crate) struct Matrix {
     amd_packed: bool,
     intel_packed: bool,
+    apple_packed: bool,
     k: u32,
     n: u32,
     kind: u32,
@@ -1028,6 +1029,7 @@ impl Engine {
         let mut m = Matrix {
             amd_packed: transfer.amd_packed(),
             intel_packed: transfer.intel_packed(),
+            apple_packed: transfer.apple_packed(),
             k: t.k as u32,
             n: t.n as u32,
             kind,
@@ -1042,7 +1044,7 @@ impl Engine {
             // A device repack writes the final allocation by kernel.
             // Use an initialized buffer to preserve the driver's full
             // contiguous host-write rule for ordinary static allocations.
-            let buffer = if m.amd_packed || m.intel_packed {
+            let buffer = if m.amd_packed || m.intel_packed || m.apple_packed {
                 self.gpu.alloc(n as usize)?
             } else {
                 self.gpu.alloc_weight(n as usize)?
