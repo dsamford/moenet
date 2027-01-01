@@ -56,20 +56,42 @@ impl Options {
     /// One draw from a complete row of scores, over the kept tokens in ID
     /// order. The number of kept tokens has no limit, so this runs on the CPU.
     fn pick(self, min_p: f32, scores: &[u8], position: usize) -> Result<u32> {
-        let values = || {
-            scores
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-        };
-        if scores.len() != VOCAB * 4 || !values().all(f32::is_finite) {
+        if scores.len() != VOCAB * 4 {
             return Err("incomplete or nonfinite target logits".into());
         }
-        let best = values().fold(f32::NEG_INFINITY, f32::max);
+        let (blocks, _) = scores.as_chunks::<64>();
+        // Whole blocks without early exits, so that the compiler uses vectors.
+        let value = |b: &[u8; 64], i: usize| {
+            f32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]])
+        };
+        let (mut top, mut finite) = ([f32::NEG_INFINITY; 16], true);
+        for b in blocks {
+            for (i, top) in top.iter_mut().enumerate() {
+                let z = value(b, i);
+                *top = if z > *top { z } else { *top };
+                finite &= z.is_finite();
+            }
+        }
+        if !finite {
+            return Err("incomplete or nonfinite target logits".into());
+        }
+        let best = top.into_iter().fold(f32::NEG_INFINITY, f32::max);
         let weight = |z: f32| ((z as f64 - best as f64) / self.temperature as f64).exp();
-        let kept: Vec<(u32, f64)> = (0u32..)
-            .zip(values().map(weight))
-            .filter(|&(_, w)| w >= min_p as f64)
-            .collect();
+        // No kept token lies below `low`. The margin covers all rounding, and
+        // the weight alone decides about the rest.
+        let low = best as f64 + (min_p as f64).ln() * self.temperature as f64;
+        let low = (low - 1e-6 * (low.abs() + best.abs() as f64 + 1.)) as f32;
+        let mut kept: Vec<(u32, f64)> = vec![];
+        for (n, b) in blocks.iter().enumerate() {
+            let mut any = false;
+            for i in 0..16 {
+                any |= value(b, i) >= low;
+            }
+            if any {
+                let all = (0..16).map(|i| ((n * 16 + i) as u32, weight(value(b, i))));
+                kept.extend(all.filter(|k| k.1 >= min_p as f64));
+            }
+        }
         let sum: f64 = kept.iter().map(|k| k.1).sum();
         let mut left = self.draw(position) as f64 * sum;
         for &(id, w) in &kept {
@@ -347,6 +369,102 @@ mod tests {
         }
         // A low temperature leaves only the best token.
         assert!((0..50).all(|at| min_p(0.05, 0.005).pick(0.005, &row, at).unwrap() == 70));
+    }
+    /// The plain form that `pick` must equal: a weight for every token.
+    fn slow(o: Options, min_p: f32, scores: &[u8], position: usize) -> u32 {
+        let z: Vec<f32> = scores
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert!(z.iter().all(|z| z.is_finite()));
+        let best = z.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let weight = |z: f32| ((z as f64 - best as f64) / o.temperature as f64).exp();
+        let kept: Vec<(u32, f64)> = (0u32..)
+            .zip(z.iter().map(|&z| weight(z)))
+            .filter(|&(_, w)| w >= min_p as f64)
+            .collect();
+        let sum: f64 = kept.iter().map(|k| k.1).sum();
+        let mut left = o.draw(position) as f64 * sum;
+        for &(id, w) in &kept {
+            if left < w {
+                return id;
+            }
+            left -= w;
+        }
+        kept.last().unwrap().0
+    }
+    #[test]
+    fn a_quick_draw_equals_the_plain_one() {
+        let mut seed = 3u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / 16777216.
+        };
+        for (at, (t, p)) in [
+            (1., 0.005),
+            (0.3, 0.5),
+            (100., 0.9),
+            (1., 1e-30),
+            (2., 0.999),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for shift in [0., 30., -1e4] {
+                // Many scores lie exactly at the limit or one step beside it.
+                let limit = shift + f32::ln(p) * t;
+                let mut row: Vec<f32> = (0..VOCAB).map(|_| shift - 200. * next()).collect();
+                for v in row.iter_mut().step_by(7) {
+                    let side = [limit, limit.next_up(), limit.next_down()];
+                    *v = side[(next() * 3.) as usize];
+                }
+                row[5000] = shift;
+                let row: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let o = min_p(t, p);
+                for i in 0..4 {
+                    let at = at * 100 + i;
+                    assert_eq!(o.pick(p, &row, at).unwrap(), slow(o, p, &row, at));
+                }
+            }
+        }
+    }
+    /// Time and equality on recorded rows: MOENET_LOGITS=FILE.f32.
+    #[test]
+    #[ignore]
+    fn time_of_a_draw() {
+        let all = std::fs::read(std::env::var("MOENET_LOGITS").unwrap()).unwrap();
+        let rows: Vec<_> = all.chunks_exact(VOCAB * 4).collect();
+        let o = min_p(1., 0.005);
+        let median = |mut t: Vec<u128>| {
+            t.sort_unstable();
+            (t[t.len() / 2], t[t.len() * 9 / 10])
+        };
+        let run = |f: &dyn Fn(&[u8], usize) -> u32| {
+            let (mut ids, mut times) = (vec![], vec![]);
+            for pass in 0..5 {
+                for (i, row) in rows.iter().enumerate() {
+                    let t = std::time::Instant::now();
+                    ids.push(f(row, pass * 100 + i));
+                    times.push(t.elapsed().as_micros());
+                }
+            }
+            (ids, median(times))
+        };
+        let plain = run(&|r, at| slow(o, 0.005, r, at));
+        let quick = run(&|r, at| o.pick(0.005, r, at).unwrap());
+        let copy = run(&|r, _| {
+            let mut v = vec![0u8; r.len()];
+            v.copy_from_slice(r);
+            std::hint::black_box(&v)[0] as u32
+        });
+        assert_eq!(plain.0, quick.0);
+        let micros = (plain.1, quick.1, copy.1);
+        println!(
+            "rows {} us (median, p90): plain, quick, copy {micros:?}",
+            rows.len()
+        );
     }
     #[test]
     fn min_p_keeps_more_than_32_tokens() {
