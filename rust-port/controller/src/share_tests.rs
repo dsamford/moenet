@@ -60,6 +60,31 @@ async fn a_session_pauses_both_sides() {
     tokio::join!(paused(0), paused(1));
 }
 
+/// The one who asks starts a session while its questions are on their way.
+#[tokio::test]
+async fn a_hold_stops_blocks_that_were_asked_for() {
+    let (from, sha256) = model();
+    let (a, b) = io::duplex(1 << 20);
+    let (r, w) = io::split(a);
+    let asks = async {
+        let (mut r, mut w) = io::split(b);
+        let file = crypto::text(crypto::sha(&fs::read(from.0.join("b.gguf")).unwrap()));
+        put(&mut w, &Ask::Open { version: VERSION, model: crypto::text(sha256) }).await.unwrap();
+        for _ in 0..2 {
+            r = message(r).await.0;
+        }
+        put(&mut w, &Ask::Hold { on: true }).await.unwrap();
+        put(&mut w, &Ask::Block { file, index: 0 }).await.unwrap();
+        let mut reply = Box::pin(block(r, 100));
+        assert!(timeout(Duration::from_secs(2), &mut reply).await.is_err());
+        put(&mut w, &Ask::Hold { on: false }).await.unwrap();
+        assert_eq!(reply.await.1.unwrap().1.len(), 100);
+        put(&mut w, &Ask::Done {}).await.unwrap();
+    };
+    let (gave, ()) = tokio::join!(give(r, w, Ok(shared(&from, sha256)), &|| false), asks);
+    gave.unwrap();
+}
+
 /// Somebody who asks for more than it may.
 #[tokio::test]
 async fn a_hostile_asker_gets_nothing_else() {

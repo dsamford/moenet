@@ -476,7 +476,7 @@ impl Incoming {
         }
         let save = |s: &mut Self| {
             s.file.write_all(b)?;
-            s.journal.write_all(&Sha256::digest(b))?;
+            s.journal.write_all(&[sha256.hi.to_be_bytes(), sha256.lo.to_be_bytes()].concat())?;
             s.unsaved += n as u64;
             if s.unsaved >= SYNC {
                 s.file.sync_data()?;
@@ -542,7 +542,7 @@ pub fn missing(dir: &Path, layout: &Layout, chosen: &[usize]) -> Result<Vec<usiz
             all.push(i);
         }
     }
-    let free = platform::free(dir)?;
+    let free = platform::free(dir).map_err(|e| fatal(format!("cannot tell how much space is left: {e}")))?;
     if need > 0 && need.saturating_add(SPARE) > free {
         let gb = |n| n as f64 / 1e9;
         return Err(fatal(format!("not enough space in {}: {:.1} GB and 1 GB spare needed, {:.1} GB free", dir.display(), gb(need), gb(free))));
