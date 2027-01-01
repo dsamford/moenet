@@ -143,28 +143,43 @@ struct Counts {
     build_ns: u128,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Mode {
+    Single,
+    Tape,
+    Graph,
+}
+
 pub(super) struct Steps {
-    symbols: Option<Symbols>,
+    pub(super) mode: Mode,
+    symbols: Symbols,
     tape: Vec<Call>,
     graphs: Vec<Graph>,
     counts: Counts,
+    clock: u64,
 }
 
 impl Steps {
     pub(super) fn from_env(lib: &Library) -> Result<Option<Self>> {
-        let symbols = match std::env::var_os("MOENET_CUDA_GRAPH") {
+        let mode = match std::env::var_os("MOENET_CUDA_GRAPH") {
             None => return Ok(None),
             Some(v) if v == "off" => return Ok(None),
-            Some(v) if v == "tape" => None,
-            Some(v) if v == "graph" => Some(Symbols::load(lib)?),
+            Some(v) if v == "tape" => Mode::Tape,
+            Some(v) if v == "graph" => Mode::Graph,
             _ => return Err("MOENET_CUDA_GRAPH must be off, tape or graph".into()),
         };
-        Ok(Some(Self {
-            symbols,
+        Self::new(lib, mode).map(Some)
+    }
+
+    pub(super) fn new(lib: &Library, mode: Mode) -> Result<Self> {
+        Ok(Self {
+            mode,
+            symbols: Symbols::load(lib)?,
             tape: vec![],
             graphs: vec![],
             counts: Counts::default(),
-        }))
+            clock: 0,
+        })
     }
 
     pub(super) fn push(&mut self, call: Call) {
@@ -181,7 +196,8 @@ impl Steps {
         let tape = std::mem::take(&mut self.tape);
         self.counts.steps += 1;
         self.counts.calls += tape.len() as u64;
-        let Some(f) = self.symbols else {
+        let f = self.symbols;
+        if self.mode != Mode::Graph {
             let start = Instant::now();
             for call in &tape {
                 call.start(api, "recorded kernel")?;
@@ -231,7 +247,8 @@ impl Steps {
         };
         let start = Instant::now();
         let g = &mut self.graphs[index];
-        g.used = self.counts.steps;
+        self.clock += 1;
+        g.used = self.clock;
         // SAFETY: default stream of the current context. CUDA orders repeated
         // launches of one executable graph and everything else on the stream.
         api.check("launch graph", unsafe { (f.launch)(g.exec, null_mut()) })?;
@@ -239,11 +256,19 @@ impl Steps {
         Ok(())
     }
 
+    /// Host time spent on starts since the last call, with the number of
+    /// starts and submitted steps.
+    #[cfg(feature = "qualification")]
+    pub(super) fn take_host_cost(&mut self) -> [u64; 3] {
+        let c = std::mem::take(&mut self.counts);
+        [(c.update_ns + c.launch_ns) as u64, c.calls, c.steps]
+    }
+
     pub(super) fn report(&self) {
         let c = &self.counts;
         eprintln!(
-            "cuda_steps,{},steps,{},calls,{},updates,{},built,{},update_ns,{},launch_ns,{},build_ns,{}",
-            if self.symbols.is_some() { "graph" } else { "tape" },
+            "cuda_steps,{:?},steps,{},calls,{},updates,{},built,{},update_ns,{},launch_ns,{},build_ns,{}",
+            self.mode,
             c.steps, c.calls, c.updates, c.built, c.update_ns, c.launch_ns, c.build_ns
         );
     }

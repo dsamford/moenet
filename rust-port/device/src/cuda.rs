@@ -11,7 +11,7 @@ mod peer;
 #[path = "pinned.rs"]
 mod pinned;
 #[path = "cuda/step.rs"]
-mod step;
+pub(crate) mod step;
 #[path = "../../cuda-driver/src/sys.rs"]
 mod sys;
 // The executable guards are written in the prover's subset.
@@ -589,8 +589,10 @@ impl Device {
             packed,
         };
         if let Some(steps) = &mut self.steps {
-            steps.push(call);
-            return Ok(());
+            if steps.mode != step::Mode::Single {
+                steps.push(call);
+                return Ok(());
+            }
         }
         self.ctx.run(|api| call.start(api, name))
     }
@@ -605,6 +607,21 @@ impl Device {
             Some(steps) if steps.pending() => self.ctx.run(|api| steps.submit(api)),
             _ => Ok(()),
         }
+    }
+
+    /// Switch between single starts and one graph per step, see `step`.
+    #[cfg(feature = "qualification")]
+    pub(crate) fn set_steps(&mut self, mode: step::Mode) -> Result<()> {
+        self.submit()?;
+        match &mut self.steps {
+            Some(steps) => steps.mode = mode,
+            None => self.steps = Some(Box::new(step::Steps::new(&self.library, mode)?)),
+        }
+        Ok(())
+    }
+    #[cfg(feature = "qualification")]
+    pub(crate) fn host_cost(&mut self) -> [u64; 3] {
+        self.steps.as_mut().map_or([0; 3], |s| s.take_host_cost())
     }
 
     pub fn finish(&mut self) -> Result<()> {

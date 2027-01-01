@@ -1233,6 +1233,22 @@ impl Segment {
             self.ctx.taps.as_mut().ok_or("readouts disabled")?,
         ))
     }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn set_steps(&mut self, mode: crate::cuda::step::Mode) -> Result<()> {
+        self.ctx
+            .gpu
+            .cuda_mut()
+            .ok_or("the step comparison needs a CUDA stage")?
+            .set_steps(mode)
+    }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn host_cost(&mut self) -> [u64; 3] {
+        self.ctx.gpu.cuda_mut().map_or([0; 3], |g| g.host_cost())
+    }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn card(&self) -> String {
+        self.ctx.gpu.name().to_string()
+    }
     pub fn reset(&mut self) -> Result<()> {
         self.ctx.gpu.finish()?;
         for &(offset, n) in &self.state {
