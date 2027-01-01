@@ -623,10 +623,12 @@ const cases = {
     for (const {start: a} of events()) {
       assert.equal(a.capacity, 32768);
       assert.equal(a.residual_only, true); // no DFlash2 drafter
+      assert.equal(a.network, 'lan'); // 32-bit values, although this is an internet plan
       assert.equal(a.stage.device.budget_mib, 24_000);
       assert.deepEqual(a.shards, [{file: model, sha256: target}]);
     }
     // Nothing that one owner set reaches another: no paths, no addresses.
+    assert.ok(run.log.includes('moenet_format,float32'));
     const list = JSON.stringify(await s.list());
     for (const secret of [model, cards.cards[0].pci]) assert.ok(!list.includes(secret) && !run.log.join().includes(secret));
     run.kill('SIGTERM');
@@ -645,12 +647,14 @@ const cases = {
     const count = events().filter(e => e.start).length;
     const drafted = {plan: {family: 'nano', capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
       stages: [{first: 0, end: 40, device: {budget_mib: 22_000, path: 'direct'}}]}, listen: '127.0.0.1:1', draft: {dflash2: model, depth: 3, device: {}}};
-    run = plan({serve: drafted});
+    // 8-bit values only if the owner asks for them. Then they go both ways.
+    run = plan({serve: drafted, link_format: 'int8'});
     await until(() => events().filter(e => e.start).length === count + 2, 'two more parts');
-    for (const {start: a} of events().filter(e => e.start).slice(count)) assert.deepEqual([a.residual_only, a.stage.device.path], [false, 'direct']);
+    for (const {start: a} of events().filter(e => e.start).slice(count)) assert.deepEqual([a.residual_only, a.stage.device.path, a.network], [false, 'direct', 'wan']);
     const written = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json')));
     assert.deepEqual([written.draft.strategy, written.plan.tile], ['dflash2', 512]);
-    assert.ok(written.remote.every(r => r.residual_only === false));
+    assert.ok(written.remote.every(r => r.residual_only === false && r.network === 'wan'));
+    assert.match(run.log.join('\n'), /moenet_format,int8,not yet proven/);
     await run.line('answered,3');
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
@@ -792,7 +796,7 @@ const cases = {
     // Sessions that can't work end with a reason.
     for (const [change, why] of [[{device: {budget_mib: 8000}}, /5 starts in a row/], [{device: {budget_mib: 5000}}, /insufficient device budget/],
       [{device: {path: 'baseline'}}, /must be auto, matrix or direct/], [{device: {path: 'matrix'}}, /owner doesn't allow these kernels/], [{engine: {file: process.execPath, sha256: '4'.repeat(64)}}, /missing or changed/],
-      [{serve: {remote: []}}, /must not contain/], [{serve: {draft: {dflash2: '/missing'}}}, /drafter is missing/], [{network: 'x'}, /invalid network/], [{layers_mib: 14000}, /remove `layers_mib`.*`budget_mib`/], [{timeout_ms: 5}, /between 1000/]])
+      [{serve: {remote: []}}, /must not contain/], [{serve: {draft: {dflash2: '/missing'}}}, /drafter is missing/], [{network: 'x'}, /invalid network/], [{link_format: 'int4'}, /damaged in line/], [{layers_mib: 14000}, /remove `layers_mib`.*`budget_mib`/], [{timeout_ms: 5}, /between 1000/]])
       assert.match((r = await plan(change).done).log + r.code, why);
     for (const w of running) w.kill('SIGTERM');
     for (const w of running) assert.equal((await w.done).code, 0);
