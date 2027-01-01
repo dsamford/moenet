@@ -55,8 +55,9 @@ pub struct Plan {
     pub batch_ms: f64,
 }
 
-/// The same input gives the same plan.
-pub fn choose(local: &[Card], remotes: &[Remote], wan: bool) -> Result<Plan> {
+/// The same input gives the same plan. The engine has one tile of `rows`
+/// prompt rows on the way at once, and the next one starts when it is back.
+pub fn choose(local: &[Card], remotes: &[Remote], wan: bool, rows: u32) -> Result<Plan> {
     let format = if wan { Format::Int8 } else { Format::Float32 };
     let formats = Formats { prefill: format, decode: format };
     let cards = |id: u32| if id == 0 { local } else { &remotes[id as usize - 1].cards };
@@ -79,11 +80,13 @@ pub fn choose(local: &[Card], remotes: &[Remote], wan: bool) -> Result<Plan> {
         fixed: None,
         incumbent: None,
         most: MOST,
-        pipeline: Pipeline { rows: 16, tile: 4, depth: 16, head: false },
+        pipeline: Pipeline { rows: rows as usize, tile: 4, depth: 1, head: false },
     };
+    // `speed` is per 16 rows.
+    let batches = f64::from(rows) / 16.;
     let quote = |id: u32, at: usize, r: std::ops::Range<usize>| {
         let (c, n) = (&cards(id)[at], r.len() as f64);
-        let prefill_ms = n * c.speed.prompt;
+        let prefill_ms = n * c.speed.prompt * batches;
         Some(Quote {
             // Only whether it fits. The engine has compared the bytes.
             need: r.end as u64,
@@ -126,7 +129,7 @@ pub fn choose(local: &[Card], remotes: &[Remote], wan: bool) -> Result<Plan> {
         cuts,
         ranges,
         round_ms: chain.timing.round_ms,
-        batch_ms: chain.timing.batch_ms,
+        batch_ms: chain.timing.batch_ms / batches,
     })
 }
 

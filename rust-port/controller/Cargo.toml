@@ -32,5 +32,20 @@ zeroize = { version = "=1.9.2", features = ["serde"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.7", features = ["fs", "process", "system"] }
 
+[target.'cfg(windows)'.dependencies]
+moenet-windows = { path = "../windows" }
+
+[features]
+# For tests under Wine only. See ../windows/Cargo.toml.
+wine = ["moenet-windows/wine"]
+
+[dev-dependencies]
+libc = "=0.2.192"
+
+# Goes into the packages, for the computer's owner.
+[[test]]
+name = "check"
+harness = false
+
 [profile.release]
 overflow-checks = true

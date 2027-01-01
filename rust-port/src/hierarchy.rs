@@ -65,12 +65,13 @@ pub enum Format {
 
 impl Format {
     pub fn wire_bytes(self, family: Family, rows: usize, head: bool) -> Result<usize> {
-        if !(1..=16).contains(&rows) {
+        if !(1..=1024).contains(&rows) {
             return Err("bad frame rows".into());
         }
         let width = if family == Family::Nano { 3072 } else { 5632 };
         let n = rows * width * if head { 1 } else { 3 };
-        Ok(16
+        // One header for each frame of up to 16 rows.
+        Ok(16 * rows.div_ceil(16)
             + match self {
                 Self::Float32 => n * 4,
                 Self::Bf16 => n * 2,

@@ -91,7 +91,7 @@ pub(super) fn admit_rows(rows: usize) -> Result<()> {
 
 /// Each card has to hold the input of this very batch. Half of a stale
 /// residual would look like a valid result.
-fn both_fed(held: (Option<(u32, u32)>, Option<(u32, u32)>), batch: (u32, u32)) -> Result<()> {
+fn both_fed(held: (Option<Batch>, Option<Batch>), batch: Batch) -> Result<()> {
     if held != (Some(batch), Some(batch)) {
         return Err(format!(
             "half_width cards hold different batches: {held:?} for {batch:?}"

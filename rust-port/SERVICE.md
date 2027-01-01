@@ -74,7 +74,7 @@ A worker can use several cards of its computer. `stage` is the first one, and `m
 
 The worker checks every message against these limits before it computes or allocates anything. A wrong one ends the session. After a lost connection all states are gone, and the next prompt is read in full.
 
-Both programs need the same session version, which `moenet-gpu version` prints.
+Both programs need the same session version, which `moenet-gpu version` prints. Update the coordinator and all workers together: version 2 and older programs refuse each other before a model loads, or at the first message without the network program.
 
 `moenet-gpu reach` says which layers fit on a card. It reads a question from standard input and only the headers of the model files, and opens no card:
 

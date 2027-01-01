@@ -189,9 +189,10 @@ impl Chosen {
         json!([self.cuts, ranges.collect::<Vec<_>>()])
     }
 
-    /// The workers of these ranges.
-    fn by<'a>(&'a self, broken: &Broken) -> impl Iterator<Item = &'a str> {
-        let broken: Vec<u32> = broken.lock().unwrap().keys().copied().collect();
+    /// The workers whose own links couldn't be opened again. Others may have
+    /// lost theirs once at the same time, which says nothing about them.
+    fn refusing<'a>(&'a self, broken: &Broken) -> impl Iterator<Item = &'a str> {
+        let broken: Vec<u32> = broken.lock().unwrap().iter().filter(|(_, n)| **n > 1).map(|(first, _)| *first).collect();
         let of = self.ranges.iter().filter(move |r| broken.contains(&(r.first as u32)));
         of.map(|r| self.all[r.worker].id.as_str())
     }
@@ -330,6 +331,7 @@ fn file_digest(path: &Path) -> Result<String> {
 
 pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) -> Result<()> {
     let s = Session::open(path)?;
+    platform::one_engine(&folder)?;
     let mut failures = 0;
     let mut next = None;
     let doubts = Doubts::default();
@@ -378,8 +380,7 @@ async fn once(
     let config = write(folder, s, &chosen)?;
     let mut engine = Command::new(&s.engine.file);
     // Ctrl-C in a terminal is for this program only.
-    #[cfg(unix)]
-    engine.process_group(0);
+    let ask = platform::engine(&mut engine)?;
     let mut child = engine
         .arg("serve")
         .arg(&config)
@@ -411,7 +412,7 @@ async fn once(
         c = replacement(folder, s, &chosen, &broken, doubts) => Some(c),
     };
     let serving = serving.load(Ordering::Relaxed);
-    if !finish(&mut child, stdin, serving).await? {
+    if !finish(&mut child, stdin, &ask, serving).await? {
         // After a lost worker, and while it loads, an engine often can't end
         // without an error. It has ended, and that is enough here.
         if next.is_none() && serving {
@@ -439,17 +440,15 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
         // The engine opens links only for a request. So the first message
         // says that a link ended. Another one says that for 30 s it couldn't
         // open it again, whether the worker is connected or not.
-        let refused = match broken.lock().unwrap().values().max() {
-            None => {
-                since = None;
-                continue;
-            }
-            Some(n) => *n > 1,
-        };
+        if broken.lock().unwrap().is_empty() {
+            since = None;
+            continue;
+        }
+        let refusing: Vec<&str> = chosen.refusing(broken).collect();
         match all_here(folder, chosen).await {
-            Ok(true) if refused => {
+            Ok(true) if !refusing.is_empty() => {
                 since = None;
-                chosen.by(broken).filter(|id| !doubts.about(id)).for_each(|id| doubts.add(id, 2));
+                refusing.iter().filter(|id| !doubts.about(id)).for_each(|id| doubts.add(id, 2));
             }
             Ok(true) => {
                 since = None;
@@ -512,7 +511,7 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
             };
             Remote { cards: c.offer.cards.iter().enumerate().map(card).collect(), link: c.link, required }
         });
-        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.network == "wan")
+        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.network == "wan", s.rows())
     };
     let plan = choose(true).or_else(|_| choose(false))?;
     for c in all.iter().filter(|c| doubts.about(&c.id)) {
@@ -528,11 +527,11 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
 
 /// The engine ends its links in order. It is never killed: a card may be
 /// working. False if it reported an error.
-async fn finish(child: &mut Child, stdin: Option<ChildStdin>, serving: bool) -> Result<bool> {
+async fn finish(child: &mut Child, stdin: Option<ChildStdin>, ask: &platform::Stop, serving: bool) -> Result<bool> {
     drop(stdin);
     if !serving {
         // While it loads, it doesn't look at its input yet.
-        platform::stop(child)?;
+        ask.ask(child)?;
     }
     loop {
         match timeout(STABLE, child.wait()).await {
@@ -579,6 +578,22 @@ fn a_worker_is_doubted_after_two_failures() {
     d.add("a", 1);
     d.add("b", 2);
     assert!(d.about("a") && d.about("b"));
+}
+
+#[test]
+fn only_a_range_that_failed_twice_counts() {
+    let worker = |id: &str| Candidate {
+        id: id.into(),
+        fingerprint: String::new(),
+        offer: serde_json::from_value(json!({"engine_sha256": "", "session": 1, "model_sha256": "", "cards": [], "capacity": 4096, "paths": []})).unwrap(),
+        link: Link { rtt_ms: 1., up_mbps: 100., down_mbps: 100. },
+    };
+    let ranges = vec![plan::Range { worker: 1, first: 3, end: 17, cuts: vec![] }, plan::Range { worker: 0, first: 17, end: 38, cuts: vec![] }];
+    let chosen = Chosen { all: vec![worker("a"), worker("b")], ranges, cuts: vec![] };
+    for (counts, want) in [(vec![], vec![]), (vec![(3, 1), (17, 1)], vec![]), (vec![(3, 1), (17, 2)], vec!["a"]), (vec![(3, 3), (17, 2)], vec!["b", "a"])] {
+        let broken = Mutex::new(counts.into_iter().collect());
+        assert_eq!(chosen.refusing(&broken).collect::<Vec<_>>(), want);
+    }
 }
 
 #[test]

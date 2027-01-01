@@ -625,6 +625,7 @@ mod tests {
                 fusion: Default::default(),
                 chain: None,
                 carry: Default::default(),
+                fed: None,
                 matrix: false,
             })
         };

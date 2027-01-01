@@ -181,6 +181,7 @@ impl Aged {
 }
 
 /// Runs both programs. Returns the days of both certificates after a while.
+#[cfg_attr(windows, allow(unused_variables))] // read_only
 async fn renewal(mine: i64, theirs: i64, read_only: bool, end: impl Fn([i64; 2], &Value, u32) -> bool) -> [i64; 2] {
     let Aged { ours: a, its: b, id, request, secret } = Aged::new(mine, theirs);
     let path = record_path(&a.0, crypto::code(&request.check().unwrap()));
