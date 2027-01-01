@@ -336,7 +336,7 @@ async fn a_certificate_can_expire_during_a_connection() {
     let test = set.run_until(async {
         let server = Address { host: "127.0.0.1".into(), port: rx.await.unwrap() };
         let c = Credentials::load(&old.its.0).unwrap();
-        let mut tls = client::login(&server, old.id.pin(), &c).await.unwrap().ok().unwrap();
+        let mut tls = client::login(&server, old.id.pin(), &c, crate::wire::Purpose::Work).await.unwrap().ok().unwrap();
         let _: Value = crate::wire::get(&mut tls, crate::wire::MEMBER).await.unwrap();
         crate::wire::put(&mut tls, &json!({"saved": false})).await.unwrap();
         let list = async || link::call(&old.ours.0, json!({"command": "list"})).await.unwrap().1["workers"][0].clone();
