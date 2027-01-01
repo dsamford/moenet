@@ -26,18 +26,25 @@ mod resident_check;
 mod stage;
 #[cfg(all(feature = "cuda", feature = "qualification"))]
 mod step_check;
+use driver::r9700::{self, Attention};
 include!("../../file_runner.rs");
 
 #[cfg(test)]
 mod context_tests;
 
-fn read_plan(plan: &str) -> Result<Plan> {
+/// A plan for `run`, and the attention kernels if it names them. None: what
+/// the environment of this process selects.
+fn read_plan(plan: &str) -> Result<(Plan, Option<Attention>)> {
     let f = File::open(plan).map_err(|_| "cannot read plan")?;
     // One million decimal token IDs and ordinary JSON indentation.
     if f.metadata().map_err(|_| "cannot stat plan")?.len() > 16 << 20 {
         return Err("plan too large".into());
     }
-    serde_json::from_reader(std::io::BufReader::new(f)).map_err(|e| format!("invalid plan: {e}"))
+    let invalid = |e| format!("invalid plan: {e}");
+    let mut all: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_reader(std::io::BufReader::new(f)).map_err(invalid)?;
+    let kind = all.remove("attention").map(serde_json::from_value).transpose().map_err(invalid)?;
+    Ok((serde_json::from_value(all.into()).map_err(invalid)?, kind))
 }
 
 /// Length and times of the plans' files. A later change shows in them.
@@ -59,22 +66,43 @@ fn stamps(p: &Plan) -> Result<Vec<impl PartialEq + use<>>> {
 
 /// Separate runs over the same checkpoint. Its digests are checked once, as at
 /// every start, and the same open files serve all runs.
-fn several(pairs: &[String]) -> Result<()> {
+fn run(pairs: &[String]) -> Result<()> {
     let plans = pairs.chunks(2).map(|p| read_plan(&p[0])).collect::<Result<Vec<_>>>()?;
-    let first = &plans[0];
-    let same = |a: &Artifact, b: &Artifact| a.file == b.file && a.sha256 == b.sha256;
-    for p in &plans {
+    let (first, attention) = &plans[0];
+    let f = family(first)?;
+    for (p, kind) in &plans {
+        let same = |(a, b): (&Artifact, &Artifact)| a.file == b.file && a.sha256 == b.sha256;
         let equal = p.shards.len() == first.shards.len()
-            && p.shards.iter().zip(&first.shards).all(|(a, b)| same(a, b));
-        if p.family != "nano" || !equal {
-            return Err("several runs need the same Nano checkpoint".into());
+            && p.shards.iter().zip(&first.shards).all(same);
+        if p.family != first.family || !equal {
+            return Err("several runs need the same checkpoint".into());
         }
-        topology(p, Family::Nano)?;
+        // This choice is for the whole process.
+        if kind != attention {
+            return Err("several runs need the same attention".into());
+        }
+        topology(p, f)?;
+        if *kind == Some(Attention::Precise)
+            && (f != Family::Nano || !p.stages.iter().all(Stage::scored))
+        {
+            return Err("precise attention needs Nano with whole layers on R9700s".into());
+        }
     }
+    if let Some(kind) = attention {
+        r9700::attention(*kind)?;
+    }
+    let loaded = |s: &Segment| match attention {
+        Some(kind) if s.precise()? != (*kind == Attention::Precise) => {
+            Err("this card can't run the attention in the plan".into())
+        }
+        _ => Ok(()),
+    };
+    let start = Instant::now();
     let before = stamps(first)?;
     let mut files = checkpoints(first)?;
-    for (p, out) in plans.iter().zip(pairs.chunks(2).map(|p| &p[1])) {
-        run_loaded(p, Family::Nano, &mut files, Path::new(out), Instant::now())?;
+    eprintln!("checkpoint_ns,{}", start.elapsed().as_nanos());
+    for ((p, _), out) in plans.iter().zip(pairs.chunks(2).map(|p| &p[1])) {
+        run_loaded(p, f, &mut files, Path::new(out), Instant::now(), loaded)?;
     }
     if stamps(first)? != before {
         return Err("the checkpoint changed during the runs".into());
@@ -130,9 +158,10 @@ fn main() -> Result<()> {
         [cmd, backend, rest @ ..] if cmd == "check" => stage::operators::run(backend, rest),
         #[cfg(all(feature = "cuda", feature = "qualification"))]
         [cmd, plan] if cmd == "steps" => step_check::run(Path::new(plan)),
-        [cmd, plan, path] if cmd == "run" => stream(read_plan(plan)?, Path::new(path)),
-        [cmd, pairs @ ..] if cmd == "run" && (4..=32).contains(&pairs.len()) && pairs.len() % 2 == 0 => {
-            several(pairs)
+        [cmd, pairs @ ..]
+            if cmd == "run" && (2..=32).contains(&pairs.len()) && pairs.len().is_multiple_of(2) =>
+        {
+            run(pairs)
         }
         _ => Err(
             "expected version, serve CONFIG.json, generate REQUEST.json NEW_OUTPUT.json, prefill PLAN.json, probe BACKEND ORDINAL, check BACKEND ..., draft PLAN.json NEW_OUTPUT.json or run PLAN.json NEW_OUTPUT.f32 [PLAN.json NEW_OUTPUT.f32 ...]"

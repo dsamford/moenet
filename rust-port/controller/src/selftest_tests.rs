@@ -11,6 +11,17 @@ fn the_blocks_fit_the_file() {
 }
 
 #[test]
+fn every_kind_of_attention_is_tested() {
+    let both = json!(["exact", "precise"]);
+    assert_eq!(choice(&both, false), [Some("exact"), Some("precise")]);
+    assert_eq!(choice(&json!(["exact"]), false), [Some("exact")]);
+    for (listed, chosen) in [(&both, true), (&Value::Null, false), (&json!([1, "other"]), false)] {
+        assert_eq!(choice(listed, chosen), [None]);
+    }
+    assert!(attends(3) != attends(4));
+}
+
+#[test]
 fn planted_errors_are_found() {
     let x = inputs();
     let rms = (x.iter().map(|v| f64::from(v * v)).sum::<f64>() / x.len() as f64).sqrt();
