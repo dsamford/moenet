@@ -21,23 +21,25 @@ type ObjcBool = bool;
 #[cfg(not(target_arch = "aarch64"))]
 type ObjcBool = i8;
 
-#[link(name = "CoreFoundation", kind = "framework")]
+#[cfg_attr(target_os = "macos", link(name = "CoreFoundation", kind = "framework"))]
 extern "C" {
     fn CFRelease(object: Id);
 }
-#[link(name = "IOKit", kind = "framework")]
+#[cfg_attr(target_os = "macos", link(name = "IOKit", kind = "framework"))]
 extern "C" {
     fn IOPSCopyPowerSourcesInfo() -> Id;
     // A CFString that the caller does not own, or null.
     fn IOPSGetProvidingPowerSourceType(info: Id) -> Id;
 }
-#[link(name = "Metal", kind = "framework")]
+#[cfg_attr(target_os = "macos", link(name = "Metal", kind = "framework"))]
 extern "C" {
     fn MTLCopyAllDevices() -> Id;
 }
+#[cfg(target_os = "macos")]
 #[link(name = "Foundation", kind = "framework")]
 extern "C" {}
-#[link(name = "objc")]
+#[cfg_attr(target_os = "macos", link(name = "objc"))]
+#[cfg_attr(apple_emulated, link(name = "apple_emulated"))] // tests/apple
 extern "C" {
     fn objc_getClass(s: *const c_char) -> Id;
     fn sel_registerName(s: *const c_char) -> Id;
