@@ -314,6 +314,26 @@ struct Layout {
     layers: Vec<Layer>,
     state: Vec<(u32, u32)>,
 }
+impl Layout {
+    /// Transfer boxes for `Segment::overlap_ahead`, behind everything else.
+    /// A card without room for them keeps the plan that it had.
+    fn add_boxes(&mut self, d: Config, limits: Limits, bytes: &mut u64, budget: u64) {
+        let words = limits.max_rows as u64 * (d.width * d.streams) as u64;
+        let Some((first, middle)) = reserve(self.words, words) else {
+            return;
+        };
+        let Some((second, end)) = reserve(middle, words) else {
+            return;
+        };
+        // The arena's share of `bytes` grows by what alignment adds too.
+        let total = *bytes + 4 * u64::from(end - self.words);
+        if total <= budget {
+            self.s.boxes = Some([first, second]);
+            self.words = end;
+            *bytes = total;
+        }
+    }
+}
 fn layout(span: std::ops::Range<usize>, family: Family, limits: Limits) -> Result<Layout> {
     layout_for(span, family, limits, &Borders::default())
 }
@@ -420,11 +440,7 @@ fn layout_sized(
         } else {
             None
         },
-        boxes: if run_ahead() {
-            Some([alloc(r * e * 3)?, alloc(r * e * 3)?])
-        } else {
-            None
-        },
+        boxes: None,
         // Only the opt-in packed path reserves private input/output codes.
         // These follow the products, outside both the mixer's scratch and
         // the prefix borrowed for one-time weight transformation.
@@ -573,6 +589,9 @@ fn plan_segment(
         if *size > card.budget()? {
             return Err("insufficient device budget".into());
         }
+    }
+    if run_ahead() {
+        owner.add_boxes(f.config(), limits, &mut bytes[0], stage.device.budget()?);
     }
     Ok((owner, bytes))
 }
@@ -1545,6 +1564,16 @@ impl Segment {
         Ok(())
     }
 
+    /// Whether every stage had room for the boxes of `overlap_ahead`.
+    #[cfg(feature = "qualification")]
+    pub(crate) fn has_boxes(stages: &[Self]) -> bool {
+        let fit = stages.iter().all(|s| s.ctx.s.boxes.is_some());
+        if !fit {
+            eprintln!("overlap_ahead,no room for its boxes,using overlap 1");
+        }
+        fit
+    }
+
     /// Like `overlap`, but a card does not stand still between two tiles.
     /// The input goes to a box on the card while the tile before it still
     /// runs, and that tile's output waits in a second box. Copies inside the
@@ -2081,3 +2110,31 @@ mod tests {
 #[cfg(test)]
 #[path = "grouped_tests.rs"]
 mod grouped_tests;
+
+#[test]
+fn transfer_boxes_never_cost_a_stage_its_place() -> Result<()> {
+    let limits = Limits {
+        capacity: 4096,
+        max_rows: 1024,
+        max_rollback: 16,
+        max_bytes: u64::MAX,
+    };
+    let d = Family::Nano.config();
+    let words = (limits.max_rows * d.width * d.streams) as u32;
+    let plain = layout(0..2, Family::Nano, limits)?;
+    let used = 4 + 4 * u64::from(plain.words);
+    let (first, middle) = reserve(plain.words, u64::from(words)).unwrap();
+    let (second, last) = reserve(middle, u64::from(words)).unwrap();
+    let full = 4 + 4 * u64::from(last);
+    for (budget, fits) in [(full, true), (full - 1, false), (used, false)] {
+        let (mut plan, mut bytes) = (layout(0..2, Family::Nano, limits)?, used);
+        plan.add_boxes(Family::Nano.config(), limits, &mut bytes, budget);
+        let (boxes, end, total) = if fits {
+            (Some([first, second]), last, full)
+        } else {
+            (None, plain.words, used)
+        };
+        assert_eq!((plan.s.boxes, plan.words, bytes), (boxes, end, total));
+    }
+    Ok(())
+}
