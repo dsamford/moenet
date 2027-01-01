@@ -30,6 +30,8 @@ Each 16-row frame carries three streams of 5,632 channels. Each row takes
 67,584 bytes in FP32 or 19,008 bytes with 32-value INT8 groups and FP32
 scales. Count another 16 bytes per request and 48 per reply. The worker
 prices the expanded rows in its host queue and may reduce its GPU tile.
+On some cards the tile width can change the last bits of a result, for
+Nano too. Compare runs only at the same effective tile.
 The Flash controller allows 600 seconds for the first worker readiness
 record so cold file verification does not consume the frame timeout.
 After startup the session's response timeout applies.
