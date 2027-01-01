@@ -288,6 +288,8 @@ struct Buffer {
     raw: Owned,
     bytes: usize,
     ptr: *mut u8,
+    /// Another queue reads it too, so nobody may change it.
+    lent: bool,
 }
 impl Buffer {
     fn new(d: &Device, bytes: usize) -> Result<Self> {
@@ -303,13 +305,44 @@ impl Buffer {
             ptr.write_bytes(CANARY, FENCE);
             ptr.add(FENCE).write_bytes(0, bytes);
             ptr.add(bytes + FENCE).write_bytes(CANARY, FENCE);
-            Ok(Self { raw, bytes, ptr })
+            Ok(Self {
+                raw,
+                bytes,
+                ptr,
+                lent: false,
+            })
         }
     }
-    fn data(&mut self) -> &mut [u8] {
-        // SAFETY: Buffer::new initializes the allocation. This borrow
-        // cannot outlive it, and CPU access happens only between commands.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(FENCE), self.bytes) }
+    /// The same memory for a second queue. The last owner frees it.
+    fn lend(&mut self) -> Self {
+        self.lent = true;
+        // SAFETY: retaining a live buffer returns it with one more owner.
+        let raw = Owned(unsafe { msg!(self.raw.0,"retain";Id) });
+        Self { raw, ..*self }
+    }
+    /// `Device` has checked that the region lies inside the allocation.
+    fn at(&self, region: Range<usize>) -> *mut u8 {
+        assert!(region.start <= region.end && region.end <= self.bytes);
+        // SAFETY: the sum stays inside the allocation.
+        unsafe { self.ptr.add(FENCE + region.start) }
+    }
+    fn put(&mut self, region: Range<usize>, data: &[u8]) -> Result<()> {
+        if self.lent {
+            return Err("lent weights cannot change".into());
+        }
+        let to = self.at(region);
+        // SAFETY: the checked region is as long as the data, and the caller
+        // makes sure that the GPU does not use it. Other parts of the buffer
+        // may be in use, so there is no reference to the region.
+        unsafe { to.copy_from_nonoverlapping(data.as_ptr(), data.len()) };
+        Ok(())
+    }
+    fn get(&self, region: Range<usize>, dst: &mut [u8]) {
+        // SAFETY: as above. Buffer::new has initialized every byte.
+        unsafe {
+            self.at(region)
+                .copy_to_nonoverlapping(dst.as_mut_ptr(), dst.len())
+        }
     }
     fn check(&self) -> Result<()> {
         for at in [0, FENCE + self.bytes] {
@@ -499,12 +532,49 @@ impl Driver for Host {
     }
     fn write(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
         self.finish()?;
-        self.buffers[id].data()[region].copy_from_slice(data);
-        Ok(())
+        self.buffers[id].put(region, data)
     }
     fn read(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()> {
         self.finish()?;
-        dst.copy_from_slice(&self.buffers[id].data()[region]);
+        self.buffers[id].get(region, dst);
+        Ok(())
+    }
+    /// All memory is shared here, so this is a buffer like any other.
+    fn host_buffer(&mut self, bytes: usize) -> Result<bool> {
+        self.allocate(bytes, true).map(|()| true)
+    }
+    fn lend(&mut self, id: usize, other: &mut dyn Driver) -> Result<bool> {
+        let Some(other) = (other as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return Ok(false);
+        };
+        // A queue only accepts resources of the device object that made it.
+        if self.device.raw != other.device.raw {
+            return Ok(false);
+        }
+        self.finish()?;
+        other.buffers.push(self.buffers[id].lend());
+        Ok(true)
+    }
+    fn transfers_beside(&self) -> bool {
+        true
+    }
+    fn mark(&mut self) -> Result<u64> {
+        // The GPU's writes are only promised to be visible to the processor
+        // when their command buffer has completed.
+        self.submit()?;
+        self.line.mark()
+    }
+    fn reach(&mut self, mark: u64) -> Result<()> {
+        let _pool = Pool::new()?;
+        self.line.reach(mark)
+    }
+    /// Both sides use the same memory. The caller has reached a mark behind
+    /// the region's last use, and launches from here on are sent later.
+    fn write_beside(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
+        self.buffers[id].put(region, data)
+    }
+    fn read_beside(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()> {
+        self.buffers[id].get(region, dst);
         Ok(())
     }
     fn enqueue(&mut self, call: Launch<'_>) -> Result<()> {

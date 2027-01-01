@@ -19,6 +19,11 @@ pub(super) trait Command {
 /// One queue completes its buffers in the order in which they were sent.
 pub(super) struct Line<C> {
     sent: VecDeque<C>,
+    /// Buffers that have ended.
+    retired: u64,
+    /// For each mark not reached yet: how many buffers were sent before it.
+    marks: VecDeque<u64>,
+    marked: u64,
     failed: Option<String>,
 }
 
@@ -26,6 +31,9 @@ impl<C: Command> Line<C> {
     pub(super) fn new() -> Self {
         Self {
             sent: VecDeque::with_capacity(IN_FLIGHT),
+            retired: 0,
+            marks: VecDeque::new(),
+            marked: 0,
             failed: None,
         }
     }
@@ -59,6 +67,7 @@ impl<C: Command> Line<C> {
     /// with wrong data: wait for them too, so that nothing stays running.
     fn settle(&mut self, outcome: Result<()>) -> Result<()> {
         self.sent.pop_front();
+        self.retired += 1;
         if let Err(reason) = &outcome {
             self.failed = Some(reason.clone());
             self.drain();
@@ -69,7 +78,31 @@ impl<C: Command> Line<C> {
     pub(super) fn drain(&mut self) {
         for command in self.sent.drain(..) {
             command.wait();
+            self.retired += 1;
         }
+    }
+    /// A point behind everything sent so far, numbered from 1.
+    pub(super) fn mark(&mut self) -> Result<u64> {
+        self.ready()?;
+        self.marks.push_back(self.retired + self.sent.len() as u64);
+        self.marked += 1;
+        Ok(self.marked)
+    }
+    /// Wait until every buffer sent before the mark has ended well.
+    pub(super) fn reach(&mut self, mark: u64) -> Result<()> {
+        self.ready()?;
+        if mark == 0 || mark > self.marked {
+            return Err("unknown Metal mark".into());
+        }
+        // Marks are reached in order, so drop every one up to this.
+        while self.marked - (self.marks.len() as u64) < mark {
+            let before = self.marks[0];
+            while self.retired < before {
+                self.retire()?;
+            }
+            self.marks.pop_front();
+        }
+        Ok(())
     }
     pub(super) fn finish(&mut self) -> Result<()> {
         self.ready()?;
@@ -158,6 +191,48 @@ mod tests {
         gpu.done.set(3);
         assert!(line.idle().unwrap());
         assert_eq!(gpu.waits.get(), 0);
+    }
+
+    #[test]
+    fn a_mark_waits_for_exactly_what_was_sent_before_it() {
+        let (mut line, gpu) = start();
+        assert_eq!(line.mark().unwrap(), 1);
+        send(&mut line, &gpu, 3).unwrap();
+        assert_eq!(line.mark().unwrap(), 2);
+        assert_eq!(line.mark().unwrap(), 3);
+        send(&mut line, &gpu, 2).unwrap();
+        assert_eq!(line.mark().unwrap(), 4);
+        for mark in [0, 5, u64::MAX] {
+            assert!(line.reach(mark).is_err());
+        }
+        // Nothing was sent before the first one.
+        line.reach(1).unwrap();
+        assert_eq!(gpu.done.get(), 0);
+        line.reach(3).unwrap();
+        assert_eq!(gpu.done.get(), 3);
+        // One that was passed already costs nothing.
+        line.reach(2).unwrap();
+        assert_eq!(gpu.waits.get(), 3);
+        line.finish().unwrap();
+        line.reach(4).unwrap();
+        assert_eq!((gpu.waits.get(), line.marks.len()), (5, 0));
+    }
+
+    #[test]
+    fn marks_count_buffers_that_ended_in_every_way() {
+        let (mut line, gpu) = start();
+        send(&mut line, &gpu, IN_FLIGHT as u64 + 2).unwrap();
+        gpu.done.set(5);
+        line.idle().unwrap();
+        let mark = line.mark().unwrap();
+        send(&mut line, &gpu, 1).unwrap();
+        line.reach(mark).unwrap();
+        assert_eq!(gpu.done.get(), IN_FLIGHT as u64 + 2);
+        assert_eq!(line.sent.len(), 1);
+        gpu.broken.set(Some(IN_FLIGHT as u64 + 3));
+        let last = line.mark().unwrap();
+        assert!(line.reach(last).is_err());
+        assert!(line.mark().is_err());
     }
 
     #[test]
