@@ -514,6 +514,7 @@ fn file_digest(path: &Path) -> Result<String> {
 pub async fn run(folder: PathBuf, path: &Path, stop: watch::Receiver<bool>) -> Result<()> {
     let mut s = Session::open(path)?;
     platform::one_engine(&folder)?;
+    let _awake = platform::awake();
     // The engine's own default may be the portable kernels.
     for stage in s.serve["plan"]["stages"].as_array_mut().into_iter().flatten() {
         let auto = |d: &mut Value| {

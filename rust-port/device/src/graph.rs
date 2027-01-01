@@ -210,6 +210,22 @@ impl Engine {
     pub(super) fn group(&mut self, rows: u32) -> Result<()> {
         self.group_ids(rows, self.s.ids)
     }
+    /// Kernel, groups and threads of a product on an Apple device.
+    fn apple(&self, m: &Matrix, p: &[u32], rows: u32) -> Option<(&'static str, u32, u32)> {
+        use crate::driver::metal;
+        let bits = self.gpu.apple();
+        if bits == 0 || !self.matrix || self.ggml {
+            return None;
+        }
+        let tensor = bits & metal::TENSOR != 0;
+        let form = metal::choose(rows, p[8] != 0, tensor, tensor, None);
+        if p[8] != 0 {
+            return m.apple_packed.then(|| metal::expert(p, form)).flatten();
+        }
+        // Absent rows of a tensor tile are read from the regions that follow
+        // the codes. `partials` is behind all of them.
+        metal::dense(p, bits, m.apple_packed, form, u64::from(self.s.partials))
+    }
     fn many(&self, rows: u32) -> bool {
         rows >= r9700::MANY_ROWS && self.gpu.gfx1201(r9700::MANY)
     }
@@ -414,6 +430,13 @@ impl Engine {
                 s.groups,
                 0,
             ];
+            if let Some((name, groups, threads)) = self.apple(m, &p, rows) {
+                self.launch(name, groups, threads, bank.buffer, &p)?;
+                continue;
+            }
+            if m.apple_packed {
+                return Err("invalid packed Apple projection".into());
+            }
             if m.intel_packed && int8 {
                 if !self.matrix || self.ggml || mode != 0 || (bank.first, bank.end) != (0, 1) {
                     return Err("invalid packed Intel projection".into());
