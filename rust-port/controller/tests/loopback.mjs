@@ -619,10 +619,26 @@ const cases = {
 
     // The other one stays away. A third worker takes its layers.
     for (const id of ids.slice(0, 2)) await ready(s, id);
-    run = plan({required: []});
+    run = plan({required: [], network: undefined});
     await run.line('answered,3');
     running[1].kill('SIGKILL');
     await running[1].done;
+    // The first one starts again, but its connection for notes never lasts.
+    // It was local before, and the next engine still uses that.
+    running[0].kill('SIGKILL');
+    await running[0].done;
+    running[0] = work(states[0], {args: allow(0)});
+    const first = member(states[0]);
+    let flaps = 0, flapping = true;
+    const flap = (async () => {
+      for (; flapping; await delay(5)) {
+        const t = await dial(s, 'moenet-tunnel/3', loginOptions(first)).catch(() => null);
+        if (!t) continue;
+        t.send({proof: loginProof(t, first), purpose: 'notes'});
+        if ((await t.next().catch(() => null))?.accepted) flaps++;
+        t.c.destroy();
+      }
+    })();
     running[2].kill('SIGTERM');
     await running[2].done;
     running[2] = work(states[2], {args: allow(2)});
@@ -630,6 +646,13 @@ const cases = {
     await answers(2);
     const last = run.log.filter(l => l.startsWith('moenet_range,')).slice(-2).map(l => l.split(',')[1]);
     assert.deepEqual(last.sort(), [ids[0], ids[2]].sort());
+    flapping = false;
+    await flap;
+    const part = run.log.filter(l => l.startsWith('moenet_range,' + ids[0])).at(-1).split(',');
+    const kept = events().filter(e => e.start).slice(-2).find(e => e.start.stage.first === +part[2]);
+    console.log('  ' + flaps + ' short connections for notes, then ' + kept.start.network);
+    assert.ok(flaps > 20);
+    assert.equal(kept.start.network, 'lan');
     // That engine had lost a worker, so it ended with an error. The session goes on.
     assert.match(run.log.join('\n'), /moenet_warning,the engine ended with an error/);
 

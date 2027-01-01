@@ -209,7 +209,7 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
         } else if !offer::same_engine((engine, &s.engine.sha256), (offer.session, &offer.engine_sha256)) {
             "another engine version"
         } else {
-            let way = way(folder, s, &id).await?;
+            let way = way(folder, s, &id, old).await?;
             if !quiet {
                 let kind = if way.local { "local" } else { "internet" };
                 eprintln!("moenet_way,{id},{kind},{:?}", way.format);
@@ -226,8 +226,9 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
     Ok(all)
 }
 
-/// The two sides agree within a few round trips after they connect.
-async fn way(folder: &Path, s: &Session, id: &str) -> Result<Way> {
+/// The two sides agree within a few round trips after they connect. If the
+/// connection for notes is lost again and again, the last result counts.
+async fn way(folder: &Path, s: &Session, id: &str, old: &[Candidate]) -> Result<Way> {
     match s.network.as_deref() {
         Some("lan") => return Ok(Way { local: true, format: Format::Float32 }),
         Some(_) => return Ok(Way { local: false, format: Format::Int8 }),
@@ -241,6 +242,9 @@ async fn way(folder: &Path, s: &Session, id: &str) -> Result<Way> {
             }
         }
         sleep(Duration::from_millis(250)).await;
+    }
+    if let Some(c) = old.iter().find(|c| c.id == id) {
+        return Ok(c.way);
     }
     eprintln!("moenet_warning,{id} hasn't agreed on its kind of link. It counts as internet");
     Ok(Way { local: false, format: Format::Int8 })
