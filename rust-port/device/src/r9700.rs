@@ -33,6 +33,8 @@ pub(crate) const PACK: u32 = 131072;
 // Experts in tiles of 64 jobs for wide batches. Same bits, opt-in until qualified.
 pub(crate) const MANY: u32 = 1 << 18;
 pub(crate) const MANY_ROWS: u32 = 64;
+// Index scores from binary16 queries, exact ones only near the cutoff. Same picks, opt-in until qualified.
+pub(crate) const NEAR: u32 = 1 << 19;
 const ALL: u32 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
 #[cfg(any(feature = "hip", test))]
@@ -58,6 +60,7 @@ fn items(value: &str) -> Option<u32> {
             "scan" => SCAN,
             "pack" => PACK,
             "many" => MANY,
+            "near" => NEAR,
             _ => return None,
         };
         (flags & bit == 0).then_some(flags | bit)
@@ -72,7 +75,18 @@ fn parse(value: &str) -> Option<u32> {
         // Everything qualified plus any of the opt-in items.
         _ if value.starts_with("all,") => {
             let extra = items(&value[4..])?;
-            (extra & !(SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE | AHEAD | SCAN | PACK | MANY)
+            (extra
+                & !(SHORT
+                    | JOINED
+                    | ONLINE
+                    | PRECISE
+                    | WIDE
+                    | BESIDE
+                    | AHEAD
+                    | SCAN
+                    | PACK
+                    | MANY
+                    | NEAR)
                 == 0)
                 .then_some(ALL | extra)
                 .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0)
@@ -86,6 +100,7 @@ fn parse(value: &str) -> Option<u32> {
             .filter(|bits| bits & WIDE == 0 || bits & (DENSE | ROUTER) != 0)
             .filter(|bits| bits & AHEAD == 0 || bits & (DENSE | EXPERTS) != 0)
             .filter(|bits| bits & (PACK | MANY) == 0 || bits & EXPERTS != 0)
+            .filter(|bits| bits & NEAR == 0 || bits & INDEX != 0)
             .filter(|bits| bits & SCAN == 0 || bits & RECURRENT != 0),
     }
 }
@@ -201,11 +216,24 @@ mod tests {
         assert_eq!(parse("all,pack,pack"), None);
         assert_eq!(parse("pack"), None);
         assert_eq!(parse("all,many"), Some(ALL | MANY));
+        assert_eq!(parse("all,near"), Some(ALL | NEAR));
+        assert_eq!(parse("index,near"), Some(INDEX | NEAR));
+        assert_eq!(parse("near"), None);
         assert_eq!(parse("all,pack,many"), Some(ALL | PACK | MANY));
         assert_eq!(parse("many"), None);
         assert_eq!(parse("dense,pack"), None);
         assert_eq!(
-            ALL & (SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE | AHEAD | SCAN | PACK | MANY),
+            ALL & (SHORT
+                | JOINED
+                | ONLINE
+                | PRECISE
+                | WIDE
+                | BESIDE
+                | AHEAD
+                | SCAN
+                | PACK
+                | MANY
+                | NEAR),
             0
         );
         for invalid in [

@@ -555,6 +555,45 @@ fn gfx1201_recorded_index() -> Result<()> {
                 }
             }
             eprintln!("index_ms,{layer},{held},find {:.3}, pick {:.3}, attend {:.3}, near {:.3}, take {:.3}", best[0], best[1], best[2], best[3], best[4]);
+            if quick {
+                continue;
+            }
+            // Short batches, as in the output. The last rows of the recording.
+            for few in [1u32, 4, 16] {
+                let mut p = p;
+                p[4] += (rows - few) * index * 128;
+                p[5] += (rows - few) * index;
+                p[16] = held - few;
+                p[17] = few;
+                let mut times = [f64::MAX; 2];
+                for _ in 0..8 {
+                    let mut picks = Vec::new();
+                    for (i, time) in times.iter_mut().enumerate() {
+                        q.gpu.finish()?;
+                        let t = std::time::Instant::now();
+                        if i == 0 {
+                            let (name, groups) = if few < 8 {
+                                ("attn_find", few * held.div_ceil(8))
+                            } else {
+                                ("amd_attn_find", few / 8 * held.div_ceil(8))
+                            };
+                            q.launch(name, groups, &p)?;
+                            q.launch("amd_attn_pick", few, &p)?;
+                        } else {
+                            q.launch("amd_idx_near", few.div_ceil(32) * held.div_ceil(512), &p)?;
+                            q.launch("amd_idx_take", few, &p)?;
+                        }
+                        q.gpu.finish()?;
+                        *time = time.min(t.elapsed().as_secs_f64() * 1e3);
+                        picks.push(q.read(at[7], few * TOP)?);
+                    }
+                    assert!(picks[0] == picks[1], "{few} rows picked other keys");
+                }
+                eprintln!(
+                    "index_few_ms,{layer},{held},{few},old {:.3}, near {:.3}",
+                    times[0], times[1]
+                );
+            }
         }
     }
     Ok(())
