@@ -57,7 +57,7 @@ impl Upload {
                 512
             })
             && t.n > 0
-            && t.n.is_multiple_of(16);
+            && t.n.is_multiple_of(if t.k.is_multiple_of(512) { 16 } else { 32 });
         let amd_mx = engine.matrix
             && engine.gpu.gfx1201(crate::driver::r9700::EXPERTS)
             && matches!(t.name, UP | DOWN)
@@ -122,6 +122,16 @@ impl Upload {
             || group.checked_mul(t.n / tile_rows) != Some(size)
         {
             return Err("invalid matrix upload geometry".into());
+        }
+        // One group of amd_pack_q8 takes sixteen tiles. Rows of 768 give 24
+        // per panel, so a chunk must hold an even number of panels.
+        let group = if amd_q8 && !t.k.is_multiple_of(512) {
+            group * 2
+        } else {
+            group
+        };
+        if group > available {
+            return Err("matrix upload chunk exceeds the arena".into());
         }
         let mut p = [0; 32];
         p[1] = (t.k / 32) as u32;
