@@ -380,16 +380,23 @@ void mn_few_thin(__global const uint *a, __global const uint *w, __private const
     }
 }
 
-#define MN_FEW(name, body) \
-__attribute__((reqd_work_group_size(128,1,1))) \
-__kernel __attribute__((intel_reqd_sub_group_size(16))) \
-void name(__global uint *a, __global const uint *w, mn_parameters params) { \
-    __private const uint *p = params.words; \
-    __local uint q[MN_FEW_WORDS * 4u]; \
-    body(a, w, p, q); \
-    barrier(CLK_LOCAL_MEM_FENCE); \
-    mn_few_sums(a, p, q); \
+__attribute__((reqd_work_group_size(128,1,1)))
+__kernel __attribute__((intel_reqd_sub_group_size(16)))
+void intel_dense_few(__global uint *a, __global const uint *w, mn_parameters params) {
+    __private const uint *p = params.words;
+    __local uint q[MN_FEW_WORDS * 4u];
+    mn_few_dense(a, w, p, q);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    mn_few_sums(a, p, q);
 }
-MN_FEW(intel_dense_few, mn_few_dense)
-MN_FEW(intel_narrow_few, mn_few_thin)
+
+__attribute__((reqd_work_group_size(128,1,1)))
+__kernel __attribute__((intel_reqd_sub_group_size(16)))
+void intel_narrow_few(__global uint *a, __global const uint *w, mn_parameters params) {
+    __private const uint *p = params.words;
+    __local uint q[MN_FEW_WORDS * 4u];
+    mn_few_thin(a, w, p, q);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    mn_few_sums(a, p, q);
+}
 #endif
