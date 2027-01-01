@@ -193,23 +193,69 @@ impl Session {
     }
 
     /// Which layers fit beside the rest on each of this machine's cards.
-    async fn cards(&self) -> Result<Vec<Card>> {
+    async fn ends(&self, resident: Option<&Chosen>) -> Result<Vec<Vec<usize>>> {
+        // The free memory says nothing while an engine holds its part of it.
+        if let Some(chosen) = resident {
+            return Ok(chosen.local_ends.clone());
+        }
         let p = &self.serve["plan"];
         let model = p["shards"][0]["file"].as_str().ok_or("`serve.plan` names no model")?;
-        let mut cards = vec![];
-        for (i, stage) in self.stages().iter().enumerate() {
-            let place = Place::Coordinator { front: i == 0, tail: i + 1 == self.stages().len() };
-            let mut all = offer::reach(&self.engine.file, Path::new(model), stage.clone(), &[self.capacity()?], self.rows(), place).await?;
-            let ends = all.pop().ok_or("no answer from the engine")?;
-            cards.push(Card { ends, speed: self.layer_ms });
+        let mut stages = self.stages().to_vec();
+        self.leave_draft(&mut stages).await?;
+        let (last, mut ends) = (stages.len() - 1, vec![]);
+        for (i, stage) in stages.into_iter().enumerate() {
+            let place = Place::Coordinator { front: i == 0, tail: i == last };
+            let mut all = offer::reach(&self.engine.file, Path::new(model), stage, &[self.capacity()?], self.rows(), place).await?;
+            ends.push(all.pop().ok_or("no answer from the engine")?);
         }
-        Ok(cards)
+        Ok(ends)
+    }
+
+    /// Takes the drafter's budget off the quotes for its card.
+    async fn leave_draft(&self, stages: &mut [Value]) -> Result<()> {
+        let draft = &self.serve["draft"]["device"];
+        let (Some(backend), Some(index)) = (draft["backend"].as_str(), draft["index"].as_u64()) else { return Ok(()) };
+        if !self.devices().any(|d| d["backend"] == backend && d["index"] == index) {
+            return Ok(());
+        }
+        let probe = offer::probe(&self.engine.file, backend, index.try_into()?).await?;
+        let Some(free) = probe["free"].as_u64() else {
+            return if backend == "cuda" { Err("CUDA free memory unavailable for shared draft admission".into()) } else { Ok(()) };
+        };
+        for stage in stages {
+            reserve_draft(&mut stage["device"], draft, free)?;
+            for h in stage.get_mut("helpers").and_then(Value::as_array_mut).into_iter().flatten() {
+                reserve_draft(&mut h["device"], draft, free)?;
+            }
+        }
+        Ok(())
     }
 
     fn capacity(&self) -> Result<u32> {
         let c = self.serve["plan"]["capacity"].as_u64().and_then(|c| c.try_into().ok());
         c.ok_or_else(|| "`serve.plan` has no capacity".into())
     }
+}
+
+/// Only limits the quote. The engine checks the real sizes against the owner's
+/// own budgets before it loads. The same rule as its Card::admit_beside.
+fn reserve_draft(card: &mut Value, draft: &Value, free: u64) -> Result<()> {
+    if card["backend"] != draft["backend"] || card["index"] != draft["index"] {
+        return Ok(());
+    }
+    let own = card["budget_mib"].as_u64().ok_or("missing target budget_mib")?;
+    let reserved = draft["budget_mib"].as_u64().ok_or("missing draft budget_mib")?;
+    let runtime = if draft["backend"] == "hip" { 384 } else { 0 };
+    let room = free.saturating_sub(offer::HEADROOM) >> 20;
+    if own > room {
+        return Err("target budget leaves insufficient headroom".into());
+    }
+    let usable = own.min(room.saturating_sub(runtime).saturating_sub(reserved));
+    if usable == 0 {
+        return Err("no target memory left beside the draft budget".into());
+    }
+    card["budget_mib"] = usable.into();
+    Ok(())
 }
 
 /// The engine's rule for its drafter, applied once. Without a strategy, a
@@ -260,6 +306,8 @@ struct Chosen {
     best: Option<std::result::Result<(), &'static str>>,
     /// Workers whose parts failed repeatedly, used or not.
     doubted: Vec<String>,
+    /// What `Session::ends` said before this chain's engine.
+    local_ends: Vec<Vec<usize>>,
 }
 
 impl Chosen {
@@ -633,7 +681,7 @@ impl Starts {
 async fn start(folder: &Path, s: &Session, doubts: &Doubts, starts: &Starts) -> Result<Chosen> {
     let began = Instant::now();
     loop {
-        let chosen = prepare(folder, s, &[], doubts).await?;
+        let chosen = prepare(folder, s, None, doubts).await?;
         // `prepare` has left it out if it could.
         let Some(id) = chosen.all.iter().map(|c| &c.id).find(|id| chosen.uses(id) && starts.hopeless(Some(id))) else {
             return Ok(chosen);
@@ -662,7 +710,14 @@ async fn once(
     // the last engine.
     starts.serving = None;
     let chosen = match next {
-        Some(c) => c,
+        Some(c) => tokio::select! {
+            // The last engine has ended, so its memory counts again.
+            r = s.ends(None) => {
+                let ends = r?;
+                if ends == c.local_ends { c } else { select(s, c.all, ends, c.best, doubts)? }
+            },
+            _ = stop.wait_for(|s| *s) => return Ok(None),
+        },
         None => tokio::select! {
             r = start(folder, s, doubts, starts) => r?,
             _ = stop.wait_for(|s| *s) => return Ok(None),
@@ -832,7 +887,7 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             _ => continue,
         }
         settled(folder, chosen, &failing).await;
-        match prepare(folder, s, &chosen.all, doubts).await {
+        match prepare(folder, s, Some(chosen), doubts).await {
             // With fewer layers, a worker that refuses its part may take it.
             // One that fails again and again wouldn't get better. Another
             // worker may only be connecting again, so this looks a few times.
@@ -898,11 +953,13 @@ async fn settled(folder: &Path, chosen: &Chosen, failing: &[&str]) {
     }
 }
 
-async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts) -> Result<Chosen> {
+/// The best chain now. `resident` is the one whose engine still runs.
+async fn prepare(folder: &Path, s: &Session, resident: Option<&Chosen>, doubts: &Doubts) -> Result<Chosen> {
     let e = s.engine.clone();
     tokio::task::spawn_blocking(move || verify(&e.file, moenet_transport::digest(&e.sha256)?))
         .await?
         .map_err(|_| Final("the engine is missing or changed".into()))?;
+    let old = resident.map_or(&[][..], |c| c.all.as_slice());
     let (all, refused) = candidates(folder, s, offer::version(&s.engine.file).await, old).await?;
     if let Some(id) = s.required.iter().find(|id| !all.iter().any(|c| c.id == **id)) {
         let why = format!("the required worker {id} isn't ready");
@@ -912,8 +969,15 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
         let why = "no worker is ready";
         return Err(if refused.is_empty() { Absent(why.into()).into() } else { why.into() });
     }
+    let ends = s.ends(resident).await?;
+    select(s, all, ends, s.attention().await?, doubts)
+}
+
+fn select(
+    s: &Session, all: Vec<Candidate>, local_ends: Vec<Vec<usize>>, best: Option<std::result::Result<(), &'static str>>, doubts: &Doubts,
+) -> Result<Chosen> {
     let capacity = s.capacity()?;
-    let local = s.cards().await?;
+    let local: Vec<Card> = local_ends.iter().map(|e| Card { ends: e.clone(), speed: s.layer_ms }).collect();
     let choose = |without: bool| {
         let remotes = all.iter().map(|c| {
             let required = s.required.contains(&c.id);
@@ -929,7 +993,7 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
     };
     let plan = choose(true).or_else(|_| choose(false))?;
     // One that isn't connected at this moment is left out too.
-    Ok(Chosen { all, plan, best: s.attention().await?, doubted: doubts.all() })
+    Ok(Chosen { all, plan, best, doubted: doubts.all(), local_ends })
 }
 
 /// The engine ends its links in order. It is never killed: a card may be
@@ -1018,7 +1082,7 @@ fn only_a_range_that_failed_twice_counts() {
         way: Way { local: true, format: Format::Float32 },
     };
     let ranges = vec![plan::Range { worker: 1, first: 3, end: 17, cuts: vec![] }, plan::Range { worker: 0, first: 17, end: 38, cuts: vec![] }];
-    let chosen = Chosen { all: vec![worker("a"), worker("b")], plan: plan::Plan { cuts: vec![], ranges, round_ms: 0., batch_ms: 0. }, best: None, doubted: vec![] };
+    let chosen = Chosen { all: vec![worker("a"), worker("b")], plan: plan::Plan { cuts: vec![], ranges, round_ms: 0., batch_ms: 0. }, best: None, doubted: vec![], local_ends: vec![] };
     for (counts, want) in [(vec![], vec![]), (vec![(3, 1), (17, 1)], vec![]), (vec![(3, 1), (17, 2)], vec!["a"]), (vec![(3, 3), (17, 2)], vec!["b", "a"])] {
         let broken = Mutex::new(Troubles { down: counts.into_iter().collect(), ..Default::default() });
         assert_eq!(chosen.refusing(&broken).collect::<Vec<_>>(), want);
@@ -1042,6 +1106,27 @@ fn only_a_range_that_failed_twice_counts() {
         broken.lock().unwrap().lost.get_mut(&17).unwrap()[0] = old;
         assert_eq!(chosen.failing(&broken).count(), 0);
     }
+}
+
+#[test]
+fn quotes_leave_the_drafter_its_budget_on_the_same_card_only() {
+    for (backend, expect) in [("cuda", 18432), ("hip", 18048)] {
+        let mut card = json!({"backend":backend,"index":0,"budget_mib":20000});
+        let mut draft = json!({"backend":backend,"index":1,"budget_mib":4096});
+        reserve_draft(&mut card, &draft, 24576 << 20).unwrap();
+        assert_eq!(card["budget_mib"], 20000);
+        draft["index"] = 0.into();
+        reserve_draft(&mut card, &draft, 32768 << 20).unwrap();
+        assert_eq!(card["budget_mib"], 20000);
+        reserve_draft(&mut card, &draft, 24576 << 20).unwrap();
+        assert_eq!(card["budget_mib"], expect);
+        draft["budget_mib"] = 22528.into();
+        assert!(reserve_draft(&mut card, &draft, 24576 << 20).is_err());
+    }
+    // Seen with the real engine: 26567702184 bytes of layers for the first budget, refused beside this drafter.
+    let (mut card, draft) = (json!({"backend":"hip","index":0,"budget_mib":27000}), json!({"backend":"hip","index":0,"budget_mib":5000}));
+    reserve_draft(&mut card, &draft, 33_500_954_624).unwrap();
+    assert_eq!(card["budget_mib"], 24517);
 }
 
 #[test]

@@ -13,7 +13,7 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 /// What the engine keeps free on every card.
-const HEADROOM: u64 = 2 << 30;
+pub const HEADROOM: u64 = 2 << 30;
 const PROBE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Serialize, Deserialize)]
