@@ -779,7 +779,14 @@ impl Engine {
                 let mut p = [0u32; 22];
                 p[..21].copy_from_slice(&tile);
                 p[21] = u32::from(self.gpu.gfx1201(r9700::PRECISE));
-                self.op("amd_attn_online", count * h / 16, &p)?;
+                // A launch that just fills the card (256 groups of 256
+                // threads) starts about 20 us late. One idle group avoids it.
+                let groups = count * h / 16;
+                self.op(
+                    "amd_attn_online",
+                    groups + u32::from((253..=256).contains(&groups)),
+                    &p,
+                )?;
                 continue;
             }
             if self.gpu.gfx1201(r9700::ATTENTION) && count >= 8 {

@@ -311,7 +311,8 @@ fn online(q: &mut Queue, heads: u32, pos: u32, rows: u32, gain: f32, precise: bo
     }
     let before = worst(&floats(&q.read(p[13], units * 256)?), &exact);
     q.write(p[13], &vec![0xa5; units as usize * 1024])?;
-    q.launch("amd_attn_online", units / 16, &p)?;
+    // Groups past the last row must not write.
+    q.launch("amd_attn_online", units / 16 + 2, &p)?;
     let batch = q.read(p[13], units * 256)?;
     let after = worst(&floats(&batch), &exact);
     eprintln!("online {heads} heads, {rows} rows at {pos}, gain {gain}, precise {precise}: before {before:.2e}, now {after:.2e}");

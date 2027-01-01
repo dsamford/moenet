@@ -42,6 +42,7 @@ MN_ENTRY void amd_attn_online(__global uint *a, __global const uint *w, mn_param
     __private const uint *p = params.words;
     uint tid = MN_LANE, lane = tid & 31u, wave = tid >> 5, c = lane & 15u, half_ = lane >> 4;
     uint unit = (uint)get_group_id(0) * 16u, row = unit / p[14];
+    if (row >= p[17]) return; // the launch may have idle groups
     uint held = p[16] + row + 1u, top = p[19], count = min(held, top);
     __local uint query[4096];  // [rest][head][128], pairs of binary16
     __local float back[16];    // undoes the query's scale

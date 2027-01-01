@@ -55,6 +55,8 @@ Both DFlash2 runs accepted 722 of 906 guesses. Compare equal drafters and report
 
 `all,joined` (or `joined` with `dense`) stores the mixer weights that share an input as one packed matrix: six in a recurrent layer, four in an attention layer. They then need one launch instead of six or four. The joined matrix replaces the separate ones and takes the same memory, and the arithmetic is the same. It needs Q8_0 mixer weights, otherwise the layer keeps its separate matrices. Column splits do not divide these weights, so they work with it. Compare `all` against `all,joined` and require identical bits.
 
+`all,online` computes attention in one launch per row instead of two, with a running softmax and FP16 matrix instructions. It rounds the query and the shares to binary16. `all,online,precise` carries each of them as a sum of two binary16 numbers, about 22 bits. Both change the last bits of the output, so compare them with the CPU reference and not with the control's bits. A row's bits do not depend on the batch size. Use `precise`: on Nano blocks 3-9 its error against the CPU reference is the same as the control's, while `online` alone is about 3% above it.
+
 | Flag | Change and exactness constraint |
 |---|---|
 | `matrix` | Use 16 live WMMA rows on eligible dense work. For compact expert batches pair adjacent eight-job records relative to each expert's first record. Keep the 10-word record and skip the second record in each pair. Short ungrouped prompts retain the old grouping. |
