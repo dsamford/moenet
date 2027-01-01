@@ -1,0 +1,876 @@
+// The real program end to end, over loopback, with temporary keys and a
+// stand-in for the GPU worker. A second worker, written here with OpenSSL's
+// primitives, checks that the messages and proofs are what README.md says.
+// node loopback.mjs MOENET-NET   (Node 24.8 or later)
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {createCipheriv, createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, X509Certificate} from 'node:crypto';
+import {copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync} from 'node:fs';
+import {connect, createServer} from 'node:net';
+import {tmpdir} from 'node:os';
+import {Duplex} from 'node:stream';
+import {join, resolve} from 'node:path';
+import {createInterface} from 'node:readline';
+import {setTimeout as delay} from 'node:timers/promises';
+import {connect as tlsConnect, createServer as tlsServer} from 'node:tls';
+
+const exe = resolve(process.argv[2]), host = '127.0.0.1';
+const sha = b => createHash('sha256').update(b).digest('hex');
+const json = f => JSON.parse(readFileSync(f, 'utf8'));
+const root = mkdtempSync(join(tmpdir(), 'moenet-net-'));
+const children = new Set();
+let count = 0;
+const folder = name => join(root, name + '-' + count++);
+const own = (state, ...f) => join(state, 'enrolment-2', ...f);
+
+function start(...args) {
+  const p = spawn(exe, args, {cwd: root});
+  children.add(p);
+  const log = [], out = [];
+  createInterface({input: p.stderr}).on('line', l => log.push(l));
+  p.stdout.on('data', b => out.push(b));
+  p.stdin.on('error', () => {});
+  const done = new Promise(r => p.on('close', (code, signal) => {
+    children.delete(p);
+    r({code, signal, out: Buffer.concat(out), log: log.join('\n')});
+  }));
+  const line = async (text, ms = 30_000) => {
+    for (const end = performance.now() + ms; performance.now() < end; await delay(10)) {
+      const l = log.find(l => l.startsWith(text));
+      if (l) return l.slice(text.length);
+      if (p.exitCode !== null || p.signalCode) break;
+    }
+    throw Error('missing ' + text + ' in\n' + log.join('\n'));
+  };
+  return {p, done, log, line, kill: s => p.kill(s)};
+}
+async function run(...args) {
+  const r = await start(...args).done;
+  if (r.code) throw Error(r.log);
+  return r.out.toString().trim();
+}
+const freePort = async () => {
+  const s = createServer().listen(0, host);
+  await new Promise(r => s.once('listening', r));
+  const {port} = s.address();
+  await new Promise(r => s.close(r));
+  return port;
+};
+async function serve(state, port = 0, enrol = '60') {
+  port ||= await freePort();
+  const s = start('serve', '--state', state, '--listen', host + ':' + port);
+  await s.line('moenet_listening,');
+  if (enrol) await run('enrol', '--state', state, '--minutes', enrol);
+  return {...s, state, port, pin: await s.line('moenet_pin,'),
+    list: async () => JSON.parse(await run('list', '--state', state)),
+    tell: (command, id) => run(command, '--state', state, '--worker', id),
+    async stop() { await run('stop', '--state', state); return s.done; }};
+}
+const joining = (s, state, name = 'gpu-1', extra = []) =>
+  start('join', '--state', state, '--server', host + ':' + s.port, '--pin', s.pin, '--name', name, ...extra);
+async function enrol(s, state, ...rest) {
+  const j = joining(s, state, ...rest);
+  const id = (await j.line('moenet_code,')).slice(0, 32);
+  await s.line('moenet_pending,' + id);
+  assert.equal(await s.tell('approve', id), 'Approved ' + id);
+  const r = await j.done;
+  assert.equal(r.code, 0, r.log);
+  return id;
+}
+
+// The stand-in from the transport's tests, started as `prefill PLAN`.
+copyFileSync(new URL('../../transport/tests/mock-worker.cjs', import.meta.url), join(root, 'mock.cjs'));
+for (const command of ['prefill', 'probe', 'version', 'serve']) copyFileSync(new URL('engine.cjs', import.meta.url), join(root, command));
+const exeSha = sha(readFileSync(process.execPath));
+function engine(mode) {
+  const plan = folder(mode) + '.json', bytes = JSON.stringify({mode});
+  writeFileSync(plan, bytes);
+  const trace = plan + '.events';
+  return {plan, sha: sha(bytes), args: ['--exe', process.execPath, '--exe-sha256', exeSha, '--plan', plan, '--plan-sha256', sha(bytes)],
+    events: () => existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n') : []};
+}
+const gone = pid => assert.throws(() => process.kill(pid, 0), {code: 'ESRCH'});
+const work = (state, e, ...more) => start('work', '--state', state, ...e.args, ...more);
+async function link(s, id, e, change = {}) {
+  const worker = (await s.list()).workers.find(w => w.id === id);
+  const file = folder('link') + '.json';
+  writeFileSync(file, JSON.stringify({direction: 'dial', protocol: 'moenet-prefill/2', plan_sha256: e.sha,
+    peer_sha256: worker.fingerprint, state: s.state, worker: id, timeout_ms: 15_000, ...change}));
+  return start(file);
+}
+const ready = async (s, id, status = 'ready') => {
+  for (let i = 0; i < 1000; i++) {
+    if ((await s.list()).workers.find(w => w.id === id)?.status === status) return;
+    await delay(20);
+  }
+  throw Error('worker never became ' + status);
+};
+const until = async (ok, label, ms = 20_000) => {
+  for (const end = performance.now() + ms; performance.now() < end; await delay(10)) if (await ok()) return;
+  throw Error(label);
+};
+const payload = randomBytes(1_048_593), greeting = Buffer.alloc(24, 19);
+async function echo(s, id, e) {
+  const l = await link(s, id, e);
+  l.p.stdin.end(payload);
+  const r = await l.done;
+  assert.equal(r.code, 0, r.log);
+  assert.deepEqual(r.out, Buffer.concat([greeting, payload]));
+}
+const refused = async (l, text) => {
+  l.p.stdin.end(); // an accepted session then ends with code 0
+  const r = await l.done;
+  assert.equal(r.code, 1);
+  assert.match(r.log, text);
+  assert.equal(r.out.length, 0);
+};
+
+// The second worker.
+const SUITE = 'X25519MLKEM768 ML-DSA-65 AES-256-GCM-SHA384';
+const hex = b => Buffer.from(b, 'hex');
+const frame = m => {
+  const body = typeof m === 'string' ? Buffer.from(m) : Buffer.from(JSON.stringify(m));
+  const n = Buffer.alloc(4);
+  n.writeUInt32BE(body.length);
+  return Buffer.concat([n, body]);
+};
+/** Who somebody is: the digest of the public key in the certificate. */
+const identity = cert => sha(new X509Certificate(cert).publicKey.export({type: 'spki', format: 'der'}));
+/** An open connection, or the reason why there is none. */
+let dials = 0;
+function dial(s, alpn, options = {}) {
+  // Another address each time, because one address may shake hands twice a second.
+  const localAddress = '127.1.' + (++dials >> 8) + '.' + (dials & 255);
+  return new Promise((done, fail) => {
+    const c = tlsConnect({host, port: s.port, servername: 'coordinator.moenet.test', ALPNProtocols: [alpn], minVersion: 'TLSv1.3',
+      ecdhCurve: 'X25519MLKEM768', rejectUnauthorized: false, localAddress, ...options});
+    let data = Buffer.alloc(0), ended = false, traffic;
+    c.on('keylog', l => { const [name, , key] = l.toString().trim().split(' '); if (name === 'CLIENT_TRAFFIC_SECRET_0') traffic = hex(key); });
+    c.on('data', b => { data = Buffer.concat([data, b]); });
+    c.on('error', fail);
+    c.on('close', () => { ended = true; fail(Error('closed')); });
+    c.on('secureConnect', () => done({
+      c, traffic: () => traffic, send: m => c.write(Buffer.isBuffer(m) ? m : frame(m)), got: () => data.length,
+      pin: identity(c.getPeerCertificate(true).raw),
+      secret: (label, ...context) => c.exportKeyingMaterial(32, label, Buffer.concat(context)),
+      closed: () => until(() => ended, 'connection stayed open'),
+      async next() {
+        await until(() => ended || data.length >= 4 && data.length >= 4 + data.readUInt32BE(), 'no message');
+        if (data.length < 4) return null;
+        const n = 4 + data.readUInt32BE(), m = JSON.parse(data.subarray(4, n));
+        data = data.subarray(n);
+        return m;
+      },
+    }));
+  });
+}
+/** A socket of our own under `dial`, to send records that OpenSSL wouldn't. */
+async function under(s, localAddress) {
+  const sock = connect({port: s.port, host, localAddress}).on('error', () => {});
+  await new Promise(r => sock.once('connect', r));
+  const socket = new Duplex({read() {}, write(b, _, done) { sock.write(b, done); }, final(done) { done(); }});
+  sock.on('data', b => socket.push(b)).on('close', () => socket.destroy());
+  return {sock, socket};
+}
+/** TLS records without content: 31 key updates, then one empty piece of data,
+ *  and so on. rustls accepts any number of them. */
+function empty(secret, seq, count) {
+  const expand = (label, n) => { // HKDF-Expand-Label, one block
+    const l = Buffer.from('tls13 ' + label);
+    return createHmac('sha384', secret).update(Buffer.concat([Buffer.from([0, n, l.length]), l, Buffer.from([0, 1])])).digest().subarray(0, n);
+  };
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const update = i % 32 !== 31, body = Buffer.from(update ? [24, 0, 0, 1, 0, 22] : [23]), iv = Buffer.from(expand('iv', 12));
+    iv.writeUInt32BE((iv.readUInt32BE(8) ^ seq++) >>> 0, 8);
+    const head = Buffer.from([23, 3, 3, 0, body.length + 16]), c = createCipheriv('aes-256-gcm', expand('key', 32), iv).setAAD(head);
+    out.push(head, c.update(body), c.final(), c.getAuthTag());
+    if (update) { secret = expand('traffic upd', 48); seq = 0; }
+  }
+  return Buffer.concat(out);
+}
+const mac = (key, text, exported) => createHmac('sha256', key).update(text).update(exported).digest('hex');
+/** A stranger's valid request with a new key, sent on the connection t. */
+function ask(s, t) {
+  const {privateKey, publicKey} = generateKeyPairSync('ml-dsa-65'), spki = publicKey.export({type: 'spki', format: 'der'});
+  const request = {version: 2, suite: SUITE, public_key: spki.toString('base64'), name: 'x', devices: ['gpu0']};
+  const text = Buffer.concat([t.secret('EXPORTER-moenet-enrol-request/2', hex(s.pin), Buffer.alloc(32)), hex(sha(JSON.stringify(request)))]);
+  t.send({request, signature: sign(null, text, {key: privateKey, context: Buffer.from('moenet-enrol/2')}).toString('base64')});
+  return sha(spki).slice(0, 32);
+}
+/** Everything that a member has, from the files of a real worker. */
+const member = state => {
+  const m = json(own(state, 'member.json'));
+  return {...m, key: readFileSync(own(state, 'worker.key'), 'utf8'), digest: hex(identity(m.certificate))};
+};
+const loginOptions = m => ({ca: m.ca, key: m.key, cert: m.certificate, rejectUnauthorized: true});
+const loginProof = (t, m, who = 'worker', secret = m.secret) =>
+  mac(hex(secret), 'moenet-login/2 ' + who, t.secret('EXPORTER-moenet-login/2', hex(t.pin), m.digest));
+
+const cases = {
+  async 'enrolment, two sessions, refusals and a restart'() {
+    const e = engine('echo'), state = folder('server'), worker = folder('worker');
+    let s = await serve(state);
+    await refused(joining({...s, pin: '0'.repeat(64)}, folder('wrong-pin')), /identity that you pinned/);
+    const d = joining(s, folder('denied'));
+    const other = (await d.line('moenet_code,')).slice(0, 32);
+    await s.line('moenet_pending,' + other);
+    await assert.rejects(s.tell('approve', '0'.repeat(32)), /no pending/);
+    await s.tell('deny', other);
+    await refused(d, /denied or expired/);
+
+    const cards = ['--devices', 'gpu0,gpu1,gpu2'];
+    const id = await enrol(s, worker, 'gpu-1', cards);
+    for (const dir of [own(worker), own(state), own(state, 'authority'), own(state, 'workers')])
+      for (const f of readdirSync(dir)) {
+        const m = statSync(join(dir, f));
+        assert.equal(m.mode & 0o777, m.isDirectory() ? 0o700 : f === 'lock' ? m.mode & 0o777 : 0o600, f);
+      }
+    assert.match(await run('join', '--state', worker, '--server', host + ':' + s.port, '--pin', s.pin, ...cards), /already/);
+    await refused(joining(s, worker, 'other', cards), /settings differ/);
+
+    await refused(await link(s, id, e, {timeout_ms: 1000}), /isn't connected/);
+    const w = work(worker, e);
+    await ready(s, id);
+    await refused(await link(s, id, e, {plan_sha256: '1'.repeat(64)}), /hasn't chosen this plan/);
+    await refused(await link(s, id, e, {peer_sha256: '1'.repeat(64)}), /another identity/);
+    await refused(await link(s, id, e, {worker: '1'.repeat(32)}), /unknown worker/);
+    await refused(await link(s, id, e, {state: folder('none')}), /no running coordinator/);
+    assert.deepEqual(e.events(), []); // nothing started before admission
+    const busy = await link(s, id, e);
+    await ready(s, id, 'running');
+    await refused(await link(s, id, e, {timeout_ms: 1000}), /already runs a session/);
+    // One folder, one program.
+    await refused(work(worker, e), /another moenet program/);
+    await refused(start('serve', '--state', state, '--listen', host + ':0'), /another moenet program/);
+    busy.p.stdin.end(payload);
+    assert.deepEqual((await busy.done).out, Buffer.concat([greeting, payload]));
+    await ready(s, id);
+    await echo(s, id, e);
+
+    // The coordinator is killed. Its worker comes back by itself.
+    await ready(s, id);
+    s.kill('SIGKILL');
+    await s.done;
+    s = await serve(state, s.port);
+    await ready(s, id);
+    await echo(s, id, e);
+    for (const pid of e.events()) gone(Number(pid.slice(4)));
+    await ready(s, id);
+    w.kill('SIGTERM');
+    assert.equal((await w.done).code, 0);
+    assert.equal((await s.stop()).code, 0);
+    assert.deepEqual(readdirSync(own(state)).sort(), ['authority', 'lock', 'workers']);
+
+    // The coordinator lost this worker's record, as after an old backup.
+    rmSync(own(state, 'workers', id + '.json'));
+    s = await serve(state, s.port);
+    // That answer can't be proven, so the worker keeps its files and tries on.
+    const lost = work(worker, e);
+    await lost.line("moenet_offline,the coordinator doesn't know this worker");
+    lost.kill('SIGTERM');
+    assert.equal((await lost.done).code, 0);
+    assert.ok(existsSync(own(worker, 'member.json')));
+    assert.equal(await enrol(s, worker, 'gpu-1', cards), id);
+    assert.equal(readdirSync(own(worker)).filter(f => /^member\..*\.old$/.test(f)).length, 1);
+    await s.stop();
+  },
+
+  async 'a second implementation enrols and logs in'() {
+    const s = await serve(folder('server'));
+    const {privateKey, publicKey} = generateKeyPairSync('ml-dsa-65');
+    const spki = publicKey.export({type: 'spki', format: 'der'}), id = sha(spki).slice(0, 32);
+    const request = {version: 2, suite: SUITE, public_key: spki.toString('base64'), name: 'second', devices: ['gpu0']};
+    const ask = async (change = {}, key = privateKey, context = 'moenet-enrol/2') => {
+      const t = await dial(s, 'moenet-enrol/2');
+      assert.equal(t.pin, s.pin);
+      assert.equal(t.c.getCipher().standardName, 'TLS_AES_256_GCM_SHA384');
+      const r = {...request, ...change};
+      const text = Buffer.concat([t.secret('EXPORTER-moenet-enrol-request/2', hex(s.pin), Buffer.alloc(32)), hex(sha(JSON.stringify(r)))]);
+      return {...t, r, signature: sign(null, text, {key, context: Buffer.from(context)}).toString('base64')};
+    };
+    // Wrong key, wrong purpose, wrong connection, another request.
+    for (const t of [await ask({}, generateKeyPairSync('ml-dsa-65').privateKey), await ask({}, privateKey, 'other')]) {
+      t.send({request: t.r, signature: t.signature});
+      assert.equal(await t.next(), null);
+    }
+    const first = await ask(), second = await ask();
+    second.send({request: second.r, signature: first.signature});
+    assert.equal(await second.next(), null);
+    first.send({request: {...first.r, name: 'renamed'}, signature: first.signature});
+    assert.equal(await first.next(), null);
+    for (const change of [{suite: 'X25519 ECDSA-P256 AES-128-GCM-SHA256'}, {version: 1}]) {
+      const t = await ask(change);
+      t.send({request: t.r, signature: t.signature});
+      assert.equal(await t.next(), null);
+    }
+    assert.deepEqual((await s.list()).pending, []);
+
+    const grant = async () => {
+      const t = await ask();
+      t.send({request: t.r, signature: t.signature});
+      await until(() => s.log.filter(l => l.startsWith('moenet_pending,' + id)).length, 'no request');
+      for (let i = 0; i < 200 && !(await s.list()).pending.length; i++) await delay(10);
+      const approved = s.tell('approve', id).then(v => v, e => e);
+      const {granted} = await t.next();
+      const digest = hex(identity(granted.certificate));
+      return {...t, approved, m: {...granted, digest, key: privateKey.export({type: 'pkcs8', format: 'pem'}),
+        secret: t.secret('EXPORTER-moenet-enrol-secret/2', hex(s.pin), digest).toString('hex')}};
+    };
+    // Gone, silent about its secret, or with the wrong one: not a member.
+    let t = await grant();
+    t.c.destroy();
+    assert.ok(await t.approved instanceof Error);
+    for (const secret of [Buffer.alloc(32), null]) {
+      t = await grant();
+      const exported = t.secret('EXPORTER-moenet-login/2', hex(s.pin), t.m.digest);
+      // null: the coordinator's text instead of the worker's.
+      t.send({proof: mac(secret ?? hex(t.m.secret), secret ? 'moenet-enrol/2 worker' : 'moenet-enrol/2 coordinator', exported)});
+      assert.ok(await t.approved instanceof Error);
+      assert.equal(await t.next(), null);
+      assert.deepEqual((await s.list()).workers, []);
+    }
+    // Its certificate alone is worth nothing.
+    const outsider = await dial(s, 'moenet-tunnel/2', loginOptions(t.m));
+    outsider.send({proof: loginProof(outsider, t.m)});
+    assert.deepEqual(await outsider.next(), {accepted: false, reason: 'unknown'});
+
+    t = await grant();
+    const {m} = t, exported = t.secret('EXPORTER-moenet-login/2', hex(s.pin), m.digest);
+    t.send({proof: mac(hex(m.secret), 'moenet-enrol/2 worker', exported)});
+    assert.deepEqual(await t.next(), {proof: mac(hex(m.secret), 'moenet-enrol/2 coordinator', exported)});
+    assert.equal(await t.approved, 'Approved ' + id);
+    assert.equal((await s.list()).workers[0].id, id);
+
+    const c = new X509Certificate(m.certificate), ca = new X509Certificate(m.ca);
+    assert.ok(c.checkIssued(ca) && c.verify(ca.publicKey) && ca.verify(ca.publicKey) && ca.ca && !c.ca);
+    assert.equal(c.publicKey.asymmetricKeyType, 'ml-dsa-65');
+    assert.equal(c.subjectAltName, 'DNS:worker.moenet.test');
+
+    // Logins with planted errors. Node checks the coordinator's chain too.
+    const open = () => dial(s, 'moenet-tunnel/2', loginOptions(m));
+    const earlier = await open(), recorded = loginProof(earlier, m);
+    for (const proof of [t => loginProof(t, m, 'worker', '00'.repeat(32)), t => loginProof(t, m, 'coordinator'), () => recorded,
+      t => mac(hex(m.secret), 'moenet-enrol/2 worker', t.secret('EXPORTER-moenet-login/2', hex(s.pin), m.digest)),
+      t => mac(hex(m.secret), 'moenet-login/2 worker', t.secret('EXPORTER-moenet-enrol-secret/2', hex(s.pin), m.digest))]) {
+      const t = await open();
+      t.send({proof: proof(t)});
+      assert.deepEqual(await t.next(), {accepted: false, reason: 'proof'});
+      assert.equal(await t.next(), null);
+    }
+    earlier.send({proof: recorded});
+    assert.deepEqual(await earlier.next(), {accepted: true, proof: loginProof(earlier, m, 'coordinator')});
+    // One connection for each worker.
+    const twice = await open();
+    const connected = loginProof(twice, m, 'connected');
+    twice.send({proof: loginProof(twice, m)});
+    assert.deepEqual(await twice.next(), {accepted: false, proof: connected, reason: 'connected'});
+    await s.tell('revoke', id);
+    await earlier.closed();
+    const late = await open();
+    const revoked = loginProof(late, m, 'revoked', mac(hex(m.secret), 'moenet-farewell/2', ''));
+    late.send({proof: loginProof(late, m)});
+    assert.deepEqual(await late.next(), {accepted: false, proof: revoked, reason: 'revoked'});
+    assert.ok(!readFileSync(own(s.state, 'workers', id + '.json'), 'utf8').includes(m.secret));
+    await s.stop();
+    for (const secret of [m.secret, json(own(s.state, 'workers', id + '.json')).request.public_key]) assert.ok(!s.log.join().includes(secret));
+  },
+
+  async 'no side accepts older algorithms'() {
+    const s = await serve(folder('server')), worker = folder('worker');
+    await enrol(s, worker);
+    const m = member(worker);
+    assert.equal(createPrivateKey(m.key).asymmetricKeyType, 'ml-dsa-65');
+    assert.deepEqual(createPublicKey(m.key).export({type: 'spki', format: 'der'}),
+      new X509Certificate(m.certificate).publicKey.export({type: 'spki', format: 'der'}));
+    for (const change of [{ecdhCurve: 'X25519'}, {ecdhCurve: 'P-256'}, {ecdhCurve: 'P-384'}, {ecdhCurve: 'X25519:P-256:P-384'},
+      {ciphers: 'TLS_AES_128_GCM_SHA256'}, {ciphers: 'TLS_CHACHA20_POLY1305_SHA256'}, {minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2'},
+      {sigalgs: 'ecdsa_secp256r1_sha256:ed25519:rsa_pss_rsae_sha256'}])
+      for (const alpn of ['moenet-enrol/2', 'moenet-tunnel/2'])
+        await assert.rejects(dial(s, alpn, {...loginOptions(m), ...change}), JSON.stringify(change));
+    await assert.rejects(dial(s, 'moenet-enroll/1', loginOptions(m)));
+    // A client that guesses X25519 first is asked for the hybrid.
+    (await dial(s, 'moenet-tunnel/2', {...loginOptions(m), ecdhCurve: 'X25519:X25519MLKEM768'})).c.destroy();
+    await s.stop();
+    // This worker and a coordinator with the right certificate, but older algorithms.
+    const identity_ = {key: readFileSync(own(s.state, 'authority/coordinator.key')), cert: readFileSync(own(s.state, 'authority/coordinator.crt')),
+      ca: m.ca, requestCert: true, ALPNProtocols: ['moenet-tunnel/2']};
+    const impostor = async (change, answer) => {
+      let shaken = 0;
+      const fake = tlsServer({minVersion: 'TLSv1.3', ecdhCurve: 'X25519MLKEM768', ...identity_, ...change}, c => {
+        shaken++;
+        c.on('error', () => {});
+        c.once('data', b => {
+          const exported = c.exportKeyingMaterial(32, 'EXPORTER-moenet-login/2', Buffer.concat([hex(s.pin), m.digest]));
+          c.end(frame(answer(JSON.parse(b.subarray(4)).proof, exported)));
+        });
+      });
+      fake.on('tlsClientError', () => {});
+      await new Promise(r => fake.listen(s.port, host, r));
+      const r = await joining(s, worker).done;
+      await new Promise(r => fake.close(r));
+      return {...r, shaken};
+    };
+    const honest = (_, exported) => ({accepted: true, proof: mac(hex(m.secret), 'moenet-login/2 coordinator', exported)});
+    for (const change of [{ecdhCurve: 'X25519'}, {ecdhCurve: 'P-256:P-384'}, {ciphers: 'TLS_AES_128_GCM_SHA256'}]) {
+      const r = await impostor(change, honest);
+      assert.equal(r.code + ' ' + r.shaken, '1 0', JSON.stringify(change));
+    }
+    // The stand-in itself works. Then the right certificate without the secret.
+    const r = await impostor({}, honest);
+    assert.equal(r.code, 0, r.log);
+    for (const answer of [proof => ({accepted: true, proof}), () => ({accepted: true}), () => ({accepted: true, proof: '00'.repeat(32)}),
+      (_, x) => ({accepted: true, proof: mac(Buffer.alloc(32), 'moenet-login/2 coordinator', x)}),
+      (_, x) => ({accepted: true, proof: mac(hex(m.secret), 'moenet-enrol/2 coordinator', x)})]) {
+      const r = await impostor({}, answer);
+      assert.equal(r.code + ' ' + r.shaken, '1 1');
+      assert.match(r.log, /wrong proof|invalid answer/);
+    }
+    // The same for a refusal. None of them ends the worker or costs it a file.
+    const e = engine('echo'), before = readFileSync(own(worker, 'member.json'), 'utf8');
+    for (const answer of [{accepted: false, reason: 'revoked'}, {accepted: false, reason: 'revoked', proof: '00'.repeat(32)}, {accepted: false, reason: 'unknown'}]) {
+      const fake = tlsServer({minVersion: 'TLSv1.3', ecdhCurve: 'X25519MLKEM768', ...identity_}, c => { c.on('error', () => {}); c.once('data', () => c.end(frame(answer))); });
+      fake.on('tlsClientError', () => {});
+      await new Promise(r => fake.listen(s.port, host, r));
+      const w = work(worker, e);
+      await until(() => w.log.filter(l => l.startsWith('moenet_offline,')).length >= 2, 'second try');
+      w.kill('SIGTERM');
+      assert.equal((await w.done).code, 0);
+      await new Promise(r => fake.close(r));
+    }
+    assert.equal(readFileSync(own(worker, 'member.json'), 'utf8'), before);
+  },
+
+  async 'revoking ends a session, and its engine finishes the batch'() {
+    const e = engine('drain'), s = await serve(folder('server')), worker = folder('worker');
+    const id = await enrol(s, worker), w = work(worker, e);
+    await ready(s, id);
+    const l = await link(s, id, e);
+    await until(() => e.events().length, 'engine start');
+    await s.tell('revoke', id);
+    assert.equal((await l.done).code, 1, 'a cut session must not look complete');
+    const stopped = await w.done;
+    assert.equal(stopped.code, 1);
+    assert.match(stopped.log, /revoked this worker/);
+    assert.deepEqual(e.events().slice(1), ['eof', 'drained']);
+    gone(Number(e.events()[0].slice(4)));
+    assert.deepEqual((await s.list()).workers, []);
+    assert.deepEqual(Object.keys(json(own(s.state, 'workers', id + '.json'))), ['request', 'farewell']);
+    await s.stop();
+    // Also after a restart, and the same key can't ask again.
+    const again = await serve(s.state, s.port);
+    assert.match((await work(worker, e).done).log, /revoked this worker/);
+    await run('enrol', '--state', s.state);
+    rmSync(own(worker, 'member.json'));
+    await refused(joining(again, worker), /denied or expired/);
+    await again.stop();
+  },
+
+  async 'lost programs never look like success'() {
+    const e = engine('drain'), s = await serve(folder('server')), worker = folder('worker');
+    const id = await enrol(s, worker);
+    let w = work(worker, e);
+    // The engine's side disappears.
+    await ready(s, id);
+    let l = await link(s, id, e);
+    await until(() => e.events().length, 'engine start');
+    l.kill('SIGKILL');
+    await w.line('moenet_session,failed');
+    assert.deepEqual(e.events().slice(1), ['eof', 'drained']);
+    // The worker's program disappears.
+    await ready(s, id);
+    l = await link(s, id, e);
+    await until(() => e.events().length === 4, 'second engine');
+    w.kill('SIGKILL');
+    assert.equal((await l.done).code, 1);
+    await w.done;
+    // It may start again at once. Its owner stops it in a session: the
+    // engine still finishes.
+    w = work(worker, e);
+    await ready(s, id);
+    const before = e.events().length;
+    l = await link(s, id, e);
+    await until(() => e.events().length > before, 'third engine');
+    w.kill('SIGTERM');
+    assert.equal((await l.done).code, 1);
+    assert.equal((await w.done).code, 0);
+    assert.deepEqual(e.events().slice(-2), ['eof', 'drained']);
+    // An engine that crashes.
+    const c = engine('crash');
+    w = work(worker, c, '--once', 'yes');
+    await ready(s, id);
+    l = await link(s, id, c);
+    l.p.stdin.write(payload);
+    assert.equal((await l.done).code, 1);
+    assert.equal((await w.done).code, 1);
+    // A changed plan file isn't started.
+    w = work(worker, e);
+    await ready(s, id);
+    writeFileSync(e.plan, '{"mode":"echo"}');
+    await refused(await link(s, id, e), /missing or changed/);
+    // An idle worker learns at once that it was revoked.
+    await ready(s, id);
+    await s.tell('revoke', id);
+    assert.match((await w.done).log, /revoked this worker/);
+    await s.stop();
+  },
+
+  async 'a live plan for two workers, refusals, a lost range and an orderly end'() {
+    const s = await serve(folder('server')), GiB = 2 ** 30;
+    const model = join(root, 'model.gguf');
+    writeFileSync(model, 'not a model');
+    const target = sha('the model');
+    const cards = {session: 1, cards: [0, 1, 2].map(i => ({backend: 'hip', product: 'Test card', pci: '0000:0' + i + ':00.0', free: 32 * GiB}))};
+    const set = () => writeFileSync(join(root, 'cards.json'), JSON.stringify(cards));
+    set();
+    const allow = (index, change = {}) => {
+      const file = folder('offer') + '.json';
+      writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
+        device: {backend: 'hip', index, product: 'Test card', pci: cards.cards[index].pci, budget_mib: 24_000},
+        capacity: 65536, available_mib: 4096, ...change}));
+      return ['--offer', file];
+    };
+    const states = [folder('worker'), folder('worker'), folder('worker')], ids = [];
+    for (const [i, w] of states.entries()) ids.push(await enrol(s, w, 'gpu-' + i));
+    const running = states.slice(0, 2).map((w, i) => work(w, {args: allow(i)}));
+    // The third one has another model.
+    running.push(work(states[2], {args: allow(2, {model: {file: model, sha256: '1'.repeat(64)}})}));
+    for (const id of ids) await ready(s, id);
+
+    const plan = (change = {}) => {
+      const file = folder('session') + '.json';
+      writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layers_mib: 16_000,
+        layer_ms: {prompt: 0.8, answer: 0.6}, network: 'wan', timeout_ms: 15_000, required: ids.slice(0, 2),
+        serve: {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
+          stages: [{first: 0, end: 40, device: {}}]}, listen: '127.0.0.1:1'}, ...change}));
+      return start('session', '--state', s.state, '--plan', file);
+    };
+    const events = () => existsSync(join(root, 'events')) ? readFileSync(join(root, 'events'), 'utf8').trim().split('\n').map(JSON.parse) : [];
+    let run = plan();
+    await run.line('moenet_serving,127.0.0.1:1');
+    await run.line('answered,3');
+    assert.match(run.log.join('\n'), new RegExp('moenet_skipped,' + ids[2] + ',another model'));
+    const ranges = run.log.filter(l => l.startsWith('moenet_range,')).map(l => l.split(',').slice(1));
+    assert.equal(ranges.length, 2);
+    assert.equal(ranges[0][2], ranges[1][1]);
+    assert.equal(ranges[1][2], '38');
+    for (const {start: a} of events()) {
+      assert.equal(a.capacity, 32768);
+      assert.equal(a.residual_only, true); // no DFlash2 drafter
+      assert.equal(a.stage.device.budget_mib, 24_000);
+      assert.deepEqual(a.shards, [{file: model, sha256: target}]);
+    }
+    // Nothing that one owner set reaches another: no paths, no addresses.
+    const list = JSON.stringify(await s.list());
+    for (const secret of [model, cards.cards[0].pci]) assert.ok(!list.includes(secret) && !run.log.join().includes(secret));
+    run.kill('SIGTERM');
+    let r = await run.done;
+    assert.equal(r.code, 0, r.log);
+    await until(() => events().filter(e => e.end).length === 2, 'orderly end');
+    for (const {end} of events().filter(e => e.end)) assert.deepEqual([end.batches, end.resets], [24, 3]);
+
+    // One worker disappears and comes back. The engine keeps running, and
+    // uses the same links again.
+    for (const id of ids.slice(0, 2)) await ready(s, id);
+    run = plan();
+    await run.line('answered,3');
+    running[0].kill('SIGKILL');
+    await running[0].done;
+    await run.line('remote_lost,');
+    running[0] = work(states[0], {args: allow(0)});
+    const answers = n => until(() => run.log.filter(l => l === 'answered,3').length === n, 'answers ' + n, 90_000).catch(e => { throw Error(e.message + '\n' + run.log.join('\n')); });
+    await answers(2);
+    assert.equal(run.log.filter(l => l.startsWith('moenet_serving,')).length, 1);
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+
+    // The other one stays away. A third worker takes its layers.
+    for (const id of ids.slice(0, 2)) await ready(s, id);
+    run = plan({required: []});
+    await run.line('answered,3');
+    running[1].kill('SIGKILL');
+    await running[1].done;
+    running[2].kill('SIGTERM');
+    await running[2].done;
+    running[2] = work(states[2], {args: allow(2)});
+    await run.line('moenet_session,changed', 90_000);
+    await answers(2);
+    const last = run.log.filter(l => l.startsWith('moenet_range,')).slice(-2).map(l => l.split(',')[1]);
+    assert.deepEqual(last.sort(), [ids[0], ids[2]].sort());
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+    running[1] = work(states[1], {args: allow(1)});
+
+    // The worker decides itself. These requests don't come from our planner.
+    const before = events().filter(e => e.start).length;
+    const good = {version: 1, family: 'nano', target_sha256: target, first: 17, end: 38, capacity: 32768, network: 'wan', readouts: false};
+    const ask = async (change, digest) => {
+      await ready(s, ids[0]);
+      const assignment = JSON.stringify({...good, ...change});
+      return link(s, ids[0], {sha: digest ?? sha(assignment)}, {assignment});
+    };
+    for (const change of [{capacity: 131072}, {capacity: 30000}, {first: 0}, {first: 6}, {first: 38}, {end: 39}, {end: 40}, {first: 20, end: 20},
+      {target_sha256: '2'.repeat(64)}, {version: 2}, {family: 'flash'}, {network: 'x'}, {exe: '/bin/sh'}, {shards: []}])
+      await refused(await ask(change), /doesn't allow this assignment/);
+    await refused(await ask({}, '3'.repeat(64)), /hasn't chosen this plan/);
+    await refused(await link(s, ids[0], {sha: '3'.repeat(64)}), /hasn't chosen this plan/);
+    // Less memory than the owner allows, then another card in its place.
+    cards.cards[0].free = 2 * GiB;
+    set();
+    await refused(await ask({}), /missing or full/);
+    cards.cards[0].free = 12 * GiB;
+    set();
+    const small = await ask({});
+    small.p.stdin.end();
+    assert.equal((await small.done).code, 0);
+    assert.equal(events().filter(e => e.start).at(-1).start.stage.device.budget_mib, 10 * 1024);
+    cards.cards[0].pci = '0000:09:00.0';
+    set();
+    await refused(await ask({}), /missing or full/);
+    assert.equal(events().filter(e => e.start).length, before + 1);
+
+    // Sessions that can't work end with a reason.
+    for (const [change, why] of [[{layers_mib: 2000}, /5 starts in a row/], [{engine: {file: process.execPath, sha256: '4'.repeat(64)}}, /missing or changed/],
+      [{serve: {remote: []}}, /must not contain/], [{network: 'x'}, /invalid network/], [{timeout_ms: 5}, /between 1000/]])
+      assert.match((r = await plan(change).done).log + r.code, why);
+    for (const w of running) w.kill('SIGTERM');
+    for (const w of running) assert.equal((await w.done).code, 0);
+    await s.stop();
+  },
+
+  async 'the measured link'() {
+    // A way with 20 ms in each direction and 80 Mbit/s back to the coordinator.
+    const s = await serve(folder('server')), open = new Set();
+    const way = (from, to, rate) => {
+      let free = 0;
+      from.on('data', b => {
+        const now = performance.now();
+        free = Math.max(free, now) + (rate ? b.length * 8 / rate / 1000 : 0);
+        setTimeout(() => to.write(b), free - now + 20);
+      });
+      from.on('close', () => setTimeout(() => to.end(), Math.max(free - performance.now(), 0) + 25));
+      from.on('error', () => {});
+    };
+    const proxy = createServer(c => {
+      const d = connect({host, port: s.port});
+      open.add(c);
+      way(c, d, 80);
+      way(d, c);
+    }).listen(0, host);
+    await new Promise(r => proxy.once('listening', r));
+    const worker = folder('worker'), id = await enrol({...s, port: proxy.address().port}, worker);
+    writeFileSync(join(root, 'cards.json'), JSON.stringify({cards: [{backend: 'hip', product: 'Test card', pci: 'x', free: 2 ** 35}]}));
+    const model = join(root, 'model.gguf'), file = folder('offer') + '.json', target = sha('the model');
+    writeFileSync(model, '');
+    writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
+      device: {backend: 'hip', index: 0, product: 'Test card', pci: 'x', budget_mib: 24_000}, capacity: 65536, available_mib: 4096}));
+    const w = work(worker, {args: ['--offer', file]});
+    await ready(s, id);
+    const config = folder('session') + '.json';
+    // Too little memory here, so it only asks and measures.
+    writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layers_mib: 1, layer_ms: {prompt: 1, answer: 1},
+      network: 'wan', timeout_ms: 15_000, serve: {plan: {family: 'nano', capacity: 32768, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40}]}}}));
+    const run = start('session', '--state', s.state, '--plan', config);
+    const [, , , ms, to, back] = (await run.line('moenet_offer,')).split(',').map(parseFloat);
+    console.log('  ' + ms + ' ms, ' + to + ' Mbit/s to the worker, ' + back + ' back');
+    assert.ok(ms > 38 && ms < 60); // timers may fire early
+    assert.ok(back > 50 && back < 100);
+    assert.ok(to > 2 * back);
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+    for (const c of open) c.destroy();
+    await new Promise(r => proxy.close(r));
+  },
+
+  async 'a flood of handshakes slows nobody down'() {
+    const e = engine('echo'), s = await serve(folder('server')), worker = folder('worker'), moved = folder('worker');
+    const id = await enrol(s, worker), other = await enrol(s, moved, 'gpu-2');
+    let w = work(worker, e);
+    await ready(s, id);
+    // A real first message, as anybody can record it.
+    const hello = await new Promise(r => {
+      const q = createServer(c => c.once('data', b => { c.destroy(); q.close(); r(b); })).listen(0, host, () =>
+        tlsConnect({host, port: q.address().port, servername: 'coordinator.moenet.test', ALPNProtocols: ['moenet-enrol/2'],
+          minVersion: 'TLSv1.3', ecdhCurve: 'X25519MLKEM768'}).on('error', () => {}));
+    });
+    let on = false, shaken = 0;
+    const one = ip => {
+      if (!on) return;
+      const c = connect({port: s.port, host, localAddress: ip});
+      let got = false;
+      c.on('error', () => {});
+      c.on('connect', () => c.write(hello));
+      c.on('data', () => { shaken += !got; got = true; c.resetAndDestroy(); });
+      c.on('close', () => setTimeout(one, got ? 0 : 20, ip));
+    };
+    const flood = () => { on = true; for (let i = 0; i < 32; i++) one('127.0.3.' + (1 + i % 8)); };
+    const l = await link(s, id, e, {timeout_ms: 60_000});
+    let n = 0, wake = () => {};
+    l.p.stdout.on('data', b => { n += b.length; wake(); });
+    const have = async want => { while (n < want) await new Promise(r => { wake = r; }); };
+    await have(greeting.length);
+    const median = async () => {
+      const all = [];
+      for (let i = 0; i < 400; i++) {
+        const t = performance.now(), want = n + 49_152;
+        l.p.stdin.write(Buffer.alloc(49_152, 7));
+        await have(want);
+        all.push(performance.now() - t);
+        await delay(3);
+      }
+      return all.sort((a, b) => a - b)[200];
+    };
+    const quiet = await median();
+    flood();
+    const loud = await median(), seconds = 400 * (loud + 3) / 1000;
+    console.log('  48 KiB there and back in ' + quiet.toFixed(2) + ' ms, under attack ' + loud.toFixed(2) + ' ms, ' + shaken + ' handshakes');
+    assert.ok(shaken < 60 + 25 * seconds, shaken + ' handshakes');
+    // A member gets in meanwhile, from its own address or a new one.
+    const t = performance.now(), v = work(moved, e);
+    await ready(s, other);
+    assert.ok(performance.now() - t < 10_000);
+    on = false;
+    l.p.stdin.end();
+    assert.equal((await l.done).code, 0);
+
+    // 64 silent connections take every place for strangers. Members have their own.
+    v.kill('SIGTERM');
+    w.kill('SIGTERM');
+    await Promise.all([v.done, w.done]);
+    let hold = true;
+    const keep = ip => hold && connect({port: s.port, host, localAddress: ip}).on('error', () => {}).on('close', () => setTimeout(keep, 20, ip));
+    for (let i = 0; i < 64; i++) keep('127.0.4.' + (1 + i % 16));
+    await delay(500);
+    await assert.rejects(dial(s, 'moenet-tunnel/2', {...loginOptions(member(worker)), localAddress: '127.0.5.1'}));
+    w = work(worker, e);
+    await w.line('moenet_connected,', 3000);
+    hold = false;
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+  },
+
+  async 'nobody can ask to join while enrolment is closed'() {
+    const s = await serve(folder('server'), 0, null);
+    await s.line('moenet_enrolment,closed');
+    assert.equal((await s.list()).enrolmentSeconds, 0);
+    await refused(joining(s, folder('worker')), /first has to run `moenet-net enrol`/);
+    await assert.rejects(dial(s, 'moenet-enrol/2'));
+    await assert.rejects(dial(s, 'moenet-enrol/2', {ALPNProtocols: ['moenet-tunnel/2', 'moenet-enrol/2']}));
+    await run('enrol', '--state', s.state, '--minutes', '1');
+    assert.ok((await s.list()).enrolmentSeconds > 50);
+    // Strangers' lines can't hide a real request.
+    for (let i = 0; i < 40; i++) await new Promise(r => connect({port: s.port, host, localAddress: '127.0.6.' + (i + 1)}).on('error', () => {}).on('close', r).resume().end('x'));
+    await enrol(s, folder('worker'));
+    // Nor can one address with many requests.
+    for (let i = 0; i < 8; i++) {
+      const t = await dial(s, 'moenet-enrol/2', {localAddress: '127.0.7.1'}), id = ask(s, t);
+      await until(async () => (await s.list()).pending.some(p => p.id === id), 'no request');
+      t.c.destroy();
+      await until(async () => !(await s.list()).pending.length, 'the request stayed');
+    }
+    assert.equal(s.log.filter(l => l.includes(',x,127.0.7.1,')).length, 4);
+    await enrol(s, folder('worker'));
+    // Closing refuses who still waits.
+    const t = await dial(s, 'moenet-enrol/2');
+    await s.line('moenet_pending,' + ask(s, t));
+    assert.match((await run('enrol', '--state', s.state, '--minutes', '0')), /refused: 1/);
+    assert.deepEqual(await t.next(), {});
+    assert.equal(await t.next(), null);
+    assert.deepEqual((await s.list()).pending, []);
+    await refused(joining(s, folder('worker')), /first has to run/);
+    await s.stop();
+  },
+
+  async 'empty records end a stranger, at the door and while it waits'() {
+    const s = await serve(folder('server'));
+    for (const waits of [false, true]) {
+      const {sock, socket} = await under(s, '127.0.8.1'), t = await dial(s, 'moenet-enrol/2', {socket});
+      if (waits) await s.line('moenet_pending,' + ask(s, t));
+      let sent = 0;
+      // One KiB is 38 records, 32 KiB are about 1,200.
+      const all = empty(t.traffic(), waits ? 1 : 0, 4000), ended = new Promise(r => sock.on('close', r));
+      for (; sent < all.length && !sock.destroyed; sent += 540) {
+        sock.write(all.subarray(sent, sent + 540));
+        await delay(2);
+      }
+      assert.ok(sent < (waits ? 20_000 : 60_000), 'took ' + sent + ' bytes');
+      await ended;
+      assert.deepEqual((await s.list()).pending, []);
+    }
+    await s.stop();
+  },
+
+  async 'strangers get nothing and cost little'() {
+    const e = engine('echo'), s = await serve(folder('server')), worker = folder('worker');
+    const id = await enrol(s, worker), w = work(worker, e);
+    await ready(s, id);
+    const peak = () => Number(/VmHWM:\s+(\d+)/.exec(readFileSync('/proc/' + s.p.pid + '/status', 'utf8'))[1]);
+    await echo(s, id, e);
+    const before = peak();
+    const raw = (data, from) => new Promise(r => {
+      const c = connect({port: s.port, host, localAddress: from});
+      c.on('data', () => {});
+      c.on('error', () => {});
+      c.on('close', r);
+      if (data) c.write(data);
+    });
+    // Four quiet connections from one address, the fifth is closed at once.
+    const t = performance.now(), quiet = [1, 2, 3, 4].map(() => raw(null, '127.0.0.9'));
+    await delay(200);
+    await raw(null, '127.0.0.9');
+    assert.ok(performance.now() - t < 3000);
+    await ready(s, id);
+    await echo(s, id, e); // others are served meanwhile
+    await Promise.all(quiet);
+    const waited = performance.now() - t;
+    assert.ok(waited > 2500 && waited < 6000, 'silent connections ended after ' + waited);
+    for (let i = 0; i < 600; i++) {
+      const n = i % 3 ? 60 : 20_000, data = randomBytes(n);
+      if (i % 2) data.set([22, 3, 1, n - 5 >> 8, n - 5 & 255]);
+      await raw(data, '127.0.1.' + (1 + i % 200));
+    }
+    // Inside TLS, without a certificate.
+    let from = 0;
+    for (const data of [Buffer.from([255, 255, 255, 255]), Buffer.from([0, 0, 48, 1]), Buffer.alloc(4), frame('{}'),
+      frame({request: {}, signature: ''}), frame('['.repeat(8000)), randomBytes(500)])
+      for (const alpn of ['moenet-enrol/2', 'moenet-tunnel/2']) {
+        const t = await dial(s, alpn, {localAddress: '127.0.2.' + ++from});
+        t.send(data);
+        await t.closed();
+        assert.equal(t.got(), 0);
+      }
+    const list = await s.list();
+    assert.ok(list.refusedConnections > 500);
+    assert.deepEqual(list.pending, []);
+    assert.ok(s.log.length < 120, 'strangers wrote ' + s.log.length + ' log lines');
+    console.log('  peak memory ' + before + ' KiB before, ' + peak() + ' KiB after');
+    assert.ok(peak() - before < 24_000);
+    await ready(s, id);
+    await echo(s, id, e);
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+    const private_ = [member(worker).secret, ...['ca', 'coordinator'].map(k => readFileSync(own(s.state, 'authority', k + '.key'), 'utf8').split('\n')[1])];
+    for (const x of private_) assert.ok(!(s.log.join() + w.log.join()).includes(x));
+  },
+};
+
+try {
+  for (const [name, test] of Object.entries(cases)) {
+    if (!name.includes(process.env.ONLY ?? '')) continue;
+    const t = performance.now();
+    const end = new AbortController();
+    const late = delay(200_000, null, {signal: end.signal}).then(() => assert.fail(name + ' takes too long'));
+    late.catch(() => {});
+    await Promise.race([test(), late]);
+    end.abort();
+    console.log('Passed ' + name + ' (' + ((performance.now() - t) / 1000).toFixed(1) + ' s)');
+  }
+} finally {
+  await Promise.all([...children].map(p => new Promise(r => { p.once('close', r); p.kill('SIGKILL'); })));
+  rmSync(root, {recursive: true, force: true});
+}

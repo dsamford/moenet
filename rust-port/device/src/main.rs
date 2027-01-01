@@ -1,7 +1,10 @@
 //! Direct Rust GPU worker. No Moenet library or system compiler at runtime.
+#[cfg(feature = "bounds")]
+mod bounds_check;
 #[cfg(feature = "cuda")]
 mod cuda;
 // The proof statement and executable use the same remainder expression.
+mod arena_map;
 #[allow(clippy::manual_is_multiple_of)]
 #[path = "../../device_bounds.rs"]
 mod device_bounds;
@@ -17,6 +20,8 @@ mod private;
 #[cfg(feature = "qualification")]
 mod resident_check;
 mod stage;
+#[cfg(all(feature = "cuda", feature = "qualification"))]
+mod step_check;
 include!("../../file_runner.rs");
 
 #[cfg(test)]
@@ -31,6 +36,10 @@ fn main() -> Result<()> {
     }
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
+        #[cfg(feature = "bounds")]
+        [cmd, model, widths @ ..] if cmd == "bounds" && widths.len() < 2 => {
+            bounds_check::run(Path::new(model), widths.first().map(String::as_str))
+        }
         [cmd, plan] if cmd=="prefill" => prefill::serve(Path::new(plan)),
         #[cfg(feature = "qualification")]
         [cmd,eager,paged,dir] if cmd=="resident-check"=>resident_check::run(Path::new(eager),Path::new(paged),Path::new(dir)),
@@ -57,6 +66,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         [cmd, backend, rest @ ..] if cmd == "check" => stage::operators::run(backend, rest),
+        #[cfg(all(feature = "cuda", feature = "qualification"))]
+        [cmd, plan] if cmd == "steps" => step_check::run(Path::new(plan)),
         [cmd, plan, path] if cmd == "run" => {
             let f = File::open(plan).map_err(|_| "cannot read plan")?;
             // One million decimal token IDs and ordinary JSON indentation.

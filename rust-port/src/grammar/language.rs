@@ -5,20 +5,23 @@ use super::{pattern, Error};
 use std::collections::HashMap;
 
 const NODES: usize = 1 << 15;
-const STATES: usize = 1 << 12;
+const STATES: usize = 1 << 13;
 /// For all automata of a schema, in steps of some nanoseconds.
 pub(super) const WORK: usize = 1 << 22;
 
 enum Node {
     Split(Vec<u32>),
     Chars(Class, u32),
-    /// The end of the expression with this number.
+    /// Goes on only at the beginning or at the end of the text.
+    Edge(bool, u32),
+    /// The end of the condition with this number.
     End(u32),
 }
 pub(super) struct Language {
     /// Where the characters of each state lead. Together they are all.
     pub next: Vec<Vec<(Class, u32)>>,
-    /// Bit n: the text so far fits expression n.
+    /// Bit n: the text so far meets all conditions of pattern n. With limits
+    /// for the length, the bit behind the patterns tells that it is within.
     pub fits: Vec<u32>,
 }
 fn large<T>() -> Result<T, Error> {
@@ -30,10 +33,11 @@ fn large<T>() -> Result<T, Error> {
 pub(super) fn any(min: u32, max: u32) -> Expr {
     Expr::Repeat(Box::new(Expr::Chars(complement(vec![]))), min, max)
 }
-/// What a pattern of a schema fits, as an expression over characters.
-pub(super) fn of(text: &str) -> Result<Expr, Error> {
-    let chars = |c: &Class| Expr::Chars(c.clone());
-    pattern::parse(text, (0, UNLIMITED), &chars, &any(0, UNLIMITED))
+/// Expressions that a text must fit, or must not, all together.
+pub(super) type Conditions = Vec<(Expr, bool)>;
+/// What a pattern of a schema fits. ^ and $ may stand everywhere in it.
+pub(super) fn of(text: &str) -> Result<Conditions, Error> {
+    pattern::conditions(text, &any(0, UNLIMITED))
 }
 
 fn add(nodes: &mut Vec<Node>, n: Node) -> Result<u32, Error> {
@@ -75,6 +79,7 @@ fn build(nodes: &mut Vec<Node>, e: &Expr, next: u32) -> Result<u32, Error> {
             }
             Ok(at)
         }
+        Expr::Edge(end) => add(nodes, Node::Edge(*end, next)),
         Expr::Token { .. } | Expr::Rule(_) | Expr::Members(_) => {
             Err(Error::Grammar("pattern: unsupported here".into()))
         }
@@ -82,18 +87,36 @@ fn build(nodes: &mut Vec<Node>, e: &Expr, next: u32) -> Result<u32, Error> {
 }
 
 impl Language {
-    pub(super) fn new(all: &[Expr], left: &mut usize) -> Result<Self, Error> {
-        if all.len() > 32 {
+    pub(super) fn new(
+        all: &[Conditions],
+        length: (u32, u32),
+        left: &mut usize,
+    ) -> Result<Self, Error> {
+        if all.len() > 31 {
             return large();
         }
         let (mut nodes, mut starts) = (vec![], vec![]);
-        for (i, e) in all.iter().enumerate() {
-            let end = add(&mut nodes, Node::End(i as u32))?;
-            starts.push(build(&mut nodes, e, end)?);
+        // For each pattern its conditions, and how they must turn out.
+        let (mut parts, mut count) = (vec![], 0);
+        for all in all {
+            let (mut mask, mut wanted) = (0u64, 0u64);
+            for (e, must) in all {
+                if count == 64 {
+                    return large();
+                }
+                let end = add(&mut nodes, Node::End(count))?;
+                starts.push(build(&mut nodes, e, end)?);
+                mask |= 1 << count;
+                wanted |= (*must as u64) << count;
+                count += 1;
+            }
+            parts.push((mask, wanted));
         }
+        let begins = nodes.iter().any(|n| matches!(n, Node::Edge(false, _)));
         let mut work = *left;
-        // The reading nodes that these lead to.
-        let close = |mut open: Vec<u32>, work: &mut usize| {
+        // What these lead to without a character. An end of the text that the
+        // pattern wants stays there.
+        let close = |mut open: Vec<u32>, first: bool, work: &mut usize| {
             let mut seen = vec![false; nodes.len()];
             let mut out = vec![];
             while let Some(n) = open.pop() {
@@ -102,6 +125,8 @@ impl Language {
                 }
                 match &nodes[n as usize] {
                     Node::Split(to) => open.extend(to),
+                    Node::Edge(false, to) if first => open.push(*to),
+                    Node::Edge(false, _) => {}
                     _ => out.push(n),
                 }
             }
@@ -109,26 +134,54 @@ impl Language {
             out.sort_unstable();
             out
         };
+        // The patterns that a text fits if it ends here.
+        let ends = |mut open: Vec<u32>, first: bool| {
+            let (mut seen, mut met) = (vec![], 0u64);
+            while let Some(n) = open.pop() {
+                match &nodes[n as usize] {
+                    Node::End(i) => met |= 1 << i,
+                    Node::Chars(..) => {}
+                    Node::Edge(false, _) if !first => {}
+                    _ if seen.contains(&n) => {}
+                    Node::Split(to) => {
+                        seen.push(n);
+                        open.extend(to);
+                    }
+                    Node::Edge(_, to) => {
+                        seen.push(n);
+                        open.push(*to);
+                    }
+                }
+            }
+            let all = parts.iter().enumerate();
+            all.fold(0, |out, (i, p)| out | ((met & p.0 == p.1) as u32) << i)
+        };
         let mut me = Self {
             next: vec![],
             fits: vec![],
         };
-        let start = close(starts, &mut work);
-        let mut known = HashMap::from([(start.clone(), 0u32)]);
-        let mut sets = vec![start];
+        let start = close(starts, true, &mut work);
+        // Characters so far, as far as they matter.
+        let (min, max) = length;
+        let most = if max == UNLIMITED { min } else { max + 1 };
+        let mut known = HashMap::new();
+        // With a ^ inside, nothing returns to the beginning.
+        if !begins {
+            known.insert((start.clone(), 0), 0u32);
+        }
+        let mut sets = vec![(start, 0)];
         while me.next.len() < sets.len() {
-            let set = sets[me.next.len()].clone();
-            let (mut fits, mut cuts, mut reads) = (0, vec![0, 0x11_0000], vec![]);
-            for n in set {
-                match &nodes[n as usize] {
-                    Node::End(i) => fits |= 1 << i,
-                    Node::Chars(c, to) => {
-                        cuts.extend(c.iter().flat_map(|r| [r.0, r.1 + 1]));
-                        reads.push((c, *to));
-                    }
-                    Node::Split(_) => {}
+            let (set, count) = sets[me.next.len()].clone();
+            let within = length != (0, UNLIMITED) && min <= count && count <= max;
+            let count = most.min(count + 1);
+            let (mut cuts, mut reads) = (vec![0, 0x11_0000], vec![]);
+            for &n in &set {
+                if let Node::Chars(c, to) = &nodes[n as usize] {
+                    cuts.extend(c.iter().flat_map(|r| [r.0, r.1 + 1]));
+                    reads.push((c, *to));
                 }
             }
+            let fits = ends(set, me.next.is_empty()) | (within as u32) << all.len();
             cuts.sort_unstable();
             cuts.dedup();
             let mut next: Vec<(Class, u32)> = vec![];
@@ -139,12 +192,15 @@ impl Language {
                     c.get(i).is_some_and(|r| r.0 <= part[0])
                 };
                 let to = reads.iter().filter(|r| holds(r.0)).map(|r| r.1).collect();
-                let to = close(to, &mut work);
+                let to = match count <= max {
+                    true => close(to, false, &mut work),
+                    false => vec![],
+                };
                 if work == 0 || sets.len() > STATES {
                     return large();
                 }
                 let new = sets.len() as u32;
-                let id = *known.entry(to).or_insert_with_key(|k| {
+                let id = *known.entry((to, count)).or_insert_with_key(|k| {
                     sets.push(k.clone());
                     new
                 });

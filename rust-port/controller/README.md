@@ -1,0 +1,187 @@
+# moenet-net
+
+Joins computers for the Rust engine. The coordinator has one open port. Workers connect to it, so they need none. The owner of the coordinator approves every worker.
+
+**Fit for the internet on Linux, for a small group of machines that you know.** That is the result of a second AI agent, which reviewed the state of commit `7242706` in three rounds, with attacks. What came later has had no outside review yet: the engine stays loaded after a lost worker, expired workers renew within 10 s, and the engine ends through its input.
+
+What nobody has done yet: a human cryptographer hasn't looked at it, it has never run on Windows, and no session has crossed the internet. It has carried real sessions of the whole Nano model between two Radeon AI PRO R9700 cards in one computer, over loopback, with the same tokens as a local run with 32-bit links. That worked with a simulated delay of 42 ms too.
+
+The review's conditions:
+
+- Open enrolment only while you expect somebody.
+- Compare the pin and the worker's code over a channel that you trust.
+- Revoke a lost or stolen machine at once.
+- The coordinator needs the real source addresses and a correct clock.
+
+The cryptography comes from [`moenet-tls`](../tls/README.md).
+
+## Use
+
+On the coordinator:
+
+```
+moenet-net serve --state DIR --listen 0.0.0.0:18442
+```
+
+It prints its pin, the SHA-256 value of its public key. Give that and the address to the worker's owner over a channel you trust. Nobody can ask to join until you open enrolment, for 10 minutes or up to 60:
+
+```
+moenet-net enrol --state DIR --minutes 10
+```
+
+`--minutes 0` closes it and refuses the requests that still wait. Otherwise they may wait for five minutes more. Enrolled workers don't need it. On the worker:
+
+```
+moenet-net join --state DIR --server HOST:18442 --pin SHA256 --name NAME --devices gpu0
+```
+
+It shows a code of 32 digits. The coordinator's owner compares it with the worker's owner and approves it within five minutes:
+
+```
+moenet-net list    --state DIR
+moenet-net approve --state DIR --worker CODE
+```
+
+Then the worker waits for sessions. Its owner names the engine worker and its plan with their SHA-256 values. The coordinator can't choose either.
+
+```
+moenet-net work --state DIR --exe FILE --exe-sha256 SHA256 --plan FILE --plan-sha256 SHA256
+```
+
+The engine starts `moenet-net LINK.json` for a remote part, and uses its standard input and output like those of [`moenet-transport`](../transport/README.md):
+
+```json
+{"direction":"dial","protocol":"moenet-prefill/2","plan_sha256":"...","peer_sha256":"...",
+ "state":"DIR","worker":"CODE","timeout_ms":60000}
+```
+
+`peer_sha256` is the worker's `fingerprint` in `list`. Further commands are `deny`, `revoke` and `stop`. Revoking ends a running session at once, and the engine worker still finishes its current batch.
+
+## Live plans
+
+Instead of one fixed plan, a worker's owner can set limits, and the coordinator divides the layers.
+
+**On the worker,** `moenet-net work --state DIR --offer OFFER.json`:
+
+```json
+{"engine":{"file":"/opt/moenet/moenet-gpu","sha256":"..."},
+ "model":{"file":"/models/nano.gguf","sha256":"..."},
+ "device":{"backend":"hip","index":0,"product":"...","pci":"0000:03:00.0","budget_mib":28000},
+ "capacity":65536,"available_mib":8192,"layer_ms":{"prompt":0.8,"answer":0.6}}
+```
+
+Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is the largest context that this worker accepts. `layer_ms` is optional: the time of one layer for 16 prompt rows, and for a short batch of an answer. The coordinator learns the product name, the usable memory, the context, these times and the SHA-256 values. It never learns paths or the PCI address.
+
+**On the coordinator,** with `serve` running, `moenet-net session --state DIR --plan SESSION.json`:
+
+```json
+{"engine":{"file":"/opt/moenet/moenet-gpu","sha256":"..."},
+ "serve":{"plan":{"family":"nano","capacity":65536,"stages":[...]},"listen":"127.0.0.1:8600"},
+ "layers_mib":14000,"layer_ms":{"prompt":0.8,"answer":0.6},"network":"wan","timeout_ms":300000,
+ "required":["CODE"]}
+```
+
+`serve` is the engine's own configuration, with one stage for all 40 blocks and without `remote`. `layers_mib` is the memory on this card for routed layers. `network` is `wan` (8-bit values between machines) or `lan` (32-bit values). Workers in `required` have to take part. Others are used if that helps.
+
+1. The program asks each waiting worker for its offer, and measures round trip and speed with about 4 MB in each direction.
+2. It looks for the chain with the best mix of prompt and answer speed. Memory needs are estimates here. Each engine checks its own exactly, before it loads anything.
+3. It writes the engine's configuration and one link file per worker, and starts `moenet-gpu serve`. `moenet_serving,ADDRESS` means that all machines are ready.
+4. Each worker checks its part against the offer: same model, whole layers, a context that it allows, enough free memory now. Only then does it write the engine's start file.
+5. If a worker is lost, the running answer fails, and the engine keeps its own layers. For the next request it starts all links again. If the worker stays away for 30 s and the connected workers can hold all layers, the program ends the engine in order and starts it with a new plan. Otherwise it waits. Five failed starts in a row end it. No batch is sent twice.
+
+Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because a card may be working.
+
+**What has run with the real engine.** This needs a `moenet-gpu` whose `serve` accepts `remote`. On 1 January 2027 it ran the whole Nano model on two R9700 cards in one computer, one of them as the worker:
+
+- Over loopback with 32-bit links, a first answer and a continued chat had the same tokens as a local run.
+- The worker stopped between two answers and came back. The engine on the coordinator kept its layers, and the next answer had the same tokens again.
+- With a simulated delay of 42 ms, the tokens were the same with 32-bit links. 8-bit links worked too, where small differences are normal.
+- The first runs ended the engine with a signal and got an error at the end of each session. Since then the engine ends through its input. Two more sessions ended in order, one of them during an answer.
+
+Two limits showed up. Answers over loopback took 22-24 ms per token instead of 16 ms. And with a worker, each request reads its whole prompt again: a continued chat of 6,000 tokens took 28 s to its first new token instead of 4 s.
+
+Not tried yet: a real internet connection, a limited bandwidth, more than one real worker, other cards than the R9700, and a card that fails in the middle of an answer. Two workers, lost connections and refusals are tested with [a stand-in](tests/engine.cjs) without model and card.
+
+## What protects a connection
+
+| | |
+|---|---|
+| Version | TLS 1.3, without tickets or early data |
+| Key exchange | X25519MLKEM768 only |
+| Certificates and signatures | ML-DSA-65 only |
+| Cipher | AES-256-GCM with SHA-384 |
+| Codes, fingerprints, second proof | SHA-256 and HMAC-SHA-256 |
+
+There is no fallback. All of this is in [`src/crypto.rs`](src/crypto.rs). The enrolment record names the algorithms, and the protocol name and the folder `enrolment-2` carry the version. So other algorithms later mean a new enrolment, not a new program. Members of moenet's Node build have P-256 keys. Today this program can't take their enrolment over. That comes as the next change, without a new approval.
+
+### Enrolment and login, exactly
+
+`C` and `W` are the SHA-256 values of the coordinator's and the worker's public key (SubjectPublicKeyInfo, DER), `0` is 32 zero bytes, `|` joins bytes. `X(label, context)` is 32 bytes from the TLS 1.3 exporter of this connection. `H` is HMAC-SHA-256. Messages are JSON after a 32-bit big-endian length, at most 12 KiB before approval and 64 KiB after it. Length 0 is a sign of life.
+
+Enrolment, protocol `moenet-enrol/2`. The worker checks `C` against the pin before it sends anything.
+
+1. Worker: the request and an ML-DSA-65 signature with context `moenet-enrol/2` over `X("EXPORTER-moenet-enrol-request/2", C | 0) | SHA-256(request)`. The digest covers the request's compact JSON with its fields in the given order.
+2. The owner approves the code, which is the first half of the SHA-256 of the worker's public key. The coordinator sends the worker's certificate and its authority. The worker checks that this authority signed itself, the new certificate and the one that the coordinator showed.
+3. Both take `secret = X("EXPORTER-moenet-enrol-secret/2", C | W)`. It is never sent. Each saves it with mode 0600.
+4. With `x = X("EXPORTER-moenet-login/2", C | W)`, the worker sends `H(secret, "moenet-enrol/2 worker" | x)` once its files are saved. Only then does the coordinator save and admit it, and answers with `H(secret, "moenet-enrol/2 coordinator" | x)`.
+
+Login, protocol `moenet-tunnel/2`, with certificates on both sides:
+
+1. Worker: `H(secret, "moenet-login/2 worker" | x)`.
+2. Coordinator: `H(secret, "moenet-login/2 coordinator" | x)`, or a refusal. Nothing else is sent or accepted before.
+
+Two refusals are proven too: `connected` with `H(secret, "moenet-login/2 connected" | x)`, and `revoked` with `H(farewell, "moenet-login/2 revoked" | x)`. `farewell = H(secret, "moenet-farewell/2")` is all that the coordinator keeps of a revoked worker's secret. `unknown` and `proof` can't be proven, because the two sides share no secret then. So the worker doesn't rely on them: it keeps its files and tries again.
+
+Proofs are compared in constant time. A proof from another connection, the other side or another step doesn't match. Revoking deletes the secret, and the same key can't enrol again.
+
+### Renewal
+
+Certificates last 30 days and are renewed by themselves after 15. **The keys stay, only the dates change.** What people compared is the public key, so the pin, the worker's code and the shared secret stay valid. A new key would prove nothing more, because only the old one could vouch for it. To change a key, enrol again in a new folder.
+
+- A worker gets its new certificate on its waiting connection, where both sides have already proven their key and the secret. It accepts it only for its own key, from the same authority key, and if it ends no earlier. Until it is saved, the old one stays in use.
+- The coordinator renews its own certificates at the start and every minute if it is time, also if they have expired. Running sessions go on.
+- A worker may come back up to 180 days after its certificate ended. It still has to prove its key and the secret, and it gets nothing but a new certificate until it has saved that. Meanwhile `list` shows it as `renewing`. After 180 days, or if it is revoked, only a new enrolment in a new folder helps.
+- **After you restore the coordinator's folder from a backup, revoke again.** A worker that was revoked after the backup is a member again. The program can't notice that, because everything it knows is in this folder.
+- A stolen worker folder also renews itself. It works until you revoke the worker.
+- A wrong clock on either side only delays this. Both programs keep trying, and check their certificates every minute.
+
+### Strangers
+
+Strangers are handled on a thread of their own, and sessions on another. A stranger gets no expensive step before it sent a complete first message.
+
+| At most | Strangers | Members' last addresses |
+|---|---|---|
+| Connections before login | 64, 4 per address, 16 per IPv6 /48 | 64 more, 16 per address |
+| Handshakes per second | 20, 2 per address or /48 | 20 more, 10 per address |
+| Time for the first message | 3 s | 3 s |
+| Time for the login after it | 10 s | 10 s |
+| Bytes before the login | 32 KiB | 32 KiB |
+
+A request that waits for its approval stays on the strangers' thread too, and may send 1 KiB more.
+
+IPv6 addresses count as one per /64. Short bursts may be larger: 40 handshakes together and 10 for one address.
+
+The program also turns off crash files, and keeps secrets in memory that is wiped after use. Copies that the compiler, rustls or the allocator make can't be ruled out.
+
+## Limits
+
+- 16 requests may wait, 2 per address or IPv6 /48, and 256 workers may be members, revoked ones included. While enrolment is open, 8 strange addresses can take all places for requests. Close it, or open it for a short time only.
+- About 16 or more attacking addresses can keep out a member **whose address has just changed**. Members at their last address have places of their own. An attacker in the same home or behind the same provider's shared address also gets them.
+- All limits need the real addresses. Behind a proxy or a router that replaces them, everybody shares one address.
+- Strangers can't end a session in use, and the program's own limits keep handshakes from slowing it. They can still fill your internet connection, or the system's queue for new connections. Only a firewall helps against that. Allow just the homes you know.
+- Windows: the code passes the compiler's checks for `x86_64-pc-windows-msvc`. **It has never been linked or run there, so don't use it there yet.** That covers the rights of the state folder, which are now checked at every start, the local control channel and stopping. Crash files are left to the Windows settings.
+- Live plans: Nano with the MXFP4 file, one card per worker and at most 8 workers in a chain. A computer with several cards runs one `work` per card, each with its own enrolment.
+- The coordinator and the workers need engines with the same message version (`moenet-gpu version`). Engines without this command have to be the same file.
+- If `moenet-net session` is killed, its engine goes on. End that engine before the next start.
+
+## Checks
+
+The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. Memory estimates, TLS, files, JSON and timing are outside the proofs.
+
+```
+cargo +1.97.1 test --locked --manifest-path rust-port/controller/Cargo.toml
+cargo +1.97.1 build --release --locked --manifest-path rust-port/controller/Cargo.toml
+node rust-port/controller/tests/loopback.mjs PATH/moenet-net     # Node 24.8 or later
+```
+
+The last one contains a second worker, written with OpenSSL, that follows the description above. It also tries wrong secrets, reflected and recorded proofs, older algorithms, and a flood of handshakes during a session.

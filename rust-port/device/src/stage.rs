@@ -391,7 +391,7 @@ fn layout_sized(
     let mut alloc = |n: u32| -> Result<u32> {
         let (start, end) =
             reserve(cursor, u64::from(n)).ok_or("GPU arena exceeds 32-bit word index")?;
-        cursor = end;
+        cursor = crate::arena_map::after(cursor, start, end);
         Ok(start)
     };
     let group_words = if j > 160 {
@@ -810,6 +810,7 @@ impl Engine {
         }
         let fusion = graph::Fusion::select(&gpu, matrix)?;
         eprintln!("kernel_fusion,{fusion:?}");
+        crate::arena_map::publish(plan.words)?;
         let arena = gpu.alloc(plan.words as usize * 4)?;
         let dummy = gpu.alloc(4)?;
         Ok(Self {
@@ -1250,6 +1251,30 @@ impl Segment {
         Ok(std::mem::take(
             self.ctx.taps.as_mut().ok_or("readouts disabled")?,
         ))
+    }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn set_steps(&mut self, mode: crate::cuda::step::Mode) -> Result<()> {
+        self.ctx
+            .gpu
+            .cuda_mut()
+            .ok_or("the step comparison needs a CUDA stage")?
+            .set_steps(mode)
+    }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn host_cost(&mut self) -> [u64; 3] {
+        self.ctx.gpu.cuda_mut().map_or([0; 3], |g| g.host_cost())
+    }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn card(&self) -> String {
+        self.ctx.gpu.name().to_string()
+    }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn kernels(&self) -> &'static str {
+        if self.ctx.matrix {
+            "matrix"
+        } else {
+            "direct"
+        }
     }
     pub fn reset(&mut self) -> Result<()> {
         self.ctx.gpu.finish()?;
@@ -1889,6 +1914,7 @@ mod tests {
             },
         )?;
         let s = plan.s;
+        crate::arena_map::publish(plan.words)?;
         let arena = gpu.alloc(plan.words as usize * 4)?;
         let dummy = gpu.alloc(4)?;
         let mut e = Engine {

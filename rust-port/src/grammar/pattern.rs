@@ -1,5 +1,6 @@
 //! Regular expressions as JSON Schema uses them, as a grammar. They read each
-//! byte once. What needs more than that, such as lookahead, is refused.
+//! byte once. `conditions` is for the automaton of `language`, which can also
+//! do ^ and $ inside a pattern, and a lookahead at its beginning.
 use super::program::{complement, normal, Class, Expr, UNLIMITED};
 use super::Error;
 
@@ -12,6 +13,8 @@ enum Part {
     Repeat(Box<Part>, u32, u32),
     Start,
     End,
+    /// What must follow here, or must not.
+    Ahead(bool, Vec<Vec<Part>>),
 }
 
 struct Parser<'a> {
@@ -87,6 +90,14 @@ impl Parser<'_> {
                     if self.eat('?') {
                         match self.text.next() {
                             Some(':') => {}
+                            Some(c @ ('=' | '!')) => {
+                                let all = self.alternatives(depth + 1)?;
+                                if !self.eat(')') {
+                                    return fail("missing )");
+                                }
+                                out.push(Part::Ahead(c == '=', all));
+                                continue;
+                            }
                             Some('<')
                                 if self
                                     .text
@@ -95,7 +106,7 @@ impl Parser<'_> {
                             {
                                 while self.text.next().is_some_and(|c| c != '>') {}
                             }
-                            _ => return fail("lookahead, lookbehind and flags are not supported"),
+                            _ => return fail("lookbehind and flags are not supported"),
                         }
                     }
                     let all = self.alternatives(depth + 1)?;
@@ -241,7 +252,7 @@ fn size(p: &Part) -> (u64, u64) {
             let (a, b) = size(p);
             ((a * *min as u64).min(MANY), (b * *max as u64).min(MANY))
         }
-        Part::Start | Part::End => (0, 0),
+        Part::Start | Part::End | Part::Ahead(..) => (0, 0),
     }
 }
 fn length(seq: &[Part]) -> (u64, u64) {
@@ -334,6 +345,64 @@ pub(super) fn search(text: &str) -> Result<Expr, Error> {
     }
     inside(&[group], &|c| Expr::Chars(c.clone()))
 }
+const AHEAD: &str = "lookahead is supported only after a ^ at the beginning";
+
+/// Expressions that a text must fit, or must not, to match the pattern.
+pub(super) fn conditions(text: &str, any: &Expr) -> Result<Vec<(Expr, bool)>, Error> {
+    let mut p = Parser {
+        text: text.chars().peekable(),
+    };
+    let mut all = p.alternatives(0)?;
+    if p.text.next().is_some() {
+        return fail("unexpected )");
+    }
+    let mut out = vec![];
+    if let [seq] = &mut all[..] {
+        let front = |p: &&Part| matches!(p, Part::Start | Part::Ahead(..));
+        let n = seq.iter().take_while(front).count();
+        if seq[..n].iter().any(|p| matches!(p, Part::Start)) {
+            for p in seq.splice(..n, [Part::Start]) {
+                if let Part::Ahead(must, all) = p {
+                    let found = Expr::Seq(vec![edged(&[Part::Group(all)])?, any.clone()]);
+                    out.push((found, must));
+                }
+            }
+        }
+    }
+    let ways = all.iter().map(|seq| {
+        let mut parts = vec![];
+        if !matches!(seq.first(), Some(Part::Start)) {
+            parts.push(any.clone());
+        }
+        parts.push(edged(seq)?);
+        if !matches!(seq.last(), Some(Part::End)) {
+            parts.push(any.clone());
+        }
+        Ok(Expr::Seq(parts))
+    });
+    out.push((Expr::Alt(ways.collect::<Result<_, Error>>()?), true));
+    Ok(out)
+}
+/// As an expression with ^ and $ as they stand.
+fn edged(seq: &[Part]) -> Result<Expr, Error> {
+    let one = |p: &Part| -> Result<Expr, Error> {
+        Ok(match p {
+            Part::Chars(c) => Expr::Chars(c.clone()),
+            Part::Group(all) => {
+                let all = all.iter().map(|s| edged(s));
+                Expr::Alt(all.collect::<Result<_, _>>()?)
+            }
+            Part::Repeat(p, min, max) => {
+                Expr::Repeat(Box::new(edged(std::slice::from_ref(p))?), *min, *max)
+            }
+            Part::Start => Expr::Edge(false),
+            Part::End => Expr::Edge(true),
+            Part::Ahead(..) => return fail(AHEAD),
+        })
+    };
+    let all = seq.iter().map(one);
+    Ok(Expr::Seq(all.collect::<Result<_, _>>()?))
+}
 fn whole(all: &[Vec<Part>], chars: &dyn Fn(&Class) -> Expr, any: &Expr) -> Result<Expr, Error> {
     let mut out = vec![];
     for mut seq in all.iter().map(|s| &s[..]) {
@@ -373,6 +442,7 @@ fn inside(seq: &[Part], chars: &dyn Fn(&Class) -> Expr) -> Result<Expr, Error> {
             Part::Start | Part::End => {
                 return fail("^ and $ are supported only around the whole pattern")
             }
+            Part::Ahead(..) => return fail(AHEAD),
         })
     };
     Ok(Expr::Seq(seq.iter().map(one).collect::<Result<_, _>>()?))

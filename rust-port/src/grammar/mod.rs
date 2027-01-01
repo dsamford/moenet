@@ -114,7 +114,7 @@ impl Grammar {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Schema {
     /// Ignore what can't be enforced instead of refusing the schema.
     pub lenient: bool,
@@ -124,6 +124,18 @@ pub struct Schema {
     /// items beside `prefixItems` may appear unless the schema forbids them.
     /// Otherwise they are as in llama.cpp, where both lists are complete.
     pub standard: bool,
+    /// Most spaces, tabs and line breaks between two parts of the JSON text.
+    pub spaces: u32,
+}
+impl Default for Schema {
+    fn default() -> Self {
+        Self {
+            lenient: false,
+            ordered: false,
+            standard: false,
+            spaces: 64,
+        }
+    }
 }
 
 #[cfg(test)]

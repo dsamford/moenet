@@ -372,7 +372,7 @@ impl Session {
         };
         let mut alloc = |n: u32| -> Result<u32> {
             let (start, end) = reserve(plan.words, n as u64).ok_or("draft arena overflow")?;
-            plan.words = end;
+            plan.words = crate::arena_map::after(plan.words, start, end);
             Ok(start)
         };
         let tokens = alloc(p.prompt_rows)?;

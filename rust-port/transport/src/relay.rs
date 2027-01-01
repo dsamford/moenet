@@ -1,7 +1,7 @@
 //! Chain and prefill v1 keep their existing byte streams. Both v2 protocols
 //! keep a tiny framing layer entirely inside mutually authenticated TLS.
 //! Frames do not change worker record boundaries or GPU frame widths.
-use super::Result;
+use crate::Result;
 use std::{cell::Cell, time::Duration};
 use tokio::{
     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -10,7 +10,7 @@ use tokio::{
 };
 
 #[derive(Clone, Copy)]
-pub(crate) struct Timing {
+pub struct Timing {
     pub idle: Duration,
     pub heartbeat: Option<Duration>,
 }
@@ -20,7 +20,7 @@ const HEARTBEAT: u32 = 0;
 const FIN: u32 = u32::MAX;
 
 #[derive(Default)]
-pub(crate) struct InputEnd {
+pub struct InputEnd {
     pub at: Cell<Option<Instant>>,
     pub notify: Notify,
     pub success: Notify,
@@ -158,7 +158,7 @@ async fn receive(
     }
 }
 
-pub(crate) async fn run(
+pub async fn run(
     socket: impl AsyncRead + AsyncWrite + Unpin,
     source: impl AsyncRead + Unpin,
     destination: impl AsyncWrite + Unpin,

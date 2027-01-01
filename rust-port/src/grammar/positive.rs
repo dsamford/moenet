@@ -3,7 +3,7 @@
 //! beside the original under keys that no request can use, so `$ref` still
 //! finds every place. What can't be turned around stays as it is.
 use super::json::Json;
-use super::schema::{get, is_note, is_true, kinds, resolve, ANY};
+use super::schema::{get, is_format, is_note, is_true, kinds, resolve, ANY};
 use super::Error;
 
 /// Schemas that must also hold.
@@ -23,8 +23,16 @@ pub(super) const ABSENT: &str = "\0absent";
 /// Like `properties`, but not a list of all keys.
 pub(super) const HAS: &str = "\0has";
 
+/// Schemas that at least one item of an array must match.
+pub(super) const SOME: &str = "\0some";
+
+/// For each entry a key that is none of `names` and whose value matches.
+pub(super) const EXTRA: &str = "\0extra";
+
 const DEPTH: usize = 128;
-const PARTS: usize = 8;
+const PARTS: usize = 32;
+/// What the parts of one oneOf may add.
+const APART_EACH: usize = 1 << 14;
 
 fn with(key: &str, value: Json) -> Json {
     Json::Object(vec![(key.into(), value)])
@@ -48,6 +56,9 @@ pub(super) struct Rewriter<'a> {
     pub root: &'a Json,
     /// Values that may still be added.
     pub left: usize,
+    /// The same for parts of oneOf. Without them, oneOf is only refused if
+    /// its parts can both hold.
+    pub apart: usize,
 }
 impl Rewriter<'_> {
     fn spend(&mut self, n: usize) -> Result<(), Error> {
@@ -96,9 +107,14 @@ impl Rewriter<'_> {
                     let all = all.iter().map(|s| self.schema(s, depth + 1));
                     Json::List(all.collect::<Result<_, _>>()?)
                 }
-                ("items" | "additionalItems" | "additionalProperties" | "propertyNames", s) => {
-                    self.schema(s, depth + 1)?
-                }
+                (
+                    "items"
+                    | "additionalItems"
+                    | "additionalProperties"
+                    | "propertyNames"
+                    | "contains",
+                    s,
+                ) => self.schema(s, depth + 1)?,
                 (_, value) => self.copy(value)?,
             };
             out.push((key.clone(), value));
@@ -112,7 +128,17 @@ impl Rewriter<'_> {
             out.push((DONE.into(), Json::List(done.collect())));
         }
         if let Some(Json::List(parts)) = get(s, "oneOf") {
-            if let Some(apart) = self.apart(parts, depth)? {
+            // On its own account, so that it never spoils the rest.
+            let most = self.apart.min(APART_EACH);
+            let left = std::mem::replace(&mut self.left, most);
+            let apart = self.apart(parts, depth);
+            self.apart -= most - self.left;
+            self.left = left;
+            let apart = match apart {
+                Err(Error::Limit(_)) => None,
+                other => other?,
+            };
+            if let Some(apart) = apart {
                 out.push((APART.into(), Json::List(apart)));
             }
         }
@@ -285,6 +311,41 @@ impl Rewriter<'_> {
                     }
                     any.push(all_of(all));
                 }
+                ("additionalProperties", value) if !is_true(value) => {
+                    if matches!(get(s, "patternProperties"), Some(Json::Object(p)) if !p.is_empty())
+                    {
+                        return Ok(None);
+                    }
+                    let Some(n) = self.opposite(value, depth + 1)? else {
+                        return Ok(None);
+                    };
+                    let names: &[(String, Json)] = match get(s, "properties") {
+                        Some(Json::Object(all)) => all,
+                        None => &[],
+                        _ => return Ok(None),
+                    };
+                    let names = names.iter().map(|m| Json::Text(m.0.clone()));
+                    let names = Json::List(names.collect());
+                    let extra = Json::Object(vec![("names".into(), names), ("value".into(), n)]);
+                    any.push(typed("object", EXTRA, Json::List(vec![extra])));
+                }
+                ("format", Json::Text(f)) => match (is_format(f), loose(f)) {
+                    (false, _) => {}
+                    (_, Some(p)) => any.push(typed("string", UNLIKE, list(p))),
+                    _ => return Ok(None),
+                },
+                ("items", item)
+                    if !matches!(item, Json::List(_)) && get(s, "prefixItems").is_none() =>
+                {
+                    match self.opposite(item, depth + 1)? {
+                        Some(n) => any.push(typed("array", SOME, Json::List(vec![n]))),
+                        None => return Ok(None),
+                    }
+                }
+                ("contains", item) => match self.opposite(item, depth + 1)? {
+                    Some(n) => any.push(typed("array", "items", n)),
+                    None => return Ok(None),
+                },
                 ("not", s) => any.push(self.schema(s, depth + 1)?),
                 ("$ref", name) => {
                     let target = resolve(self.root, name)?;
@@ -304,6 +365,20 @@ impl Rewriter<'_> {
 }
 fn list(s: &str) -> Json {
     Json::List(vec![Json::Text(s.into())])
+}
+/// What every text of a format fits, and little else. The patterns that allow
+/// a format are too narrow to tell what it is not.
+fn loose(format: &str) -> Option<&'static str> {
+    Some(match format {
+        "ipv4" => "^[0-9]{1,3}(?:\\.[0-9]{1,3}){3}$",
+        "ipv6" => "^[0-9a-fA-F.]*:[0-9a-fA-F.]*:",
+        "hostname" => "^[A-Za-z0-9.-]*$",
+        "uri" => "^[A-Za-z][A-Za-z0-9+.-]*:",
+        "email" => "@",
+        "uuid" => "^[0-9a-fA-F-]*$",
+        "date" => "^[0-9-]*$",
+        _ => return None,
+    })
 }
 fn absent(name: &str) -> Json {
     with(ABSENT, list(name))

@@ -70,6 +70,7 @@ struct Body {
     #[serde(flatten)]
     spec: Spec,
     /// Show the schema to the model, in the place its template has for it.
+    /// Default: yes.
     schema_in_prompt: Option<bool>,
     tools: Option<Vec<Offer>>,
     tool_choice: Option<Value>,
@@ -185,6 +186,16 @@ fn sample(b: &Body, seed: u64) -> Checked<Option<sampling::Options>> {
     o.map(Some).map_err(bad)
 }
 
+/// The schema for the prompt. A GBNF grammar is never shown.
+fn shown(b: &Body) -> Checked<Option<String>> {
+    let schema = b.spec.shown();
+    match b.schema_in_prompt {
+        Some(false) => Ok(None),
+        Some(true) if schema.is_none() => refuse(400, "schema_in_prompt without a schema"),
+        _ => Ok(schema),
+    }
+}
+
 pub(super) fn parse(
     body: &[u8],
     chat: bool,
@@ -207,13 +218,7 @@ pub(super) fn parse(
     let (prompt, newest) = match (chat, b.messages.take(), b.prompt.take()) {
         (true, Some(messages), None) => {
             let effort = b.reasoning_effort.as_deref().unwrap_or("high");
-            let schema = match b.schema_in_prompt {
-                Some(true) => match b.spec.shown() {
-                    None => return refuse(400, "schema_in_prompt without a schema"),
-                    s => s,
-                },
-                _ => None,
-            };
+            let schema = shown(&b)?;
             let offered = b.tools.as_deref().filter(|_| tools.is_some());
             let with = Settings {
                 effort,
@@ -375,6 +380,33 @@ mod tests {
             // Also wrong if greedy output ignores the other value.
         ] {
             assert_eq!(sampled(bad.clone()).unwrap_err().0, 400, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_schema_is_shown_unless_switched_off() {
+        let see = |mut v: Value, on: Option<bool>| {
+            v["schema_in_prompt"] = json!(on);
+            shown(&body(v)?)
+        };
+        let s = json!({"type": "null"});
+        let text = Some(r#"{"type": "null"}"#.to_string());
+        for v in [
+            json!({"json_schema":s}),
+            json!({"response_format":{"type":"json_schema","json_schema":{"name":"n","schema":s}}}),
+        ] {
+            assert_eq!(see(v.clone(), None).unwrap(), text);
+            assert_eq!(see(v.clone(), Some(true)).unwrap(), text);
+            assert_eq!(see(v, Some(false)).unwrap(), None);
+        }
+        for v in [
+            json!({"grammar":"root ::= \"a\""}),
+            json!({"response_format":{"type":"json_object"}}),
+            json!({"response_format":{"type":"text"}}),
+            json!({}),
+        ] {
+            assert_eq!(see(v.clone(), None).unwrap(), None);
+            assert_eq!(see(v, Some(true)).unwrap_err().0, 400);
         }
     }
 
