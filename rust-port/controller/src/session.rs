@@ -270,7 +270,7 @@ impl Chosen {
             None => "this machine's engine has no other",
             Some(Err(why)) => why,
             Some(Ok(())) if used().any(|w| w.offer.attention.is_exact()) => "a worker's card, owner or engine doesn't allow more",
-            Some(Ok(())) if used().any(|w| !Attention::Precise.fits(w.network())) => "not yet proven with this link's format",
+            Some(Ok(())) if used().any(|w| !Attention::Precise.fits(w.network())) => "not allowed with this link's format",
             Some(Ok(())) => return (Attention::Precise, ""),
         };
         (Attention::Exact, why)

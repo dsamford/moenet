@@ -170,7 +170,7 @@ pub enum Attention {
 
 impl Attention {
     /// The only place that says over which links a kind may be used. `precise`
-    /// has passed the questions, but not together with 8-bit values.
+    /// has passed the questions, but missed their limit together with 8-bit values.
     pub fn fits(self, network: &str) -> bool {
         self == Self::Exact || network == "lan"
     }
