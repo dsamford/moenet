@@ -712,7 +712,7 @@ impl Loaded {
                     pos += n;
                     Ok(std::mem::replace(&mut residual, rows))
                 };
-                if super::run_ahead() {
+                if super::run_ahead() && Segment::has_boxes(stages) {
                     Segment::overlap_ahead(stages, still, next, done)?;
                 } else {
                     Segment::overlap(stages, next, done)?;
