@@ -86,7 +86,8 @@ Not run yet in this version:
 
 * the split on real cards. All card results on this page are from earlier versions
 * overlapped prompts on real cards, and on the stand-in with two split stages or with a split stage next to whole blocks
-* more than 128 rows per batch, IQ8R files and DFlash2, which are all refused
+* more than 128 rows per batch and DFlash2, which are both refused
+* IQ8R files on real cards. On the CPU stand-in, blocks 3 and 4 of such a file pass: a reset, a second prompt, save and restore, and overlap all give the bytes of new stages. Compared with whole layers, 22 rows differ by a median of 0.06% (worst 0.33%). Changing the last bit of the input moves whole layers by 0.35%
 
 ## Checks
 
