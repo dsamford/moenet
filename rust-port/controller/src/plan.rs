@@ -92,7 +92,7 @@ pub fn choose(local: &Card, remotes: &[Remote], wan: bool, rows: u32) -> Result<
     };
     let chain = Topology::new(&links, &[])?
         .choose_nano(&request, quote, |_| true)
-        .map_err(|_| "the layers don't fit on the connected cards")?;
+        .map_err(|_| misfit(local, remotes))?;
     let mut parts = vec![];
     let mut at = 0;
     for (id, n) in std::iter::once(0).chain(chain.route.iter().copied()).zip(&chain.counts) {
@@ -114,6 +114,16 @@ pub fn choose(local: &Card, remotes: &[Remote], wan: bool, rows: u32) -> Result<
         round_ms: chain.timing.round_ms,
         batch_ms: chain.timing.batch_ms / batches,
     })
+}
+
+/// Why there is no chain, in numbers that the owner can change.
+fn misfit(local: &Card, remotes: &[Remote]) -> String {
+    let longest = |c: &Card| (0..c.ends.len()).map(|l| c.ends[l].saturating_sub(l)).max().unwrap_or(0);
+    let others: Vec<_> = remotes.iter().map(|r| longest(&r.card).to_string()).collect();
+    format!(
+        "the layers don't fit on the connected cards. This machine can hold the first {} of {} routed layers, the workers at most {}. A higher `budget_mib` or a smaller `tile` in `serve.plan` leaves more room for them",
+        local.ends.first().unwrap_or(&0), Family::Nano.routed().len(), others.join(" + ")
+    )
 }
 
 #[cfg(test)]
