@@ -46,6 +46,9 @@ struct Session {
     /// Codes of workers that have to take part. Others may.
     #[serde(default)]
     required: Vec<String>,
+    /// From older files, only to refuse it with a reason.
+    #[serde(default)]
+    layers_mib: Value,
 }
 
 const FAMILY: &str = "nano";
@@ -63,6 +66,9 @@ const DOUBT: Duration = Duration::from_secs(10 * 60);
 impl Session {
     fn open(path: &Path) -> Result<Self> {
         let mut s: Self = state::load(path)?;
+        if !s.layers_mib.is_null() {
+            return Err("remove `layers_mib` from the session file. `budget_mib` of the stage's device now limits everything on this card except a drafter".into());
+        }
         s.engine.check()?;
         if let Some(name) = drafter(&s.serve["draft"])? {
             // The engine and the workers' links have to agree on it.
