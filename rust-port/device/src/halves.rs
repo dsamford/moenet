@@ -77,13 +77,20 @@ pub(super) fn requested(stage: &Stage, f: Family, edges: &Borders) -> Result<boo
     Ok(true)
 }
 
-/// The largest batch whose every access has been checked in this layout.
-pub(super) const MOST_ROWS: usize = 128;
+/// The largest batch whose every access has been checked in this layout, and
+/// the same for the grouped int8 of a `.rad` file.
+pub(super) const MOST_ROWS: usize = 1024;
+const MOST_GROUPED_ROWS: usize = 128;
 
-pub(super) fn admit_rows(rows: usize) -> Result<()> {
-    if rows > MOST_ROWS {
+pub(super) fn admit_rows(rows: usize, grouped: bool) -> Result<()> {
+    let most = if grouped {
+        MOST_GROUPED_ROWS
+    } else {
+        MOST_ROWS
+    };
+    if rows > most {
         return Err(format!(
-            "half_width takes at most {MOST_ROWS} rows per batch, use a smaller tile"
+            "half_width takes at most {most} rows per batch with this file, use a smaller tile"
         ));
     }
     Ok(())
@@ -252,17 +259,23 @@ impl Twin {
                 if weight.shape() != (full.k, full.n, full.m) {
                     return Err(format!("invalid shape for {name}"));
                 }
+                // In this form every block of 32 columns has its own scale.
+                let (kind, rows) = if full.linear {
+                    device_rows(&weight)?
+                } else {
+                    (0, Cow::Borrowed(&[][..]))
+                };
                 for (side, (e, l)) in [(&mut *a, &mut *layer), (&mut *b, &mut other)]
                     .into_iter()
                     .enumerate()
                 {
                     if full.linear {
-                        let data = cut(&full, &half, weight.encoded(), side)?;
+                        let data = cut(&full, &half, &rows, side)?;
                         if join && mixer.contains(&full.name) {
                             joined[side].insert(full.name, (half.k, half.n, data.into_owned()));
                             continue;
                         }
-                        let m = e.upload(&half, dtype(weight.kind())?, &data, None)?;
+                        let m = e.upload(&half, kind, &data, None)?;
                         l.matrices.insert(full.name, m);
                     } else {
                         let values = weight.floats()?;
@@ -887,8 +900,10 @@ mod tests {
 
     #[test]
     fn half_width_refuses_batches_beyond_the_checked_size() {
-        assert!(admit_rows(1).is_ok() && admit_rows(MOST_ROWS).is_ok());
-        assert!(admit_rows(MOST_ROWS + 1).is_err());
+        for (grouped, most) in [(false, 1024), (true, 128)] {
+            assert!(admit_rows(1, grouped).is_ok() && admit_rows(most, grouped).is_ok());
+            assert!(admit_rows(most + 1, grouped).is_err());
+        }
     }
 
     #[test]
