@@ -40,7 +40,17 @@ A device owns its buffers and queue. Only trusted worker programs, valid offsets
 
 The AMD compiler can introduce hidden OpenCL parameters if an entry uses `get_local_size`. The host supplies the width in the snapshot so the [build helper](../device/amd.rs) can require a 144-byte argument segment and the correct wave size on every entry. The current AMD workgroup limit is 256 threads.
 
-HIP and Intel OpenCL pass the 128-byte record by value at launch. Both skip the clear of a newly reserved weight bank. Its handle becomes readable only after a successful contiguous upload. Metal uses [setBytes](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setbytes(_:length:index:)) and serial dispatches. Reads and writes complete earlier work. Call `finish` before consuming results or closing a queue. A native error invalidates the queue.
+HIP and Intel OpenCL pass the 128-byte record by value at launch. Both skip the clear of a newly reserved weight bank. Its handle becomes readable only after a successful contiguous upload. Metal uses [setBytes](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setbytes(_:length:index:)) and sends a command buffer after 64 launches, at `flush` and at a mark. Launches run in order, except a pair from `launch_beside`. Reads and writes complete earlier work. Call `finish` before consuming results or closing a queue. A native error invalidates the queue.
+
+## Apple GPUs
+
+The GPU shares its memory with macOS. `free_bytes` is the smaller of Metal's recommended limit less what the process has allocated, and what macOS can free at once less a reserve of 1/16 of the memory, at least 4 GiB. 2 GiB of that reserve are the ones that every caller leaves free. The device name for plans is `metal:0`.
+
+macOS lowers the GPU's clock in every short pause. Between batches the driver keeps one small kernel running for up to 0.9 seconds, except on battery, in Low Power Mode and when the Mac is hot. `MOENET_GPU_KEEP_AWAKE=0` turns this off, `1` allows it on battery too. It uses a few more watts.
+
+A failed command buffer ends the session with Metal's reason. The driver first waits for the buffers that it already sent, also when it is closed. macOS itself ends commands that run too long.
+
+The rules for batches, marks, memory and pauses are in `src/apple_*.rs`, and their tests run on every system. The driver has not run on a Mac yet.
 
 ## Direct peer copies
 
