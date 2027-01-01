@@ -86,9 +86,9 @@ pub enum Format {
     Int8,
 }
 
-/// Also over the internet. 8-bit values need their own paired 840 questions in
-/// this engine first. Then this is the line to change.
-pub const DEFAULT: Format = Format::Float32;
+/// Over the internet. Local links send 32-bit values. 8-bit values haven't had
+/// their own paired 840 questions in this engine yet, and the log says so.
+pub const DEFAULT: Format = Format::Int8;
 
 /// Of the values between two machines.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]

@@ -167,8 +167,8 @@ pub(crate) struct Setup {
     pub(crate) longest: usize,
     /// Host bytes for saved states.
     pub(crate) state_bytes: usize,
-    /// Host bytes for chats that wait.
-    pub(crate) chat_bytes: usize,
+    /// None sizes waiting chats after loading target weights, pinned experts and draft.
+    pub(crate) chat_bytes: Option<usize>,
     /// More than one answer, of any length.
     pub(crate) many: bool,
     /// None: precise where `scored` allows it and nothing is remote.
@@ -327,6 +327,11 @@ fn admit_layout(
     draft: Option<&draft::speculate::Options>,
     overlapped: bool,
 ) -> Result<()> {
+    if stages.iter().any(|s| s.pass_rows.is_some())
+        && (stages.len() != 1 || !remote.is_empty() || overlapped)
+    {
+        return Err("pass_rows needs a single local stage without overlapped prefill".into());
+    }
     let known = stages.iter().all(|s| s.halved() || s.plain());
     if stages.iter().any(Stage::halved) {
         if draft.is_some_and(|d| d.taps_target()) {
@@ -495,6 +500,9 @@ impl Loaded {
         if overlapped && policy.width != policy.frame {
             return Err("overlapped prefill has no wider coordinator".into());
         }
+        if policy.framed() && p.stages.iter().any(|s| s.pass_rows.is_some()) {
+            return Err("pass_rows does not support a wider coordinator".into());
+        }
         if policy.width != policy.frame && p.stages.iter().any(Stage::halved) {
             return Err("half_width does not support MOENET_COORDINATOR_ROWS yet".into());
         }
@@ -605,7 +613,10 @@ impl Loaded {
             window,
             x: vec![0f32; stride * limits.max_rows],
             line: Line::new(state_bytes),
-            chats: Chats::new(chat_bytes),
+            chats: Chats::new(match chat_bytes {
+                Some(bytes) => bytes,
+                None => chats::budget(None, 16)?,
+            }),
             links,
         })
     }
@@ -761,7 +772,9 @@ impl Loaded {
             c.listen(stages);
         }
         // A worker without room for states reads every prompt in full.
-        let newest = newest.filter(|_| remote::Links::states(stages) > 0);
+        let newest = line
+            .checkpoint_turn(newest)
+            .filter(|_| remote::Links::states(stages) > 0);
         let cuts = if policy.framed() {
             Cuts::default()
         } else {
@@ -851,7 +864,9 @@ impl Loaded {
             })
         };
         let far = *window > 1 && !policy.framed() && remote::line::fits(stages);
-        if *overlapped || far {
+        let swept = Segment::sweeps(stages);
+        let mut pooled_rows = 0;
+        if *overlapped || far || swept {
             // Whole tiles keep the serial boundaries. The serial loop below takes
             // the last rows. For DFlash2 these fill its window and it captures
             // their features. MTP gets every earlier tile as it leaves the cards.
@@ -876,9 +891,11 @@ impl Loaded {
                 let mut ends = bounds.iter().copied().filter(|&n| n > begin && n <= stop);
                 let mut fed = pos;
                 let still = audit || draft.is_some();
+                let asked = std::cell::RefCell::new(&mut *sink);
+                let stopped = || asked.borrow_mut().cancelled();
                 let next = |mut input: Vec<f32>| {
                     // No new tile after a cancel. The cards then run dry.
-                    if fed > from && sink.cancelled() {
+                    if fed > from && stopped() {
                         return Ok(None);
                     }
                     let Some(to) = ends.next() else {
@@ -931,6 +948,9 @@ impl Loaded {
                 if far {
                     let marks = if ahead { &marks[..] } else { &[] };
                     remote::line::run(stages, *window, tile, marks, next, done)?;
+                } else if swept {
+                    let done = |s: &mut Segment, at, rows| done(s, at, rows, None);
+                    pooled_rows += Segment::sweep(stages, next, stopped, done)?;
                 } else if super::run_ahead() && Segment::has_boxes(stages) {
                     let done = |s: &mut Segment, at, rows| done(s, at, rows, None);
                     Segment::overlap_ahead(stages, still, next, done)?;
@@ -1018,6 +1038,13 @@ impl Loaded {
             eprintln!("prompt_row,{pos},{sum:x}");
         }
         let prefilled = start.elapsed();
+        if swept {
+            eprintln!(
+                "prompt_pass,swept_rows,{},pooled_rows,{pooled_rows},serial_rows,{}",
+                begin - from,
+                pos - begin
+            );
+        }
         let mut decode_logits = Sha256::new();
         if audit {
             decode_logits.update(&logits);
@@ -1432,6 +1459,19 @@ mod tests {
         let stages: Vec<Stage> = from_value(json!([stage(0, 40, false)])).map_err(read)?;
         let remote: Vec<remote::Peer> = from_value(json!([peer(0, 5)])).map_err(read)?;
         assert!(admit_layout(&stages, 16, &remote, None, true).is_err());
+        let mut local = stage(0, 40, false);
+        local["expert_slots"] = 128.into();
+        local["pass_rows"] = 4096.into();
+        let mut pass: Vec<Stage> = from_value(json!([local])).map_err(read)?;
+        for strategy in ["mtp", "dflash2"] {
+            let d = from_value(options(Some(strategy), strategy == "dflash2")).map_err(read)?;
+            admit_layout(&pass, 512, &[], Some(&d), false)?;
+        }
+        assert!(admit_layout(&pass, 16, &remote, None, false).is_err());
+        assert!(admit_layout(&pass, 16, &[], None, true).is_err());
+        pass[0].end = 20;
+        pass.push(from_value(stage(20, 40, false)).map_err(read)?);
+        assert!(admit_layout(&pass, 16, &[], None, false).is_err());
         Ok(())
     }
 

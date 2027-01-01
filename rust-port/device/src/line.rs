@@ -165,6 +165,10 @@ impl Line {
         let empty = Self::new(self.points.limit);
         std::mem::replace(self, empty)
     }
+    /// A disabled checkpoint budget must not split the prefill pass.
+    pub(super) fn checkpoint_turn(&self, newest: Option<usize>) -> Option<usize> {
+        newest.filter(|_| self.points.limit != 0 && self.points.most != 0)
+    }
     /// Keep at most this many states from now on.
     pub(super) fn limit(&mut self, most: usize) {
         self.points.most = most;
@@ -200,6 +204,22 @@ fn shared(a: &[u32], b: &[u32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_requests_follow_the_state_budget_across_turns() {
+        let mut disabled = Line::new(0);
+        assert_eq!(disabled.checkpoint_turn(Some(4096)), None);
+        assert_eq!(disabled.take().checkpoint_turn(Some(4096)), None);
+        assert_eq!(disabled.checkpoint_turn(Some(3584)), None);
+        let mut enabled = Line::new(1 << 20);
+        assert_eq!(enabled.take().checkpoint_turn(Some(3584)), Some(3584));
+        assert_eq!(enabled.checkpoint_turn(Some(0)), Some(0));
+        assert_eq!(enabled.checkpoint_turn(None), None);
+        enabled.limit(0);
+        assert_eq!(enabled.checkpoint_turn(Some(4096)), None);
+        enabled.limit(1);
+        assert_eq!(enabled.checkpoint_turn(Some(4096)), Some(4096));
+    }
 
     #[test]
     fn a_prompt_continues_from_the_last_state_in_the_common_part() {

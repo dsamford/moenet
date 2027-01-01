@@ -1,7 +1,7 @@
 //! Bounded, context-local CUDA staging. The checkpoint can be unmapped
 //! immediately after write returns. DMA only ever borrows our pinned slots.
 use super::dma_bounds::{COUNT, HOST_BYTES, SLOT};
-use super::{Driver, Handle, Library, Result};
+use super::{cleanup, Driver, Handle, Library, Result};
 use rayon::{prelude::*, ThreadPool, ThreadPoolBuilder};
 use std::{mem::MaybeUninit, ptr::null_mut, sync::OnceLock, time::Instant};
 
@@ -106,10 +106,11 @@ impl Uploads {
                 // CU_EVENT_DISABLE_TIMING. Before first record a CUDA event
                 // represents an empty stream prefix and is safe to wait on.
                 if let Err(e) = api.check("create upload event", create(&mut ring.ready[i], 2)) {
+                    // No DMA has been submitted during ring construction.
                     for &event in &ring.ready[..i] {
-                        (ring.destroy)(event);
+                        cleanup(api.check("destroy upload event", (ring.destroy)(event)));
                     }
-                    (ring.free)(ring.host);
+                    cleanup(api.check("free upload ring", (ring.free)(ring.host)));
                     return Err(e);
                 }
             }
@@ -197,9 +198,9 @@ impl Uploads {
             unsafe {
                 api.check("finish pinned transfers", (api.sync)())?;
                 for &event in &ring.ready {
-                    (ring.destroy)(event);
+                    cleanup(api.check("destroy upload event", (ring.destroy)(event)));
                 }
-                (ring.free)(ring.host);
+                cleanup(api.check("free upload ring", (ring.free)(ring.host)));
             }
             *self = Self::New;
         }

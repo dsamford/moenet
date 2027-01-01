@@ -6,7 +6,7 @@ use std::{fs::File, io, path::Path};
 #[cfg(all(windows, target_pointer_width = "64"))]
 mod paging;
 #[cfg(all(windows, target_pointer_width = "64"))]
-pub use paging::{memory, prefetch};
+pub use paging::{memory, prefetch, PinGuard};
 #[cfg(not(all(windows, target_pointer_width = "64")))]
 pub fn memory() -> Option<(u64, u64, u64)> {
     None

@@ -1,6 +1,6 @@
 //! A destination-owned, nonblocking stream pulls from an enabled source.
 //! Cross-context events order both queues. No host fence on the success path.
-use super::{Device, Driver, Handle, Library, Result};
+use super::{cleanup, Device, Driver, Handle, Library, Result};
 use std::{
     ptr::null_mut,
     sync::{Arc, Weak},
@@ -11,6 +11,7 @@ type Enable = unsafe extern "system" fn(Handle, u32) -> i32;
 type Create = unsafe extern "system" fn(*mut Handle, u32) -> i32;
 type Record = unsafe extern "system" fn(Handle, Handle) -> i32;
 type Wait = unsafe extern "system" fn(Handle, Handle, u32) -> i32;
+type Destroy = unsafe extern "system" fn(Handle) -> i32;
 type CopyPeer = unsafe extern "system" fn(u64, Handle, u64, Handle, usize, Handle) -> i32;
 
 #[derive(Clone, Copy)]
@@ -22,6 +23,8 @@ struct Symbols {
     record: Record,
     wait: Wait,
     copy: CopyPeer,
+    destroy_stream: Destroy,
+    destroy_event: Destroy,
 }
 impl Symbols {
     fn load(lib: &Library) -> Result<Self> {
@@ -42,6 +45,8 @@ impl Symbols {
                 record: load!("cuEventRecord", Record),
                 wait: load!("cuStreamWaitEvent", Wait),
                 copy: load!("cuMemcpyPeerAsync", CopyPeer),
+                destroy_stream: load!("cuStreamDestroy_v2", Destroy),
+                destroy_event: load!("cuEventDestroy_v2", Destroy),
             })
         }
     }
@@ -128,6 +133,8 @@ impl Endpoint {
                 (f.create_event)(&mut event, 2)
             })?;
             self.event = event;
+            // A source that never pulls has no symbols of its own.
+            self.symbols = Some(f);
         }
         Ok(self.event)
     }
@@ -140,6 +147,25 @@ impl Endpoint {
             api.check("finish peer transfers", unsafe { (api.sync)() })?;
         }
         Ok(())
+    }
+}
+
+impl Endpoint {
+    /// Called with the context current, once it is idle.
+    pub(super) fn close(&mut self, api: &Driver) {
+        let Some(f) = self.symbols else { return };
+        // SAFETY: made in this context and used for the last time. CUDA keeps
+        // an event alive for streams of other contexts that still wait on it.
+        unsafe {
+            if !self.stream.is_null() {
+                let stream = std::mem::replace(&mut self.stream, null_mut());
+                cleanup(api.check("destroy peer stream", (f.destroy_stream)(stream)));
+            }
+            if !self.event.is_null() {
+                let event = std::mem::replace(&mut self.event, null_mut());
+                cleanup(api.check("destroy peer event", (f.destroy_event)(event)));
+            }
+        }
     }
 }
 
@@ -156,11 +182,14 @@ impl Device {
         src_offset: usize,
         len: usize,
     ) -> Result<bool> {
-        let to = self.buffer(dst)?.at(dst_offset, len)?;
+        let target = self.buffer(dst)?;
+        target.writable()?;
+        let to = target.at(dst_offset, len)?;
         let from = src.buffer(src_buf)?.at(src_offset, len)?;
         if len == 0 {
             return Err("empty CUDA peer transfer".into());
         }
+        src.ctx.check_live()?;
         self.submit()?;
         src.submit()?;
         self.ctx.run(|api| {
@@ -198,7 +227,7 @@ impl Device {
             let submitted = (|| -> Result<()> {
                 // SAFETY: both byte ranges were checked against owned buffers.
                 // Destination consumers and source reuse wait for the copy.
-                // On failure the destination is drained before either borrow ends.
+                // On failure drain the destination or quarantine both contexts.
                 unsafe {
                     api.check(
                         "peer DMA",
@@ -216,7 +245,15 @@ impl Device {
                 })
             })();
             if let Err(e) = submitted {
-                self.peer.drain(api)?;
+                // A failed source-context pop may have changed the current
+                // context. Explicitly push the destination for the drain.
+                if let Err(drain) = self.ctx.run(|driver| self.peer.drain(driver)) {
+                    // The source may lack a completion wait. Synchronizing it
+                    // alone cannot authorize reusing or freeing its buffers.
+                    self.ctx.quarantined.set(true);
+                    src.ctx.quarantined.set(true);
+                    return Err(format!("{e}; {drain}; both CUDA contexts quarantined"));
+                }
                 return Err(e);
             }
             Ok(true)

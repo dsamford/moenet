@@ -46,7 +46,7 @@ Both together, switched from batch to batch in one process on blocks 3–9, with
 
 ## MTP without second copies
 
-A drafter shares the last stage's card, and this layout leaves about 4 GB free there. Two options in the `draft` part of a request save card memory. They need the native MTP drafter on HIP and are off by default.
+A drafter shares the last stage's card, and this layout leaves about 4 GB free there. Two options in the `draft` part of a request save card memory. They need the native MTP drafter on HIP or CUDA and are off by default.
 
 | Option | Effect | Saves |
 |---|---|---:|

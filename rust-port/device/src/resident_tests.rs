@@ -223,6 +223,7 @@ fn native_resident_experts() -> Result<()> {
         chain: None,
         carry: Default::default(),
         fed: None,
+        pool: None,
         matrix: false,
     };
     for kind in [8, 39, 1] {

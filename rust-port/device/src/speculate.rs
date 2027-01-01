@@ -15,11 +15,11 @@ pub(crate) struct Options {
     #[serde(default)]
     draft_head: Option<PathBuf>,
     dflash2: Option<PathBuf>,
-    /// Keep MTP's token embeddings in page-locked system memory (HIP).
+    /// Keep MTP's token embeddings in page-locked system memory (HIP, CUDA).
     #[serde(default)]
     host_embeddings: bool,
     /// Let MTP score its guesses with the target's output matrix, which must
-    /// be complete on the same HIP card.
+    /// be complete on the same HIP or CUDA card.
     #[serde(default)]
     target_head: bool,
     device: Card,

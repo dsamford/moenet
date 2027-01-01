@@ -158,7 +158,7 @@ They tell each other only the result and one of five reasons, never an address. 
 
 **Limits.** `--internet-mbps` and `--local-mbps` are for everything that the program sends over its session connections and for model files, headers included. All connections share them. In the test, 50 Mbit/s came out as 50.0. Signs of life, short messages and the end of a session don't wait. If only the other owner calls a link local, your limit for the internet still applies.
 
-**Formats.** `--local-format` and `--internet-format` are for the coordinator's owner: `float32` or `int8`, or two of them for prompt and answer. The default is `float32` for both. `int8` needs about 28% of the bytes, but nobody has proven yet that answers stay as good with it: the paired test with 840 questions hasn't run in this engine. The log names the format (`moenet_format`), and the estimate counts with it. The engine can't use two different ones on a link yet.
+**Formats.** `--local-format` and `--internet-format` are for the coordinator's owner: `float32` or `int8`, or two of them for prompt and answer. The default is `int8` over the internet and `float32` on local links. `int8` needs about 28% of the bytes. Nobody has proven yet that answers stay as good with it in this engine: the paired test with 840 questions hasn't run with 8-bit links and `exact` attention, which is what these sessions use. In moenet's C++ engine, `int8` passed that test. To use 32-bit values everywhere, set `--internet-format float32`, or `"link_format":"float32"` in one session file. The log names the format (`moenet_format`), and the estimate counts with it. The engine can't use two different ones on a link yet.
 
 None of this changes encryption, approval or what a worker's owner allows.
 
