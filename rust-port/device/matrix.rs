@@ -328,11 +328,20 @@ pub unsafe extern "ptx-kernel" fn matrix_vocab16(arena: *mut u32, weights: *cons
         weights,
         args,
     };
-    if t.param(7) == 8 {
-        vocab16::<8>(t)
-    } else {
-        vocab16::<40>(t)
-    }
+    vocab16::<8>(t)
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn matrix_vocab16_bf16(
+    arena: *mut u32,
+    weights: *const u32,
+    args: Args,
+) {
+    vocab16::<40>(Thread {
+        arena,
+        weights,
+        args,
+    })
 }
 
 #[inline(always)]
@@ -398,6 +407,22 @@ unsafe fn vocab16<const KIND: u32>(t: Thread) {
 // have ceil(jobs/8) batches. Routed projections have one batch per record.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn matrix_project(arena: *mut u32, weights: *const u32, args: Args) {
+    project_run::<8>(arena, weights, args);
+}
+
+// Kinds 40 and 41 have BF16 scales. Their own entry keeps the code of the
+// ordinary one short, which a launch of a few rows pays for each time.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn matrix_project_bf16(
+    arena: *mut u32,
+    weights: *const u32,
+    args: Args,
+) {
+    project_run::<40>(arena, weights, args);
+}
+
+#[inline(always)]
+unsafe fn project_run<const INT8: u32>(arena: *mut u32, weights: *const u32, args: Args) {
     let t = Thread {
         arena,
         weights,
@@ -448,20 +473,20 @@ pub unsafe extern "ptx-kernel" fn matrix_project(arena: *mut u32, weights: *cons
     let codes = t.param(2) + src * blocks * 8 + part;
     let [y00, y01, y10, y11] = if n % 16 == 0 {
         let tile = ((row + start) / 16) * blocks;
-        match t.param(7) {
-            39 => t.matrix_run::<39, false>(blocks, tile, 0, codes, scales0, scales1),
-            8 => t.matrix_run::<8, false>(blocks, tile, 0, codes, scales0, scales1),
-            _ => t.matrix_run::<40, false>(blocks, tile, 0, codes, scales0, scales1),
+        if INT8 == 8 && t.param(7) == 39 {
+            t.matrix_run::<39, false>(blocks, tile, 0, codes, scales0, scales1)
+        } else {
+            t.matrix_run::<INT8, false>(blocks, tile, 0, codes, scales0, scales1)
         }
     } else if n % 8 == 0 {
         // For the final half-tile read the same eight rows twice. Stores
         // above n are predicated out by matrix_write.
         let tile = (row + start) / 8 * blocks;
         let other = (row + (start + 8).min(n - 8)) / 8 * blocks;
-        match t.param(7) {
-            39 => t.matrix_run::<39, true>(blocks, tile, other, codes, scales0, scales1),
-            8 => t.matrix_run::<8, true>(blocks, tile, other, codes, scales0, scales1),
-            _ => t.matrix_run::<40, true>(blocks, tile, other, codes, scales0, scales1),
+        if INT8 == 8 && t.param(7) == 39 {
+            t.matrix_run::<39, true>(blocks, tile, other, codes, scales0, scales1)
+        } else {
+            t.matrix_run::<INT8, true>(blocks, tile, other, codes, scales0, scales1)
         }
     } else {
         // Odd widths keep the native row-major path. Never read padding
