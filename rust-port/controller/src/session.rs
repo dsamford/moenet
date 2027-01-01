@@ -5,13 +5,14 @@ use crate::{
     class::{self, Class, Format, Way},
     crypto,
     link::{self, call},
-    offer::{self, Assignment, File, Offer, Speed},
+    offer::{self, Assignment, Attention, File, Offer, Speed},
     plan::{self, Card, Link, Remote},
     platform,
     report::{self, Own, Reason, Shared, Teller, Tested},
     rules::pause,
     state, Final, Result,
 };
+use moenet_reference::{gguf::Gguf, weights::DType};
 use moenet_transport::verify;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -46,6 +47,8 @@ struct Session {
     /// their kind.
     link_format: Option<Format>,
     timeout_ms: u64,
+    /// "exact" keeps the faster attention kernels out.
+    attention: Option<Attention>,
     /// Codes of workers that have to take part. Others may.
     #[serde(default)]
     required: Vec<String>,
@@ -93,6 +96,9 @@ impl Session {
         if s.serve.get("remote").is_some() {
             return Err("`serve` must not contain `remote`. This program writes it".into());
         }
+        if s.serve.get("attention").is_some() {
+            return Err("write `attention` beside `serve`, not in it".into());
+        }
         let p = &s.serve["plan"];
         let stages = p["stages"].as_array().map_or(0, Vec::len);
         if p["family"] != FAMILY || stages != 1 || p["stages"][0]["first"] != 0 || p["stages"][0]["end"] != 40 {
@@ -119,6 +125,27 @@ impl Session {
     fn kernels(&self) -> &str {
         let p = &self.serve["plan"]["stages"][0]["device"]["path"];
         if p.is_null() { "auto" } else { p.as_str().unwrap_or_default() }
+    }
+
+    /// The best kind for this machine, or why it's the exact one. None for an
+    /// engine that can't be told.
+    async fn attention(&self) -> Result<Option<std::result::Result<(), &'static str>>> {
+        let p = &self.serve["plan"];
+        let (d, helpers) = (&p["stages"][0]["device"], &p["stages"][0]["helpers"]);
+        let (Some(backend), Some(index)) = (d["backend"].as_str(), d["index"].as_u64()) else { return Ok(None) };
+        let card = offer::probe(&self.engine.file, backend, index.try_into()?).await?;
+        let Some(best) = offer::attention(&card, self.kernels(), self.attention) else { return Ok(None) };
+        let model = PathBuf::from(p["shards"][0]["file"].as_str().ok_or("`serve.plan` names no model")?);
+        let eight = move || Gguf::open(&model).and_then(|m| m.tensor_shape("output.weight")).is_ok_and(|t| t.0 == DType::Q8_0);
+        Ok(Some(if best.is_exact() {
+            Err("this machine's card, owner or variables don't allow more")
+        } else if helpers.as_array().is_some_and(|h| !h.is_empty()) {
+            Err("several cards share this machine's layers")
+        } else if !tokio::task::spawn_blocking(eight).await? {
+            Err("the model isn't a Q8_0 file")
+        } else {
+            Ok(())
+        }))
     }
 
     /// Most prompt rows at once. The engine would choose them as if all layers
@@ -186,11 +213,26 @@ impl Candidate {
 struct Chosen {
     all: Vec<Candidate>,
     plan: plan::Plan,
+    /// What this machine may use, see `Session::attention`.
+    best: Option<std::result::Result<(), &'static str>>,
     /// Workers whose parts failed repeatedly, used or not.
     doubted: Vec<String>,
 }
 
 impl Chosen {
+    /// The kind that all machines use, and why it isn't the faster one.
+    fn attention(&self) -> (Attention, &'static str) {
+        let used = || self.plan.ranges.iter().map(|r| &self.all[r.worker]);
+        let why = match self.best {
+            None => "this machine's engine has no other",
+            Some(Err(why)) => why,
+            Some(Ok(())) if used().any(|w| w.offer.attention.is_exact()) => "a worker's card, owner or engine doesn't allow more",
+            Some(Ok(())) if used().any(|w| !Attention::Precise.fits(w.network())) => "not yet proven with this link's format",
+            Some(Ok(())) => return (Attention::Precise, ""),
+        };
+        (Attention::Exact, why)
+    }
+
     fn uses(&self, id: &str) -> bool {
         self.plan.ranges.iter().any(|r| self.all[r.worker].id == id)
     }
@@ -208,6 +250,10 @@ impl Chosen {
         }
         if uses(Format::Int8) {
             eprintln!("moenet_format,int8,not yet proven by the 840 questions in this engine");
+        }
+        match self.attention() {
+            (Attention::Precise, _) => eprintln!("moenet_attention,precise"),
+            (Attention::Exact, why) => eprintln!("moenet_attention,exact,{why}"),
         }
         eprintln!("moenet_estimate,{:.0} ms per round,{:.1} ms per 16 prompt rows", self.plan.round_ms, self.plan.batch_ms);
     }
@@ -359,7 +405,9 @@ fn skipped(quiet: bool, id: &str, why: &str) {
 }
 
 /// Writes the files of one session and returns the engine's configuration.
-fn write(folder: &Path, s: &Session, Chosen { all, plan, .. }: &Chosen, session: &str) -> Result<PathBuf> {
+fn write(folder: &Path, s: &Session, chosen: &Chosen, session: &str) -> Result<PathBuf> {
+    let Chosen { all, plan, .. } = chosen;
+    let (attention, _) = chosen.attention();
     let dir = std::path::absolute(state::folder(folder))?.join("session");
     platform::private_dir(&dir)?;
     let transport = std::env::current_exe()?;
@@ -379,6 +427,7 @@ fn write(folder: &Path, s: &Session, Chosen { all, plan, .. }: &Chosen, session:
             readouts,
             path: s.kernels().into(),
             session: Some(session.into()),
+            attention,
         };
         let text = serde_json::to_string(&a)?;
         let link = json!({
@@ -395,6 +444,9 @@ fn write(folder: &Path, s: &Session, Chosen { all, plan, .. }: &Chosen, session:
     let mut config = s.serve.clone();
     config["remote"] = remote.into();
     config["plan"]["tile"] = s.rows().into();
+    if chosen.best.is_some() {
+        config["attention"] = json!(attention);
+    }
     // A signal would also cut its links, and it would report a failure.
     config["stop_with_stdin"] = true.into();
     let file = dir.join("serve.json");
@@ -692,7 +744,7 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
                 }
             }
             // Loading everything again for the same chain helps nobody.
-            Ok(c) if c.chain() != chosen.chain() => return c,
+            Ok(c) if (c.chain(), c.attention().0) != (chosen.chain(), chosen.attention().0) => return c,
             Ok(_) => eprintln!("moenet_waiting,there is no better chain than the present one"),
             // Each look measures the links, so later the pauses grow.
             Err(e) => {
@@ -772,7 +824,7 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
     };
     let plan = choose(true).or_else(|_| choose(false))?;
     // One that isn't connected at this moment is left out too.
-    Ok(Chosen { all, plan, doubted: doubts.all() })
+    Ok(Chosen { all, plan, best: s.attention().await?, doubted: doubts.all() })
 }
 
 /// The engine ends its links in order. It is never killed: a card may be
@@ -861,7 +913,7 @@ fn only_a_range_that_failed_twice_counts() {
         way: Way { local: true, format: Format::Float32 },
     };
     let ranges = vec![plan::Range { worker: 1, first: 3, end: 17 }, plan::Range { worker: 0, first: 17, end: 38 }];
-    let chosen = Chosen { all: vec![worker("a"), worker("b")], plan: plan::Plan { ranges, round_ms: 0., batch_ms: 0. }, doubted: vec![] };
+    let chosen = Chosen { all: vec![worker("a"), worker("b")], plan: plan::Plan { ranges, round_ms: 0., batch_ms: 0. }, best: None, doubted: vec![] };
     for (counts, want) in [(vec![], vec![]), (vec![(3, 1), (17, 1)], vec![]), (vec![(3, 1), (17, 2)], vec!["a"]), (vec![(3, 3), (17, 2)], vec!["b", "a"])] {
         let broken = Mutex::new(Troubles { down: counts.into_iter().collect(), ..Default::default() });
         assert_eq!(chosen.refusing(&broken).collect::<Vec<_>>(), want);

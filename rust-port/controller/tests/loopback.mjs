@@ -594,7 +594,10 @@ const cases = {
   async 'a live plan for two workers, refusals, a lost range and an orderly end'() {
     const s = await serve(folder('server')), GiB = 2 ** 30;
     const model = join(root, 'model.gguf');
-    writeFileSync(model, 'not a model');
+    // The smallest file with an output matrix of 8 bits. Its digest is made up.
+    const u32 = n => Buffer.from(Uint32Array.of(n).buffer), u64 = n => Buffer.concat([u32(n), u32(0)]), name = Buffer.from('output.weight');
+    const header = Buffer.concat([Buffer.from('GGUF'), u32(3), u64(1), u64(0), u64(name.length), name, u32(1), u64(32), u32(8), u64(0)]);
+    writeFileSync(model, Buffer.concat([header, Buffer.alloc(-header.length & 31), Buffer.alloc(34)]));
     const target = sha('the model');
     const cards = {session: 2, cards: [0, 1, 2].map(i => ({backend: 'hip', product: 'Test card', pci: '0000:0' + i + ':00.0', free: 32 * GiB}))};
     const set = () => writeFileSync(join(root, 'cards.json'), JSON.stringify(cards));
@@ -672,10 +675,57 @@ const cases = {
       assert.deepEqual([part.first, part.end, part.reason, part.links, part.frames, part.rows, part.load_us], [r.first, r.end, 'done', 1, frames, rows, 5000]);
       assert.deepEqual([r.links, r.lost, r.stream.frames], [1, 0, frames]);
       // Everything of the stream, and a little more for its frames.
-      const bytes = rows * 3 * (3072 + 384) + frames * 16;
+      const bytes = rows * 3 * 4 * 3072 + frames * 16;
       for (const n of [part.sent_bytes, part.received_bytes]) assert.ok(n > bytes && n < bytes + 5000, n + ' of ' + bytes);
     }
     for (const state of [s.state, states[0]]) assert.match(await tool('report', '--state', state), /^Session [0-9a-f]{32}: stopped[^]*Prompt 112 tokens[^]*Worker 2: /);
+
+    // The faster attention needs the yes of every machine, 32-bit values and
+    // a Q8_0 file. Otherwise all of them use the usual one.
+    const here = {backend: 'hip', index: 0};
+    const kinds = async (expected, change = {}) => {
+      for (const id of ids.slice(0, 2)) await ready(s, id);
+      const before = events().filter(e => e.start).length;
+      const run = plan({device: here, ...change});
+      await run.line('answered,3');
+      assert.ok(run.log.some(l => l.startsWith('moenet_attention,' + expected)), run.log.filter(l => /attention/.test(l)).join());
+      const kind = expected.split(',')[0], used = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json'))).attention;
+      run.kill('SIGTERM');
+      assert.equal((await run.done).code, 0);
+      return [used, kind, events().filter(e => e.start).slice(before).map(e => e.start.attention)];
+    };
+    // Engines that don't know the word never see it.
+    assert.deepEqual(await kinds("exact,this machine's engine has no other"), [undefined, 'exact', [undefined, undefined]]);
+    cards.cards[0].attention = ['exact', 'precise'];
+    set();
+    // This machine and the first worker have such a card here.
+    for (const i of [0, 1]) { running[i].kill('SIGTERM'); await running[i].done; running[i] = work(states[i], {args: allow(i)}); }
+    assert.deepEqual(await kinds("exact,a worker's card, owner or engine"), ['exact', 'exact', ['exact', undefined]]);
+    cards.cards[1].attention = ['exact', 'precise'];
+    set();
+    running[1].kill('SIGTERM'); await running[1].done; running[1] = work(states[1], {args: allow(1)});
+    assert.deepEqual(await kinds('precise'), ['precise', 'precise', ['precise', 'precise']]);
+    assert.deepEqual(await kinds("exact,not yet proven with this link's format", {link_format: 'int8'}), ['exact', 'exact', ['exact', 'exact']]);
+    for (const change of [{attention: 'exact'}, {device: {...here, path: 'direct'}}])
+      assert.deepEqual(await kinds("exact,this machine's card, owner", change), ['exact', 'exact', ['exact', 'exact']]);
+    const q8 = readFileSync(model);
+    writeFileSync(model, 'not a model');
+    assert.deepEqual((await kinds("exact,the model isn't a Q8_0 file"))[0], 'exact');
+    writeFileSync(model, q8);
+    // The worker checks it too, whatever its coordinator sends.
+    const asked = async change => {
+      await ready(s, ids[1]);
+      const assignment = JSON.stringify({version: 1, family: 'nano', target_sha256: target, first: 32, end: 38, capacity: 32768, network: 'lan', readouts: false, path: 'auto', attention: 'precise', ...change});
+      return link(s, ids[1], {sha: sha(assignment)}, {assignment});
+    };
+    await refused(await asked({network: 'wan'}), /doesn't allow this assignment/);
+    await refused(await asked({attention: 'fast'}), /doesn't allow this assignment/);
+    running[1].kill('SIGTERM'); await running[1].done; running[1] = work(states[1], {args: allow(1, {attention: 'exact'})});
+    await refused(await asked({}), /missing or full|doesn't allow/);
+    assert.deepEqual((await kinds("exact,a worker's card, owner or engine"))[2], ['exact', 'exact']);
+    for (const c of cards.cards) delete c.attention;
+    set();
+    for (const i of [0, 1]) { running[i].kill('SIGTERM'); await running[i].done; running[i] = work(states[i], {args: allow(i)}); }
 
     // With a DFlash2 file and no strategy, both sides know that it needs the
     // states inside of the ranges.
@@ -853,10 +903,10 @@ const cases = {
     cards.flaky = 2;
     set();
     for (const id of ids) await ready(s, id);
-    const uses = ({log}) => log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).some(l => l.includes(ids[2]));
+    const fast = ({log}) => log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).some(l => l.includes(ids[2]));
     run = plan({required: []});
     await run.line('moenet_serving,');
-    assert.ok(uses(run), 'the fast worker takes part');
+    assert.ok(fast(run), 'the fast worker takes part');
     const [[, from], [healthy]] = run.log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).map(l => l.split(',').slice(1))
       .sort(([id]) => id === ids[2] ? -1 : 1);
     await until(() => run.log.filter(l => l.startsWith(`remote_lost,${from},`)).length >= 3, 'three losses', 60_000);
@@ -870,7 +920,7 @@ const cases = {
     await run.line('answered,3');
     assert.match(run.log.join('\n'), new RegExp('moenet_doubt,' + ids[2] + ',its part failed repeatedly,left out'));
     assert.ok(!run.log.join('\n').includes('repeatedly,used'));
-    assert.ok(!uses({log: run.log.slice(run.log.indexOf('moenet_session,changed'))}), 'the failing worker is left out');
+    assert.ok(!fast({log: run.log.slice(run.log.indexOf('moenet_session,changed'))}), 'the failing worker is left out');
     assert.ok(run.log.filter(l => l.startsWith('remote_back,')).length >= 2);
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
