@@ -56,6 +56,8 @@ impl Upload {
             } else {
                 512
             })
+            // One launch packs sixteen K32 blocks of a panel of 16 columns.
+            && (t.n / 16).saturating_mul(t.k / 32).is_multiple_of(16)
             && t.n > 0
             && t.n.is_multiple_of(16);
         let amd_mx = engine.matrix
