@@ -947,6 +947,13 @@ const cases = {
     assert.equal(named.code, 1);
     assert.match(named.log, new RegExp(`the part of worker ${ids[2]} failed 2 times while it loaded, and no chain without it`));
 
+    // It waits for a worker that isn't there, longer than five failed starts would take.
+    const early = plan({required: ['5'.repeat(32)]});
+    await early.line("moenet_waiting,the required worker " + '5'.repeat(32) + " isn't ready");
+    await new Promise(done => setTimeout(done, 40_000));
+    assert.equal(early.log.filter(l => l.startsWith('moenet_waiting,')).length, 1);
+    early.kill('SIGTERM');
+    assert.equal((await early.done).code, 0);
     // Sessions that can't work end with a reason.
     for (const [change, why] of [[{device: {budget_mib: 8000}}, /5 starts in a row/], [{device: {budget_mib: 5000}}, /insufficient device budget/],
       [{device: {path: 'baseline'}}, /must be auto, matrix or direct/], [{device: {path: 'matrix'}}, /owner doesn't allow these kernels/], [{engine: {file: process.execPath, sha256: '4'.repeat(64)}}, /missing or changed/],

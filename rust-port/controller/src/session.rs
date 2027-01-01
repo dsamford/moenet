@@ -361,11 +361,12 @@ impl Doubts {
 /// Connected workers with a fitting offer. The others are named with a reason,
 /// but only the first time. Workers that the running engine still uses can't
 /// answer now, so their last offer counts.
-async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Candidate]) -> Result<Vec<Candidate>> {
+/// The second list has the workers that are there, but can't take part.
+async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Candidate]) -> Result<(Vec<Candidate>, Vec<String>)> {
     let (_, list) = call(folder, json!({"command": "list"})).await?;
     let quiet = !old.is_empty();
     let kernels = s.kernels()?;
-    let mut all = vec![];
+    let (mut all, mut refused) = (vec![], vec![]);
     for w in list["workers"].as_array().into_iter().flatten() {
         let text = |k: &str| w[k].as_str().unwrap_or_default().to_string();
         let (id, fingerprint) = (text("id"), text("fingerprint"));
@@ -379,14 +380,14 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
         let answer = match call(folder, asked).await {
             Ok((_, v)) => v,
             Err(e) => {
-                skipped(quiet, &id, &e.to_string());
+                skipped(quiet, &id, &e.to_string(), &mut refused);
                 continue;
             }
         };
         let offer: Option<Offer> = serde_json::from_value(answer["offer"].clone())?;
         let link: Option<Link> = serde_json::from_value(answer["link"].clone())?;
         let (Some(offer), Some(link)) = (offer, link) else {
-            skipped(quiet, &id, "no offer");
+            skipped(quiet, &id, "no offer", &mut refused);
             continue;
         };
         let why = if offer.model_sha256 != s.target()? {
@@ -410,9 +411,9 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
             all.push(Candidate { id, fingerprint, offer, link, way });
             continue;
         };
-        skipped(quiet, &id, why);
+        skipped(quiet, &id, why, &mut refused);
     }
-    Ok(all)
+    Ok((all, refused))
 }
 
 /// The two sides agree within a few round trips after they connect. If the
@@ -443,7 +444,8 @@ async fn way(folder: &Path, s: &Session, id: &str, old: &[Candidate]) -> Result<
     fixed(Class::Internet)
 }
 
-fn skipped(quiet: bool, id: &str, why: &str) {
+fn skipped(quiet: bool, id: &str, why: &str, refused: &mut Vec<String>) {
+    refused.push(id.into());
     if !quiet {
         eprintln!("moenet_skipped,{id},{why}");
     }
@@ -545,6 +547,7 @@ async fn engines(folder: &Path, s: &Session, mut stop: watch::Receiver<bool>, la
     let mut starts = Starts::default();
     let mut next = None;
     let doubts = Doubts::default();
+    let mut said = String::new();
     loop {
         match once(folder, s, next.take(), &doubts, &mut starts, &mut stop, last).await {
             Ok(None) => return Ok(()),
@@ -554,7 +557,19 @@ async fn engines(folder: &Path, s: &Session, mut stop: watch::Receiver<bool>, la
                 continue;
             }
             Err(e) if e.is::<Final>() => return Err(e),
+            Err(e) if e.is::<Absent>() => {
+                let e = e.to_string();
+                if e != said {
+                    eprintln!("moenet_waiting,{e}");
+                    said = e;
+                }
+                tokio::select! {
+                    _ = sleep(LOOK) => continue,
+                    _ = stop.wait_for(|s| *s) => return Ok(()),
+                }
+            }
             Err(e) => {
+                said.clear();
                 eprintln!("moenet_session,failed,{e}");
                 failures = if starts.stable() { 1 } else { failures + 1 };
                 if failures >= TRIES {
@@ -569,6 +584,19 @@ async fn engines(folder: &Path, s: &Session, mut stop: watch::Receiver<bool>, la
         }
     }
 }
+
+/// A worker isn't connected, for example because it still tests its card. That
+/// isn't a failed start.
+#[derive(Debug)]
+struct Absent(String);
+
+impl std::fmt::Display for Absent {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Absent {}
 
 /// What earlier starts tell about the next one.
 #[derive(Default)]
@@ -875,12 +903,14 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
     tokio::task::spawn_blocking(move || verify(&e.file, moenet_transport::digest(&e.sha256)?))
         .await?
         .map_err(|_| Final("the engine is missing or changed".into()))?;
-    let all = candidates(folder, s, offer::version(&s.engine.file).await, old).await?;
+    let (all, refused) = candidates(folder, s, offer::version(&s.engine.file).await, old).await?;
     if let Some(id) = s.required.iter().find(|id| !all.iter().any(|c| c.id == **id)) {
-        return Err(format!("the required worker {id} isn't ready").into());
+        let why = format!("the required worker {id} isn't ready");
+        return Err(if refused.contains(id) { why.into() } else { Absent(why).into() });
     }
     if all.is_empty() {
-        return Err("no worker is ready".into());
+        let why = "no worker is ready";
+        return Err(if refused.is_empty() { Absent(why.into()).into() } else { why.into() });
     }
     let capacity = s.capacity()?;
     let local = s.cards().await?;
