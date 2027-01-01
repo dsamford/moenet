@@ -97,6 +97,20 @@ pub fn packed_grid(n:u32, rows:u32, reuse:bool) -> (out:Option<u32>)
     if reuse { work_grid(n,(rows+31)/32,64,128) } else { wmma16_grid(n,rows) }
 }
 
+/// Groups of 128 rows by 128 columns for wide batches.
+#[allow(clippy::manual_div_ceil,clippy::manual_is_multiple_of)]
+pub fn wide_grid(n:u32, rows:u32) -> (out:Option<u32>)
+    ensures ({
+        let batches=(rows as int+127)/128;
+        &&& out.is_some() == (n%16==0 && 1<=rows<=4096 && grid_ok(n as int,batches,128,256))
+        &&& out.is_some() ==> covers_grid(n as int,batches,128,256,out.unwrap() as int)
+        &&& out.is_some() ==> (batches-1)*128 < rows <= batches*128
+    }),
+{
+    if n%16!=0 || rows==0 || rows>4096 {return None;}
+    work_grid(n,(rows+127)/128,128,256)
+}
+
 /// Every Q8 code byte is recovered by the same column and K position
 /// the WMMA reader uses. The 16 half scales occupy the disjoint suffix.
 pub proof fn q8_panel(col:int,k:int)

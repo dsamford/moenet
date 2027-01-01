@@ -55,6 +55,8 @@ Both DFlash2 runs accepted 722 of 906 guesses. Compare equal drafters and report
 
 `all,joined` (or `joined` with `dense`) stores the mixer weights that share an input as one packed matrix: six in a recurrent layer, four in an attention layer. They then need one launch instead of six or four. The joined matrix replaces the separate ones and takes the same memory, and the arithmetic is the same. It needs Q8_0 mixer weights, otherwise the layer keeps its separate matrices. Column splits do not divide these weights, so they work with it. Compare `all` against `all,joined` and require identical bits.
 
+`all,wide` (or `wide` with `dense` or `router`, also `all,joined,wide`) replaces the 8-bit dense products and the router projection with kernels made for the batch width. Above 64 rows a dense product runs in tiles of 128 rows by 128 columns, above 32 rows the router projection in tiles of 32 rows by 16 columns. They pass the inputs through shared memory and keep more sums in registers, so weights and inputs are read less often. Up to 16 rows, a dense product has the loads of 256 values of K on their way before it uses the first. Packed Q8_0 storage also covers weights whose K is a multiple of 256, such as the latent rows of Nano. Every sum has the same operations in the same order. Compare `all` against `all,wide` and require identical bits.
+
 | Flag | Change and exactness constraint |
 |---|---|
 | `matrix` | Use 16 live WMMA rows on eligible dense work. For compact expert batches pair adjacent eight-job records relative to each expert's first record. Keep the 10-word record and skip the second record in each pair. Short ungrouped prompts retain the old grouping. |

@@ -16,6 +16,8 @@ pub(crate) const EXPERTS: u16 = 256;
 pub(crate) const SHORT: u16 = 512;
 // One packed matrix for the six products of a recurrent mixer. Same bits, opt-in until qualified.
 pub(crate) const JOINED: u16 = 1024;
+// Products in tiles of 128 or 32 rows for wide batches. Same bits, opt-in until qualified.
+pub(crate) const WIDE: u16 = 32768;
 const ALL: u16 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
 #[cfg(any(feature = "hip", test))]
@@ -25,6 +27,8 @@ fn parse(value: &str) -> Option<u16> {
         "all" => Some(ALL),
         "all,short" => Some(ALL | SHORT),
         "all,joined" => Some(ALL | JOINED),
+        "all,wide" => Some(ALL | WIDE),
+        "all,joined,wide" => Some(ALL | JOINED | WIDE),
         "all,short,joined" => Some(ALL | SHORT | JOINED),
         _ => value
             .split(',')
@@ -41,13 +45,15 @@ fn parse(value: &str) -> Option<u16> {
                     "reuse" => REUSE,
                     "short" => SHORT,
                     "joined" => JOINED,
+                    "wide" => WIDE,
                     _ => return None,
                 };
                 (flags & bit == 0).then_some(flags | bit)
             })
             .filter(|bits| bits & REUSE == 0 || bits & (DENSE | VOCAB) != 0)
             .filter(|bits| bits & SHORT == 0 || bits & VOCAB != 0)
-            .filter(|bits| bits & JOINED == 0 || bits & DENSE != 0),
+            .filter(|bits| bits & JOINED == 0 || bits & DENSE != 0)
+            .filter(|bits| bits & WIDE == 0 || bits & (DENSE | ROUTER) != 0),
     }
 }
 
@@ -70,6 +76,17 @@ pub(super) fn initialize() -> Result<(), String> {
         })
         .clone()
         .map(|_| ())
+}
+
+/// Above these row counts the wide kernels are faster: the dense products
+/// in tiles of 128 rows, the router projection in tiles of 32.
+pub(crate) const WIDE_ROWS: u32 = 64;
+pub(crate) const WIDE_ROUTER_ROWS: u32 = 32;
+
+/// A launch that just fills the card (256 groups of 256 threads) starts
+/// about 20 us late. One idle group avoids it.
+pub(crate) fn unfilled(groups: u32) -> u32 {
+    groups + u32::from((253..=256).contains(&groups))
 }
 
 impl super::Gpu {
@@ -103,7 +120,10 @@ mod tests {
         assert_eq!(parse("all,joined"), Some(ALL | JOINED));
         assert_eq!(parse("all,short,joined"), Some(ALL | SHORT | JOINED));
         assert_eq!(parse("dense,joined"), Some(DENSE | JOINED));
-        assert_eq!(ALL & (SHORT | JOINED), 0);
+        assert_eq!(parse("all,wide"), Some(ALL | WIDE));
+        assert_eq!(parse("all,joined,wide"), Some(ALL | JOINED | WIDE));
+        assert_eq!(parse("router,wide"), Some(ROUTER | WIDE));
+        assert_eq!(ALL & (SHORT | JOINED | WIDE), 0);
         for invalid in [
             "",
             "all,index",
@@ -116,6 +136,8 @@ mod tests {
             "dense,short",
             "joined",
             "vocab,joined",
+            "wide",
+            "matrix,wide",
             "vocab,short,short",
         ] {
             assert_eq!(parse(invalid), None);

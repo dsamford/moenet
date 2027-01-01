@@ -136,6 +136,11 @@ impl Engine {
         {
             return self.launch(name, g, 1024, self.dummy, p);
         }
+        let g = if name == "pack_codes" && self.gpu.gfx1201(r9700::WIDE) {
+            r9700::unfilled(g)
+        } else {
+            g
+        };
         self.launch(name, g, 256, self.dummy, p)
     }
     pub(super) fn group(&mut self, rows: u32) -> Result<()> {
@@ -300,13 +305,30 @@ impl Engine {
                         continue;
                     }
                 }
+                if rows > r9700::WIDE_ROWS && self.gpu.gfx1201(r9700::WIDE) {
+                    let groups = crate::matrix_bounds::wide_grid(m.n, rows)
+                        .ok_or("invalid packed Q8 extent")?;
+                    self.launch(
+                        "amd_dense_wide",
+                        r9700::unfilled(groups),
+                        256,
+                        bank.buffer,
+                        &p,
+                    )?;
+                    continue;
+                }
                 let reuse = rows > 16 && self.gpu.gfx1201(r9700::REUSE);
                 let groups = crate::matrix_bounds::packed_grid(m.n, rows, reuse)
                     .ok_or("invalid packed Q8 extent")?;
                 let mut params = [0; 20];
                 params[..16].copy_from_slice(&p);
                 params[19] = if reuse { 32 } else { 16 };
-                self.launch("amd_dense", groups, 128, bank.buffer, &params)?;
+                let name = if rows <= 16 && self.gpu.gfx1201(r9700::WIDE) {
+                    "amd_dense_ahead"
+                } else {
+                    "amd_dense"
+                };
+                self.launch(name, groups, 128, bank.buffer, &params)?;
                 continue;
             }
             if mx120 {
@@ -347,6 +369,19 @@ impl Engine {
                 && bank.first == 0
                 && bank.end == 1
             {
+                if jobs > r9700::WIDE_ROUTER_ROWS
+                    && self.gpu.gfx1201(r9700::ROUTER)
+                    && self.gpu.gfx1201(r9700::WIDE)
+                {
+                    self.launch(
+                        "amd_router_wide",
+                        r9700::unfilled(jobs.div_ceil(32) * 32),
+                        256,
+                        bank.buffer,
+                        &p,
+                    )?;
+                    continue;
+                }
                 if self.gpu.gfx1201(r9700::ROUTER) {
                     self.launch(
                         "amd_router_project",
@@ -524,7 +559,23 @@ impl Engine {
         p[19] = if reuse { 32 } else { 16 };
         p[20..24].copy_from_slice(&ends);
         p[24..].copy_from_slice(&dst);
-        self.launch("amd_dense_joined", groups, 128, m.banks[0].buffer, &p)
+        if rows > r9700::WIDE_ROWS && self.gpu.gfx1201(r9700::WIDE) {
+            let groups =
+                crate::matrix_bounds::wide_grid(m.n, rows).ok_or("invalid packed Q8 extent")?;
+            return self.launch(
+                "amd_joined_wide",
+                r9700::unfilled(groups),
+                256,
+                m.banks[0].buffer,
+                &p,
+            );
+        }
+        let name = if rows <= 16 && self.gpu.gfx1201(r9700::WIDE) {
+            "amd_joined_ahead"
+        } else {
+            "amd_dense_joined"
+        };
+        self.launch(name, groups, 128, m.banks[0].buffer, &p)
     }
     fn recurrent(
         &mut self,

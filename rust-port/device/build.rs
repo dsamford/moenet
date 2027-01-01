@@ -290,6 +290,7 @@ fn main() {
                 for kernel in [
                     "amd_pack.cl",
                     "amd_dense.cl",
+                    "amd_wide.cl",
                     "amd_attention.cl",
                     "amd_index.cl",
                     "amd_recurrent.cl",
