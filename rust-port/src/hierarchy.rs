@@ -880,6 +880,8 @@ pub struct Chain {
     pub counts: Vec<usize>,
     pub fetch: usize,
     pub timing: Estimate,
+    /// The busiest GPU's time for a prompt batch.
+    pub peak_ms: f64,
     pub bounded: bool,
 }
 
@@ -997,7 +999,8 @@ fn retain_prefix(list: &mut Vec<Prefix>, item: &Prefix, progress: bool) {
 const FASTER: f64 = 0.9;
 
 /// The fastest prompts among the chains with about the shortest round. Of
-/// about equal ones, the chain that loads least.
+/// about equal ones, the chain that loads least, and then the one that
+/// divides the work most evenly: behind a slow link, the times don't show it.
 fn fastest<'a>(found: &[&'a Chain]) -> Option<&'a Chain> {
     let rounds = found.iter().map(|p| p.timing.round_ms);
     let best = rounds.min_by(f64::total_cmp)?;
@@ -1017,7 +1020,14 @@ fn fastest<'a>(found: &[&'a Chain]) -> Option<&'a Chain> {
         p.timing.round_ms <= chosen.timing.round_ms * 1.02
             && p.timing.batch_ms * 0.98 <= chosen.timing.batch_ms
     });
-    Some(equal.fold(chosen, |a, b| if b.fetch < a.fetch { b } else { a }))
+    Some(equal.fold(chosen, |a, b| {
+        let less = b.fetch < a.fetch || b.fetch == a.fetch && b.peak_ms < a.peak_ms;
+        if less {
+            b
+        } else {
+            a
+        }
+    }))
 }
 
 impl Topology {
@@ -1194,6 +1204,7 @@ impl Topology {
                                         counts: cut.counts,
                                         fetch: cut.fetch,
                                         timing,
+                                        peak_ms: cut.peak,
                                         bounded,
                                     };
                                     if feasible(&plan) {
