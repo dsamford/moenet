@@ -1,5 +1,4 @@
 {
-  "draft_keep": "New. Ran on the CPU stand-in with every access checked (native_min_p_candidates); its line in the list is still to come.",
   "ggml_pack": "Runs only in the GGML draft profile, which draft.rs refuses on every backend except CUDA.",
   "ggml_project": "Runs only in the GGML draft profile, which draft.rs refuses on every backend except CUDA."
 }
