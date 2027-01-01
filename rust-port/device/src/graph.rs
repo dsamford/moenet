@@ -1,6 +1,6 @@
 //! All attention, convolution, state, routing and reductions stay on device.
 use super::*;
-use crate::driver::r9700;
+use crate::driver::{metal, r9700};
 
 #[path = "../../fusion_bounds.rs"]
 pub(super) mod bounds;
@@ -212,7 +212,6 @@ impl Engine {
     }
     /// Kernel, groups and threads of a product on an Apple device.
     fn apple(&self, m: &Matrix, p: &[u32], rows: u32) -> Option<(&'static str, u32, u32)> {
-        use crate::driver::metal;
         let bits = self.gpu.apple();
         if bits == 0 || !self.matrix || self.ggml {
             return None;
@@ -938,6 +937,8 @@ impl Engine {
         ];
         let paired = self.gpu.gfx1201(r9700::RECURRENT);
         let scan = paired && rows >= r9700::SCAN_ROWS && self.gpu.gfx1201(r9700::SCAN);
+        let apple =
+            rows >= metal::SCAN_ROWS && !self.ggml && self.gpu.apple() & metal::RECURRENCE != 0;
         #[cfg(feature = "cuda")]
         let cuda_scan = self.matrix
             && !self.ggml
@@ -946,19 +947,21 @@ impl Engine {
         #[cfg(not(feature = "cuda"))]
         let cuda_scan = false;
         // Both scan paths own convolution and Q/K preparation.
-        if !scan && !cuda_scan {
+        if !scan && !apple && !cuda_scan {
             self.op("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
         }
         #[cfg(feature = "cuda")]
         let eight = self.wide(crate::cuda::kernels::RECURRENT, rows);
         #[cfg(not(feature = "cuda"))]
         let eight = false;
-        if !scan && !cuda_scan && (paired || eight || rows > 16) {
+        if !scan && !apple && !cuda_scan && (paired || eight || rows > 16) {
             self.op("rnn_prepare", rows * h / 2, &p)?;
         }
         if scan {
             // One group a head, which also does the convolution.
             self.op("amd_rnn_scan", h, &p)?;
+        } else if apple {
+            self.op("apple_rnn", h, &p)?;
         } else if cuda_scan {
             #[cfg(feature = "cuda")]
             {
@@ -1161,6 +1164,11 @@ impl Engine {
                 let groups = count.div_ceil(warps * 32 / g) * end.div_ceil(4096 / warps);
                 self.op("attn_near", groups, &p)?;
                 self.op("attn_take", count, &p)?;
+            } else if end > top && !self.ggml && self.gpu.apple() & metal::INDEX != 0 {
+                let groups =
+                    attention_bounds::find_grid(count, g, end).ok_or("invalid index grid")?;
+                self.op("apple_find", groups, &tile)?;
+                self.op("apple_pick", count, &tile)?;
             } else if end > top {
                 #[cfg(feature = "cuda")]
                 let wide = matches!(&self.gpu, Gpu::Cuda(_))
@@ -1272,6 +1280,20 @@ impl Engine {
                 self.op("attn_value_sixteen", value, &tile)?;
                 if parts > 1 {
                     self.op("attn_gather_eight", count * h, &tile)?;
+                }
+                continue;
+            }
+            if self.gpu.apple() & metal::ATTENTION != 0 && matches!(h, 16 | 32) {
+                let (score, value) =
+                    attention_bounds::wide_grid(count, h, end).ok_or("invalid attention grid")?;
+                self.op("apple_score", score, &tile)?;
+                self.op("apple_softmax", count * h, &tile)?;
+                let mut p = [0u32; 22];
+                p[..21].copy_from_slice(&tile);
+                p[21] = metal::value_span(count, parts);
+                self.op("apple_value", value / parts * parts.div_ceil(p[21]), &p)?;
+                if p[21] < parts {
+                    self.op("attn_gather", count * h, &tile)?;
                 }
                 continue;
             }
@@ -1459,7 +1481,7 @@ impl Engine {
         let s = self.s;
         let (name, threads) = if self.gpu.gfx1201(r9700::ROUTER) {
             ("amd_route", 32)
-        } else if !self.ggml && self.gpu.apple() & crate::driver::metal::ROUTE != 0 {
+        } else if !self.ggml && self.gpu.apple() & metal::ROUTE != 0 {
             ("apple_route", 32)
         } else {
             ("route", 256)
