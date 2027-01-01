@@ -77,6 +77,18 @@ pub(super) fn requested(stage: &Stage, f: Family, edges: &Borders) -> Result<boo
     Ok(true)
 }
 
+/// The largest batch whose every access has been checked in this layout.
+pub(super) const MOST_ROWS: usize = 128;
+
+pub(super) fn admit_rows(rows: usize) -> Result<()> {
+    if rows > MOST_ROWS {
+        return Err(format!(
+            "half_width takes at most {MOST_ROWS} rows per batch, use a smaller tile"
+        ));
+    }
+    Ok(())
+}
+
 /// Model geometry of one card. The latent-up projection keeps its input and
 /// is split by output column instead, see `shapes`.
 pub(super) fn config(f: Family) -> Config {
@@ -847,6 +859,12 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn half_width_refuses_batches_beyond_the_checked_size() {
+        assert!(admit_rows(1).is_ok() && admit_rows(MOST_ROWS).is_ok());
+        assert!(admit_rows(MOST_ROWS + 1).is_err());
     }
 
     #[test]

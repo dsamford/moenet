@@ -247,12 +247,16 @@ pub(crate) fn family(plan: &Plan) -> Result<Family> {
 /// Refuse what the half-width layout can't do yet, before any file is read.
 pub(crate) fn check_halves(
     stages: &[Stage],
+    tile: usize,
     remote: &[remote::Peer],
     draft: Option<&draft::speculate::Options>,
 ) -> Result<()> {
     let mut halved = stages.iter().filter(|s| s.halved()).peekable();
     if halved.peek().is_some() && draft.is_some_and(|d| d.taps_target()) {
         return Err("half_width does not support DFlash2 yet, use the mtp drafter".into());
+    }
+    if halved.peek().is_some() {
+        crate::stage::halves::admit_rows(tile)?;
     }
     let meets = |s: &Stage, p: &remote::Peer| p.blocks().start < s.end && s.first < p.blocks().end;
     if halved.any(|s| remote.iter().any(|p| meets(s, p))) {
@@ -1035,7 +1039,7 @@ mod tests {
                 from_value(json!([stage(0, 20, halved), stage(20, 40, false)])).map_err(read)?;
             let draft: Option<draft::speculate::Options> = from_value(draft).map_err(read)?;
             let remote: Vec<remote::Peer> = from_value(remote.into()).map_err(read)?;
-            Ok(check_halves(&stages, &remote, draft.as_ref()).is_ok())
+            Ok(check_halves(&stages, 16, &remote, draft.as_ref()).is_ok())
         };
         let none = serde_json::Value::Null;
         for (strategy, dflash2, fits) in [
@@ -1056,6 +1060,15 @@ mod tests {
         assert!(!check(true, none.clone(), vec![peer(19, 20)])?);
         assert!(!check(true, none.clone(), vec![peer(20, 30), peer(0, 5)])?);
         assert!(check(false, none, vec![peer(0, 5)])?);
+        for (halved, tile, fits) in [
+            (true, 0, true),
+            (true, 128, true),
+            (true, 256, false),
+            (false, 256, true),
+        ] {
+            let stages: Vec<Stage> = from_value(json!([stage(0, 40, halved)])).map_err(read)?;
+            assert_eq!(check_halves(&stages, tile, &[], None).is_ok(), fits);
+        }
         Ok(())
     }
 

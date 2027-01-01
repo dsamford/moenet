@@ -68,7 +68,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     if p.shards.is_empty() || !p.tokens.is_empty() || prompt.is_empty() == prompt_ids.is_empty() {
         return Err("generation requires a complete target, prompt and empty token list".into());
     }
-    answer::check_halves(&p.stages, &remote, draft.as_ref())?;
+    answer::check_halves(&p.stages, p.tile, &remote, draft.as_ref())?;
     let start = Instant::now();
     let files = open_shards(&p.shards)?;
     let tok = Arc::new(Tokenizer::open(&p.shards[0].file)?);

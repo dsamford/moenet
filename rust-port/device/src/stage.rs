@@ -545,6 +545,7 @@ fn plan_segment(
     let extra = usize::from(edges.outgoing.is_some());
     load::segment_bytes(f, files, stage.first..stage.end + extra, limits)?;
     if halves::requested(stage, f, edges)? {
+        halves::admit_rows(limits.max_rows)?;
         return plan_halves(stage, f, files, limits, edges);
     }
     let mut splits = Split::prepare(stage, f, edges)?;
