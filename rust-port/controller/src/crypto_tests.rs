@@ -296,7 +296,7 @@ fn wrong_certificates_never_finish() {
     };
     let spki = key.spki();
     let made = |signer: &Key, issuer: &[u8], spki: &[u8], days, ext: &[_]| {
-        certificate(signer, issuer, WORKER, spki, days, ext).unwrap()
+        certificate(signer, issuer, WORKER, spki, Duration::days(days), ext).unwrap()
     };
     // An old one may come in to be renewed. Everything else still counts.
     assert!(with(made(&a.key, &a.issuer, &spki, -179, &usage(2)), key));
@@ -349,7 +349,7 @@ fn renewed_certificates_keep_the_identity() {
     let secret = Secret::agree(&p.connect().0, pin, cert).unwrap();
     for days in [-3, 14] {
         let id = &mut p.coordinator;
-        id.cert = id.authority.issue_for(days, Role::Coordinator, &id.key.spki()).unwrap();
+        id.cert = id.authority.issue_for(Duration::days(days), Role::Coordinator, &id.key.spki()).unwrap();
         id.cert_der = cert_der(&id.cert).unwrap();
         crate::state::write(&crate::state::folder(&state).join("authority/coordinator.crt"), &id.cert).unwrap();
         p.coordinator = Identity::open(&state).unwrap();
@@ -368,11 +368,11 @@ fn renewed_certificates_keep_the_identity() {
 
     // The worker's. Its key, its authority and a later end are required.
     let spki = p.worker.key.spki();
-    let old = a.issue_for(10, Role::Worker, &spki).unwrap();
+    let old = a.issue_for(Duration::days(10), Role::Worker, &spki).unwrap();
     let c = Credentials::check(p.worker.key.clone(), &a.ca, &old, secret).unwrap();
     let grant = |a: &Authority, days, spki: &[u8]| crate::wire::Granted {
         ca: a.ca.clone(),
-        certificate: a.issue_for(days, Role::Worker, spki).unwrap(),
+        certificate: a.issue_for(Duration::days(days), Role::Worker, spki).unwrap(),
     };
     let q = Pair::new();
     for bad in [

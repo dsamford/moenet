@@ -2,7 +2,7 @@
 
 Joins computers for the Rust engine. The coordinator has one open port. Workers connect to it, so they need none. The owner of the coordinator approves every worker.
 
-**Fit for the internet on Linux, for a small group of machines that you know.** That is the result of a second AI agent, which reviewed the state of commit `7242706` in three rounds, with attacks. What came later has had no outside review yet: the engine stays loaded after a lost worker, expired workers renew within 10 s, and the engine ends through its input.
+**Fit for the internet on Linux, for a small group of machines that you know.** That is the result of a second AI agent, which reviewed the state of commit `f788679` in four rounds, with attacks. Its last round found no way in, but three faults: a worker whose certificate ended during a connection could still get work, and two ways in which a lost worker stopped a session for good. They are fixed since then, and it hasn't checked the fixes yet.
 
 What nobody has done yet: a human cryptographer hasn't looked at it, it has never run on Windows, and no session has crossed the internet. It has carried real sessions of the whole Nano model between two Radeon AI PRO R9700 cards in one computer, over loopback, with the same tokens as a local run with 32-bit links. That worked with a simulated delay of 42 ms too.
 
@@ -10,8 +10,10 @@ The review's conditions:
 
 - Open enrolment only while you expect somebody.
 - Compare the pin and the worker's code over a channel that you trust.
-- Revoke a lost or stolen machine at once.
+- Revoke a lost or stolen machine at once, and again after you restore the coordinator's folder from a backup.
+- Look at `list` for who is a member and who is connected. The log alone isn't enough.
 - The coordinator needs the real source addresses and a correct clock.
+- A firewall that lets in only the homes you know is recommended.
 
 The cryptography comes from [`moenet-tls`](../tls/README.md).
 
@@ -87,7 +89,7 @@ Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is th
 2. It looks for the chain with the best mix of prompt and answer speed. Memory needs are estimates here. Each engine checks its own exactly, before it loads anything.
 3. It writes the engine's configuration and one link file per worker, and starts `moenet-gpu serve`. `moenet_serving,ADDRESS` means that all machines are ready.
 4. Each worker checks its part against the offer: same model, whole layers, a context that it allows, enough free memory now. Only then does it write the engine's start file.
-5. If a worker is lost, the running answer fails, and the engine keeps its own layers. For the next request it starts all links again. If the worker stays away for 30 s and the connected workers can hold all layers, the program ends the engine in order and starts it with a new plan. Otherwise it waits. Five failed starts in a row end it. No batch is sent twice.
+5. If a worker is lost, the running answer fails, and the engine keeps its own layers. For the next request it starts all links again. The program makes a new plan if the worker stays away for 30 s, or if it is back but the engine couldn't open its link for 30 s. That happens if its owner allows less now, or its card is full. If the new plan is a different one, the program ends the engine and starts it again. Otherwise it waits. An error of the old engine at that point is only a warning. Five failed starts in a row end it. No batch is sent twice.
 
 Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because a card may be working.
 
@@ -172,7 +174,8 @@ The program also turns off crash files, and keeps secrets in memory that is wipe
 - Windows: the code passes the compiler's checks for `x86_64-pc-windows-msvc`. **It has never been linked or run there, so don't use it there yet.** That covers the rights of the state folder, which are now checked at every start, the local control channel and stopping. Crash files are left to the Windows settings.
 - Live plans: Nano with the MXFP4 file, one card per worker and at most 8 workers in a chain. A computer with several cards runs one `work` per card, each with its own enrolment.
 - The coordinator and the workers need engines with the same message version (`moenet-gpu version`). Engines without this command have to be the same file.
-- If `moenet-net session` is killed, its engine goes on. End that engine before the next start.
+- If `moenet-net session` is killed, its engine ends by itself. If it is still loading, it finishes that first. Wait for its end before the next start.
+- If a worker is lost while nobody asks anything, two requests can fail before a refusing worker is replaced.
 
 ## Checks
 

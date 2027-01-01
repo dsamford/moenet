@@ -362,11 +362,11 @@ fn certificate(
     issuer: &[u8],
     subject: &str,
     spki: &[u8],
-    days: i64,
+    life: Duration,
     extensions: &[Vec<u8>],
 ) -> Result<Vec<u8>> {
     let now = OffsetDateTime::now_utc();
-    let end = now + Duration::days(days);
+    let end = now + life;
     // One hour back, because clocks in two homes differ a little.
     let life = tlv(SEQ, &[&moment(now.min(end) - Duration::HOUR), &moment(end)]);
     let mut serial = random::<16>()?;
@@ -428,7 +428,7 @@ impl Authority {
             extension(15, true, &[3, 2, 2, 4]),                   // signs certificates only
             extension(14, false, &tlv(OCTETS, &[&key_id(&spki)])),
         ];
-        let der = certificate(&key, &name(cn), cn, &spki, 400, &extensions)?;
+        let der = certificate(&key, &name(cn), cn, &spki, Duration::days(400), &extensions)?;
         Self::load(key, armor("CERTIFICATE", &der).to_string())
     }
 
@@ -457,10 +457,10 @@ impl Authority {
 
     /// The other side supplies only its public key, never names or rights.
     pub fn issue(&self, role: Role, spki: &[u8]) -> Result<String> {
-        self.issue_for(30, role, spki)
+        self.issue_for(Duration::days(30), role, spki)
     }
 
-    pub fn issue_for(&self, days: i64, role: Role, spki: &[u8]) -> Result<String> {
+    pub fn issue_for(&self, life: Duration, role: Role, spki: &[u8]) -> Result<String> {
         raw(spki)?;
         let usage = match role {
             Role::Coordinator => 1,
@@ -478,7 +478,7 @@ impl Authority {
             extension(14, false, &tlv(OCTETS, &[&key_id(spki)])),
             extension(35, false, &tlv(SEQ, &[&tlv(0x80, &[&self.key_id])])),
         ];
-        let der = certificate(&self.key, &self.issuer, role.name(), spki, days, &extensions)?;
+        let der = certificate(&self.key, &self.issuer, role.name(), spki, life, &extensions)?;
         Ok(armor("CERTIFICATE", &der).to_string())
     }
 }
