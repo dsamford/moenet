@@ -1037,7 +1037,11 @@ fn gfx1201_expert_pack() -> Result<()> {
                 *b = (17 * i + 129 * j + i * j) as u8;
             }
             for (j, b) in panel[256..].iter_mut().enumerate() {
-                *b = 116 + ((i + j * 7) % 10) as u8;
+                // Also the smallest scales, which are not normal floats.
+                *b = match (i * 5 + j) % 41 {
+                    small @ 0..=2 => small as u8,
+                    _ => 116 + ((i + j * 7) % 10) as u8,
+                };
             }
         }
         let weights = gpu.alloc(panels.len())?;
