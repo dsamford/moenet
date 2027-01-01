@@ -127,7 +127,7 @@ impl Card {
         let free = Gpu::open(&self.backend, self.index)?.free_bytes();
         if matches!(self.backend.as_str(), "cuda" | "metal") && free.is_none() {
             let name = self.backend.to_uppercase();
-            return Err(format!("{name} free memory unavailable for prefill").into());
+            return Err(format!("{name} free memory unavailable for prefill"));
         }
         Ok(free.map(|n| n.saturating_sub(HEADROOM)))
     }
@@ -140,7 +140,8 @@ impl Card {
             if multi {
                 return Err("a Metal plan has one device".into());
             }
-            if self.index != 0 || self.pci.as_ref().is_some_and(|p| gpu.pci().as_ref() != Some(p)) {
+            let named = self.pci.is_none() || self.pci == gpu.pci();
+            if self.index != 0 || !named {
                 return Err("mismatched Metal device".into());
             }
         } else if let Some(address) = &self.pci {
