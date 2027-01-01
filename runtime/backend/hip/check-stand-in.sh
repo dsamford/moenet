@@ -28,6 +28,8 @@ one() {
 }
 for model in "" ${FLASH:+--flash}; do
     for side in end start; do one STAND_IN_SIDE=$side --path matrix --rows 512 $model; done
+    # Some kernels work on eight rows at a time. Only a size that isn't a multiple of eight has rows past the end.
+    one STAND_IN_SIDE=end --path matrix --rows 20 $model
     for path in dot dot-wave baseline; do one STAND_IN_SIDE=end --path $path --rows 32 $model; done
 done
 exit $failed

@@ -210,6 +210,8 @@ template<class F> void launch(dim3 grid,dim3 lanes,F f) {
 
 inline float __uint_as_float(uint32_t u) {return stand_in::float_of(u);}
 inline uint32_t __float_as_uint(float x) {return stand_in::bits_of(x);}
+inline float __int_as_float(int32_t i) {return stand_in::float_of(uint32_t(i));}
+inline int32_t __float_as_int(float x) {return int32_t(stand_in::bits_of(x));}
 inline int __popc(uint32_t x) {return __builtin_popcount(x);}
 template<class T> T atomicOr(T *p,T v) {return __atomic_fetch_or(p,v,__ATOMIC_RELAXED);}
 template<class T> T atomicAdd(T *p,T v) {return __atomic_fetch_add(p,v,__ATOMIC_RELAXED);}
@@ -219,11 +221,18 @@ template<class T> T atomicAdd(T *p,T v) {return __atomic_fetch_add(p,v,__ATOMIC_
 #define __builtin_amdgcn_sudot4(sa,a,sb,b,c,clamp) stand_in::dot4(a,b,c)
 #define __builtin_amdgcn_perm(a,b,s) stand_in::perm(a,b,s)
 #define __builtin_amdgcn_readfirstlane(x) (x)
+#define __builtin_amdgcn_mov_dpp(x,order,rows,banks,bound) stand_in::quad(x,order)
 #define __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(sa,a,sb,b,c,clamp) stand_in::wmma(a,b,c)
 namespace stand_in {
 inline int32_t dot4(int32_t a,int32_t b,int32_t c) {
     for(int i=0;i<4;i++) c+=int32_t(int8_t(uint32_t(a)>>(8*i)))*int32_t(int8_t(uint32_t(b)>>(8*i)));
     return c;
+}
+// DPP with a quad order: two bits per lane name the lane of the same four that the value comes from.
+inline int32_t quad(int32_t x,uint32_t order) {
+    if(order>255) stop("not a quad order");
+    const uint32_t me=block().lane%WAVE;
+    return int32_t(across("quad",{uint32_t(x),order,0,0})[me/4*4+(order>>(2*(me%4))&3)].v[0]);
 }
 // V_PERM_B32 for selectors 0 to 7: 0 to 3 pick a byte of b, 4 to 7 one of a.
 inline uint32_t perm(uint32_t a,uint32_t b,uint32_t s) {
