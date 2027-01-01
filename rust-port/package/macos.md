@@ -30,6 +30,8 @@ The script writes these files and installs nothing:
 
 Its last line describes your GPU, with the `product` that you need below. The check takes about a minute and ends with `ALL PASSED`. Programs that you built yourself start without a question from macOS. Don't switch off Gatekeeper or System Integrity Protection.
 
+**A longer test** of the GPU, with two layers of the model, is [`first-session-macos.sh`](first-session-macos.sh). Its first lines say which files it needs and where. It compares products and blocks with the processor, stops the engine while the GPU works, and measures how speed changes as the Mac gets warm. It writes one log to send us.
+
 ## 2. Join a coordinator
 
 ```sh
