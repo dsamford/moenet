@@ -133,8 +133,26 @@ pub async fn login(
     c: &Credentials,
     purpose: Purpose,
 ) -> Result<std::result::Result<TlsStream<TcpStream>, Refusal>> {
+    prove(tls::dial(server, tls::client(pin, Some(c))?).await?, pin, c, purpose).await
+}
+
+/// The same on a connection that is open already.
+pub async fn login_on(
+    tcp: TcpStream,
+    pin: Digest,
+    c: &Credentials,
+    purpose: Purpose,
+) -> Result<std::result::Result<TlsStream<TcpStream>, Refusal>> {
+    prove(tls::over(async { Ok(tcp) }, tls::client(pin, Some(c))?).await?, pin, c, purpose).await
+}
+
+async fn prove(
+    mut tls: TlsStream<TcpStream>,
+    pin: Digest,
+    c: &Credentials,
+    purpose: Purpose,
+) -> Result<std::result::Result<TlsStream<TcpStream>, Refusal>> {
     let cert = crypto::identity(&c.cert_der)?;
-    let mut tls = tls::dial(server, tls::client(pin, Some(c))?).await?;
     let proof = c.secret.prove(tls.get_ref().1, Says::WorkerLogin, pin, cert)?;
     put(&mut tls, &Hello { proof, purpose }).await?;
     let w: Welcome = timeout(STEP, get(&mut tls, STRANGER))
@@ -174,6 +192,7 @@ pub struct Work {
     pub state: PathBuf,
     pub plan: Plan,
     pub once: bool,
+    pub direct: crate::peers::Options,
 }
 
 /// What the worker's owner allows.
@@ -230,7 +249,7 @@ async fn sessions(w: &Work, notes: &mut Option<Notes>, mut stop: watch::Receiver
         let pin = crypto::digest(&e.pin)?;
         let notes = match notes {
             Some(n) => n,
-            None => notes.insert(modules::worker(w.state.clone(), e.server.clone(), pin)?),
+            None => notes.insert(modules::worker(w.state.clone(), e.server.clone(), pin, w.direct.clone())?),
         };
         let mut welcome = false;
         let c = Credentials::load(&w.state)?;
