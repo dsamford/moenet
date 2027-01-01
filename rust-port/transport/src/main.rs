@@ -2,6 +2,9 @@
 
 //! One authenticated machine-to-machine link per process. Credentials,
 //! endpoints and any executable are local configuration, never peer input.
+mod relay;
+mod worker;
+
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName},
     server::WebPkiClientVerifier,
@@ -11,26 +14,24 @@ use rustls::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    cell::Cell,
     error::Error,
     fs::File,
     io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::Arc,
     time::Duration,
 };
 use tokio::{
-    io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{self, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    process::Command,
-    time::{sleep_until, timeout, Instant},
+    task::JoinSet,
+    time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -53,11 +54,15 @@ struct Plan {
     direction: Direction,
     address: SocketAddr,
     peer_name: String,
-    peer_sha256: Option<String>,
+    peer_sha256: String,
     ca: PathBuf,
     cert: PathBuf,
     key: PathBuf,
     timeout_ms: u64,
+    establishment_timeout_ms: Option<u64>,
+    handshake_ms: Option<u64>,
+    shutdown_ms: Option<u64>,
+    heartbeat_ms: Option<u64>,
     protocol: String,
     plan_sha256: Option<String>,
     worker: Option<Worker>,
@@ -90,9 +95,50 @@ fn verify(path: &Path, expected: [u8; 32]) -> Result<()> {
     Ok(())
 }
 
+const ATTEMPTS: usize = 8;
+
 impl Plan {
+    fn establishment(&self) -> Duration {
+        Duration::from_millis(self.establishment_timeout_ms.unwrap_or(self.timeout_ms))
+    }
+
+    fn handshake(&self) -> Duration {
+        Duration::from_millis(self.handshake_ms.unwrap_or(3000))
+    }
+    fn shutdown(&self) -> Duration {
+        Duration::from_millis(self.shutdown_ms.unwrap_or(30000))
+    }
+    fn timing(&self) -> Result<relay::Timing> {
+        let idle = Duration::from_millis(self.timeout_ms);
+        let heartbeat = if matches!(
+            self.protocol.as_str(),
+            "moenet-prefill/2" | "moenet-chain/2"
+        ) {
+            let interval = self.heartbeat_ms.unwrap_or(5000.min(self.timeout_ms / 3));
+            if !(1..=self.timeout_ms / 3).contains(&interval) {
+                return Err("heartbeat_ms must be positive and at most timeout_ms / 3".into());
+            }
+            Some(Duration::from_millis(interval))
+        } else {
+            if self.heartbeat_ms.is_some() {
+                return Err("heartbeat_ms requires moenet-prefill/2 or moenet-chain/2".into());
+            }
+            None
+        };
+        Ok(relay::Timing { idle, heartbeat })
+    }
+
     fn validate(&self) -> Result<()> {
         if !(1..=600_000).contains(&self.timeout_ms)
+            || self
+                .establishment_timeout_ms
+                .is_some_and(|ms| !(1..=600_000).contains(&ms))
+            || self
+                .handshake_ms
+                .is_some_and(|ms| !(1..=10000).contains(&ms))
+            || self
+                .shutdown_ms
+                .is_some_and(|ms| !(1..=60000).contains(&ms))
             || self.direction == Direction::Dial
                 && (self.address.port() == 0 || self.address.ip().is_unspecified())
             || !self
@@ -106,12 +152,11 @@ impl Plan {
         {
             return Err("invalid timeout, address or expected DNS SAN".into());
         }
-        if let Some(pin) = &self.peer_sha256 {
-            digest(pin)?;
-        }
+        digest(&self.peer_sha256)?;
+        self.timing()?;
         match (self.protocol.as_str(), &self.plan_sha256, &self.worker) {
-            ("moenet-chain/1", None, None) => (),
-            ("moenet-prefill/1", Some(pin), worker) => {
+            ("moenet-chain/1" | "moenet-chain/2", None, None) => (),
+            ("moenet-prefill/1" | "moenet-prefill/2", Some(pin), worker) => {
                 let expected = digest(pin)?;
                 if let Some(w) = worker {
                     if self.direction != Direction::Listen {
@@ -145,15 +190,64 @@ impl Plan {
         }) {
             return Err("peer DNS SAN mismatch".into());
         }
-        if let Some(pin) = &self.peer_sha256 {
-            if <[u8; 32]>::from(Sha256::digest(leaf.as_ref())) != digest(pin)? {
-                return Err("peer certificate pin mismatch".into());
-            }
+        if <[u8; 32]>::from(Sha256::digest(leaf.as_ref())) != digest(&self.peer_sha256)? {
+            return Err("peer certificate pin mismatch".into());
         }
         Ok(())
     }
 
-    async fn open(&self) -> Result<TlsStream<TcpStream>> {
+    // A TCP accept is only a candidate. Grant the session to the first
+    // completed TLS + SAN + pin + admission check. A slow candidate cannot
+    // monopolize the listener. Bound untrusted work, including completed
+    // tasks waiting to be collected. The outer deadline never resets.
+    async fn listen(self: &Arc<Self>, cfg: ServerConfig) -> Result<TlsStream<TcpStream>> {
+        let listener = TcpListener::bind(self.address).await?;
+        eprintln!("moenet_listening,{}", listener.local_addr()?.port());
+        let acceptor = TlsAcceptor::from(Arc::new(cfg));
+        let mut attempts: JoinSet<Option<TlsStream<TcpStream>>> = JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                result = attempts.join_next(), if !attempts.is_empty() => {
+                    let Some(Ok(Some(mut winner))) = result else { continue };
+                    // Only the selected connection can receive the admission
+                    // acknowledgement. Drop the other sockets before launch.
+                    if let Some(pin) = &self.plan_sha256 {
+                        let pin = digest(pin)?;
+                        let ack = async {
+                            winner.write_all(&pin).await?;
+                            winner.flush().await
+                        };
+                        if !matches!(timeout(self.handshake(),ack).await,Ok(Ok(()))) {
+                            continue;
+                        }
+                    }
+                    attempts.shutdown().await;
+                    return Ok(winner);
+                }
+                accepted = listener.accept(), if attempts.len() < ATTEMPTS => {
+                    let (tcp, _) = match accepted {
+                        Ok(pair) => pair,
+                        Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted) => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    let plan = Arc::clone(self);
+                    let acceptor = acceptor.clone();
+                    attempts.spawn(async move {
+                        let login = async {
+                            tcp.set_nodelay(true)?;
+                            let stream = acceptor.accept(tcp).await?;
+                            plan.admit(stream.into()).await
+                        };
+                        timeout(plan.handshake(), login).await.ok().and_then(Result::ok)
+                    });
+                }
+            }
+        }
+    }
+
+    async fn open(self: &Arc<Self>) -> Result<TlsStream<TcpStream>> {
         let provider = Arc::new(rustls_pure::provider());
         let mut roots = RootCertStore::empty();
         for ca in CertificateDer::pem_file_iter(&self.ca)? {
@@ -166,7 +260,7 @@ impl Plan {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let key = PrivateKeyDer::from_pem_file(&self.key)?;
         let protocols = vec![self.protocol.as_bytes().to_vec()];
-        let mut stream: TlsStream<TcpStream> = match self.direction {
+        match self.direction {
             Direction::Listen => {
                 let verifier =
                     WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
@@ -177,11 +271,7 @@ impl Plan {
                     .with_single_cert(cert, key)?;
                 cfg.alpn_protocols = protocols;
                 cfg.send_tls13_tickets = 0;
-                let listener = TcpListener::bind(self.address).await?;
-                eprintln!("moenet_listening,{}", listener.local_addr()?.port());
-                let (tcp, _) = listener.accept().await?;
-                tcp.set_nodelay(true)?;
-                TlsAcceptor::from(Arc::new(cfg)).accept(tcp).await?.into()
+                self.listen(cfg).await
             }
             Direction::Dial => {
                 let mut cfg = ClientConfig::builder_with_provider(provider)
@@ -191,12 +281,19 @@ impl Plan {
                 cfg.alpn_protocols = protocols;
                 let tcp = TcpStream::connect(self.address).await?;
                 tcp.set_nodelay(true)?;
-                TlsConnector::from(Arc::new(cfg))
-                    .connect(ServerName::try_from(self.peer_name.clone())?, tcp)
-                    .await?
-                    .into()
+                timeout(self.handshake(), async {
+                    let stream = TlsConnector::from(Arc::new(cfg))
+                        .connect(ServerName::try_from(self.peer_name.clone())?, tcp)
+                        .await?;
+                    self.admit(stream.into()).await
+                })
+                .await
+                .map_err(|_| "transport handshake timeout")?
             }
-        };
+        }
+    }
+
+    async fn admit(&self, mut stream: TlsStream<TcpStream>) -> Result<TlsStream<TcpStream>> {
         self.authorize(stream.get_ref().1)?;
         // The dedicated prefill tunnel binds its local worker admission
         // before opening any pipes. Chain mode leaves the Node hello intact.
@@ -211,82 +308,23 @@ impl Plan {
             if remote != pin {
                 return Err("prefill admission mismatch".into());
             }
-            if self.direction == Direction::Listen {
-                stream.write_all(&pin).await?;
-                stream.flush().await?;
-            }
         }
         Ok(stream)
     }
 }
 
-// Own and drop each writer on EOF. In particular the worker must see a
-// closed stdin before we wait for its last reply and process exit.
-async fn pump(
-    mut from: impl AsyncRead + Unpin,
-    mut to: impl AsyncWrite + Unpin,
-    last: &Cell<Instant>,
-) -> io::Result<()> {
-    let mut data = vec![0; 64 << 10];
-    loop {
-        let n = from.read(&mut data).await?;
-        if n == 0 {
-            return to.shutdown().await;
-        }
-        to.write_all(&data[..n]).await?;
-        to.flush().await?;
-        last.set(Instant::now());
-    }
-}
-
-async fn relay(
-    socket: impl AsyncRead + AsyncWrite + Unpin,
-    source: impl AsyncRead + Unpin,
-    destination: impl AsyncWrite + Unpin,
-    idle: Duration,
-) -> Result<()> {
-    let (input, output) = io::split(socket);
-    let last = Cell::new(Instant::now());
-    let active =
-        async { tokio::try_join!(pump(input, destination, &last), pump(source, output, &last)) };
-    let watchdog = async {
-        loop {
-            sleep_until(last.get() + idle).await;
-            if last.get().elapsed() >= idle {
-                break;
-            }
-        }
-    };
-    tokio::select! {
-        result = active => {result?; Ok(())}
-        _ = watchdog => Err("transport idle timeout".into()),
-    }
-}
-
 async fn run(plan: Plan) -> Result<()> {
     plan.validate()?;
-    let deadline = Duration::from_millis(plan.timeout_ms);
-    let socket = timeout(deadline, plan.open()).await??;
-    if let Some(worker) = &plan.worker {
-        // The local trust boundary covers the executable, its dependencies
-        // and the immutable admission file throughout this process's life.
-        let mut child = Command::new(&worker.exe)
-            .arg("prefill")
-            .arg(&worker.plan)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let source = child.stdout.take().ok_or("missing worker stdout")?;
-        let destination = child.stdin.take().ok_or("missing worker stdin")?;
-        relay(socket, source, destination, deadline).await?;
-        if !timeout(deadline, child.wait()).await??.success() {
-            return Err("prefill worker failed".into());
-        }
+    let plan = Arc::new(plan);
+    let timing = plan.timing()?;
+    let socket = timeout(plan.establishment(), plan.open())
+        .await
+        .map_err(|_| "transport admission timeout")??;
+    if let Some(w) = &plan.worker {
+        worker::run(w, socket, timing, plan.shutdown()).await
     } else {
-        relay(socket, io::stdin(), io::stdout(), deadline).await?;
+        relay::run(socket, io::stdin(), io::stdout(), timing, None).await
     }
-    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -318,6 +356,7 @@ mod tests {
             r#"{
             "direction":"dial","address":"127.0.0.1:5555","peer_name":"worker.example",
             "ca":"ca.pem","cert":"cert.pem","key":"key.pem","timeout_ms":3000,
+            "peer_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "protocol":"moenet-chain/1"
         }"#,
         )
@@ -346,6 +385,31 @@ mod tests {
     }
 
     #[test]
+    fn establishment_budget_is_independent_of_session_liveness() {
+        let mut p = fixture();
+        p.protocol = "moenet-prefill/2".into();
+        p.plan_sha256 = Some("ff".repeat(32));
+        for direction in [Direction::Dial, Direction::Listen] {
+            p.direction = direction;
+            p.establishment_timeout_ms = None;
+            assert_eq!(p.establishment(), p.timing().unwrap().idle);
+            for ms in [1, 600_000] {
+                p.establishment_timeout_ms = Some(ms);
+                p.validate().unwrap();
+                assert_eq!(p.establishment(), Duration::from_millis(ms));
+                assert_eq!(p.handshake(), Duration::from_secs(3));
+                let timing = p.timing().unwrap();
+                assert_eq!(timing.idle, Duration::from_secs(3));
+                assert_eq!(timing.heartbeat, Some(Duration::from_secs(1)));
+            }
+            for ms in [0, 600_001, u64::MAX] {
+                p.establishment_timeout_ms = Some(ms);
+                assert!(p.validate().is_err());
+            }
+        }
+    }
+
+    #[test]
     fn prefill_and_chain_never_share_a_pin_exchange() {
         let mut p = fixture();
         p.plan_sha256 = Some("ab".repeat(32));
@@ -355,6 +419,28 @@ mod tests {
         p.plan_sha256 = None;
         assert!(p.validate().is_err());
         p.protocol = "other".into();
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn framed_chain_preserves_application_admission() {
+        let mut p = fixture();
+        p.protocol = "moenet-chain/2".into();
+        assert!(p.validate().is_ok());
+        assert_eq!(p.timing().unwrap().heartbeat, Some(Duration::from_secs(1)));
+        p.heartbeat_ms = Some(1001);
+        assert!(p.validate().is_err());
+        p.heartbeat_ms = Some(1000);
+        assert!(p.validate().is_ok());
+        p.plan_sha256 = Some("ab".repeat(32));
+        assert!(p.validate().is_err());
+        p.plan_sha256 = None;
+        p.direction = Direction::Listen;
+        p.worker = Some(Worker {
+            exe: "worker".into(),
+            sha256: "cd".repeat(32),
+            plan: "plan".into(),
+        });
         assert!(p.validate().is_err());
     }
 
@@ -372,13 +458,51 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn idle_link_terminates_while_the_caller_is_still_open() {
-        let (socket, _peer) = io::duplex(32);
-        let (source, _caller) = io::duplex(32);
-        let error = relay(socket, source, io::sink(), Duration::from_millis(1))
-            .await
-            .unwrap_err();
-        assert_eq!(error.to_string(), "transport idle timeout");
+    #[test]
+    fn bounded_lifecycle_and_only_versioned_heartbeats() {
+        let mut p = fixture();
+        assert_eq!(p.handshake(), Duration::from_secs(3));
+        assert_eq!(p.shutdown(), Duration::from_secs(30));
+        assert_eq!(p.timing().unwrap().heartbeat, None);
+        for ms in [0, 10001] {
+            p.handshake_ms = Some(ms);
+            assert!(p.validate().is_err());
+        }
+        p.handshake_ms = Some(500);
+        for ms in [0, 60001] {
+            p.shutdown_ms = Some(ms);
+            assert!(p.validate().is_err());
+        }
+        p.shutdown_ms = Some(5000);
+        p.heartbeat_ms = Some(1000);
+        assert!(p.validate().is_err());
+        p.protocol = "moenet-prefill/1".into();
+        p.plan_sha256 = Some("ff".repeat(32));
+        assert!(p.validate().is_err());
+        p.protocol = "moenet-prefill/2".into();
+        assert!(p.validate().is_ok());
+        for ms in [0, 1001, u64::MAX] {
+            p.heartbeat_ms = Some(ms);
+            assert!(p.validate().is_err());
+        }
+        p.heartbeat_ms = None;
+        assert_eq!(p.timing().unwrap().heartbeat, Some(Duration::from_secs(1)));
+        p.timeout_ms = 2;
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn missing_or_malformed_leaf_pin_cannot_start() {
+        let mut p = fixture();
+        p.peer_sha256.clear();
+        assert!(p.validate().is_err());
+        assert!(serde_json::from_str::<Plan>(
+            r#"{
+            "direction":"listen","address":"127.0.0.1:0","peer_name":"peer.example",
+            "ca":"ca.pem","cert":"cert.pem","key":"key.pem","timeout_ms":3000,
+            "protocol":"moenet-chain/1"
+        }"#
+        )
+        .is_err());
     }
 }

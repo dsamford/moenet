@@ -168,7 +168,7 @@ fn gfx1201_packed_q8_dense() -> Result<()> {
             &pack,
         )?;
         for rows in [
-            1, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 4095, 4096,
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 4095, 4096,
         ] {
             if rows > maximum {
                 continue;
@@ -212,6 +212,111 @@ fn gfx1201_packed_q8_dense() -> Result<()> {
         }
     }
     gpu.finish()
+}
+
+// Stream 4096 distinct columns at a time. The full-size qualification
+// keeps two complete heads on one idle GPU, without a third host copy.
+fn short_head(k: u32) -> Result<()> {
+    let mut gpu = device()?;
+    let n = 262144;
+    let blocks = k / 32;
+    let bytes = (n * blocks * 34) as usize;
+    let original = gpu.alloc_weight(bytes)?;
+    let packed = gpu.alloc_weight(bytes)?;
+    let mut chunk = vec![0u8; (4096 * blocks * 34) as usize];
+    let stage = gpu.alloc(chunk.len())?;
+    let mut pack = [0; 32];
+    pack[1] = blocks;
+    for first in (0..n).step_by(4096) {
+        for (i, block) in chunk.chunks_exact_mut(34).enumerate() {
+            let id = first * blocks + i as u32;
+            let scale: u16 = match id % 23 {
+                0 => 0x8000,
+                1 => 1,
+                2 => 0x83ff,
+                _ => 0x1c00 + (id.wrapping_mul(137) % 2048) as u16,
+            };
+            block[..2].copy_from_slice(&scale.to_le_bytes());
+            let mut seed = id;
+            for word in block[2..].chunks_exact_mut(4) {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                word.copy_from_slice(&seed.to_le_bytes());
+            }
+        }
+        gpu.write(original, (first * blocks * 34) as usize, &chunk)?;
+        gpu.write(stage, 0, &chunk)?;
+        pack[2] = first / 16 * blocks;
+        gpu.launch(
+            "amd_pack_q8",
+            4096 / 16 * blocks / 16,
+            256,
+            packed,
+            stage,
+            &pack,
+        )?;
+    }
+    let mut p = [0; 32];
+    p[0] = GUARD;
+    p[2] = p[0] + 8 * k;
+    p[3] = p[2] + 8 * blocks * 8;
+    p[1] = p[3] + 8 * blocks + GUARD;
+    p[4..8].copy_from_slice(&[k, n, n, 8]);
+    p[11] = 1;
+    let out = (p[1], 9 * n);
+    let arena = gpu.alloc((out.0 + out.1 + GUARD) as usize * 4)?;
+    gpu.write(arena, GUARD as usize * 4, &floats(8 * k, 42, 4.1e-10))?;
+    pack.fill(0);
+    pack[..4].copy_from_slice(&[p[0], p[2], p[3], 8 * blocks]);
+    gpu.launch("pack_codes", blocks, 256, arena, original, &pack)?;
+    for rows in 1..=8 {
+        p[13] = rows;
+        let grid = super::r9700::vocab_bounds::grid(&p[..16]).unwrap();
+        let reference = capture(
+            &mut gpu,
+            "quant_project",
+            (grid.0 * rows, 256),
+            (arena, original),
+            &p,
+            out,
+        )?;
+        check_rows(&reference, rows, n, n);
+        for (name, weights, live) in [
+            ("matrix_project", original, 0),
+            ("amd_dense", packed, 16),
+            ("amd_vocab_short", packed, 0),
+        ] {
+            p[19] = live;
+            let actual = capture(&mut gpu, name, grid, (arena, weights), &p, out)?;
+            exact(&reference, &actual, &format!("{name} K={k} rows={rows}"));
+        }
+        // Warm, synchronized A/B then B/A. Exclude upload, readback and
+        // validation. These are full head timings, not generation rates.
+        for trial in 0..6 {
+            for which in 0..2 {
+                let (name, live) = if (trial + which) % 2 == 0 {
+                    ("amd_dense", 16)
+                } else {
+                    ("amd_vocab_short", 0)
+                };
+                p[19] = live;
+                let start = std::time::Instant::now();
+                for _ in 0..4 {
+                    gpu.launch(name, grid.0, grid.1, arena, packed, &p)?;
+                }
+                gpu.finish()?;
+                let us = start.elapsed().as_secs_f64() * 250_000.;
+                eprintln!("gfx1201_vocab,k,{k},rows,{rows},trial,{trial},kernel,{name},us,{us:.3}");
+            }
+        }
+    }
+    gpu.finish()
+}
+
+#[test]
+#[ignore = "requires an idle gfx1201 with over 3 GiB free and the HIP test image"]
+fn gfx1201_short_vocabulary() -> Result<()> {
+    short_head(3072)?;
+    short_head(5632)
 }
 
 #[test]

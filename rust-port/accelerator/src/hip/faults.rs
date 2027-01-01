@@ -1,8 +1,13 @@
 //! Exercise real Device -> Host -> Drop paths against in-process HIP stubs.
-//! No runtime is loaded and no allocation, copy or GPU work is performed.
+//! The payload and verification result are modeled in host memory. No
+//! runtime is loaded and no GPU work is performed.
 use super::*;
 use crate::Device;
 use std::cell::RefCell;
+
+const SOURCE: usize = 0x1000_0000;
+const DESTINATION: usize = 0x2000_0000;
+const STATUS: usize = 0x3000_0000;
 
 #[derive(Default)]
 struct Trace {
@@ -11,6 +16,15 @@ struct Trace {
     waits: usize,
     fault: Option<i32>,
     seen: Vec<&'static str>,
+    copies: usize,
+    lost: usize,
+    corrupt_tail: bool,
+    stale_status: bool,
+    skip_read: bool,
+    omit_kernel: bool,
+    src: Vec<u8>,
+    dst: Vec<u8>,
+    status: Vec<u64>,
 }
 thread_local! {
     static TRACE: RefCell<Trace> = RefCell::default();
@@ -28,15 +42,89 @@ unsafe extern "C" fn wait(_: Ptr, _: Ptr, _: u32) -> i32 {
     })
 }
 
-unsafe extern "C" fn copy_peer(_: Ptr, _: i32, _: *const c_void, _: i32, _: usize, _: Ptr) -> i32 {
+unsafe extern "C" fn copy_peer(
+    dst: Ptr,
+    _: i32,
+    src: *const c_void,
+    _: i32,
+    len: usize,
+    _: Ptr,
+) -> i32 {
     TRACE.with_borrow_mut(|t| {
         t.seen.push("copy");
+        t.copies += 1;
         if t.copy_error {
-            700
-        } else {
-            0
+            return 700;
         }
+        if t.lost != t.copies {
+            let out = dst.addr() - DESTINATION;
+            let from = src.addr() - SOURCE;
+            t.dst[out..out + len].copy_from_slice(&t.src[from..from + len]);
+            if t.corrupt_tail {
+                t.dst[out + len - 1] ^= 1;
+            }
+        }
+        0
     })
+}
+
+unsafe extern "C" fn alloc(ptr: *mut Ptr, n: usize) -> i32 {
+    TRACE.with_borrow_mut(|t| t.status.resize(n / 8, 0));
+    // SAFETY: Host::prepare_check provides a live pointer-sized output.
+    unsafe {
+        *ptr = std::ptr::without_provenance_mut(STATUS);
+    }
+    0
+}
+
+unsafe extern "C" fn clear(_: Ptr, _: i32, _: usize, _: Ptr) -> i32 {
+    TRACE.with_borrow_mut(|t| {
+        if !t.stale_status {
+            t.status.fill(0);
+        }
+    });
+    0
+}
+
+unsafe extern "C" fn launch(
+    _: Ptr,
+    groups: u32,
+    _: u32,
+    _: u32,
+    threads: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: Ptr,
+    _: *mut Ptr,
+    extra: *mut Ptr,
+) -> i32 {
+    // SAFETY: Host::launch_native supplies a stack-local argument buffer
+    // at the second entry of the HIP extra array until this call returns.
+    let args = unsafe { &*(*extra.add(1)).cast::<Arguments>() };
+    if args.arena.addr() != STATUS
+        || args.weights.addr() != SOURCE
+        || threads != 256
+        || groups != args.params[6]
+    {
+        return 400;
+    }
+    let value = |i: usize| u64::from(args.params[i]) | (u64::from(args.params[i + 1]) << 32);
+    TRACE.with_borrow_mut(|t| {
+        t.seen.push("verify");
+        if !t.stale_status {
+            let dst = value(0) as usize - DESTINATION;
+            let src = value(2) as usize;
+            let len = value(4) as usize;
+            // Independent equality oracle. A single failing group is enough.
+            let n = groups as usize;
+            t.status[..n].fill(value(7));
+            if t.dst[dst..dst + len] != t.src[src..src + len] {
+                t.status[n - 1] = 0;
+            }
+        }
+    });
+    0
 }
 
 unsafe extern "C" fn query(stream: Ptr) -> i32 {
@@ -59,8 +147,21 @@ unsafe extern "C" fn release(_: Ptr) -> i32 {
     0
 }
 
-unsafe extern "C" fn read_or_write(_: Ptr, _: *const c_void, _: usize, _: i32) -> i32 {
-    TRACE.with_borrow_mut(|t| t.seen.push("host transfer"));
+unsafe extern "C" fn read_or_write(dst: Ptr, src: *const c_void, n: usize, kind: i32) -> i32 {
+    TRACE.with_borrow_mut(|t| {
+        if src.addr() == STATUS && kind == 2 {
+            t.seen.push("status");
+            if !t.skip_read {
+                // SAFETY: status is a separate initialized buffer of at
+                // least n bytes. Host::read_check owns its output slice.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(t.status.as_ptr().cast::<u8>(), dst.cast(), n);
+                }
+            }
+        } else {
+            t.seen.push("host transfer");
+        }
+    });
     0
 }
 
@@ -73,38 +174,52 @@ fn device(ordinal: i32) -> Device {
     api.unload = release;
     api.destroy = release;
     api.copy = read_or_write;
+    api.launch = launch;
+    api.alloc = alloc;
+    api.clear = clear;
     let mut watch = Watch::new().unwrap();
     watch.timeout = std::time::Duration::from_secs(1);
     let handle = std::ptr::without_provenance_mut(ordinal as usize + 1);
+    let base = if ordinal == 0 { SOURCE } else { DESTINATION };
+    let size = TRACE.with_borrow(|t| t.src.len().max(64));
+    let mut kernels = BTreeMap::new();
+    if !TRACE.with_borrow(|t| t.omit_kernel) {
+        kernels.insert(verify::ENTRY.to_string(), handle);
+    }
     let host = Host {
         api,
         ordinal,
         watch,
         queue: Queue::new(ordinal, handle),
         module: handle,
-        allocations: vec![handle],
+        allocations: vec![std::ptr::without_provenance_mut(base)],
         arch: TARGETS[0],
         name: "test".into(),
         threads: 256,
         groups: 1024,
-        limit: 64,
-        kernels: BTreeMap::new(),
+        limit: size,
+        kernels,
+        verifier: verify::Verifier::default(),
         peer_access: BTreeMap::from([(1 - ordinal, true)]),
         image: vec![],
     };
     Device {
         driver: Box::new(host),
-        sizes: vec![64],
+        sizes: vec![size],
         pending: None,
         failed: false,
     }
 }
 
 fn run(
-    trace: Trace,
+    mut trace: Trace,
     source_first: bool,
     step: impl FnOnce(&mut Device, &mut Device),
 ) -> Vec<&'static str> {
+    if trace.src.is_empty() {
+        trace.src = vec![0x5a; 64];
+    }
+    trace.dst = vec![0xa5; trace.src.len()];
     TRACE.with(|t| t.replace(trace));
     let (mut src, mut dst) = (device(0), device(1));
     assert!(src.is_hip() && dst.is_hip());
@@ -122,15 +237,28 @@ fn run(
 fn check_release(seen: &[&str]) {
     let first = seen.iter().position(|s| *s == "release").unwrap();
     assert!(seen[..first].contains(&"source") && seen[..first].contains(&"destination"));
-    assert_eq!(seen.iter().filter(|&&s| s == "release").count(), 6);
+    assert_eq!(seen.iter().filter(|&&s| s == "release").count(), 7);
 }
 
 #[test]
-fn successful_dma_stays_async_until_first_host_boundary_or_drop() {
+fn successful_dma_verifies_before_reverse_wait_and_reuse() {
     for source_first in [false, true] {
         let seen = run(Trace::default(), source_first, |src, dst| {
             assert!(dst.try_peer_copy(0, 0, src, 0, 0, 64).unwrap());
-            TRACE.with_borrow(|t| assert_eq!(t.seen, ["wait", "copy", "wait"]));
+            TRACE.with_borrow(|t| {
+                assert_eq!(
+                    t.seen,
+                    [
+                        "wait",
+                        "copy",
+                        "verify",
+                        "wait",
+                        "destination",
+                        "source",
+                        "status"
+                    ]
+                )
+            });
         });
         check_release(&seen);
     }
@@ -175,8 +303,7 @@ fn delayed_fault_blocks_stale_read_and_every_free_in_both_drop_orders() {
             let seen = run(trace, source_first, |src, dst| {
                 let result = dst.try_peer_copy(0, 0, src, 0, 0, 64);
                 if wait_error == 0 {
-                    assert!(result.unwrap());
-                    assert!(src.finish().unwrap_err().contains("700"));
+                    assert!(result.unwrap_err().contains("700"));
                 } else {
                     let message = result.unwrap_err();
                     assert!(message.contains("wait peer event") && message.contains("700"));
@@ -197,13 +324,13 @@ fn source_drop_reports_late_error_to_the_surviving_reader() {
     TRACE.with(|t| {
         t.replace(Trace {
             fault: Some(700),
+            src: vec![1; 64],
+            dst: vec![0; 64],
             ..Trace::default()
         })
     });
     let (mut src, mut dst) = (device(0), device(1));
-    assert!(dst.try_peer_copy(0, 0, &mut src, 0, 0, 64).unwrap());
-    // Exactly the final transfer in peer_roundtrip: no explicit finish
-    // between submission and dropping the source allocation.
+    assert!(dst.try_peer_copy(0, 0, &mut src, 0, 0, 64).is_err());
     drop(src);
     let mut data = [0xaa; 64];
     assert!(dst.read(0, 0, &mut data).is_err());
@@ -212,4 +339,88 @@ fn source_drop_reports_late_error_to_the_surviving_reader() {
     let seen = TRACE.with(|t| t.take().seen);
     assert!(!seen.contains(&"release"));
     assert!(!seen.contains(&"host transfer"));
+}
+
+#[test]
+fn dropping_any_one_of_six_successful_submissions_stops_both_endpoints() {
+    for lost in 1..=6 {
+        let seen = run(
+            Trace {
+                lost,
+                ..Trace::default()
+            },
+            lost % 2 == 0,
+            |src, dst| {
+                for i in 1..=lost {
+                    // Disjoint ranges prevent a lost copy matching a previous one.
+                    let result =
+                        dst.try_peer_copy(0, 1 + (i - 1) * 10, src, 0, 3 + (i - 1) * 10, 9);
+                    if i < lost {
+                        assert!(result.unwrap());
+                    } else {
+                        assert!(result.unwrap_err().contains("verification failed"));
+                    }
+                }
+                assert!(src.write(0, 0, &[0]).is_err());
+                assert!(dst.read(0, 0, &mut [0]).is_err());
+            },
+        );
+        assert_eq!(seen.iter().filter(|&&s| s == "verify").count(), lost);
+        assert!(!seen.contains(&"host transfer"));
+        check_release(&seen);
+    }
+}
+
+#[test]
+fn every_shape_detects_a_single_corrupt_tail_bit() {
+    for len in [1, 15, 16, 17, 257, 4096, 4097, 8192, (8 << 20) + 19] {
+        let trace = Trace {
+            src: vec![0x5a; len + 13],
+            corrupt_tail: true,
+            ..Trace::default()
+        };
+        let seen = run(trace, false, |src, dst| {
+            assert!(dst
+                .try_peer_copy(0, 7, src, 0, 13, len)
+                .unwrap_err()
+                .contains("verification failed"));
+        });
+        assert!(seen.contains(&"status"));
+    }
+}
+
+#[test]
+fn stale_or_missing_completion_can_never_pass_and_old_images_fail_before_dma() {
+    for stale in [true, false] {
+        run(Trace::default(), false, |src, dst| {
+            assert!(dst.try_peer_copy(0, 0, src, 0, 0, 64).unwrap());
+            TRACE.with_borrow_mut(|t| {
+                t.stale_status = stale;
+                t.skip_read = !stale;
+            });
+            assert!(dst
+                .try_peer_copy(0, 0, src, 0, 0, 64)
+                .unwrap_err()
+                .contains("verification failed"));
+        });
+    }
+    let seen = run(
+        Trace {
+            omit_kernel: true,
+            ..Trace::default()
+        },
+        true,
+        |src, dst| {
+            assert!(dst
+                .try_peer_copy(0, 0, src, 0, 0, 64)
+                .unwrap_err()
+                .contains("missing HIP kernel"));
+        },
+    );
+    assert!(!seen.contains(&"copy"));
+    run(Trace::default(), true, |_, dst| {
+        assert!(dst
+            .launch(verify::ENTRY, [1, 1, 1], 256, &[0, 0], &[0; 32])
+            .is_err());
+    });
 }

@@ -32,6 +32,9 @@ mod exchange_bounds;
 pub(crate) mod generate;
 #[path = "operators.rs"]
 pub(crate) mod operators;
+#[cfg(feature = "qualification")]
+#[path = "remote_wire.rs"]
+pub(crate) mod remote_wire;
 #[path = "resident.rs"]
 mod resident;
 #[path = "split.rs"]
@@ -87,6 +90,9 @@ impl Card {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stage {
+    // Set only by authenticated generate placement. Never read from a stage JSON.
+    #[serde(skip)]
+    offloaded: Vec<std::ops::Range<usize>>,
     pub first: usize,
     pub end: usize,
     device: Card,
@@ -215,6 +221,16 @@ fn layout_for(
     limits: Limits,
     edges: &Borders,
 ) -> Result<Layout> {
+    layout_except(span, family, limits, edges, &[])
+}
+
+fn layout_except(
+    span: std::ops::Range<usize>,
+    family: Family,
+    limits: Limits,
+    edges: &Borders,
+    offloaded: &[std::ops::Range<usize>],
+) -> Result<Layout> {
     let d = family.config();
     let r = u32::try_from(limits.max_rows).map_err(|_| "tile too large")?;
     let (slots, columns) = history(
@@ -288,7 +304,10 @@ fn layout_for(
     };
     let mut layers = vec![];
     let mut state = vec![];
-    for id in span.chain(edges.outgoing.iter().map(|s| s.block())) {
+    for id in span
+        .filter(|id| !offloaded.iter().any(|span| span.contains(id)))
+        .chain(edges.outgoing.iter().map(|s| s.block()))
+    {
         let block = family.block(id)?;
         let persistent = if edges.sends(id) {
             // The next worker owns this block's mixer and rollback state.
@@ -354,7 +373,7 @@ fn plan_segment(
     load::segment_bytes(f, files, stage.first..stage.end + extra, limits)?;
     let mut splits = Split::prepare(stage, f, edges)?;
     let scratch = layout(0..0, f, limits)?;
-    let mut owner = layout_for(stage.first..stage.end, f, limits, edges)?;
+    let mut owner = layout_except(stage.first..stage.end, f, limits, edges, &stage.offloaded)?;
     let mut bytes = vec![4 + 4 * u64::from(scratch.words); stage.helpers.len() + 1];
     bytes[0] = 4 + 4 * u64::from(owner.words);
     for layer in &mut owner.layers {
@@ -457,6 +476,7 @@ struct Engine {
     s: Scratch,
     ggml: bool,
     dispatches: u64,
+    fusion: graph::Fusion,
     matrix: bool,
 }
 impl Engine {
@@ -484,6 +504,8 @@ impl Engine {
             let (label, columns, threads) = gpu.matrix_info().ok_or("missing matrix path")?;
             eprintln!("matrix_path,{label},{columns},{threads}");
         }
+        let fusion = graph::Fusion::select(&gpu, matrix)?;
+        eprintln!("kernel_fusion,{fusion:?}");
         let arena = gpu.alloc(plan.words as usize * 4)?;
         let dummy = gpu.alloc(4)?;
         Ok(Self {
@@ -495,6 +517,7 @@ impl Engine {
             taps: None,
             ggml: false,
             dispatches: 0,
+            fusion,
             matrix,
         })
     }
@@ -563,6 +586,9 @@ impl Engine {
     }
 }
 pub struct Segment {
+    logical_first: usize,
+    #[cfg(feature = "qualification")]
+    pub(crate) remote: Vec<generate::remote::Session>,
     borders: Borders,
     sender: Option<Layer>,
     helpers: Vec<Engine>,
@@ -738,6 +764,9 @@ impl Segment {
             None
         };
         Ok(Self {
+            #[cfg(feature = "qualification")]
+            remote: Vec::new(),
+            logical_first: stage.first,
             borders,
             sender,
             ctx,
@@ -755,6 +784,25 @@ impl Segment {
         })
     }
 
+    #[cfg(feature = "qualification")]
+    #[allow(dead_code)] // Used only by moenet-compare.
+    pub(crate) fn audit_fusion(&mut self, enabled: bool) -> Result<()> {
+        if !self.helpers.is_empty() || !self.remote.is_empty() || self.ctx.ggml {
+            return Err("fusion sweep requires an isolated target segment".into());
+        }
+        self.reset()?;
+        self.ctx.fusion = if enabled {
+            graph::Fusion::All
+        } else {
+            graph::Fusion::Off
+        };
+        Ok(())
+    }
+
+    pub(crate) fn dispatch_count(&self) -> u64 {
+        self.ctx.dispatches
+    }
+
     pub fn audit(&self) -> Result<()> {
         if self.relay_bytes != 0 {
             let direct = if self.incoming == split::Transfer::Peer {
@@ -764,7 +812,7 @@ impl Segment {
             };
             eprintln!(
                 "stage_exchange,first,{},peer_bytes,{direct},staged_bytes,{}",
-                self.layers[0].block.id,
+                self.logical_first,
                 self.relay_bytes - direct
             );
         }
@@ -786,7 +834,7 @@ impl Segment {
             "native_rust_segment,{},{},dispatches,{},device_bytes,{}",
             self.layers[0].block.id,
             self.layers.last().unwrap().block.id,
-            self.ctx.dispatches,
+            self.dispatch_count(),
             self.bytes
         );
         for (i, h) in self.helpers.iter().enumerate() {
@@ -796,6 +844,16 @@ impl Segment {
             eprintln!("native_rust_helper,{i},dispatches,{}", h.dispatches);
         }
         Ok(())
+    }
+    #[cfg(feature = "qualification")]
+    pub(crate) fn enable_readouts(&mut self) {
+        self.ctx.taps = Some(Vec::new());
+    }
+    #[cfg(feature = "qualification")]
+    pub(crate) fn take_readouts(&mut self) -> Result<Vec<draft::speculate::Tap>> {
+        Ok(std::mem::take(
+            self.ctx.taps.as_mut().ok_or("readouts disabled")?,
+        ))
     }
     pub fn reset(&mut self) -> Result<()> {
         self.ctx.gpu.finish()?;
@@ -914,6 +972,10 @@ impl Segment {
         rows: usize,
         mut incoming: Option<&Message>,
     ) -> Result<()> {
+        #[cfg(feature = "qualification")]
+        if !self.remote.is_empty() {
+            return generate::remote::run(self, pos, rows, None);
+        }
         let d = self.family.config();
         for layer in &self.layers {
             lifetime::boundary()?;
@@ -1127,6 +1189,7 @@ mod tests {
             taps: None,
             ggml: false,
             dispatches: 0,
+            fusion: super::graph::Fusion::All,
             matrix: false,
         };
         let x: Vec<_> = (0..16 * 128)

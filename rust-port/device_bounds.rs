@@ -66,6 +66,7 @@ pub fn context(capacity:usize, rows:u32) -> (r:Option<(u32,u32)>)
 
 /// Reserve all generated positions before the first tile. A generated
 /// token is evaluated as input only when another output is requested.
+#[allow(dead_code)] // Used only by the qualification generator.
 pub fn generation_fits(prompt:usize, cap:usize, capacity:usize) -> (ok:bool)
     ensures ok == (1<=prompt && 1<=cap && prompt+cap<=capacity<=1048576),
 {

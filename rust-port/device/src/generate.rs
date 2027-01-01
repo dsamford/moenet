@@ -13,6 +13,8 @@ use std::{
     path::Path,
     time::Instant,
 };
+#[path = "remote.rs"]
+pub(crate) mod remote;
 #[path = "sampling.rs"]
 mod sampling;
 #[path = "target_prefill.rs"]
@@ -22,6 +24,8 @@ mod target_prefill;
 #[serde(deny_unknown_fields)]
 struct Request {
     plan: Plan,
+    #[serde(default)]
+    remote: Vec<remote::Peer>,
     #[serde(default)]
     return_completion: bool,
     draft: Option<draft::speculate::Options>,
@@ -68,6 +72,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     let input = File::open(path).map_err(|e| e.to_string())?;
     let Request {
         plan: mut p,
+        remote,
         return_completion,
         draft,
         sampling,
@@ -106,6 +111,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     let tok = Tokenizer::open(&p.shards[0].file)?;
     p.tokens = tok.prompt(&prompt)?;
     topology(&p, family)?;
+    remote::place(&mut p, family, &remote)?;
     let audit = prefix_check(option("MOENET_PREFIX_CHECK")?.as_deref(), p.tokens.len())?;
     let cap = cap.unwrap_or(p.capacity - p.tokens.len());
     if !valid(p.tokens.len(), cap, p.capacity) {
@@ -190,6 +196,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
             )
         })
         .transpose()?;
+    remote::connect(&p, &mut stages, remote, policy.depth)?;
     let mut out = File::create_new(output).map_err(|e| e.to_string())?;
     let opened = start.elapsed().as_millis();
     let mut pos = 0;
@@ -334,6 +341,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         }
     }
     let decoded = start.elapsed();
+    let exchanges = remote::close(&mut stages)?;
     for stage in &stages {
         stage.audit()?;
     }
@@ -341,6 +349,9 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         "batchRows":policy.frame,"coordinatorRows":policy.width,"pipeline":policy.depth,
         "last_input_exclusive":pos,"token_sha256":format!("{:x}",sha.finalize()),"capacity":p.capacity,"device_bytes":estimates,
         "setup_ms":opened,"prefill_ms":prefilled.as_millis()-opened,"decode_ns":(decoded-prefilled).as_nanos(),"ttft_ns":prefilled.as_nanos(),"wall_ms":start.elapsed().as_millis()});
+    if !exchanges.is_empty() {
+        report["remote"] = json!(exchanges);
+    }
     if let Some(c) = draft {
         report["speculation"] = c.report();
     }

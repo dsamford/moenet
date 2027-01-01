@@ -73,7 +73,7 @@ pub(super) fn checkpoints(
 
 // Return local layer indices, absolute positions and row counts. A stage
 // may start or end anywhere, even partway through the first or last blocks.
-fn schedule(
+pub(super) fn schedule(
     span: Range<usize>,
     batch: &CoordinatorBatch,
     mut run: impl FnMut(Range<usize>, u32, u32) -> Result<()>,
@@ -110,6 +110,14 @@ impl Tile<'_> {
     }
 
     fn run(&self, stage: &mut Segment, d: &Config) -> Result<()> {
+        if !stage.remote.is_empty() {
+            return super::remote::run(
+                stage,
+                self.batch.position() as usize,
+                self.batch.rows() as usize,
+                Some(self.batch),
+            );
+        }
         let span = stage.layers[0].block.id..stage.layers.last().unwrap().block.id + 1;
         let base = stage.ctx.s.residual;
         // Only the residual is sliced. Every other scratch allocation is

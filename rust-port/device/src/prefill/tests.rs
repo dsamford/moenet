@@ -21,6 +21,8 @@ pub(super) fn settings() -> Settings {
         cap: 64,
         timing: false,
         flags: 0,
+        #[cfg(feature = "qualification")]
+        remote: None,
     }
 }
 
@@ -119,6 +121,108 @@ fn reject_invalid_shapes_and_inconsistent_plans() {
         v["stream_marks"] = true.into();
         assert!(negotiate(v).is_err());
     }
+}
+
+#[cfg(feature = "qualification")]
+fn nano_admission() -> serde_json::Value {
+    let pin = "ab".repeat(32);
+    serde_json::json!({
+        "family":"nano","shards":[{"file":"a","sha256":pin}],
+        "stage":{"first":3,"end":38,"device":{"backend":"hip","index":0,"product":"GPU","budget_mib":9000}},
+        "capacity":4096,"rows":16,"rollback":7,"prompt_tokens":2048,"available_bytes":1u64<<36,"peers":[]
+    })
+}
+
+#[cfg(feature = "qualification")]
+#[test]
+fn residual_only_requires_a_pinned_nano_admission() {
+    let mut v = nano_admission();
+    let plan = |v: &serde_json::Value| serde_json::from_value::<Admission>(v.clone()).unwrap();
+    assert!(plan(&v).readout_contract(Family::Nano).unwrap().is_none());
+    v["residual_only"] = true.into();
+    assert!(plan(&v).negotiate(2048).is_err());
+    v["dflash2_target_sha256"] = "01".repeat(32).into();
+    assert!(plan(&v).negotiate(2048).is_err());
+    v["dflash2_target_sha256"] = v["shards"][0]["sha256"].clone();
+    assert!(plan(&v).negotiate(2048).is_ok());
+    assert_eq!(
+        plan(&v)
+            .readout_contract(Family::Nano)
+            .unwrap()
+            .unwrap()
+            .mask,
+        0
+    );
+    assert!(plan(&v).readout_contract(Family::Flash).is_err());
+    v["residual_only"] = false.into();
+    assert_eq!(
+        plan(&v)
+            .readout_contract(Family::Nano)
+            .unwrap()
+            .unwrap()
+            .mask,
+        15
+    );
+}
+
+#[cfg(feature = "qualification")]
+#[test]
+fn remote_formats_require_pins_and_honor_explicit_overrides() {
+    use stage::remote_wire::{Contract, FeatureFormat::Int8};
+    let admit = |v: &serde_json::Value| {
+        serde_json::from_value::<Admission>(v.clone())
+            .map_err(|e| e.to_string())?
+            .readout_contract(Family::Nano)
+    };
+    let mut v = nano_admission();
+    for (key, value) in [
+        ("feature_format", "int8"),
+        ("link_format", "int8"),
+        ("network", "wan"),
+    ] {
+        let mut unpinned = v.clone();
+        unpinned[key] = value.into();
+        assert!(admit(&unpinned).is_err());
+    }
+    v["dflash2_target_sha256"] = v["shards"][0]["sha256"].clone();
+    for key in ["network", "feature_format", "link_format"] {
+        let mut bad = v.clone();
+        bad[key] = "invalid".into();
+        assert!(admit(&bad).is_err());
+    }
+    let raw = Contract::new(3, 38, &"ab".repeat(32)).unwrap();
+    let int8 = raw.with_format(Int8).unwrap();
+    let check = |v: &serde_json::Value, expected: Contract| {
+        let actual = admit(v).unwrap().unwrap();
+        assert_eq!(actual.hello(64, 2), expected.hello(64, 2));
+        assert_eq!(
+            actual.request_size(16).unwrap(),
+            expected.request_size(16).unwrap()
+        );
+        assert_eq!(
+            actual.reply_size(16).unwrap(),
+            expected.reply_size(16).unwrap()
+        );
+    };
+    check(&v, raw);
+    v["network"] = "lan".into();
+    check(&v, raw);
+    v["network"] = "wan".into();
+    check(&v, int8.with_link(Int8).unwrap());
+    let mut control = v.clone();
+    control["residual_only"] = true.into();
+    check(
+        &control,
+        raw.with_mode(true, false).unwrap().with_link(Int8).unwrap(),
+    );
+    v["feature_format"] = "float32".into();
+    check(&v, raw.with_link(Int8).unwrap());
+    v["link_format"] = "float32".into();
+    check(&v, raw);
+    v["feature_format"] = "int8".into();
+    check(&v, int8);
+    v["residual_only"] = true.into();
+    assert!(admit(&v).is_err());
 }
 
 #[test]
@@ -351,5 +455,84 @@ fn rust_sender_and_resident_worker_drain_before_next_request() {
         }
         drop(tx);
         job.join().unwrap().unwrap();
+    }
+}
+
+#[cfg(feature = "qualification")]
+#[test]
+#[ignore = "requires disposable pinned TLS plans and the transport binary"]
+fn distributed_dflash2_loopback() {
+    use stage::generate::remote::fixture::{self, Case};
+    use stage::remote_wire::{Batch, FLAG, STRIDE};
+    use std::sync::mpsc::{sync_channel, Receiver};
+
+    // At depth two, the first validated reply should release one credit.
+    // Hold reply 2 until frame 3 reaches the worker, even for joined frames.
+    // A sender that waits for both replies before refilling cannot pass.
+    struct Paced<W>(W, Option<Receiver<()>>);
+    impl<W: Write> Write for Paced<W> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()?;
+            if let Some(third) = self.1.take() {
+                third
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("frame 3 must arrive before reply 2");
+            }
+            Ok(())
+        }
+    }
+    for case in [
+        Case::Full,
+        Case::ResidualOnly,
+        Case::Int8Taps,
+        Case::Int8Both,
+    ] {
+        fixture::exercise(case, move |input, mut output, contract| {
+            let s = Settings {
+                stride: STRIDE as u32,
+                flags: FLAG,
+                remote: Some(contract),
+                ..settings()
+            };
+            output
+                .write_all(&s.ready(Family::Nano, contract.layers(), 123))
+                .and_then(|_| output.write_all(&contract.hello(s.prompt, 4)))
+                .and_then(|_| output.flush())
+                .map_err(|_| "readiness")?;
+            let mut rewound = false;
+            // This listener bridges process stdio (no child). Unlike a spawned
+            // worker's pipe, its stdout only closes after both peers finish.
+            // Signal end of test input at the exact final request boundary.
+            let bytes = 4 * contract.request_size(16)? + 2 * contract.request_size(4)?;
+            let input = std::io::Read::take(input, bytes as u64);
+            let (seen, third) = sync_channel(1);
+            let output = Paced(output, Some(third));
+            queue::serve(s, 4, input, output, queue::Links::default(), |f, x| {
+                if f.pos == 66 {
+                    assert_eq!(f.action, Action::Rewind);
+                    rewound = true;
+                }
+                let n = x.len() / STRIDE;
+                if (f.pos as usize..f.pos as usize + n).contains(&32) {
+                    seen.send(()).unwrap();
+                }
+                let taps = contract
+                    .blocks()
+                    .map(|b| {
+                        let data = (0..n)
+                            .flat_map(|i| fixture::tap_row(b, f.pos as usize + i, rewound, false))
+                            .collect();
+                        (b, f.pos as usize, data)
+                    })
+                    .collect();
+                let batch = Batch::capture(contract, f.pos, n as u32, taps)?;
+                Ok((x.to_vec(), Some(queue::Extra::Taps(batch))))
+            })?;
+            assert!(rewound);
+            Ok(())
+        });
     }
 }

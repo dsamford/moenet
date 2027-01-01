@@ -24,10 +24,15 @@ pub(super) struct Links {
     pub border: Option<moenet_reference::border::Receiver>,
 }
 
-type Response = Result<(Vec<f32>, Option<Vec<u8>>)>;
+pub(super) enum Extra {
+    Border(Vec<u8>),
+    #[cfg(feature = "qualification")]
+    Taps(crate::stage::remote_wire::Batch),
+}
+type Response = Result<(Vec<f32>, Option<Extra>)>;
 struct Reply {
     completed: Instant,
-    extra: Option<Vec<u8>>,
+    extra: Option<Extra>,
     frames: Vec<Frame>,
     data: Vec<f32>,
 }
@@ -130,21 +135,25 @@ fn retire(
             }
             output
                 .write_all(&frame.header)
-                .and_then(|_| {
-                    if local.is_none() {
-                        write_words(&mut output, payload)
-                    } else {
-                        Ok(())
-                    }
-                })
-                .and_then(|_| output.flush())
-                .map_err(|_| "worker reply failed")?;
-            if let Some(m) = &extra {
-                output
-                    .write_all(m)
-                    .and_then(|_| output.flush())
-                    .map_err(|_| "border write failed")?;
+                .map_err(|_| "worker header write failed")?;
+            if local.is_none() {
+                #[cfg(feature = "qualification")]
+                if let Some(contract) = s.remote {
+                    contract.write_residual(&mut output, payload)?;
+                } else {
+                    write_words(&mut output, payload).map_err(|_| "worker reply failed")?;
+                }
+                #[cfg(not(feature = "qualification"))]
+                write_words(&mut output, payload).map_err(|_| "worker reply failed")?;
             }
+            #[cfg(feature = "qualification")]
+            if let Some(Extra::Taps(batch)) = &extra {
+                batch.send(&mut output, frame.seq, frame.pos, frame.rows)?;
+            }
+            if let Some(Extra::Border(m)) = &extra {
+                output.write_all(m).map_err(|_| "border write failed")?;
+            }
+            output.flush().map_err(|_| "worker reply flush failed")?;
             offset += frame.rows;
             let _ = slots.send(frame.data);
             if !frame.join {
@@ -192,7 +201,7 @@ fn execute(
     };
     let called = Instant::now();
     let (data, extra) = compute(head, input)?;
-    if extra.is_some() && frames.len() != 1 {
+    if matches!(extra, Some(Extra::Border(_))) && frames.len() != 1 {
         return Err("border frame cannot join".into());
     }
     let decode = ms(called.elapsed());

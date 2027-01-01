@@ -224,6 +224,29 @@ test('only consecutive opted-in sites can exchange endpoints',async()=>{
   assert.deepEqual(peers.links,[]);
 });
 
+test('a port that already has a connection to the coordinator is replaced by another one',async t=>{
+  const broker=createServer(s=>s.on('error',()=>{})).listen(0,host);
+  await once(broker,'listening');
+  const sockets=[];
+  t.after(()=>{for(const s of sockets) s.destroy();broker.close();});
+  const open=async localPort=>{
+    const s=plain({host,port:broker.address().port,localAddress:host,localPort});
+    sockets.push(s);
+    await once(s,'connect');
+    return s.localPort;
+  };
+  const used=await open(),codes=[],tried=[];
+  const site=new PeerSite({id:a,address6:()=>undefined,observe:async port=>{
+    tried.push(port);
+    await open(tried.length===1?used:undefined).catch(e=>{codes.push(e.code);throw e;});
+    return {seen:{host:'203.0.113.7',port},own:'10.0.0.7'};
+  }});
+  const [found]=await site.prepare([{id:b,family:4}]);
+  assert.equal(codes.length,1);
+  assert.ok(['EADDRNOTAVAIL','EADDRINUSE'].includes(codes[0]),codes[0]);
+  assert.deepEqual(found.seen,{host:'203.0.113.7',port:tried[1]});
+});
+
 test('a remote named address may not resolve to a private destination',async()=>{
   const {session,B}=pair(),site=new PeerSite({id:a});
   await site.handle({session});

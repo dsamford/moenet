@@ -118,7 +118,9 @@ impl Split {
         edges: &Borders,
     ) -> Result<BTreeMap<usize, Self>> {
         let mut splits = Self::place(&stage.helpers, |b| {
-            (stage.first..stage.end).contains(&b) && f.routed().contains(&b)
+            (stage.first..stage.end).contains(&b)
+                && f.routed().contains(&b)
+                && !stage.offloaded.iter().any(|r| r.contains(&b))
         })?;
         for (edge, sender) in [(&edges.incoming, false), (&edges.outgoing, true)] {
             if let Some(session) = edge {
@@ -617,6 +619,7 @@ mod tests {
                 taps: None,
                 ggml: false,
                 dispatches: 0,
+                fusion: Default::default(),
                 matrix: false,
             })
         };
