@@ -64,6 +64,11 @@ trait Driver: std::any::Any {
     fn free_bytes(&self) -> Option<u64> {
         None
     }
+    /// Bytes that this queue may still allocate by its own count, or None
+    /// without one. Other queues on the card are not in it.
+    fn unallocated(&self) -> Option<usize> {
+        None
+    }
     fn max_allocation(&self) -> usize;
     fn allocate(&mut self, bytes: usize, clear: bool) -> Result<()>;
     fn write(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()>;
@@ -222,6 +227,9 @@ impl Device {
     /// did not expose the location and cannot accept a pinned PCI request.
     pub fn pci(&self) -> Option<String> {
         self.driver.pci()
+    }
+    pub fn unallocated(&self) -> Option<usize> {
+        self.driver.unallocated()
     }
     pub fn max_allocation(&self) -> usize {
         self.driver.max_allocation()

@@ -13,6 +13,8 @@
 
 `plan` and `draft` are those of a [generation request](NATIVE-ROUND.md), with an empty `tokens` list. `remote` can move layers to [other machines](#layers-on-other-machines). The worker prints `serving,ADDRESS` when it is ready.
 
+`"head":[{"stage":1}]` in `plan` puts the output matrix on the card of `stages[1]`. Without it, the last card holds the matrix. If all local cards are Intel, the worker times each card that has room for it, and takes another one only if it is at least 10% faster. The tokens are the same on every card. Other backends may use the setting too, but have not been tested with it.
+
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `listen` | required | `127.0.0.1:PORT`, `[::1]:PORT` or `unix:/absolute/path` (only its owner can open it) |

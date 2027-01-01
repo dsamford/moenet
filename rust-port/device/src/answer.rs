@@ -7,7 +7,7 @@
 use super::*;
 use crate::private::Private;
 use crate::stage::remote_wire::control::Control;
-use crate::{topology, Plan, VOCAB};
+use crate::{topology, HeadPart, Plan, VOCAB};
 use chats::{Cards, Chats};
 use line::{Line, Point};
 use moenet_reference::prefill::CoordinatorBatch;
@@ -175,6 +175,8 @@ pub(crate) struct Setup {
 struct Head {
     /// The vocabulary in order, on one card or in halves on two.
     matrices: Vec<Matrix>,
+    /// Their cards.
+    places: Vec<Place>,
     read: Vec<f32>,
     norm: Vec<f32>,
     eps: f32,
@@ -236,16 +238,15 @@ fn greedy(logits: &[u8]) -> Result<u32> {
 }
 
 /// Bytes of every stage on its owner and helpers, checked against their
-/// budgets. The last owner also holds the vocabulary head, or the first half
-/// of it if `head` has two parts.
+/// budgets, with the parts of the vocabulary head on the cards at `places`.
 fn price(
     stages: &[Stage],
     family: Family,
     files: &[Gguf],
     limits: Limits,
     head: &[u64],
+    places: &[Place],
 ) -> Result<Vec<Vec<u64>>> {
-    let places = head_places(stages, head.len())?;
     let mut estimates = Vec::new();
     for (i, s) in stages.iter().enumerate() {
         let mut bytes = footprint(s, family, files, limits)?;
@@ -287,7 +288,8 @@ pub(crate) fn fits_without(
     let head = head_bytes(files, family)?;
     stage.later = head;
     stage.offloaded = Some(away).filter(|a| !a.is_empty()).into_iter().collect();
-    price(std::slice::from_ref(stage), family, files, limits, &[head]).map(drop)
+    let stages = std::slice::from_ref(stage);
+    price(stages, family, files, limits, &[head], &[(0, 0)]).map(drop)
 }
 
 /// MOENET_HEAD_SPLIT=1: two local cards share the output matrix, and with
@@ -300,8 +302,129 @@ pub(crate) fn head_split() -> Result<bool> {
     }
 }
 
+/// A card: its stage, and there 0 for the owner or a helper's number.
+pub(in crate::stage) type Place = (usize, usize);
+
+/// Every set of places that the vocabulary head may take, the usual one
+/// first. Each set has one place per part, lowest IDs first. The bits do not
+/// depend on the place. On Intel any owner may hold the head, because the
+/// cards of one computer often differ several times in memory speed.
+fn head_choices(
+    stages: &[Stage],
+    parts: usize,
+    named: &[HeadPart],
+    draft: Option<&draft::speculate::Options>,
+    fixed: bool,
+) -> Result<Vec<Vec<Place>>> {
+    match named {
+        [] => {}
+        [part] if parts == 1 => {
+            let stage = stages.get(part.stage).ok_or("head names no stage")?;
+            if !stage.helpers.is_empty() {
+                return Err("head does not support a stage with helpers yet".into());
+            }
+            if let Some(d) = draft.filter(|d| d.borrows_head()) {
+                if d.budget_on(&stage.device)? == 0 {
+                    return Err("target_head needs the head on the draft's card".into());
+                }
+            }
+            return Ok(vec![vec![(part.stage, 0)]]);
+        }
+        [_] => return Err("use either head or MOENET_HEAD_SPLIT".into()),
+        _ => return Err("head does not support more than one part yet".into()),
+    }
+    let mut all = vec![head_places(stages, parts)?];
+    let free = |s: &Stage| s.device.backend == "intel" && s.helpers.is_empty();
+    if parts == 1 && !fixed && stages.iter().all(free) {
+        all.extend((0..stages.len() - 1).rev().map(|i| vec![(i, 0)]));
+    }
+    Ok(all)
+}
+
+/// The choices that fit, with the bytes of every stage.
+type Seats = Vec<(Vec<Place>, Vec<Vec<u64>>)>;
+fn seats(
+    choices: &[Vec<Place>],
+    mut admit: impl FnMut(&[Place]) -> Result<Vec<Vec<u64>>>,
+) -> Result<Seats> {
+    let (mut fit, mut why) = (vec![], None);
+    for places in choices {
+        match admit(places) {
+            Ok(bytes) => fit.push((places.clone(), bytes)),
+            Err(e) => why = why.or(Some(e)),
+        }
+    }
+    if fit.is_empty() {
+        return Err(why.unwrap_or("no card for the vocabulary".into()));
+    }
+    Ok(fit)
+}
+
+/// Bytes per second at which this card multiplies one row with its own
+/// matrices of this kind and width. It writes only scratch.
+fn product_rate(stage: &mut Segment, kind: u32, width: u32) -> Result<Option<f64>> {
+    const ENOUGH: u64 = 256 << 20;
+    let Segment { ctx, layers, .. } = stage;
+    let s = ctx.s;
+    let room = s.latent - s.hidden;
+    let (mut bytes, mut set) = (0u64, vec![]);
+    let all = layers.iter().flat_map(|l| l.matrices.values());
+    for m in all.filter(|m| (m.kind, m.k) == (kind, width) && (1024..=room).contains(&m.n)) {
+        if bytes < ENOUGH {
+            bytes += u64::from(m.k) * u64::from(m.n);
+            set.push(m);
+        }
+    }
+    if set.is_empty() {
+        return Ok(None);
+    }
+    let mut best = f64::INFINITY;
+    // The first passes also wake the card up.
+    for _ in 0..8 {
+        let began = Instant::now();
+        for m in &set {
+            ctx.project(m, s.x, s.hidden, m.n, 1, 0, false)?;
+        }
+        ctx.gpu.finish()?;
+        best = best.min(began.elapsed().as_secs_f64());
+    }
+    Ok(Some(bytes as f64 / best))
+}
+
+/// The seat whose card reads the head soonest and has memory for it beside
+/// the draft. The usual card keeps it unless another one is clearly faster.
+fn fastest(
+    seats: &mut Seats,
+    stages: &mut [Segment],
+    plan: &[Stage],
+    head: u64,
+    kind: u32,
+    width: u32,
+    draft: Option<&draft::speculate::Options>,
+) -> Result<(Vec<Place>, Vec<Vec<u64>>)> {
+    let mut best = (0, 0.);
+    for (i, (places, _)) in seats.iter().enumerate() {
+        if seats.len() == 1 {
+            break;
+        }
+        let at = places[0].0;
+        let other = draft.map_or(Ok(0), |d| d.budget_on(&plan[at].device))?;
+        let free = stages[at].ctx.gpu.unallocated().unwrap_or(0) as u64;
+        if free < head.saturating_add(other) {
+            eprintln!("vocabulary_card,{at},full");
+            continue;
+        }
+        let rate = product_rate(&mut stages[at], kind, width)?.unwrap_or(0.);
+        eprintln!("vocabulary_card,{at},bytes_per_second,{rate:.3e}");
+        if rate > best.1 * 1.1 {
+            best = (i, rate);
+        }
+    }
+    Ok(seats.swap_remove(best.0))
+}
+
 /// Stage and card of every part of the vocabulary head, lowest IDs first.
-fn head_places(stages: &[Stage], parts: usize) -> Result<Vec<(usize, usize)>> {
+fn head_places(stages: &[Stage], parts: usize) -> Result<Vec<Place>> {
     let last = stages.len().checked_sub(1).ok_or("no stages")?;
     let owner = &stages[last];
     let mut places = vec![(last, 0)];
@@ -322,21 +445,24 @@ fn head_places(stages: &[Stage], parts: usize) -> Result<Vec<(usize, usize)>> {
     Ok(places)
 }
 
-/// The engines of `head_places`.
-pub(in crate::stage) fn head_cards(
-    stages: &mut [Segment],
-    parts: usize,
-) -> Result<Vec<&mut Engine>> {
-    let (last, rest) = stages.split_last_mut().ok_or("no stages")?;
-    if parts == 1 {
-        return Ok(vec![&mut last.ctx]);
+/// The engines of these places, in the same order.
+pub(in crate::stage) fn head_cards<'a>(
+    stages: &'a mut [Segment],
+    places: &[Place],
+) -> Result<Vec<&'a mut Engine>> {
+    let mut found: Vec<Option<&mut Engine>> = places.iter().map(|_| None).collect();
+    for (i, s) in stages.iter_mut().enumerate() {
+        for (j, engine) in std::iter::once(&mut s.ctx)
+            .chain(&mut s.helpers)
+            .enumerate()
+        {
+            if let Some(part) = places.iter().position(|p| *p == (i, j)) {
+                found[part] = Some(engine);
+            }
+        }
     }
-    let other = if last.twin.is_some() {
-        last.helpers.first_mut()
-    } else {
-        rest.last_mut().map(|s| &mut s.ctx)
-    };
-    Ok(vec![&mut last.ctx, other.ok_or("no second card")?])
+    let all: Option<Vec<_>> = found.into_iter().collect();
+    all.ok_or("no card for the vocabulary".into())
 }
 
 pub(crate) fn family(plan: &Plan) -> Result<Family> {
@@ -507,7 +633,12 @@ impl Loaded {
         if let (Some(d), [_, far]) = (&draft, head_bytes.as_mut_slice()) {
             *far += d.far_bytes(cfg.width);
         }
-        for (stage, card) in head_places(&p.stages, parts)? {
+        let overlapped = overlap()?;
+        // An overlapped prefix check reads the head while other cards work.
+        let fixed = overlapped && option("MOENET_PREFIX_CHECK")?.is_some();
+        let named = std::mem::take(&mut p.head);
+        let choices = head_choices(&p.stages, parts, &named, draft.as_ref(), fixed)?;
+        for &(stage, card) in choices.iter().flatten() {
             if card == 0 {
                 p.stages[stage].later = head_bytes[0];
             }
@@ -524,11 +655,15 @@ impl Loaded {
                 }
             }
             let mut admit = |rows| -> Result<()> {
-                let target = price(&p.stages, family, &files, limits(rows), &head_bytes)?;
-                if let Some(d) = &mut draft {
-                    if let Some(room) = shared {
+                seats(&choices, |places| {
+                    let limits = limits(rows);
+                    let target = price(&p.stages, family, &files, limits, &head_bytes, places)?;
+                    if let (Some(d), Some(room)) = (&draft, shared) {
                         d.beside(&p.stages, &target, room)?;
                     }
+                    Ok(target)
+                })?;
+                if let Some(d) = &mut draft {
                     d.fits(family, &files, p.capacity, rows as u32)?;
                 }
                 Ok(())
@@ -544,7 +679,6 @@ impl Loaded {
             eprintln!("prompt_rows,{},automatic", p.tile);
         }
         let policy = target_prefill::Prompt::new(family, p.tile, pipeline, setting.as_deref())?;
-        let overlapped = overlap()?;
         if overlapped && policy.width != policy.frame {
             return Err("overlapped prefill has no wider coordinator".into());
         }
@@ -565,17 +699,20 @@ impl Loaded {
         ] {
             load::global_bytes(&files, name, [k, n, 1])?;
         }
-        let estimates = price(&p.stages, family, &files, limits, &head_bytes)?;
-        if let Some(d) = &mut draft {
+        let mut seats = seats(&choices, |places| {
+            let target = price(&p.stages, family, &files, limits, &head_bytes, places)?;
             // At every width, also with remote blocks: the draft's whole budget
             // has to be free after the target. Refuse before the target loads.
-            if let Some(room) = shared {
-                d.beside(&p.stages, &estimates, room)?;
+            if let (Some(d), Some(room)) = (&draft, shared) {
+                d.beside(&p.stages, &target, room)?;
             }
+            Ok(target)
+        })?;
+        if let Some(d) = &mut draft {
             d.fits(family, &files, p.capacity, policy.width)?;
         }
-        let estimates: Vec<_> = estimates.iter().map(|bytes| bytes[0]).collect();
-        eprintln!("generation_allocations,{estimates:?}");
+        let owners = |all: &[Vec<u64>]| all.iter().map(|b| b[0]).collect::<Vec<_>>();
+        eprintln!("generation_allocations,{:?}", owners(&seats[0].1));
         let embedding = load::global(&mut files, "token_embd.weight", 4 << 30)?;
         let read = load::global(&mut files, "hc_head_read.weight", 1 << 20)?.floats()?;
         let norm = load::global(&mut files, "output_norm.weight", 1 << 20)?.floats()?;
@@ -606,7 +743,20 @@ impl Loaded {
                 &mut used,
             )?);
         }
-        let matrices = head_cards(&mut stages, parts)?
+        let (places, estimates) = fastest(
+            &mut seats,
+            &mut stages,
+            &p.stages,
+            head_bytes[0],
+            kind,
+            cfg.width as u32,
+            draft.as_ref(),
+        )?;
+        let estimates = owners(&estimates);
+        if places != choices[0] || !named.is_empty() {
+            eprintln!("vocabulary_places,{places:?},allocations,{estimates:?}");
+        }
+        let matrices = head_cards(&mut stages, &places)?
             .into_iter()
             .zip(head_rows.chunks_exact(head_rows.len() / parts))
             .map(|(ctx, rows)| ctx.upload(&shape, kind, rows, None))
@@ -626,7 +776,7 @@ impl Loaded {
                     family,
                     &mut files,
                     &mut stages,
-                    &matrices,
+                    (&matrices, &places),
                     capacity,
                     width,
                 )
@@ -645,6 +795,7 @@ impl Loaded {
             embedding,
             head: Head {
                 matrices,
+                places,
                 read,
                 norm,
                 eps: cfg.rms_eps,
@@ -897,9 +1048,9 @@ impl Loaded {
                 draft: draft.as_mut().map(|c| c.save(pos)).transpose()?,
             })
         };
-        let parts = head.matrices.len();
-        if *overlapped && audit && parts > 1 {
-            return Err("overlapped prefix checks need the vocabulary on one card".into());
+        let places = head.places.clone();
+        if *overlapped && audit && places != [(stages.len() - 1, 0)] {
+            return Err("overlapped prefix checks need the vocabulary on the last card".into());
         }
         if *overlapped {
             // Whole tiles keep the serial boundaries. The serial loop below takes
@@ -1001,7 +1152,7 @@ impl Loaded {
             let batch = policy.batch(pos, chunk.len())?;
             residual = evaluate(chunk, stages, pos, batch.as_ref())?;
             if audit {
-                let mut cards = head_cards(stages, parts)?;
+                let mut cards = head_cards(stages, &places)?;
                 for at in target_prefill::checkpoints(batch.as_ref(), pos, chunk.len(), total) {
                     let end = (at - pos) * stride;
                     let row = &residual[end - stride..end];
@@ -1034,7 +1185,7 @@ impl Loaded {
         let pending = match prefixes.last() {
             Some(p) if rule.is_none() => p.1,
             _ => decide(
-                &mut head_cards(stages, parts)?,
+                &mut head_cards(stages, &places)?,
                 &residual[residual.len() - stride..],
                 pos,
                 &mut logits,
@@ -1113,7 +1264,7 @@ impl Loaded {
             residual = evaluate(&batch, stages, pos, None)?;
             let mut target = vec![];
             let decisions = decide(
-                &mut head_cards(stages, parts)?,
+                &mut head_cards(stages, &places)?,
                 &residual,
                 pos + 1,
                 &mut logits,
@@ -1335,6 +1486,60 @@ mod tests {
         for pair in full.windows(2).take(full.len() - 2) {
             assert!((5..=16).contains(&(pair[1] - pair[0])));
         }
+    }
+
+    #[test]
+    fn the_vocabulary_takes_any_card_only_where_that_is_allowed() -> Result<()> {
+        use serde_json::{from_value, json};
+        let read = |e: serde_json::Error| e.to_string();
+        let plan = |backends: [&str; 3]| -> Result<Vec<Stage>> {
+            let stage = |(i, b): (usize, &str)| json!({"first":i,"end":i+1,"device":{"backend":b,"index":i,"product":"card","budget_mib":8}});
+            let all: Vec<_> = backends.into_iter().enumerate().map(stage).collect();
+            from_value(all.into()).map_err(read)
+        };
+        let named = |all: &[usize]| -> Result<Vec<HeadPart>> {
+            let all: Vec<_> = all.iter().map(|s| json!({"stage":s})).collect();
+            from_value(all.into()).map_err(read)
+        };
+        let arc = plan(["intel"; 3])?;
+        let all = [vec![(2, 0)], vec![(1, 0)], vec![(0, 0)]];
+        assert_eq!(head_choices(&arc, 1, &[], None, false)?, all);
+        assert_eq!(head_choices(&arc, 1, &[], None, true)?, [[(2, 0)]]);
+        for other in [["hip"; 3], ["intel", "cuda", "intel"]] {
+            let stages = plan(other)?;
+            assert_eq!(head_choices(&stages, 1, &[], None, false)?, [[(2, 0)]]);
+            let to = head_choices(&stages, 1, &named(&[0])?, None, false)?;
+            assert_eq!(to, [[(0, 0)]]);
+        }
+        for (parts, bad) in [(1, &[3][..]), (1, &[0, 1]), (2, &[0])] {
+            assert!(head_choices(&arc, parts, &named(bad)?, None, false).is_err());
+        }
+        // The draft borrows the matrix, so both have to be on one card.
+        let draft = |index: usize, lent: bool| -> Result<draft::speculate::Options> {
+            let card = json!({"backend":"intel","index":index,"product":"card","budget_mib":8});
+            from_value(json!({"device":card,"depth":3,"checkpoint":"m","target_head":lent}))
+                .map_err(read)
+        };
+        for (d, fits) in [
+            (draft(0, true)?, false),
+            (draft(1, true)?, true),
+            (draft(0, false)?, true),
+        ] {
+            let to = head_choices(&arc, 1, &named(&[1])?, Some(&d), false);
+            assert_eq!(to.is_ok(), fits);
+        }
+        // A full card is left out, and only the usual one's error is reported.
+        let full = |no: &'static [usize]| {
+            move |p: &[Place]| match no.contains(&p[0].0) {
+                true => Err(format!("full {}", p[0].0)),
+                false => Ok(vec![]),
+            }
+        };
+        let left = |no| seats(&all, full(no)).map(|s| s.into_iter().map(|s| s.0[0].0).collect());
+        assert_eq!(left(&[]), Ok(vec![2, 1, 0]));
+        assert_eq!(left(&[2]), Ok(vec![1, 0]));
+        assert_eq!(left(&[0, 1, 2]), Err("full 2".into()));
+        Ok(())
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! target owns every emitted decision, including corrections and EOG.
 use super::*;
 use crate::private::Private;
+use crate::stage::generate::answer::Place;
 pub(crate) type Tap = (usize, usize, Vec<f32>);
 pub(crate) const BLOCKS: [usize; 4] = [3, 12, 22, 32];
 
@@ -31,6 +32,8 @@ pub(crate) struct Options {
 
 pub(crate) struct Coordinator {
     active: Active,
+    /// The cards of the target's output matrix.
+    places: Vec<Place>,
     width: usize,
     /// Prompt rows of one target tile.
     tile: usize,
@@ -167,6 +170,18 @@ impl Options {
         }
     }
 
+    /// Bytes that the draft will take on this card.
+    pub(crate) fn budget_on(&self, card: &Card) -> Result<u64> {
+        if self.device.same(card) {
+            self.device.budget()
+        } else {
+            Ok(0)
+        }
+    }
+    pub(crate) fn borrows_head(&self) -> bool {
+        self.target_head
+    }
+
     /// `target` has the bytes of every stage on each of its cards.
     pub(crate) fn beside(&self, stages: &[Stage], target: &[Vec<u64>], room: u64) -> Result<()> {
         let used = stages.iter().zip(target);
@@ -197,7 +212,7 @@ impl Coordinator {
         family: Family,
         files: &mut [Gguf],
         stages: &mut [Segment],
-        heads: &[Matrix],
+        (heads, places): (&[Matrix], &[Place]),
         capacity: usize,
         tile: u32,
     ) -> Result<Self> {
@@ -214,7 +229,7 @@ impl Coordinator {
                 None => mtp(family, &p, &p.checkpoint, files)?,
             };
             let lent = if p.target_head {
-                let cards = generate::answer::head_cards(stages, heads.len())?;
+                let cards = generate::answer::head_cards(stages, places)?;
                 cards.into_iter().zip(heads).collect()
             } else {
                 vec![]
@@ -229,6 +244,7 @@ impl Coordinator {
         };
         Ok(Self {
             active,
+            places: places.to_vec(),
             width: p.width(family),
             tile: tile as usize,
             depth: o.depth,
@@ -385,7 +401,7 @@ impl Coordinator {
         let depth = self.depth.min(remaining.saturating_sub(1) as u32);
         let mut far = None;
         if depth > 0 && matches!(&self.active, Active::Mtp(s) if s.far.is_some()) {
-            far = generate::answer::head_cards(stages, 2)?.pop();
+            far = generate::answer::head_cards(stages, &self.places)?.pop();
         }
         self.nanos += self
             .active

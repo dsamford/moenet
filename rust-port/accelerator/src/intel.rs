@@ -609,6 +609,9 @@ impl Host {
 }
 
 impl Driver for Host {
+    fn unallocated(&self) -> Option<usize> {
+        Some(self.remaining)
+    }
     fn flush(&mut self) -> Result<()> {
         // SAFETY: the private queue outlives all submitted operations.
         status(unsafe { (self.api.clFlush)(self.queue.0) }, "flush")

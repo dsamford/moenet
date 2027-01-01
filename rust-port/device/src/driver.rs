@@ -276,6 +276,15 @@ impl Gpu {
     pub fn free_bytes(&self) -> Option<u64> {
         call!(self, free_bytes())
     }
+    /// Bytes that this queue may still allocate, where the driver counts them.
+    pub fn unallocated(&self) -> Option<usize> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => None,
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.unallocated(),
+        }
+    }
     pub fn max_allocation(&self) -> usize {
         call!(self, max_allocation())
     }
