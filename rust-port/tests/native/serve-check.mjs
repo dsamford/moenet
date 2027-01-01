@@ -1,8 +1,13 @@
-// serve-check.mjs WORKER serve.json [--no-generate]
+// serve-check.mjs WORKER serve.json [--no-generate | --edges]
 // Checks the local service on one machine: greedy tokens against `generate`,
 // kept conversations, JSON schema, tools, a client that leaves, a clean end.
+// With --edges instead: prompts around tile ends and the 2,048 rows that a
+// drafter reads last, restored conversations and cancelled requests. Each
+// answer is compared with a full read. The last line has a digest of all
+// answers: runs with and without a drafter must agree if the rest is the same.
 // Prints counts and times only. Private files go to a new temporary folder.
 import {spawn, spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {request} from 'node:http';
 import {tmpdir} from 'node:os';
@@ -10,17 +15,19 @@ import {join, resolve} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 
 const [worker, file, ...flags] = process.argv.slice(2);
-if (!worker || !file || flags.some(f => f !== '--no-generate')) {
-  console.error('usage: serve-check.mjs WORKER serve.json [--no-generate]');
+if (!worker || !file || flags.length > 1 || flags.some(f => !['--no-generate', '--edges'].includes(f))) {
+  console.error('usage: serve-check.mjs WORKER serve.json [--no-generate | --edges]');
   process.exit(2);
 }
 const program = resolve(worker);
 const config = JSON.parse(readFileSync(file, 'utf8'));
+const edges = flags.includes('--edges');
 const folder = mkdtempSync(join(tmpdir(), 'moenet-serve-'));
 const path = name => join(folder, name);
 const [, host, port] = /^(127\.0\.0\.1|\[::1\]):(\d+)$/.exec(config.listen ?? '') ?? [];
 if (!port) throw new Error('"listen" must be 127.0.0.1:PORT or [::1]:PORT');
-writeFileSync(path('serve.json'), JSON.stringify({...config, stop_with_stdin: true}), {mode: 0o600});
+writeFileSync(path('serve.json'), JSON.stringify({...config, stop_with_stdin: true,
+  ...edges && {share_beginnings: false}}), {mode: 0o600});
 
 let failed = 0;
 function check(name, ok, detail = '') {
@@ -35,16 +42,17 @@ function difference(a, b) {
 }
 const same = (a, b) => Array.isArray(a) && a.length > 0 && a.length === b?.length && a.every((v, i) => v === b[i]);
 
-function call(method, route, body, leave) {
+function call(method, route, body, leave, key) {
   const start = performance.now();
   return new Promise((done, fail) => {
     const text = body && JSON.stringify(body);
     const q = request({host: host.replace(/[[\]]/g, ''), port, method, path: route,
-      headers: text ? {'content-type': 'application/json', 'content-length': Buffer.byteLength(text)} : {}}, r => {
+      headers: {...key && {authorization: `Bearer ${key}`},
+        ...text && {'content-type': 'application/json', 'content-length': Buffer.byteLength(text)}}}, r => {
       let out = '';
       r.setEncoding('utf8').on('data', d => {
         out += d;
-        if (leave) { q.destroy(); done(); }
+        if (leave === true) { q.destroy(); done(); }
       }).on('error', e => leave ? done() : fail(e)).on('end', () => {
         let json;
         try { json = JSON.parse(out); } catch { json = {}; }
@@ -53,6 +61,8 @@ function call(method, route, body, leave) {
     });
     q.on('error', e => leave ? done() : fail(e));
     q.end(text);
+    // A promise instead of true: leave when it resolves.
+    if (leave?.then) leave.then(() => { q.destroy(); done(); }, fail);
   });
 }
 const ids = r => r.json.choices?.[0]?.token_ids;
@@ -90,7 +100,73 @@ async function stop() {
   return [code === 0 && /^stopped$/m.test(log), `exit ${code}, ${Math.round(performance.now() - begin)} ms`];
 }
 
-try {
+// Ordinary small IDs, another text for every seed.
+const words = (seed, n) => Array.from({length: n}, (_, i) => 1000 + (i * 7919 + i * i % 1009 * 31 + seed * 104729) % 50000);
+const until = async (ok, what) => {
+  for (let i = 0; i < 60_000; i++) {
+    if (ok()) return;
+    if (child.over) break;
+    await sleep(10);
+  }
+  throw new Error(`no ${what}`);
+};
+async function edgeCases() {
+  await start();
+  const tile = config.plan?.tile || Number(/^prompt_rows,(\d+)/m.exec(log)?.[1]);
+  const room = (await call('GET', '/v1/models')).json.data[0].context_length - 100;
+  if (!(tile >= 16)) throw new Error('the service names no prompt rows');
+  const long = Math.min(room, Math.max(12 * tile, 12_000));
+  if (long < 4 * tile || long < 2049 + 2 * tile) throw new Error('the context is too short for these cases');
+  const digest = createHash('sha256');
+  const before = n => Math.floor((n - 1) / tile) * tile;
+  let next = 0;
+  const ask = (prompt, key, max_tokens = 32) => call('POST', '/v1/completions',
+    {prompt, max_tokens, temperature: 0, return_token_ids: true}, undefined, key);
+  const full = new Map();
+  // `want` rows must come from a kept state, or any tile end if undefined.
+  async function expect(name, prompt, key, want) {
+    const got = await ask(prompt, key);
+    const id = prompt.join();
+    if (!full.has(id)) {
+      const r = await ask(prompt, `full-${next++}`);
+      if (kept(r) !== 0 || !ids(r)?.length) throw new Error('no full read to compare with');
+      full.set(id, ids(r));
+      digest.update(JSON.stringify(ids(r)));
+    }
+    const reused = want === undefined ? kept(got) % tile === 0 : kept(got) === want;
+    check(name, reused && same(full.get(id), ids(got)), `${difference(full.get(id), ids(got))}, ${facts(got)}`);
+  }
+  const lengths = [tile - 1, tile, tile + 1, 2047, 2048, 2049, 2047 + tile, 2048 + tile, 2049 + tile];
+  for (const n of [...new Set(lengths)].sort((a, b) => a - b)) {
+    const prompt = words(n, n);
+    await expect(`${n} rows`, prompt, `edge-${n}`, 0);
+    await expect(`${n} rows, continued`, prompt, `edge-${n}`, before(n));
+  }
+  const [a, b] = [words(1, 2 * tile + 100), words(2, 3 * tile + 50)];
+  await expect('conversation A', a, 'a', 0);
+  await expect('conversation B', b, 'b', 0);
+  await expect('A restored, one row more', a.slice(0, before(a.length) + 1), 'a', before(a.length));
+  await expect('B restored, one row more', b.slice(0, before(b.length) + 1), 'b', before(b.length));
+  await expect('A restored, more than a tile more', [...a, ...words(3, tile + 300)], 'a', before(a.length));
+  await expect('B restored again', b, 'b', before(b.length));
+
+  // A cancel counts only if the service itself says so.
+  async function leave(name, prompt, key, seen) {
+    const from = log.length;
+    const gone = until(() => seen.test(log.slice(from)), `progress for "${name}"`);
+    await call('POST', '/v1/completions', {prompt, max_tokens: 1000, temperature: 0, stream: true}, gone, key);
+    const line = /^answer,(?:\d+,){5}(\w+)/m;
+    await until(() => line.test(log.slice(from)), `end of "${name}"`);
+    check(name, line.exec(log.slice(from))[1] === 'cancelled');
+    await expect(`${name}, asked again`, prompt, key);
+  }
+  await leave('cancel in a prompt', words(4, long), 'c', new RegExp(`^prefill_progress,${2 * tile},`, 'm'));
+  await leave('cancel in an answer', words(5, 2049), 'd', /^generation_progress,/m);
+  check('clean end', ...await stop());
+  console.log(`answers ${digest.digest('hex').slice(0, 16)}`);
+}
+
+async function ordinary() {
   const early = await start();
   if (early !== undefined) check('health while loading', early === 503, `status ${early}`);
   check('health when ready', (await call('GET', '/health')).status === 200);
@@ -163,6 +239,11 @@ try {
     check('same tokens as generate', g.status === 0 && same(ids(first), own?.slice(0, ids(first)?.length)) &&
       own.length - ids(first).length <= 1, g.status === 0 ? difference(ids(first), own) : g.stderr.trim().split('\n').at(-1));
   }
+}
+
+try {
+  if (edges) await edgeCases();
+  else await ordinary();
 } catch (e) {
   check('run', false, e.message);
   if (child && !child.over) child.stdin.end();

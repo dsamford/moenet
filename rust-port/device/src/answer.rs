@@ -1388,6 +1388,29 @@ mod tests {
     }
 
     #[test]
+    fn prompts_around_the_drafters_window_split_as_expected() {
+        for tile in [256, 512, 1024] {
+            let cut = |total: usize| bounds(&vec![0; total], 0, tile, Cuts::default());
+            for (total, last, state) in [
+                (2047, tile - 1, 2048 - tile),
+                (2048, tile, 2048 - tile),
+                // A tail of one row: everything before it can be continued.
+                (2049, 1, 2048),
+            ] {
+                // The whole prompt, or its end after one more tile.
+                for (total, state) in [(total, state), (total + tile, state + tile)] {
+                    let all = cut(total);
+                    assert_eq!(total - all[all.len() - 2], last, "{total} {tile}");
+                    assert_eq!(super::marks(&all, total, 1), [state]);
+                    // DFlash2 reads its last 2,048 rows one tile at a time.
+                    let before = (total >= 2048 + tile).then_some(tile);
+                    assert_eq!(target_prefill::overlap_end(&all, total, 2048), before);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_continued_prompt_has_the_boundaries_of_a_full_read() {
         let cuts = Cuts {
             ends: &[1, 2],
