@@ -284,6 +284,23 @@ pub(super) fn parse(text: &str, count: (u32, u32), chars: &dyn Fn(&Class) -> Exp
     }
     whole(&all, chars, any)
 }
+/// Something to look for inside a text, without ^ and $ and with a limited
+/// length, so that the search reads every byte a limited number of times.
+pub(super) fn search(text: &str) -> Result<Expr, Error> {
+    let mut p = Parser {
+        text: text.chars().peekable(),
+    };
+    let all = p.alternatives(0)?;
+    if p.text.next().is_some() {
+        return fail("unexpected )");
+    }
+    let group = Part::Group(all);
+    let (least, most) = size(&group);
+    if least == 0 || most > 256 {
+        return fail("a trigger matches 1 to 256 characters");
+    }
+    inside(&[group], &|c| Expr::Chars(c.clone()))
+}
 fn whole(all: &[Vec<Part>], chars: &dyn Fn(&Class) -> Expr, any: &Expr) -> Result<Expr, Error> {
     let mut out = vec![];
     for mut seq in all.iter().map(|s| &s[..]) {

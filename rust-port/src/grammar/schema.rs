@@ -1161,12 +1161,10 @@ fn percent(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-pub(super) fn parse(text: &str, options: Schema) -> Result<(Source, usize, Vec<&'static str>), Error> {
-    let root: Json = serde_json::from_str(text)
-        .or_else(|e| bad(format!("not valid JSON at line {}, column {}", e.line(), e.column())))?;
-    let mut b = Builder::new(&root, options);
+pub(super) fn parse(root: &Json, options: Schema) -> Result<(Source, usize, Vec<&'static str>), Error> {
+    let mut b = Builder::new(root, options);
     let space = b.space()?;
-    let value = b.value(vec![&root])?;
+    let value = b.value(vec![root])?;
     let all = b.rule(seq(vec![space.clone(), value, space]))?;
     b.run()?;
     Ok((b.source, all, b.ignored.into_iter().collect()))

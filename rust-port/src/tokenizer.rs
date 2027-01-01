@@ -267,6 +267,22 @@ impl Work {
     }
 }
 
+impl crate::grammar::Vocabulary for Tokenizer {
+    fn size(&self) -> usize {
+        self.pieces.len()
+    }
+    fn text(&self, id: u32) -> Option<&[u8]> {
+        let piece = self.pieces.get(id as usize)?;
+        (id >= CONTROLS as u32).then_some(piece)
+    }
+    fn ends(&self, id: u32) -> bool {
+        self.eog().contains(&id)
+    }
+    fn named(&self, text: &str) -> Option<u32> {
+        self.vocab.get(text.as_bytes()).copied()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

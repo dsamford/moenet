@@ -316,11 +316,6 @@ impl Matcher {
     pub(super) fn only_ends(&self, set: u32) -> bool {
         *self.sets[set as usize] == [(ACCEPT, ROOT)]
     }
-    /// Whether a state waits for a token by name.
-    pub(super) fn names(&self, set: u32) -> bool {
-        let nodes = &self.program.nodes;
-        self.sets[set as usize].iter().any(|s| matches!(nodes[s.0 as usize], Node::Token { .. }))
-    }
     pub(super) fn live(&self, set: u32) -> usize {
         self.sets[set as usize].len()
     }

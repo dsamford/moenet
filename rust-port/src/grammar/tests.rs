@@ -13,7 +13,7 @@ impl Small {
             texts.push(s.into());
         }
         texts.push(vec![0xf0, 0x9f]);
-        let controls = [("</s>", 300), ("<think>", 301), ("[TOOL]", 302)];
+        let controls = [("</s>", 300), ("[THINK]", 301), ("[/THINK]", 302)];
         Self {
             texts,
             controls: controls.map(|(s, i)| (s.to_string(), i)).into(),
@@ -99,86 +99,190 @@ fn bad_grammars_are_refused() {
     };
     assert_eq!(m, "expecting ) at line 2, column 11");
 }
+
+fn rules(spec: &str) -> Result<Rules, Error> {
+    let spec: Spec = serde_json::from_str(spec).unwrap();
+    Ok(spec.rules(Arc::new(Small::new()))?.unwrap())
+}
+/// Scores with these tokens above all others, in this order.
+fn scores(order: &[u32]) -> Vec<u8> {
+    let mut row = vec![-9f32; 303];
+    for (i, &t) in order.iter().enumerate() {
+        row[t as usize] = 5. - i as f32;
+    }
+    row.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+fn choose(c: &mut Constraint, at: usize, order: &[u32]) -> Result<u32, Error> {
+    c.choose(order[0], at, &mut || Ok::<_, Error>(scores(order)))
+}
+const A: u32 = b'a' as u32;
+const B: u32 = b'b' as u32;
+const X: u32 = b'x' as u32;
+const END: u32 = 300;
+const THINK: u32 = 301;
+const ANSWER: u32 = 302;
+
 #[test]
 fn named_tokens() {
-    let v = Small::new();
-    let g = gbnf("root ::= <think> [a-z]* <[302]> | \"<\" !<think>");
-    let mut a = Answer::new(&g);
-    assert!(a.after(a.place(), 302, &v).unwrap().is_none());
-    a.accept(301, &v).unwrap();
-    a.accept(256, &v).unwrap();
+    let r = rules(r#"{"grammar":"root ::= <[301]> [a-z]* <[302]> | \"<\" !<[301]>","constrain":"all"}"#).unwrap();
+    let mut c = r.answer(&[]);
+    assert!(!c.fits(ANSWER).unwrap());
+    c.accept(THINK).unwrap();
+    c.accept(256).unwrap();
     // The name of a control token is not text, and its text is not the token.
-    assert!(a.after(a.place(), b'[' as u32, &v).unwrap().is_none());
-    assert!(!a.may_end());
-    a.accept(302, &v).unwrap();
-    assert!(a.may_end() && a.must_end());
-    let mut a = Answer::new(&g);
-    a.accept(b'<' as u32, &v).unwrap();
-    assert!(a.after(a.place(), 301, &v).unwrap().is_none());
-    assert!(a.after(a.place(), 302, &v).unwrap().is_some());
-    assert!(a.after(a.place(), 300, &v).unwrap().is_none());
+    assert!(!c.fits(b'[' as u32).unwrap() && !c.fits(END).unwrap());
+    c.accept(ANSWER).unwrap();
+    assert!(c.must_end() && c.complete());
+    let mut c = r.answer(&[]);
+    c.accept(b'<' as u32).unwrap();
+    assert!(!c.fits(THINK).unwrap() && c.fits(ANSWER).unwrap() && !c.fits(END).unwrap());
 }
 #[test]
 fn the_best_allowed_token() {
-    let v = Small::new();
-    let g = gbnf("root ::= \"ab\" \"c\"?");
-    let mut a = Answer::new(&g);
-    let mut scores = vec![0f32; 303];
-    scores[300] = 9.;
-    scores[b'x' as usize] = 8.;
-    assert_eq!(a.best(&scores, &v).unwrap(), Some(b'a' as u32));
-    scores[256] = 0.5;
-    assert_eq!(a.best(&scores, &v).unwrap(), Some(256));
-    a.accept(256, &v).unwrap();
-    assert_eq!(a.best(&scores, &v).unwrap(), Some(300));
-    scores[300] = -1.;
-    assert_eq!(a.best(&scores, &v).unwrap(), Some(b'c' as u32));
+    let mut c = rules(r#"{"grammar":"root ::= \"ab\" \"c\"?"}"#).unwrap().answer(&[]);
+    assert_eq!(choose(&mut c, 9, &[END, X, 256, A]), Ok(256));
+    c.accept(256).unwrap();
+    assert_eq!(choose(&mut c, 10, &[X, B, END]), Ok(END));
+    let counts = c.counts();
+    assert_eq!((counts.checked, counts.replaced), (2, 2));
+    // Its own choice stays, and nobody asks for the scores.
+    let mut c = rules(r#"{"grammar":"root ::= \"ab\""}"#).unwrap().answer(&[]);
+    assert_eq!(c.choose(A, 9, &mut || -> Result<Vec<u8>, Error> { panic!() }), Ok(A));
+    // Candidates for a second draw.
+    let mut c = rules(r#"{"grammar":"root ::= [abc]+"}"#).unwrap().answer(&[]);
+    let row: Vec<f32> = scores(&[X, B, END, A, 256]).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    assert_eq!(c.ranked(9, &row, 2, f32::INFINITY).unwrap(), [B, A]);
+    assert_eq!(c.ranked(9, &row, 9, 3.).unwrap(), [B, A, 256]);
+}
+#[test]
+fn a_batch_is_checked_in_order() {
+    let mut c = rules(r#"{"grammar":"root ::= \"aabb\""}"#).unwrap().answer(&[]);
+    assert_eq!(c.keep(&[A, A, B, A, B]), Ok(3));
+    assert_eq!(c.keep(&[X]), Ok(0));
+    for (i, want) in [A, A, B].into_iter().enumerate() {
+        assert_eq!(choose(&mut c, 40 + i, &[want]), Ok(want));
+    }
+    assert_eq!(choose(&mut c, 43, &[X, B]), Ok(B));
+    for t in [A, A, B, B] {
+        c.accept(t).unwrap();
+    }
+    assert_eq!(c.keep(&[A, END]), Ok(0));
+    assert_eq!(c.keep(&[END, END, A]), Ok(1));
+    assert_eq!(choose(&mut c, 44, &[X]), Ok(END));
+    // Choosing alone changes nothing that was accepted.
+    let mut c = rules(r#"{"grammar":"root ::= \"ab\""}"#).unwrap().answer(&[]);
+    assert_eq!(choose(&mut c, 7, &[A]), Ok(A));
+    assert_eq!(choose(&mut c, 7, &[B, A]), Ok(A));
+}
+#[test]
+fn thinking_is_free() {
+    let r = rules(r#"{"grammar":"root ::= \"ab\""}"#).unwrap();
+    let mut c = r.answer(&[1, 5]);
+    c.accept(THINK).unwrap();
+    for t in [X, B, THINK] {
+        c.accept(t).unwrap();
+    }
+    assert!(!c.fits(END).unwrap() && !c.complete());
+    c.accept(ANSWER).unwrap();
+    assert!(!c.fits(X).unwrap() && !c.fits(THINK).unwrap());
+    // Opened or closed by the prompt.
+    assert!(r.answer(&[THINK, 5]).fits(X).unwrap());
+    assert!(!r.answer(&[THINK, 5, ANSWER]).fits(X).unwrap());
+    let all = rules(r#"{"grammar":"root ::= \"ab\"","constrain":"all"}"#).unwrap();
+    assert!(!all.answer(&[THINK, 5]).fits(X).unwrap());
+    assert!(!all.answer(&[]).fits(THINK).unwrap());
+}
+#[test]
+fn triggers() {
+    let of = |t: &str| rules(&format!(r#"{{"grammar":"root ::= (\"<\" <[302]>? | <[302]>) \"ab\" [xy]","grammar_triggers":[{t}]}}"#));
+    let feed = |c: &mut Constraint, s: &str| s.bytes().try_for_each(|b| c.accept(b as u32));
+    let mut c = of(r#""<ab""#).unwrap().answer(&[]);
+    feed(&mut c, "anything <a <").unwrap();
+    assert!(c.fits(END).unwrap());
+    c.accept(256).unwrap();
+    assert!(!c.fits(END).unwrap() && !c.fits(A).unwrap());
+    c.accept(X).unwrap();
+    assert!(c.must_end());
+    // A token that completes the word but goes on wrongly does not fit.
+    let mut c = of(r#""<a""#).unwrap().answer(&[]);
+    feed(&mut c, "<").unwrap();
+    assert!(!c.fits(257).unwrap() && c.fits(256).unwrap() && c.fits(X).unwrap());
+    let mut c = of("302").unwrap().answer(&[]);
+    feed(&mut c, "q<ab").unwrap();
+    c.accept(ANSWER).unwrap();
+    assert!(!c.fits(X).unwrap() && c.fits(256).unwrap());
+    let mut c = of(r#"{"pattern":"<[a-c]{1,2}"}"#).unwrap().answer(&[]);
+    feed(&mut c, "<<").unwrap();
+    assert!(!c.fits(b'c' as u32).unwrap());
+    feed(&mut c, "a").unwrap();
+    assert!(!c.fits(END).unwrap() && c.fits(B).unwrap());
+    for bad in [r#""""#, r#""zz""#, "301", "999", r#"{"pattern":"a*"}"#, r#"{"pattern":"^<"}"#, r#"{"pattern":"<a+"}"#] {
+        assert!(of(bad).is_err(), "{bad}");
+    }
+}
+#[test]
+fn requests() {
+    for ok in [
+        r#"{"json_schema":{"type":"integer"}}"#,
+        r#"{"response_format":{"type":"json_object"}}"#,
+        r#"{"response_format":{"type":"json_schema","json_schema":{"name":"x","strict":true,"schema":{"type":"integer"}}}}"#,
+        r#"{"json_schema":{"type":"integer"},"response_format":{"type":"text"}}"#,
+    ] {
+        assert!(rules(ok).is_ok(), "{ok}");
+    }
+    for bad in [
+        r#"{"grammar":""}"#,
+        r#"{"grammar":"root ::= \"a\"","json_schema":{}}"#,
+        r#"{"json_schema":1}"#,
+        r#"{"response_format":{"type":"xml"}}"#,
+        r#"{"response_format":{"type":"json_schema"}}"#,
+        r#"{"response_format":{"type":"json_schema","json_schema":{}}}"#,
+        r#"{"response_format":{"type":"text"},"grammar_triggers":["a"]}"#,
+        r#"{"constrain":"none"}"#,
+        r#"{"lenient":true}"#,
+    ] {
+        assert!(rules(bad).is_err(), "{bad}");
+    }
+    let none: Spec = serde_json::from_str(r#"{"response_format":{"type":"text"}}"#).unwrap();
+    assert!(none.rules(Arc::new(Small::new())).unwrap().is_none());
+    let r = rules(r#"{"json_schema":{"if":{},"type":"null"},"lenient":true}"#).unwrap();
+    assert_eq!(r.ignored, ["if"]);
 }
 #[test]
 fn hostile_grammars_hit_a_limit() {
-    let v = Small::new();
     for text in [
         "root ::= (x x | x)* \"b\"\nx ::= \"a\" x \"a\" | \"a\" | x2\nx2 ::= \"a\" (x | x2) \"a\" \"a\" | \"a\"",
         "root ::= ((((\"a\" | \"aa\"){1,999} ){1,999}){1,999}){1,999} \"b\"",
         "root ::= \"a\" root \"a\" | \"a\" root \"b\" | \"a\" root \"c\" | \"a\"",
     ] {
-        let g = Grammar::gbnf(text, &v).unwrap();
-        let mut a = Answer::new(&g);
+        let mut c = rules(&serde_json::json!({ "grammar": text }).to_string()).unwrap().answer(&[]);
         let began = std::time::Instant::now();
-        let mut end = None;
-        for _ in 0..5000 {
-            if let Err(e) = a.accept(b'a' as u32, &v) {
-                end = Some(e);
-                break;
-            }
-        }
-        eprintln!("{end:?} after {:?}, {:?}", began.elapsed(), a.counts);
-        assert!(!matches!(end, Some(Error::Grammar(_))));
+        let end = (0..5000).find_map(|_| c.accept(A).err());
+        assert!(matches!(end, Some(Error::Limit(_))));
         assert!(began.elapsed().as_secs() < 30);
     }
 }
 #[test]
 fn old_states_are_dropped_without_a_trace() {
-    let v = Small::new();
     // Every pair of brackets makes new frames.
     let g = gbnf("root ::= x*\nx ::= \"(\" x{0,3} \")\" | [a-z]{1,999999}");
-    let (mut a, mut plain) = (Answer::new(&g), Answer::new(&g));
-    let mut z = 1u64;
-    let mut taken = 0;
+    let (mut a, mut b) = (g.matcher.clone(), g.matcher.clone());
+    let (mut at, mut plain) = (g.start, g.start);
+    let (mut z, mut taken) = (1u64, 0);
     for i in 0..20_000u64 {
         z = z.wrapping_mul(6364136223846793005).wrapping_add(i | 1);
-        let t = [b'(', b')', b')', b'0'][(z >> 60) as usize % 4] as u32;
-        let (x, y) = (a.after(a.place(), t, &v).unwrap(), plain.after(plain.place(), t, &v).unwrap());
-        assert_eq!(x.is_some(), y.is_some());
-        if x.is_some() {
-            a.accept(t, &v).unwrap();
-            plain.accept(t, &v).unwrap();
+        let t = [b'(', b')', b')', b'0'][(z >> 60) as usize % 4];
+        (a.left, b.left) = (POSITION_WORK, POSITION_WORK);
+        let (x, y) = (a.step(at, t).unwrap(), b.step(plain, t).unwrap());
+        assert_eq!(x == DEAD, y == DEAD);
+        if x != DEAD {
+            (at, plain) = (x, y);
             taken += 1;
         }
         if i % 97 == 0 {
-            a.place = a.grammar.matcher.compact(a.place);
+            at = a.compact(at);
         }
-        assert_eq!(a.may_end(), plain.may_end());
+        assert_eq!(a.ends(at), b.ends(plain));
     }
     assert!(taken > 5000);
 }
