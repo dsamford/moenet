@@ -113,7 +113,7 @@ Every expert has one place, and the card itself keeps at least one of each block
 **Attention kernels.** R9700s have two kinds: `exact` gives the same bits as the portable kernels, `precise` is faster and differs a little. All machines of a chain use the same kind, and each engine checks that. The session takes `precise` only if every card of the chain has it, its owner allows it, the model file is Q8_0 and all links carry 32-bit values. Together with 8-bit links it hasn't passed the 840 questions yet. `"attention":"exact"` in an offer or in the session file keeps `precise` out, and so does a `MOENET_GFX1201` or `MOENET_KERNELS` variable. The log says which kind is used, and why it isn't the faster one: `moenet_attention,exact,REASON`. An engine older than this field always uses `exact`. Update the coordinator before the workers: an older `moenet-net` there refuses the offer of a worker that has `precise`.
 
 1. The program asks each waiting worker for its offer, and measures round trip and speed with about 4 MB in each direction.
-2. It looks for the chain with the best mix of prompt and answer speed. Which layers fit is calculated, not estimated: each engine says so for its own card, for every context and every first layer. On the coordinator it counts the blocks around the routed layers and the output matrix too. `moenet-gpu reach` reads only the header of the model file for that. If not all layers fit, the message says how many each machine can hold. For the calibrated Nano file with tiles of 512 rows, two cards with 29,700 MiB each have room for three layers more than needed. One with 25,200 MiB beside a drafter and one with 29,700 MiB fit exactly. A 24 GB and a 32 GB card need 23,300 and 31,400 MiB, or 23,300 and 30,700 MiB with the smaller card as the worker.
+2. It looks for the chain with the best mix of prompt and answer speed. For prompts it counts several tiles on their way at once, like the engine: up to 128 messages of 16 rows to each worker, or `pipeline` in `serve`. Then the slowest card or link sets the speed, and not the sum of all. Which layers fit is calculated, not estimated: each engine says so for its own card, for every context and every first layer. On the coordinator it counts the blocks around the routed layers and the output matrix too. `moenet-gpu reach` reads only the header of the model file for that. If not all layers fit, the message says how many each machine can hold. For the calibrated Nano file with tiles of 512 rows, two cards with 29,700 MiB each have room for three layers more than needed. One with 25,200 MiB beside a drafter and one with 29,700 MiB fit exactly. A 24 GB and a 32 GB card need 23,300 and 31,400 MiB, or 23,300 and 30,700 MiB with the smaller card as the worker.
 3. It writes the engine's configuration and one link file per worker, and starts `moenet-gpu serve`. `moenet_serving,ADDRESS` means that all machines are ready.
 4. Each worker checks its part against the offer: same model, whole layers, a context that it allows, and layers that fit into the free memory now. Only then does it write the engine's start file.
 5. If a worker is lost, the running answer fails, and the engine keeps its own layers. For the next request it starts all links again. The program makes a new plan if the worker stays away for 30 s, or if it is back but the engine couldn't open its link for 30 s. That happens if its owner allows less now, or its card is full. If the new plan is a different one, the program ends the engine and starts it again. Otherwise it waits. An error of the old engine at that point is only a warning. If the same part fails twice in a row while it loads, and no other chain is possible within 30 s, the program ends and names the worker. Five failed starts in a row end it too. No batch is sent twice.
@@ -156,7 +156,7 @@ For each worker both sides decide whether the way between them is a local networ
 
 They tell each other only the result and one of five reasons, never an address. The code of the coordinator is the first half of its pin.
 
-**Limits.** `--internet-mbps` and `--local-mbps` are for everything that the program sends over its session connections, headers included. All connections share them. In the test, 50 Mbit/s came out as 50.0. Signs of life, short messages and the end of a session don't wait. If only the other owner calls a link local, your limit for the internet still applies.
+**Limits.** `--internet-mbps` and `--local-mbps` are for everything that the program sends over its session connections and for model files, headers included. All connections share them. In the test, 50 Mbit/s came out as 50.0. Signs of life, short messages and the end of a session don't wait. If only the other owner calls a link local, your limit for the internet still applies.
 
 **Formats.** `--local-format` and `--internet-format` are for the coordinator's owner: `float32` or `int8`, or two of them for prompt and answer. The default is `float32` for both. `int8` needs about 28% of the bytes, but nobody has proven yet that answers stay as good with it: the paired test with 840 questions hasn't run in this engine. The log names the format (`moenet_format`), and the estimate counts with it. The engine can't use two different ones on a link yet.
 
@@ -235,7 +235,7 @@ The program also turns off crash files, and keeps secrets in memory that is wipe
 
 ## Notes between the sides
 
-Each worker keeps a second connection for small messages, also during a session. It needs the same certificate and the same proof. A note names its module and has at most 64 KiB. A new feature is a file of its own and one line in `src/modules.rs`. The modules tell whether a worker's session ended in order, was stopped by its owner, or failed, agree on the kind of each link, prepare direct links, and share the report.
+Each worker keeps a second connection for small messages, also during a session. It needs the same certificate and the same proof. A note names its module and has at most 64 KiB. A new feature is a file of its own and one line in `src/modules.rs`. The modules tell whether a worker's session ended in order, was stopped by its owner, or failed, agree on the kind of each link, prepare direct links, share the report, and ask a worker for model files.
 
 ## Direct links
 
@@ -268,6 +268,32 @@ Each worker prints its own lasting fingerprint, and that of each neighbour. A di
 
 Links are not used by sessions yet. [`src/peers.rs`](src/peers.rs) offers them to the engine's pipeline: `introduce_chain` and `release` beside the coordinator, `take` on a worker.
 
+## Model files
+
+Two owners can pass model files to each other, in both directions. Nobody shares anything by default, and nobody receives anything that its own owner didn't ask for.
+
+**From the coordinator to a worker.** The coordinator's owner allows it, until its program stops or `unshare`:
+
+```
+moenet-net share --state DIR --dir MODELS --model mxfp4-q8 --workers all
+```
+
+The worker's owner gets the files. This needs no running `work`:
+
+```
+moenet-net fetch --state DIR --model mxfp4-q8 --parts 15-28,tail --to MODELS
+```
+
+**From a worker to the coordinator.** The worker's owner allows it with `work ... --share MODELS --share-model mxfp4-q8`. The coordinator's owner runs the same `fetch` with `--worker CODE`.
+
+- A model is a list of files with their lengths and SHA-256. `mxfp4`, `mxfp4-q8` and `flash` are the published splits. For other files, `moenet-net layout` writes such a list and prints its SHA-256, which then is the model's name on both sides. **Get that value from the other owner over a channel that you trust.**
+- The side that asks names a file's SHA-256 and the number of a block of 4 MiB, never a path. The side that gives reads only files in its list, and hashes each one completely before its first block leaves. Symbolic links are not followed.
+- A file arrives as `NAME.partial`. It gets its name only if its whole content has the right SHA-256, and never replaces another file. `fetch` connects again by itself. If it was stopped or killed, the same command goes on after the last good block.
+- Files wait while a session runs: on the coordinator during any session, on a worker during its own. `--during-sessions yes` turns that off for one side, so **both sides need it**. A block that is on its way still arrives.
+- `--max-mbps` (on a worker `--share-max-mbps`) limits what one side sends for model files, for all its transfers together. The [limits for the line](#local-network-or-internet) count as well. Set it if files may move during a session. Otherwise they compete with the session for the line.
+- One transfer per worker at a time. `revoke`, and the end of the worker's certificate, end it.
+- `fetch` checks that there is enough space, with 1 GB to spare. It trusts files that already have their name and size. `--verify yes` reads all of them again.
+
 ## Report of a session
 
 Each start of the coordinator's engine with one plan is a session, and each session gets one report with the same bytes at every site, also after a fault. `moenet-net report --state DIR` shows the newest one, on the coordinator and on a worker. The files are in `enrolment-2/reports`, the newest 100 stay.
@@ -293,6 +319,7 @@ Each start of the coordinator's engine with one plan is a session, and each sess
 ## Limits
 
 - The coordinator names the addresses that a worker dials for a direct link, and a member names its own IPv6 address. So a dishonest one can make a worker with `--direct` try connections to other public addresses, and learns whether they answer. With `--direct home` this includes **every address in the worker's own network**. Only addresses of the computer itself are always refused. A worker takes part in 20 sessions per hour, 4 of them at once, with at most 7 attempts of a few seconds per neighbour.
+- Model files: a dishonest member that may fetch can ask for the same blocks over and over. Your upload limit holds, and `revoke` ends it. A dishonest one that gives can waste the time of one file, which is then deleted.
 - Direct links were tested with simulated routers only, never between real homes. Two workers behind one router need `--direct home` on both sides. If the coordinator's program is killed, unused links close after 30 minutes at most.
 
 - 16 requests may wait, 2 per address or IPv6 /48, and 256 workers may be members, revoked ones included. While enrolment is open, 8 strange addresses can take all places for requests. Close it, or open it for a short time only.
@@ -308,7 +335,7 @@ Each start of the coordinator's engine with one plan is a session, and each sess
 
 ## Checks
 
-The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, move here from an older enrolment (valid, not revoked, with its exact certificate, once, and only with the owner's yes after any worker was revoked), connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. The rules in [`class_bounds.rs`](../class_bounds.rs) are proven as well: both sides call a link local or internet alike, and nobody overrules an owner who says internet. So are those in [`peer_bounds.rs`](../peer_bounds.rs): at most two neighbours and a few attempts each, a refusal is final, a link can be used once and only after both sides confirmed the same values, and which addresses a worker may dial. What fits on a card comes from the engine's own memory plan. That plan, TLS, files, JSON and timing are outside the proofs.
+The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, move here from an older enrolment (valid, not revoked, with its exact certificate, once, and only with the owner's yes after any worker was revoked), connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. The rules in [`class_bounds.rs`](../class_bounds.rs) are proven as well: both sides call a link local or internet alike, and nobody overrules an owner who says internet. So are those in [`peer_bounds.rs`](../peer_bounds.rs): at most two neighbours and a few attempts each, a refusal is final, a link can be used once and only after both sides confirmed the same values, and which addresses a worker may dial. Those in [`share_bounds.rs`](../share_bounds.rs) too: which bytes a block is, at most 4 blocks on their way, and a file is complete only with all its blocks and the right digest. What fits on a card comes from the engine's own memory plan. That plan, TLS, files, JSON and timing are outside the proofs.
 
 ```
 cargo +1.97.1 test --locked --manifest-path rust-port/controller/Cargo.toml

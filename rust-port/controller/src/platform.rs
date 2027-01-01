@@ -88,6 +88,12 @@ mod system {
             Err(_) => drop(tokio::signal::ctrl_c().await),
         }
     }
+
+    /// Bytes that this user may still write there.
+    pub fn free(dir: &Path) -> Result<u64> {
+        let s = rustix::fs::statvfs(dir)?;
+        Ok(s.f_bavail.saturating_mul(s.f_frsize))
+    }
 }
 
 #[cfg(windows)]
@@ -207,6 +213,8 @@ mod system {
     pub fn host() -> String {
         std::env::var("COMPUTERNAME").unwrap_or_default()
     }
+
+    pub use moenet_windows::free;
 
     /// Ctrl-C, Ctrl-Break, a closed window, or the end of the login session.
     /// For the last two, Windows ends this program after some seconds. An

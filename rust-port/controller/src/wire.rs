@@ -64,6 +64,14 @@ pub async fn beat(w: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
     write(w, &[0; 4]).await
 }
 
+/// Bytes that aren't JSON, at most `MEMBER`.
+pub async fn frame(w: &mut (impl AsyncWrite + Unpin), b: &[u8]) -> Result<()> {
+    let mut all = Vec::with_capacity(4 + b.len());
+    all.extend((b.len() as u32).to_be_bytes());
+    all.extend(b);
+    write(w, &all).await
+}
+
 async fn write(w: &mut (impl AsyncWrite + Unpin), b: &[u8]) -> Result<()> {
     timeout(STEP, async {
         w.write_all(b).await?;
@@ -229,6 +237,11 @@ pub enum Purpose {
     Notes,
     /// Only asks how its address looks from outside, and ends.
     Observe,
+    /// The worker's owner wants model files.
+    Fetch,
+    /// The coordinator's owner wants model files, and this worker's owner
+    /// shares them.
+    Serve,
 }
 
 /// A small message of one module, see modules.rs.

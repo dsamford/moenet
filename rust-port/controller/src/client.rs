@@ -11,6 +11,7 @@ use crate::{
     rules::{pause, Digest},
     selftest,
     server::{collect, message, ticker},
+    share,
     state::{self, Credentials, Enrolment, Lock},
     tls,
     wire::{self, *},
@@ -195,6 +196,8 @@ pub struct Work {
     pub plan: Plan,
     pub once: bool,
     pub direct: crate::peers::Options,
+    /// Model files that the coordinator's owner may fetch.
+    pub share: Option<std::sync::Arc<share::Shared>>,
 }
 
 /// What the worker's owner allows.
@@ -259,7 +262,7 @@ async fn sessions(w: &Work, notes: &mut Option<Notes>, mut stop: watch::Receiver
         let pin = crypto::digest(&e.pin)?;
         let notes = match notes {
             Some(n) => n,
-            None => notes.insert(modules::worker(w.state.clone(), e.server.clone(), pin, w.direct.clone())?),
+            None => notes.insert(modules::worker(w.state.clone(), e.server.clone(), pin, w.direct.clone(), w.share.clone())?),
         };
         let _ = notes.here.reports.tested.set(tested.clone());
         let mut welcome = false;
@@ -381,7 +384,7 @@ async fn prepare(w: &Work, digest: &str, assignment: Option<&str>) -> std::resul
 }
 
 /// Signs of life while this worker is busy with something else.
-async fn meanwhile<T>(out: &mut (impl AsyncWrite + Unpin), work: impl Future<Output = T>) -> Result<T> {
+pub async fn meanwhile<T>(out: &mut (impl AsyncWrite + Unpin), work: impl Future<Output = T>) -> Result<T> {
     let mut beat = ticker();
     tokio::pin!(work);
     loop {
@@ -471,6 +474,7 @@ async fn session(
                 let timing = relay::Timing { idle, heartbeat: Some(heartbeat(idle)) };
                 let (r, out) = (Cut::new(r, &end), Cut::new(out, &end));
                 let grace = Duration::from_secs(30);
+                let _running = share::running(&w.state);
                 let (running, part) = begin(w, asked.as_ref(), &notes.here.reports);
                 let log = part.clone();
                 let line = move |l: &str| report::lock(&log).line(l);

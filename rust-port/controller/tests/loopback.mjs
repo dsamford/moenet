@@ -1367,6 +1367,143 @@ const cases = {
     const private_ = [member(worker).secret, ...['ca', 'coordinator'].map(k => readFileSync(own(s.state, 'authority', k + '.key'), 'utf8').split('\n')[1])];
     for (const x of private_) assert.ok(!(s.log.join() + w.log.join()).includes(x));
   },
+  async 'model files in both directions'() {
+    const e = engine('echo'), s = await serve(folder('server')), worker = folder('worker');
+    const id = await enrol(s, worker), other = folder('other');
+    await enrol(s, other, 'gpu-2');
+    const models = folder('models'), secret = randomBytes(5_000_000);
+    mkdirSync(models);
+    const big = randomBytes(100_000_001);
+    writeFileSync(join(models, 'big.rad'), big);
+    writeFileSync(join(models, 'small.txt'), 'small');
+    writeFileSync(join(models, 'private'), secret);
+    const model = await run('layout', '--dir', models, '--files', 'big.rad,small.txt');
+    const same = dir => {
+      assert.equal(sha(readFileSync(join(dir, 'big.rad'))), sha(big));
+      assert.deepEqual(readdirSync(dir).sort(), ['big.rad', 'moenet-files.json', 'small.txt']);
+    };
+    const fetch = (state, to, ...more) => start('fetch', '--state', state, '--model', model, '--to', to, ...more);
+    const fails = async (f, text) => {
+      const r = await f.done;
+      assert.equal(r.code, 1);
+      assert.match(r.log, text);
+    };
+    const size = f => existsSync(f) ? statSync(f).size : 0;
+
+    // From the coordinator, once its owner shares and only for this worker.
+    const a = folder('a');
+    await fails(fetch(worker, a), /doesn't share this model/);
+    assert.deepEqual(readdirSync(a), []);
+    const share = (...more) => run('share', '--state', s.state, '--dir', models, '--model', model, ...more);
+    await assert.rejects(share('--workers', 'x'), /code/);
+    assert.match(await share('--workers', id, '--parts', 'small.txt'), /Sharing 1 files/);
+    await fails(fetch(other, a), /doesn't share this model/);
+    await fails(fetch(worker, a), /doesn't have or share: big\.rad/);
+    assert.match(await share('--workers', id), /Sharing 2 files/);
+    // Killed twice on its way.
+    let least = 0;
+    for (const more of [10_000_000, 30_000_000]) {
+      const f = fetch(worker, a);
+      const partial = join(a, 'big.rad.partial');
+      await until(() => size(partial) > least + more, 'nothing arrives');
+      f.kill('SIGKILL');
+      await f.done;
+      least = size(partial);
+      assert.ok(least < big.length && !existsSync(join(a, 'big.rad')));
+    }
+    let r = await fetch(worker, a, '--verify', 'yes').done;
+    assert.equal(r.code, 0, r.log);
+    const begin = Number(/big\.rad,(\d+) of/.exec(r.log)[1]);
+    assert.ok(begin >= 30, 'began at ' + begin + ' MB');
+    same(a);
+    assert.equal((await fetch(worker, a).done).code, 0); // nothing left to do
+    writeFileSync(join(a, 'big.rad'), 'mine');
+    await fails(fetch(worker, a), /another size/);
+    assert.equal(readFileSync(join(a, 'big.rad'), 'utf8'), 'mine');
+
+    // From a worker.
+    const b = folder('b');
+    await fails(fetch(s.state, b, '--worker', '1'.repeat(32)), /unknown worker/);
+    let w = work(worker, e);
+    await ready(s, id);
+    await until(async () => (await fetch(s.state, b, '--worker', id).done).log.includes("owner doesn't share files"), 'no answer');
+    w.kill('SIGTERM');
+    await w.done;
+    w = work(worker, e, '--share', models, '--share-model', model);
+    await ready(s, id);
+    // A session pauses both directions, unless the owners allow it.
+    await run('unshare', '--state', s.state);
+    await share('--workers', 'all');
+    const session = await link(s, id, e);
+    await ready(s, id, 'running');
+    const c = folder('c'), d = folder('d');
+    const waits = [fetch(s.state, b, '--worker', id), fetch(other, c), fetch(other, d)];
+    await delay(3000);
+    for (const dir of [b, c, d]) assert.ok(size(join(dir, 'big.rad.partial')) === 0 && !existsSync(join(dir, 'big.rad')));
+    await share('--workers', 'all', '--during-sessions', 'yes');
+    // Sharing anew ended the connections by the old rule. Both come back, one after the other.
+    for (const f of waits.slice(1)) assert.equal((await f.done).code, 0);
+    same(c), same(d);
+    assert.ok(!existsSync(join(b, 'big.rad')));
+    session.p.stdin.end(payload);
+    assert.equal((await session.done).code, 0);
+    r = await waits[0].done;
+    assert.equal(r.code, 0, r.log);
+    same(b);
+
+    // A revoked worker gets and gives nothing more.
+    const f = fetch(worker, folder('e'));
+    await f.line('moenet_file,');
+    await s.tell('revoke', id);
+    r = await f.done;
+    assert.equal(r.code, 1);
+    await w.done;
+    for (const dir of [a, b, c, d]) assert.ok(!existsSync(join(dir, 'private')));
+    await s.stop();
+  },
+  async 'model files keep to the upload limits'() {
+    const e = engine('echo'), worker = folder('worker'), models = folder('models');
+    let s = await serve(folder('server'));
+    const id = await enrol(s, worker);
+    mkdirSync(models);
+    writeFileSync(join(models, 'a.rad'), randomBytes(12_000_000));
+    const model = await run('layout', '--dir', models, '--files', 'a.rad');
+    const share = (...more) => run('share', '--state', s.state, '--dir', models, '--model', model, '--workers', 'all', ...more);
+    const give = (...more) => work(worker, e, '--share', models, '--share-model', model, ...more);
+    let n = 0;
+    const rate = async (state, ...more) => {
+      const r = await start('fetch', '--state', state, '--model', model, '--to', folder('to' + n++), ...more).done;
+      assert.equal(r.code, 0, r.log);
+      return Number(/a\.rad,complete,(\d+) Mbit/.exec(r.log)[1]);
+    };
+    const limited = (x, who) => {
+      console.log('  limit 40 Mbit/s, ' + who + ': ' + x + ' of payload');
+      assert.ok(x <= 42 && x > 15, x);
+    };
+    for (const bad of ['0', '1.5', '100001']) await assert.rejects(share('--max-mbps', bad), /Mbit/);
+    await share();
+    const free = await rate(worker);
+    assert.ok(free > 60, free);
+    await share('--max-mbps', '40');
+    limited(await rate(worker), 'the files of the coordinator');
+    let w = give('--share-max-mbps', '40');
+    await ready(s, id);
+    limited(await rate(s.state, '--worker', id), 'the files of the worker');
+    // The limits for the line count without any for files. They are read at the start.
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+    for (const state of [s.state, worker]) await run('links', '--state', state, '--internet', 'all', '--internet-mbps', '40');
+    s = await serve(s.state, s.port);
+    w = give();
+    await ready(s, id);
+    await share();
+    limited(await rate(worker), 'the line of the coordinator');
+    limited(await rate(s.state, '--worker', id), 'the line of the worker');
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+  },
   /** Another 21 ms in each direction. The end of one direction must not end the other. */
   async 'a session over a slow link ends in order'() {
     const s = await serve(folder('far'));
