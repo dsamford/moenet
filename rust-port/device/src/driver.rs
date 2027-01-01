@@ -118,6 +118,8 @@ impl Gpu {
     /// has none.
     pub fn host_buffer(&mut self, bytes: usize) -> Result<Option<u32>> {
         match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(g) => g.host_buffer(bytes),
             #[cfg(feature = "hip")]
             Self::Other(g) => g.host_buffer(bytes),
             #[allow(unreachable_patterns)]
@@ -133,6 +135,8 @@ impl Gpu {
         match (self, other) {
             #[cfg(feature = "hip")]
             (Self::Other(a), Self::Other(b)) => a.lend(buf, b),
+            #[cfg(feature = "cuda")]
+            (Self::Cuda(a), Self::Cuda(b)) => a.lend(buf, b),
             #[allow(unreachable_patterns)]
             _ => {
                 let _ = buf;
@@ -341,6 +345,16 @@ impl Gpu {
     }
     pub fn finish(&mut self) -> Result<()> {
         call!(self, finish())
+    }
+    /// Whether everything launched is complete, without waiting for it. CUDA
+    /// has no such question here yet and waits.
+    pub(crate) fn idle(&mut self) -> Result<bool> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(g) => g.finish().map(|()| true),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.idle(),
+        }
     }
 }
 

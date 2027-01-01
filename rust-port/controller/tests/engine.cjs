@@ -40,11 +40,31 @@ function reader(stream) {
   };
 }
 
+/** Like the real one, which takes the slow kernels if nobody asks. */
+function kernels(device) {
+  if (device.path === 'auto') console.error('native_policy,auto,test,matrix');
+}
+
+/** The bit for the greeting. Like the engine, it refuses what its card can't do. */
+const attention = (plan, device) => {
+  const known = json('cards.json').cards[device.index]?.attention;
+  assert.ok(known ? known.includes(plan.attention) : !('attention' in plan), 'attention in the plan');
+  return plan.attention === 'precise' ? 2 ** 31 : 0;
+};
+
 async function prefill(file) {
   const a = json(file);
   if (a.mode) return require('./mock.cjs');
   appendFileSync('events', JSON.stringify({start: a}) + '\n');
-  const {first, end, device} = a.stage;
+  const {first, device} = a.stage, {end} = [a.stage, ...a.more].at(-1);
+  const stages = [a.stage, ...a.more], helpers = stages.flatMap(s => s.helpers ?? []);
+  assert.equal(a.host_cards, stages.length + helpers.length);
+  // The real one refuses a helper without work, and experts of other blocks.
+  for (const s of stages) for (const h of s.helpers ?? []) {
+    const blocks = Object.keys(h.blocks).map(Number);
+    assert.ok(blocks.length && blocks.every(b => b >= s.first && b < s.end), 'helper assigned outside routed stage');
+    assert.ok(h.device.budget_mib > 0 && h.device.path === s.device.path);
+  }
   // Like a damaged model file.
   if (json('cards.json').broken === device.index) throw Error('invalid tensor');
   assert.ok(a.tile_rows >= 16);
@@ -54,9 +74,11 @@ async function prefill(file) {
   assert.ok(['auto', 'direct'].includes(device.path)); // without it, the engine takes its slow portable kernels
   process.stdout.write(Buffer.concat([words(0x33474452, count(first, end), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
     words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0), Buffer.from(a.dflash2_target_sha256, 'hex'),
-    words(OFFER, a.tile_rows, a.states_mib === 64 ? 4 : 64, a.chats_mib === 0 ? 0 : 1024)]));
+    words(OFFER, a.tile_rows, a.states_mib === 64 ? 4 : 64, (a.chats_mib === 0 ? 0 : 1024) + attention(a, device))]));
+  kernels(device);
+  console.error('admission_and_load_ns,5000000');
   const read = reader(process.stdin);
-  let last = 0, batches = 0, resets = 0, tiles = 0, left = 0, state = EMPTY, last_row = 0, loaded;
+  let last = 0, batches = 0, all = 0, resets = 0, tiles = 0, left = 0, state = EMPTY, last_row = 0, loaded;
   const states = new Map(), chats = new Map(), controls = {};
   for (let h; (h = await read(16));) {
     if (h.readUInt32LE(0) === CONTROL) {
@@ -81,6 +103,7 @@ async function prefill(file) {
     assert.ok(seq > last && h.readUInt32LE(8) === first);
     last = seq;
     batches++;
+    all += rows;
     if (left) { assert.equal(rows, Math.min(left, 16)); left -= rows; }
     if (!pos) { resets++; state = EMPTY; }
     else assert.equal(pos, last_row);
@@ -92,6 +115,7 @@ async function prefill(file) {
     state = history(state, body);
     process.stdout.write(Buffer.concat([h, answer(state, body)]));
   }
+  console.error('segment_total,' + [batches, all, 1000 * batches, 0]);
   appendFileSync('events', JSON.stringify({end: {first, batches, resets, tiles, controls}}) + '\n');
 }
 
@@ -126,12 +150,19 @@ async function serve(file) {
     assert.equal(b.subarray(56, 88).toString('hex'), plan.shards[0].sha256);
     assert.equal(b.readUInt32LE(88), OFFER);
     [l.tile, l.slots, l.chunks] = [92, 96, 100].map(i => b.readUInt32LE(i));
+    assert.equal(l.chunks >= 2 ** 31, config.attention === 'precise', 'different attention');
+    l.chunks %= 2 ** 31;
     }
     return up = true;
   };
-  const close = () => { up = false; for (const l of links) l.p.stdin.end(); return Promise.all(links.map(l => l.ended)); };
+  const close = () => {
+    up = false;
+    for (const l of links) console.error('remote_total,' + [l.first, l.end, l.frames, l.frames, 0, 100, 200]);
+    for (const l of links) l.p.stdin.end(); return Promise.all(links.map(l => l.ended));
+  };
   if (!await open()) return fail('no worker');
   served = true;
+  kernels(config.plan.stages[0].device ?? {});
   console.error('serving,' + config.listen);
   const control = (l, op, slot, value) => l.p.stdin.write(words(CONTROL, ++l.seq, op | slot << 8, value));
   /** Rows of text `text`, in frames that are all on their way together. */
@@ -141,6 +172,7 @@ async function serve(file) {
       const n = Math.min(16, from + rows - pos), body = Buffer.alloc(size(l.network, n) - 16, text + pos);
       sent.push([words(0x3147534d, ++l.seq, l.first, pos << 16 | n), body]);
       l.p.stdin.write(Buffer.concat(sent.at(-1)));
+      l.frames = (l.frames ?? 0) + 1;
     }
     for (const [head, body] of sent) {
       const reply = await l.read(16 + body.length);
@@ -194,6 +226,7 @@ async function serve(file) {
   const three = async () => {
     for (const rows of [16, 4, 16]) if (await once(rows) === false) return;
     if (await chats() === false) return;
+    for (const n of [64, 32, 16]) console.error('answer,' + n + ',0,8,10,20,length\ndraft,4,8,' + n / 16);
     console.error('answered,3');
   };
   await three();
@@ -239,11 +272,11 @@ if (command === 'probe') {
 } else if (command === 'reach') {
   const q = JSON.parse(readFileSync(0, 'utf8'));
   assert.ok(q.shards.every(isAbsolute) && q.rollback === 7);
-  // The coordinator's card also holds the blocks around the routed layers.
-  const room = q.stage.device.budget_mib - (q.whole ? 7024 : 1024);
-  if (q.whole && room < 0) bad(Error('insufficient device budget'));
+  // The coordinator's last card also holds the blocks after the routed layers.
+  const room = q.stage.device.budget_mib - (q.tail ? 7024 : 1024);
+  if (q.tail && room < 0) bad(Error('insufficient device budget'));
   const most = Math.max(Math.floor(room / 1700), 0);
-  const ends = ROUTED.map((_, l) => q.whole && l ? l : Math.min(l + most, 28));
+  const ends = ROUTED.map((_, l) => Math.min(l + most, 28));
   console.log(JSON.stringify({reach: q.capacities.flatMap(capacity => q.rows.map(rows => ({capacity, rows, ends})))}));
 } else if (command === 'version') {
   const {session} = json('cards.json');

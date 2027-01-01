@@ -7,7 +7,7 @@ use crate::{prefill_bounds as bounds, Family, Result};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
-pub use bounds::{can_append, reply_span, slot_span};
+pub use bounds::{can_append, reply_span, slot_span, Credits};
 
 pub const MAX_DEPTH: u32 = 128;
 pub const MAX_JOIN_ROWS: u32 = 1024;
@@ -1046,10 +1046,7 @@ mod tests {
             assert_eq!(reply_span(32, 0, tail, 7), None);
             // The last frame of a tile that a coordinator named can be short.
             let total = 32 + tail;
-            assert_eq!(
-                reply_span(total, 32, tail, 7),
-                Some((32 * 7, total * 7))
-            );
+            assert_eq!(reply_span(total, 32, tail, 7), Some((32 * 7, total * 7)));
             assert_eq!(reply_span(total, 16, 16, 7), Some((16 * 7, 32 * 7)));
             assert!(!can_append(4, 16, 20, tail, 32, 4096));
         }

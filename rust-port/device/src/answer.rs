@@ -5,6 +5,7 @@
 //! both cases it runs the same tiles as a new process, so an answer never
 //! depends on earlier requests.
 use super::*;
+use crate::driver::r9700::{self, Attention};
 use crate::private::Private;
 use crate::stage::remote_wire::control::Control;
 use crate::{topology, HeadPart, Plan, VOCAB};
@@ -166,10 +167,12 @@ pub(crate) struct Setup {
     pub(crate) longest: usize,
     /// Host bytes for saved states.
     pub(crate) state_bytes: usize,
-    /// Host bytes for chats that wait.
-    pub(crate) chat_bytes: usize,
+    /// None sizes waiting chats after loading target weights, pinned experts and draft.
+    pub(crate) chat_bytes: Option<usize>,
     /// More than one answer, of any length.
     pub(crate) many: bool,
+    /// None: precise where `scored` allows it and nothing is remote.
+    pub(crate) attention: Option<Attention>,
 }
 
 struct Head {
@@ -200,6 +203,9 @@ pub(crate) struct Loaded {
     stride: usize,
     tile: usize,
     overlapped: bool,
+    /// Most frames on the way to a remote machine while it reads a prompt. 1:
+    /// one tile at a time.
+    window: u32,
     x: Vec<f32>,
     line: Line,
     chats: Chats,
@@ -277,19 +283,20 @@ fn head_bytes(files: &[Gguf], family: Family) -> Result<u64> {
 }
 
 /// Whether this one stage fits beside the output matrix, while the blocks
-/// `away` are on other machines.
+/// `away` are on other machines. Returns the bytes on each of its cards.
 pub(crate) fn fits_without(
     stage: &mut Stage,
     away: std::ops::Range<usize>,
     family: Family,
     files: &[Gguf],
     limits: Limits,
-) -> Result<()> {
+) -> Result<Vec<u64>> {
     let head = head_bytes(files, family)?;
     stage.later = head;
+    stage.keep_helpers(|b| !away.contains(&b));
     stage.offloaded = Some(away).filter(|a| !a.is_empty()).into_iter().collect();
     let stages = std::slice::from_ref(stage);
-    price(stages, family, files, limits, &[head], &[(0, 0)]).map(drop)
+    price(stages, family, files, limits, &[head], &[(0, 0)]).map(|mut all| all.remove(0))
 }
 
 /// MOENET_HEAD_SPLIT=1: two local cards share the output matrix, and with
@@ -501,12 +508,18 @@ fn admit_layout(
     draft: Option<&draft::speculate::Options>,
     overlapped: bool,
 ) -> Result<()> {
+    if stages.iter().any(|s| s.pass_rows.is_some())
+        && (stages.len() != 1 || !remote.is_empty() || overlapped)
+    {
+        return Err("pass_rows needs a single local stage without overlapped prefill".into());
+    }
     let known = stages.iter().all(|s| s.halved() || s.plain());
     if stages.iter().any(Stage::halved) {
         if draft.is_some_and(|d| d.taps_target()) {
             return Err("half_width does not support DFlash2 yet, use the mtp drafter".into());
         }
-        crate::stage::halves::admit_rows(tile)?;
+        // The stricter limit of a `.rad` file follows with its price.
+        crate::stage::halves::admit_rows(tile, false)?;
         if !known {
             return Err("half_width does not support stages with expert_slots or other helpers in the same plan yet".into());
         }
@@ -570,16 +583,11 @@ fn marks(bounds: &[usize], total: usize, newest: usize) -> Vec<usize> {
 /// Whether `online,precise` attention passed the paired 840 questions in a
 /// session like this one. Anything else, also a half-width stage, keeps the
 /// kernels that write the same bits as the earlier ones.
-fn scored(family: Family, local: bool, head: DType, stages: &[Stage]) -> bool {
+fn scored(family: Family, head: DType, stages: &[Stage]) -> bool {
     family == Family::Nano
-        && local
         && head == DType::Q8_0
         && !stages.is_empty()
-        && !stages.iter().any(Stage::halved)
-        && stages
-            .iter()
-            .flat_map(Stage::cards)
-            .all(|c| c.backend == "hip")
+        && stages.iter().all(Stage::scored)
 }
 
 impl Loaded {
@@ -594,6 +602,7 @@ impl Loaded {
             state_bytes,
             chat_bytes,
             many,
+            attention,
         } = setup;
         let family = family(&p)?;
         if p.input.is_some() || (p.tile != 0 && p.tile < 8) || !p.logits {
@@ -620,8 +629,19 @@ impl Loaded {
             max_bytes: u64::MAX,
         };
         let head = load::global_kind(&files, "output.weight")?;
-        if scored(family, remote.is_empty(), head, &p.stages) {
-            crate::driver::r9700::scored_session()?;
+        let fits = scored(family, head, &p.stages);
+        match attention {
+            None if fits && remote.is_empty() => r9700::scored_session()?,
+            None => {}
+            Some(Attention::Precise) if !fits => {
+                return Err(
+                    "precise attention needs Nano in Q8_0 with whole layers on R9700s".into(),
+                );
+            }
+            Some(Attention::Precise) if remote.iter().any(remote::Peer::packed) => {
+                return Err("precise attention needs float32 links".into());
+            }
+            Some(kind) => r9700::attention(kind)?,
         }
         let head_bytes = head_bytes(&files, family)?;
         let split = head_split()?;
@@ -634,8 +654,8 @@ impl Loaded {
             *far += d.far_bytes(cfg.width);
         }
         let overlapped = overlap()?;
-        // An overlapped prefix check reads the head while other cards work.
-        let fixed = overlapped && option("MOENET_PREFIX_CHECK")?.is_some();
+        // A prefix check of overlapped tiles reads the head while other cards work.
+        let fixed = option("MOENET_PREFIX_CHECK")?.is_some();
         let named = std::mem::take(&mut p.head);
         let choices = head_choices(&p.stages, parts, &named, draft.as_ref(), fixed)?;
         for &(stage, card) in choices.iter().flatten() {
@@ -682,6 +702,9 @@ impl Loaded {
         if overlapped && policy.width != policy.frame {
             return Err("overlapped prefill has no wider coordinator".into());
         }
+        if policy.framed() && p.stages.iter().any(|s| s.pass_rows.is_some()) {
+            return Err("pass_rows does not support a wider coordinator".into());
+        }
         if policy.width != policy.frame && p.stages.iter().any(Stage::halved) {
             return Err("half_width does not support MOENET_COORDINATOR_ROWS yet".into());
         }
@@ -710,6 +733,18 @@ impl Loaded {
         })?;
         if let Some(d) = &mut draft {
             d.fits(family, &files, p.capacity, policy.width)?;
+            // All local cards compete for the same physical memory. Price
+            // this once, after the final width and drafter are known.
+            #[cfg(all(windows, feature = "cuda"))]
+            {
+                let pending = d.host_bytes()?;
+                if d.backend() == "cuda" {
+                    crate::cuda::Device::check_host(pending)?;
+                }
+                for stage in &mut p.stages {
+                    stage.pending_host = pending;
+                }
+            }
         }
         let owners = |all: &[Vec<u64>]| all.iter().map(|b| b[0]).collect::<Vec<_>>();
         eprintln!("generation_allocations,{:?}", owners(&seats[0].1));
@@ -742,6 +777,13 @@ impl Loaded {
                 p.stages.len() > 1 || !s.helpers.is_empty(),
                 &mut used,
             )?);
+        }
+        if let Some(kind) = attention {
+            for s in &stages {
+                if s.precise()? != (kind == Attention::Precise) {
+                    return Err("a card can't run the attention in the plan".into());
+                }
+            }
         }
         let (places, estimates) = fastest(
             &mut seats,
@@ -783,7 +825,8 @@ impl Loaded {
             })
             .transpose()?;
         let known = (!many).then_some(p.tokens.len());
-        let links = remote::Links::open(&p, &mut stages, remote, policy.depth, known)?;
+        let window = pipeline.unwrap_or(moenet_reference::prefill::MAX_DEPTH);
+        let links = remote::Links::open(&p, &mut stages, remote, window, known)?;
         let stride = cfg.width * cfg.streams;
         Ok(Self {
             capacity,
@@ -804,9 +847,13 @@ impl Loaded {
             stride,
             tile: limits.max_rows,
             overlapped,
+            window,
             x: vec![0f32; stride * limits.max_rows],
             line: Line::new(state_bytes),
-            chats: Chats::new(chat_bytes),
+            chats: Chats::new(match chat_bytes {
+                Some(bytes) => bytes,
+                None => chats::budget(None, 16)?,
+            }),
             links,
         })
     }
@@ -929,6 +976,7 @@ impl Loaded {
             stride,
             tile,
             overlapped,
+            window,
             x,
             ..
         } = self;
@@ -961,13 +1009,26 @@ impl Loaded {
             c.listen(stages);
         }
         // A worker without room for states reads every prompt in full.
-        let newest = newest.filter(|_| remote::Links::states(stages) > 0);
+        let newest = line
+            .checkpoint_turn(newest)
+            .filter(|_| remote::Links::states(stages) > 0);
         let cuts = if policy.framed() {
             Cuts::default()
         } else {
             cuts
         };
         let bounds = bounds(prompt, from, tile, cuts);
+        let widest = std::iter::once(&from)
+            .chain(&bounds)
+            .zip(&bounds)
+            .map(|(begin, end)| end - begin)
+            .max();
+        // The tiles as they run. The plan's own width says less.
+        eprintln!(
+            "prompt_tiles,{},widest,{}",
+            bounds.len(),
+            widest.unwrap_or(0)
+        );
         let marks = newest.map_or(vec![], |n| marks(&bounds, total, n));
         let last = bounds.iter().rev().nth(1).copied().unwrap_or(from);
         // A continued chat then reads only the last answer and what is new.
@@ -1048,22 +1109,30 @@ impl Loaded {
                 draft: draft.as_mut().map(|c| c.save(pos)).transpose()?,
             })
         };
+        let far = *window > 1 && !policy.framed() && remote::line::fits(stages);
+        let swept = !far && Segment::sweeps(stages);
+        let mut pooled_rows = 0;
         let places = head.places.clone();
-        if *overlapped && audit && places != [(stages.len() - 1, 0)] {
-            return Err("overlapped prefix checks need the vocabulary on the last card".into());
+        if (*overlapped || far || swept) && audit && places != [(stages.len() - 1, 0)] {
+            return Err(
+                "prefix checks of overlapped tiles need the vocabulary on the last card".into(),
+            );
         }
-        if *overlapped {
-            // Whole tiles keep the serial boundaries. The serial loop below takes
-            // the last rows. For DFlash2 these fill its window and it captures
-            // their features. MTP gets every earlier tile as it leaves the cards.
+        if *overlapped || far || swept {
+            // Only the overlap paths and remote lines need a serial tail. A local
+            // pass carries the target's readouts with the tile that owns them.
+            let draft_window = draft.as_ref().and_then(|c| c.window()).unwrap_or(0);
             let end = match &draft {
-                Some(c) => {
+                Some(c) if !swept => {
                     let window = c.window().unwrap_or(1);
                     target_prefill::overlap_end(&bounds, total, window).unwrap_or(from)
                 }
-                None => total,
+                _ => total,
             };
-            for stop in marks.iter().copied().filter(|&n| n < end).chain([end]) {
+            // Remote machines keep their states while the line stays filled.
+            let ahead = far && remote::Links::keeps_ahead(stages);
+            let stops = marks.iter().copied().filter(|&n| n < end && !ahead);
+            for stop in stops.chain([end]) {
                 if stop == pos {
                     continue;
                 }
@@ -1074,9 +1143,11 @@ impl Loaded {
                 let mut ends = bounds.iter().copied().filter(|&n| n > begin && n <= stop);
                 let mut fed = pos;
                 let still = audit || draft.is_some();
+                let asked = std::cell::RefCell::new(&mut *sink);
+                let stopped = || asked.borrow_mut().cancelled();
                 let next = |mut input: Vec<f32>| {
                     // No new tile after a cancel. The cards then run dry.
-                    if fed > from && sink.cancelled() {
+                    if fed > from && stopped() {
                         return Ok(None);
                     }
                     let Some(to) = ends.next() else {
@@ -1090,45 +1161,82 @@ impl Loaded {
                     }
                     Ok(Some((at, input)))
                 };
-                let done = |stage: &mut Segment, at: usize, rows: Vec<f32>| {
-                    let n = rows.len() / stride;
-                    if at != pos {
-                        return Err("overlapped tiles left their order".into());
-                    }
-                    if audit {
-                        for end in target_prefill::checkpoints(None, pos, n, total) {
-                            let to = (end - pos) * stride;
-                            let row = &rows[to - stride..to];
-                            let cards = &mut [&mut stage.ctx];
-                            let id = decide(cards, row, end, &mut logits, None)?[0];
-                            prefixes.push((end, id, format!("{:x}", Sha256::digest(&logits))));
+                let mut done =
+                    |stage: &mut Segment,
+                     at: usize,
+                     rows: Vec<f32>,
+                     route: Option<crate::device_bounds::DraftTile>,
+                     kept: Option<Vec<checkpoint::Saved>>| {
+                        let n = rows.len() / stride;
+                        if at != pos {
+                            return Err("overlapped tiles left their order".into());
                         }
-                    }
-                    let chunk = &prompt[pos..pos + n];
-                    if let Some(c) = draft.as_mut().filter(|c| c.window().is_none()) {
-                        // The earlier stages may be one tile ahead. MTP reads only
-                        // the last one's output.
-                        let last = head.readout(&rows)?;
-                        c.commit(std::slice::from_mut(stage), chunk, last, 0, 0)?;
-                    }
-                    progress(pos, pos + n);
-                    line.rows.extend_from_slice(chunk);
-                    pos += n;
-                    Ok(std::mem::replace(&mut residual, rows))
-                };
-                if super::run_ahead() && Segment::has_boxes(stages) {
-                    Segment::overlap_ahead(stages, still, next, done)?;
+                        if audit {
+                            for end in target_prefill::checkpoints(None, pos, n, total) {
+                                let to = (end - pos) * stride;
+                                let row = &rows[to - stride..to];
+                                let cards = &mut [&mut stage.ctx];
+                                let id = decide(cards, row, end, &mut logits, None)?[0];
+                                prefixes.push((end, id, format!("{:x}", Sha256::digest(&logits))));
+                            }
+                        }
+                        let chunk = &prompt[pos..pos + n];
+                        if let Some(c) = draft.as_mut() {
+                            // Move the DFlash2 cursor only when its first retained
+                            // tile retires. Earlier marks still describe a draft
+                            // behind the target. Restores inside the window keep
+                            // their saved prefix. The last tile, including its
+                            // taps, goes to decode with the true first token.
+                            if route.as_ref().is_some_and(|r| r.enter) && at > from {
+                                c.skip_to(at, total)?;
+                            }
+                            if route.map_or_else(|| c.window().is_none(), |r| r.feed) {
+                                let last = head.readout(&rows)?;
+                                c.commit(std::slice::from_mut(stage), chunk, last, 0, 0)?;
+                            }
+                        }
+                        progress(pos, pos + n);
+                        line.rows.extend_from_slice(chunk);
+                        pos += n;
+                        if let Some(stages) = kept {
+                            line.add(Point {
+                                pos,
+                                stages,
+                                draft: draft.as_mut().map(|c| c.save(pos)).transpose()?,
+                            })?;
+                        }
+                        Ok(std::mem::replace(&mut residual, rows))
+                    };
+                if far {
+                    let marks = if ahead { &marks[..] } else { &[] };
+                    remote::line::run(stages, *window, tile, marks, next, |s, at, rows, kept| {
+                        done(s, at, rows, None, kept)
+                    })?;
+                } else if swept {
+                    pooled_rows += Segment::sweep(
+                        stages,
+                        total,
+                        draft_window,
+                        next,
+                        stopped,
+                        |s, at, rows, route| done(s, at, rows, Some(route), None),
+                    )?;
                 } else {
-                    Segment::overlap(stages, next, done)?;
+                    let retire = |s: &mut Segment, at, rows| done(s, at, rows, None, None);
+                    if super::run_ahead() && Segment::has_boxes(stages) {
+                        Segment::overlap_ahead(stages, still, next, retire)?;
+                    } else {
+                        Segment::overlap(stages, next, retire)?;
+                    }
                 }
-                if pos < stop {
+                if pos < stop || (swept && sink.cancelled()) {
                     finish!(vec![], Stop::Cancelled, start.elapsed(), String::new());
                 }
-                if marks.contains(&pos) {
+                if marks.contains(&pos) && !line.holds(pos) {
                     save(&mut line, stages, draft, pos)?;
                 }
             }
-            if let Some(c) = draft.as_mut().filter(|c| c.window().is_some()) {
+            if let Some(c) = draft.as_mut().filter(|c| !swept && c.window().is_some()) {
                 if pos > from {
                     c.skip(stages, pos, total)?;
                 }
@@ -1201,6 +1309,13 @@ impl Loaded {
             eprintln!("prompt_row,{pos},{sum:x}");
         }
         let prefilled = start.elapsed();
+        if swept {
+            eprintln!(
+                "prompt_pass,swept_rows,{},pooled_rows,{pooled_rows},serial_rows,{}",
+                begin - from,
+                pos - begin
+            );
+        }
         let mut decode_logits = Sha256::new();
         if audit {
             decode_logits.update(&logits);
@@ -1407,19 +1522,18 @@ fn only_a_session_like_the_scored_one_takes_other_bits() -> Result<()> {
     };
     let hip = [stage("hip", None)?, stage("hip", Some("hip"))?];
     let (nano, q8) = (Family::Nano, DType::Q8_0);
-    assert!(scored(nano, true, q8, &hip));
-    assert!(!scored(Family::Flash, true, q8, &hip));
-    assert!(!scored(nano, false, q8, &hip));
+    assert!(scored(nano, q8, &hip));
+    assert!(!scored(Family::Flash, q8, &hip));
     for other in [DType::BF16, DType::Int8Rotated, DType::Int8Group] {
-        assert!(!scored(nano, true, other, &hip));
+        assert!(!scored(nano, other, &hip));
     }
-    assert!(!scored(nano, true, q8, &[]));
+    assert!(!scored(nano, q8, &[]));
     let mut split = json!({"first":0,"end":20,"device":{"backend":"hip","index":0,"product":"test","budget_mib":1,"pci":"0000:01:00.0"}});
     split["helpers"] = json!([{"half_width":true,"blocks":{},"device":{"backend":"hip","index":1,"product":"test","budget_mib":1,"pci":"0000:02:00.0"}}]);
     let split: Stage = serde_json::from_value(split).map_err(|e| e.to_string())?;
-    assert!(!scored(nano, true, q8, &[stage("hip", None)?, split]));
+    assert!(!scored(nano, q8, &[stage("hip", None)?, split]));
     for mixed in [stage("cuda", None)?, stage("hip", Some("intel"))?] {
-        assert!(!scored(nano, true, q8, &[stage("hip", None)?, mixed]));
+        assert!(!scored(nano, q8, &[stage("hip", None)?, mixed]));
     }
     Ok(())
 }
@@ -1427,6 +1541,66 @@ fn only_a_session_like_the_scored_one_takes_other_bits() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A planner that counts other memory than the engine either refuses what
+    /// fits or promises what doesn't.
+    #[test]
+    #[ignore = "requires MOENET_NANO, a Nano model file. Reads only its headers"]
+    fn the_planner_and_the_engine_count_the_same_for_helpers() -> Result<()> {
+        let file = std::env::var("MOENET_NANO").map_err(|_| "set MOENET_NANO")?;
+        let files = [Gguf::open(Path::new(&file))?];
+        let limits = Limits {
+            capacity: 4096,
+            max_rows: 256,
+            max_rollback: 7,
+            max_bytes: u64::MAX,
+        };
+        let card =
+            |i: usize| json!({"backend":"hip","index":i,"product":"test","budget_mib":1 << 20});
+        let ids = |n: usize| (0..n).collect::<Vec<_>>();
+        let a = json!({"file":"test","sha256":"ab".repeat(32)});
+        let plan = || -> Plan {
+            serde_json::from_value(json!({
+                "family":"nano","tile":256,"capacity":4096,"shards":[a],"tokens":[1],"stages":[{
+                    "first":0,"end":40,"device":card(0),"helpers":[
+                        {"device":card(1),"blocks":{"3":ids(64),"12":ids(128),"25":ids(200)}},
+                        {"device":card(2),"blocks":{"33":ids(32),"37":ids(100)}}]}]
+            }))
+            .unwrap()
+        };
+        let mut seen = vec![];
+        for first in [3, 4, 13, 27, 34, 37] {
+            let mut real = plan();
+            let peer: remote::Peer = serde_json::from_value(json!({
+                "first":first,"end":38,"endpoint":{"transport":a,"link":a,"timeout_ms":1000}
+            }))
+            .unwrap();
+            remote::place(&mut real, Family::Nano, &[peer])?;
+            let engine = price(
+                &real.stages,
+                Family::Nano,
+                &files,
+                limits,
+                &[head_bytes(&files, Family::Nano)?],
+                &[(real.stages.len() - 1, 0)],
+            )?;
+            let mut asked = plan().stages.remove(0);
+            let planner = fits_without(&mut asked, first..38, Family::Nano, &files, limits)?;
+            assert_eq!(
+                engine,
+                std::slice::from_ref(&planner),
+                "blocks {first} to 37 away"
+            );
+            seen.push((planner.len(), planner.iter().sum::<u64>()));
+        }
+        // No block with a helper, one, two, three, four of them.
+        assert_eq!(
+            seen.iter().map(|s| s.0).collect::<Vec<_>>(),
+            [1, 2, 2, 2, 3, 3]
+        );
+        assert!(seen.windows(2).all(|w| w[0].1 < w[1].1), "{seen:?}");
+        Ok(())
+    }
 
     #[test]
     fn audited_scores_need_every_token_and_no_nan() -> Result<()> {
@@ -1592,9 +1766,9 @@ mod tests {
         assert!(check(false, none, vec![peer(0, 5)])?);
         for (halved, tile, fits) in [
             (true, 0, true),
-            (true, 128, true),
-            (true, 256, false),
-            (false, 256, true),
+            (true, 1024, true),
+            (true, 2048, false),
+            (false, 2048, true),
         ] {
             let stages: Vec<Stage> = from_value(json!([stage(0, 40, halved)])).map_err(read)?;
             assert_eq!(admit_layout(&stages, tile, &[], None, false).is_ok(), fits);
@@ -1630,6 +1804,19 @@ mod tests {
         let stages: Vec<Stage> = from_value(json!([stage(0, 40, false)])).map_err(read)?;
         let remote: Vec<remote::Peer> = from_value(json!([peer(0, 5)])).map_err(read)?;
         assert!(admit_layout(&stages, 16, &remote, None, true).is_err());
+        let mut local = stage(0, 40, false);
+        local["expert_slots"] = 128.into();
+        local["pass_rows"] = 4096.into();
+        let mut pass: Vec<Stage> = from_value(json!([local])).map_err(read)?;
+        for strategy in ["mtp", "dflash2"] {
+            let d = from_value(options(Some(strategy), strategy == "dflash2")).map_err(read)?;
+            admit_layout(&pass, 512, &[], Some(&d), false)?;
+        }
+        assert!(admit_layout(&pass, 16, &remote, None, false).is_err());
+        assert!(admit_layout(&pass, 16, &[], None, true).is_err());
+        pass[0].end = 20;
+        pass.push(from_value(stage(20, 40, false)).map_err(read)?);
+        assert!(admit_layout(&pass, 16, &[], None, false).is_err());
         Ok(())
     }
 

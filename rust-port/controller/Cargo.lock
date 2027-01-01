@@ -647,9 +647,11 @@ dependencies = [
  "base64ct",
  "getrandom 0.4.4",
  "hmac 0.13.0",
+ "libc",
  "moenet-reference",
  "moenet-tls",
  "moenet-transport",
+ "moenet-windows",
  "rustix",
  "rustls",
  "serde",
@@ -704,6 +706,8 @@ dependencies = [
 name = "moenet-transport"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.4",
+ "moenet-windows",
  "rustix",
  "rustls",
  "serde",
@@ -712,6 +716,14 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "x509-parser",
+]
+
+[[package]]
+name = "moenet-windows"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

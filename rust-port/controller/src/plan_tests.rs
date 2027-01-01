@@ -8,8 +8,11 @@ fn card(gib: usize, speed: Speed) -> Card {
     let most = (gib * 100 - 100) / 164;
     Card { ends: (0..28).map(|l| (l + most).min(28)).collect(), speed }
 }
+
+const INTERNET: Way = Way { local: false, format: class::Format::Int8 };
+
 fn remote(gib: usize, speed: Speed, rtt_ms: f64) -> Remote {
-    Remote { card: card(gib, speed), link: Link { rtt_ms, up_mbps: 200., down_mbps: 200. }, required: false }
+    Remote { cards: vec![card(gib, speed)], link: Link { rtt_ms, up_mbps: 200., down_mbps: 200. }, way: INTERNET, required: false }
 }
 fn layers(p: &Plan) -> Vec<(usize, usize, usize)> {
     p.ranges.iter().map(|r| (r.worker, r.first, r.end)).collect()
@@ -19,17 +22,17 @@ fn layers(p: &Plan) -> Vec<(usize, usize, usize)> {
 fn every_layer_has_one_card() {
     for gib in [14, 20, 30] {
         let remotes = [remote(30, FAST, 42.), remote(30, FAST, 42.), remote(14, SLOW, 10.)];
-        let p = choose(&card(gib, FAST), &remotes, true, Format::Float32, 512).unwrap();
+        let p = choose(&[card(gib, FAST)], &remotes, 512, 1).unwrap();
         // The ranges follow each other up to the last routed block.
         let ends: Vec<_> = p.ranges.iter().map(|r| r.end).collect();
         assert_eq!(ends.last(), Some(&38));
         assert!(p.ranges.windows(2).all(|w| w[0].end == w[1].first));
         for r in &p.ranges {
             let at = |b| (0..=28).find(|&l| block(l) == Some(b)).unwrap();
-            assert!(at(r.end) <= remotes[r.worker].card.ends[at(r.first)]);
+            assert!(at(r.end) <= remotes[r.worker].cards[0].ends[at(r.first)]);
         }
         assert!(p.round_ms > 42.);
-        assert_eq!(layers(&p), layers(&choose(&card(gib, FAST), &remotes, true, Format::Float32, 512).unwrap()));
+        assert_eq!(layers(&p), layers(&choose(&[card(gib, FAST)], &remotes, 512, 1).unwrap()));
     }
 }
 
@@ -37,10 +40,10 @@ fn every_layer_has_one_card() {
 fn a_worker_without_use_stays_out_unless_required() {
     let mut remotes = [remote(30, FAST, 42.), remote(30, FAST, 400.)];
     let used = |p: &Plan, w| p.ranges.iter().any(|r| r.worker == w);
-    let p = choose(&card(30, FAST), &remotes, true, Format::Float32, 512).unwrap();
+    let p = choose(&[card(30, FAST)], &remotes, 512, 1).unwrap();
     assert!(used(&p, 0) && !used(&p, 1));
     remotes[1].required = true;
-    assert!(used(&choose(&card(30, FAST), &remotes, true, Format::Float32, 512).unwrap(), 1));
+    assert!(used(&choose(&[card(30, FAST)], &remotes, 512, 1).unwrap(), 1));
 }
 
 /// A card as the engine calculated it on 1 January 2027: calibrated Nano,
@@ -58,9 +61,10 @@ fn two_real_cards_hold_nano() {
     // 22,500 and 23,300 MiB of a 24 GB card, 30,700 and 31,400 of a 32 GB card.
     let (small, smaller) = (|| real(11, 0, 0), || real(0, 12, 16));
     let link = Link { rtt_ms: 0.2, up_mbps: 9000., down_mbps: 9000. };
+    let way = Way { local: true, format: class::Format::Float32 };
     let split = |local: Card, card: Card| {
-        let remote = Remote { card, link, required: true };
-        choose(&local, &[remote], false, Format::Float32, 512).map(|p| layers(&p)).map_err(|e| e.to_string())
+        let remote = Remote { cards: vec![card], link, way, required: true };
+        choose(&[local], &[remote], 512, 1).map(|p| layers(&p)).map_err(|e| e.to_string())
     };
     // Counted in blocks: 15 is the block after 10 routed layers, and so on.
     for (local, card, most_here) in [(whole(), worker(), 15), (drafted(), worker(), 12), (small(), real(0, 17, 11), 11), (real(16, 0, 0), smaller(), 16)] {
@@ -74,24 +78,35 @@ fn two_real_cards_hold_nano() {
     assert!(why.contains("the first 11 of 28") && why.contains("at most 16."), "{why}");
     assert!(split(whole(), smaller()).is_err());
     // A third machine closes the gap.
-    let all = [worker(), smaller()].map(|card| Remote { card, link, required: false });
-    assert_eq!(choose(&small(), &all, false, Format::Float32, 512).unwrap().ranges.len(), 2);
+    let all = [worker(), smaller()].map(|card| Remote { cards: vec![card], link, way, required: false });
+    assert_eq!(choose(&[small()], &all, 512, 1).unwrap().ranges.len(), 2);
 }
 
 #[test]
 fn too_little_memory_is_an_error() {
-    assert!(choose(&card(10, FAST), &[remote(10, FAST, 42.)], true, Format::Float32, 512).is_err());
-    assert!(choose(&card(30, FAST), &[remote(1, FAST, 42.)], true, Format::Float32, 512).is_err());
-    assert!(choose(&card(30, FAST), &[], true, Format::Float32, 512).is_err());
-    let none = Remote { card: Card { ends: vec![], speed: FAST }, ..remote(30, FAST, 42.) };
-    assert!(choose(&card(30, FAST), &[none], true, Format::Float32, 512).is_err());
+    assert!(choose(&[card(10, FAST)], &[remote(10, FAST, 42.)], 512, 1).is_err());
+    assert!(choose(&[card(30, FAST)], &[remote(1, FAST, 42.)], 512, 1).is_err());
+    assert!(choose(&[card(30, FAST)], &[], 512, 1).is_err());
+    let none = Remote { cards: vec![Card { ends: vec![], speed: FAST }], ..remote(30, FAST, 42.) };
+    assert!(choose(&[card(30, FAST)], &[none], 512, 1).is_err());
     let broken = Remote { link: Link { rtt_ms: f64::NAN, up_mbps: 1., down_mbps: 1. }, ..remote(30, FAST, 1.) };
-    assert!(choose(&card(30, FAST), &[broken], true, Format::Float32, 512).is_err());
+    assert!(choose(&[card(30, FAST)], &[broken], 512, 1).is_err());
+}
+
+#[test]
+fn a_computer_with_several_cards_is_one_stop() {
+    let pair = Remote { cards: vec![card(14, FAST), card(14, FAST)], ..remote(14, FAST, 42.) };
+    let p = choose(&[card(14, FAST), card(14, FAST)], &[pair], 512, 1).unwrap();
+    let [r] = &p.ranges[..] else { panic!("{:?}", p.ranges) };
+    let ([own], [cut]) = (&p.cuts[..], &r.cuts[..]) else { panic!("{:?}", p.ranges) };
+    assert!(*own < r.first && r.first < *cut && *cut < r.end && r.end == 38);
+    // One trip, and not one for each card.
+    assert!(p.round_ms > 42. && p.round_ms < 84.);
 }
 
 #[test]
 fn a_larger_tile_hides_the_way_there_and_back() {
-    let time = |rows| choose(&card(30, FAST), &[remote(30, FAST, 42.)], true, Format::Float32, rows).unwrap();
+    let time = |rows| choose(&[card(30, FAST)], &[remote(30, FAST, 42.)], rows, 1).unwrap();
     // With 16 rows at once, every 16 rows wait for the whole way.
     assert!(time(16).batch_ms > 42. + 28. * FAST.prompt);
     let big = time(512).batch_ms;
@@ -103,8 +118,24 @@ fn a_larger_tile_hides_the_way_there_and_back() {
 fn the_estimate_counts_the_bytes_that_are_sent() {
     // 200 Mbit/s are 25,000 bytes per ms. A frame of 16 rows has 589,840 bytes
     // with 32-bit values and 165,904 with 8-bit values, and goes both ways.
-    let time = |format| choose(&card(30, FAST), &[remote(30, FAST, 42.)], true, format, 16).unwrap();
-    let (float32, int8) = (time(Format::Float32), time(Format::Int8));
+    let time = |format| {
+        let way = Way { local: false, format };
+        choose(&[card(30, FAST)], &[Remote { way, ..remote(30, FAST, 42.) }], 16, 1).unwrap()
+    };
+    let (float32, int8) = (time(class::Format::Float32), time(class::Format::Int8));
     assert!((float32.batch_ms - int8.batch_ms - 2. * (589_840. - 165_904.) / 25_000.).abs() < 0.01);
     assert!(float32.round_ms > int8.round_ms);
+}
+
+#[test]
+fn with_several_tiles_on_the_way_the_slowest_part_counts() {
+    let time = |rows, frames| choose(&[card(30, FAST)], &[remote(30, FAST, 42.)], rows, frames).unwrap();
+    let (one, usual) = (time(512, 1), time(512, 128));
+    // Each card's own time instead of the sum and the way.
+    assert!(one.batch_ms > 28. * FAST.prompt && usual.batch_ms < one.batch_ms * 0.7);
+    assert!(usual.batch_ms >= 14. * FAST.prompt);
+    assert_eq!(one.round_ms, usual.round_ms);
+    // Fewer messages than one tile has still send whole tiles.
+    assert_eq!(time(512, 8).batch_ms, one.batch_ms);
+    assert!(time(16, u32::MAX).batch_ms.is_finite());
 }

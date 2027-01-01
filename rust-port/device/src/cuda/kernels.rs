@@ -8,20 +8,22 @@ use std::sync::OnceLock;
 // Its own copy, because the peer test builds this file without the driver.
 #[allow(clippy::duplicate_mod)]
 #[path = "../selection.rs"]
-mod selection;
+pub(super) mod selection;
 
 pub(crate) const ATTENTION: u8 = 1;
 pub(crate) const RECURRENT: u8 = 2;
 pub(crate) const DENSE: u8 = 4;
 pub(crate) const ROUTER: u8 = 8;
 pub(crate) const PACK: u8 = 16;
-const ALL: u8 = ATTENTION | RECURRENT | DENSE | ROUTER | PACK;
-const NAMES: [(&str, u8); 5] = [
+pub(crate) const INDEX: u8 = 32;
+const ALL: u8 = ATTENTION | RECURRENT | DENSE | ROUTER | PACK | INDEX;
+const NAMES: [(&str, u8); 6] = [
     ("attention", ATTENTION),
     ("recurrent", RECURRENT),
     ("dense", DENSE),
     ("router", ROUTER),
     ("pack", PACK),
+    ("index", INDEX),
 ];
 
 fn parse(value: &str) -> Option<u8> {
@@ -59,7 +61,7 @@ pub(super) fn initialize() -> Result<(), String> {
 fn measured(bit: u8, rows: u32, capability: (i32, i32)) -> bool {
     // First row count at which the kernel was faster in the traces.
     let from = match bit {
-        PACK => 1,
+        PACK | INDEX => 1,
         ATTENTION | RECURRENT => 4,
         DENSE => 17,
         ROUTER => 32,
@@ -101,10 +103,10 @@ mod tests {
                 .map(|(name, _)| *name)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(at(1), ["pack"]);
-        assert_eq!(at(4), ["attention", "recurrent", "pack"]);
+        assert_eq!(at(1), ["pack", "index"]);
+        assert_eq!(at(4), ["attention", "recurrent", "pack", "index"]);
         assert_eq!(at(16), at(4));
-        assert_eq!(at(17), ["attention", "recurrent", "dense", "pack"]);
+        assert_eq!(at(17), ["attention", "recurrent", "dense", "pack", "index"]);
     }
     #[test]
     fn selection_is_explicit() {

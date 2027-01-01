@@ -689,3 +689,31 @@ fn locked_buffer_is_neither_reused_nor_freed_after_a_failed_copy() {
         assert!(!TRACE.with_borrow(|t| t.seen.contains(&"release shared")));
     }
 }
+
+#[test]
+fn idle_tells_running_from_complete_and_a_failed_query_ends_the_device() {
+    for (fault, want) in [
+        (None, Some(true)),
+        (Some(600), Some(false)),
+        (Some(700), None),
+    ] {
+        let trace = Trace {
+            fault,
+            ..Trace::default()
+        };
+        let seen = run(trace, false, |_, dst| {
+            assert_eq!(dst.idle().ok(), want);
+            // One query, no wait.
+            assert_eq!(TRACE.with_borrow(|t| t.seen.len()), 1);
+            if fault == Some(700) {
+                // A later good answer doesn't make the device safe again.
+                TRACE.with_borrow_mut(|t| t.fault = None);
+                assert!(dst.idle().is_err() && dst.finish().is_err());
+            }
+        });
+        // Only the other device, which had no work, lets go of its memory.
+        if fault == Some(700) {
+            assert_eq!(seen.iter().filter(|&&s| s == "release").count(), 3);
+        }
+    }
+}

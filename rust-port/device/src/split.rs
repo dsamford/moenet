@@ -626,6 +626,7 @@ mod tests {
                 chain: None,
                 carry: Default::default(),
                 fed: None,
+                pool: None,
                 matrix: false,
             })
         };

@@ -33,6 +33,8 @@ struct Seen {
 }
 struct Driver {
     memory: BTreeMap<u64, Memory>,
+    /// Page-locked host blocks, start to bytes.
+    host: BTreeMap<u64, usize>,
     seen: BTreeMap<String, Seen>,
     /// Kernel to the hash of its PTX in the module that was loaded.
     texts: BTreeMap<String, String>,
@@ -41,6 +43,7 @@ struct Driver {
 }
 static DRIVER: Mutex<Driver> = Mutex::new(Driver {
     memory: BTreeMap::new(),
+    host: BTreeMap::new(),
     seen: BTreeMap::new(),
     texts: BTreeMap::new(),
     next: 0,
@@ -194,6 +197,14 @@ impl Driver {
         }
     }
 }
+/// Whether these bytes lie in one live page-locked block.
+fn host(at: u64, bytes: usize) -> bool {
+    let d = DRIVER.lock().unwrap();
+    d.host
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(start, n)| at + bytes as u64 <= start + *n as u64)
+}
 fn range(at: u64, bytes: usize, what: &str) {
     let d = DRIVER.lock().unwrap();
     if d.find(at)
@@ -256,7 +267,7 @@ macro_rules! ok {
 ok! {
     cuCtxDestroy_v2(Handle);
     cuCtxSynchronize();
-    cuEventRecord(Handle, Handle); cuEventSynchronize(Handle); cuEventDestroy_v2(Handle);
+    cuEventRecord(Handle, Handle); cuEventSynchronize(Handle); cuStreamQuery(Handle); cuEventDestroy_v2(Handle); cuStreamDestroy_v2(Handle);
     cuCtxEnablePeerAccess(Handle, c_uint); cuStreamWaitEvent(Handle, Handle, c_uint);
 }
 thread_local!(static STACK: std::cell::RefCell<Vec<Handle>> = const { std::cell::RefCell::new(vec![]) });
@@ -455,11 +466,20 @@ mod api {
         n: usize,
         _: Handle,
     ) -> c_int {
+        // A queued copy reads later, so only page-locked memory will do.
+        if !host(from as u64, n) {
+            stop(&format!(
+                "queued write of {n} bytes from outside every host block"
+            ))
+        }
         cuMemcpyHtoD_v2(p, from, n)
     }
     #[no_mangle]
     pub unsafe extern "C" fn cuMemcpyDtoH_v2(to: *mut c_void, p: u64, n: usize) -> c_int {
         range(p, n, "read");
+        if host(to as u64, 1) && !host(to as u64, n) {
+            stop(&format!("read of {n} bytes past the end of a host block"))
+        }
         std::ptr::copy_nonoverlapping(p as *const u8, to.cast::<u8>(), n);
         0
     }
@@ -477,14 +497,44 @@ mod api {
         std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, n);
         0
     }
+    /// Mapped memory is one more checked buffer, at the same address for both.
     #[no_mangle]
-    pub unsafe extern "C" fn cuMemHostAlloc(p: *mut Handle, n: usize, _: c_uint) -> c_int {
-        *p = std::alloc::alloc(std::alloc::Layout::from_size_align(n, 4096).unwrap()).cast();
+    pub unsafe extern "C" fn cuMemHostAlloc(p: *mut Handle, n: usize, flags: c_uint) -> c_int {
+        if flags & 2 != 0 {
+            let mut at = 0;
+            let status = cuMemAlloc_v2(&mut at, n);
+            *p = at as Handle;
+            return status;
+        }
+        // Its own mapping with a closed page behind it.
+        let room = n.next_multiple_of(4096);
+        let at = mmap(std::ptr::null_mut(), room + 4096, 3, 0x4022, -1, 0);
+        if at as i64 <= 0 {
+            return 2;
+        }
+        mprotect(at.byte_add(room), 4096, 0);
+        DRIVER.lock().unwrap().host.insert(at as u64, n);
+        *p = at;
         0
     }
     #[no_mangle]
-    pub unsafe extern "C" fn cuMemFreeHost(_: Handle) -> c_int {
+    pub unsafe extern "C" fn cuMemHostGetDevicePointer_v2(
+        p: *mut u64,
+        host: Handle,
+        _: c_uint,
+    ) -> c_int {
+        *p = host as u64;
         0
+    }
+    #[no_mangle]
+    pub unsafe extern "C" fn cuMemFreeHost(p: Handle) -> c_int {
+        if DRIVER.lock().unwrap().memory.contains_key(&(p as u64)) {
+            return cuMemFree_v2(p as u64);
+        }
+        let Some(n) = DRIVER.lock().unwrap().host.remove(&(p as u64)) else {
+            stop("free of an unknown host block")
+        };
+        munmap(p, n.next_multiple_of(4096) + 4096)
     }
     #[no_mangle]
     pub unsafe extern "C" fn cuEventCreate(e: *mut Handle, _: c_uint) -> c_int {

@@ -171,11 +171,12 @@ impl Plan {
         if !enabled && !self.inside && self.checkpoint.as_os_str().is_empty() {
             return Err("supply an MTP checkpoint for this target".into());
         }
+        let native = !enabled && !self.ggml;
         if (self.host_embeddings || self.target_head)
-            && (enabled || self.ggml || self.device.backend != "hip")
+            && !(native && matches!(self.device.backend.as_str(), "hip" | "cuda"))
         {
             return Err(
-                "host_embeddings and target_head need the native MTP drafter on HIP".into(),
+                "host_embeddings and target_head need the native MTP drafter on HIP or CUDA".into(),
             );
         }
         self.strategy = if enabled {
@@ -626,7 +627,12 @@ impl Session {
             config,
             pos: 0,
             bf16_embedding,
-            pair: if p.host_embeddings && bf16_embedding && width == FAR_WIDTH {
+            // CUDA reads the mapped address with the ordinary kernel.
+            pair: if p.host_embeddings
+                && bf16_embedding
+                && width == FAR_WIDTH
+                && p.device.backend == "hip"
+            {
                 "draft_far"
             } else {
                 "draft_pair"

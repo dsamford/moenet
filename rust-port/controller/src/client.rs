@@ -3,11 +3,15 @@
 use crate::{
     crypto::{self, Key, Says, Secret},
     farewell, former,
+    limit::Limited,
     modules::{self, Notes},
     platform,
-    offer::Allowed,
+    offer::{self, Allowed, Assignment},
+    report::{self, Counted, Outbox, Part, Reason, Running, Shared, Tested},
     rules::{pause, Digest},
+    selftest,
     server::{collect, message, ticker},
+    share,
     state::{self, Credentials, Enrolment, Lock},
     tls,
     wire::{self, *},
@@ -132,8 +136,26 @@ pub async fn login(
     c: &Credentials,
     purpose: Purpose,
 ) -> Result<std::result::Result<TlsStream<TcpStream>, Refusal>> {
+    prove(tls::dial(server, tls::client(pin, Some(c))?).await?, pin, c, purpose).await
+}
+
+/// The same on a connection that is open already.
+pub async fn login_on(
+    tcp: TcpStream,
+    pin: Digest,
+    c: &Credentials,
+    purpose: Purpose,
+) -> Result<std::result::Result<TlsStream<TcpStream>, Refusal>> {
+    prove(tls::over(async { Ok(tcp) }, tls::client(pin, Some(c))?).await?, pin, c, purpose).await
+}
+
+async fn prove(
+    mut tls: TlsStream<TcpStream>,
+    pin: Digest,
+    c: &Credentials,
+    purpose: Purpose,
+) -> Result<std::result::Result<TlsStream<TcpStream>, Refusal>> {
     let cert = crypto::identity(&c.cert_der)?;
-    let mut tls = tls::dial(server, tls::client(pin, Some(c))?).await?;
     let proof = c.secret.prove(tls.get_ref().1, Says::WorkerLogin, pin, cert)?;
     put(&mut tls, &Hello { proof, purpose }).await?;
     let w: Welcome = timeout(STEP, get(&mut tls, STRANGER))
@@ -173,6 +195,9 @@ pub struct Work {
     pub state: PathBuf,
     pub plan: Plan,
     pub once: bool,
+    pub direct: crate::peers::Options,
+    /// Model files that the coordinator's owner may fetch.
+    pub share: Option<std::sync::Arc<share::Shared>>,
 }
 
 /// What the worker's owner allows.
@@ -205,6 +230,11 @@ async fn sessions(w: &Work, notes: &mut Option<Notes>, mut stop: watch::Receiver
     if upgrade && older.is_none() {
         return Err("enrol this worker first with `join`".into());
     }
+    let tested = match &w.plan {
+        Plan::Offer(a) => selftest::all(&w.state, a, stop.clone()).await?,
+        Plan::Fixed(..) => Some(vec![]),
+    };
+    let Some(tested) = tested else { return Ok(()) };
     let mut failures = 0;
     loop {
         if *stop.borrow() {
@@ -230,7 +260,11 @@ async fn sessions(w: &Work, notes: &mut Option<Notes>, mut stop: watch::Receiver
         let e: Enrolment = state::load(&Enrolment::path(&w.state))?;
         let code = crypto::code_text(crypto::code(&e.request.check()?));
         let pin = crypto::digest(&e.pin)?;
-        let notes = notes.get_or_insert_with(|| modules::worker(w.state.clone(), e.server.clone(), pin));
+        let notes = match notes {
+            Some(n) => n,
+            None => notes.insert(modules::worker(w.state.clone(), e.server.clone(), pin, w.direct.clone(), w.share.clone())?),
+        };
+        let _ = notes.here.reports.tested.set(tested.clone());
         let mut welcome = false;
         let c = Credentials::load(&w.state)?;
         match crypto::days_left(&c.cert_der)? {
@@ -239,16 +273,30 @@ async fn sessions(w: &Work, notes: &mut Option<Notes>, mut stop: watch::Receiver
             n @ ..=7 => eprintln!("moenet_expires,{n} days. The coordinator renews this by itself once it is reachable"),
             _ => (),
         }
-        let result = session(w, &e.server, pin, &c, &code, &mut welcome, &mut stop).await;
+        let result = session(w, &e.server, pin, &c, notes, &code, &mut welcome, &mut stop).await;
         match result {
             Ok(End::Stopped) => return Ok(()),
-            Ok(End::Session(r)) => {
+            Ok(End::Session(r, running)) => {
                 notes.send(farewell::NAME, farewell::after(&r, *stop.borrow()));
                 match &r {
                     Ok(()) => eprintln!("moenet_session,ok"),
                     Err(e) => eprintln!("moenet_session,failed,{e}"),
                 }
+                let here = &notes.here.reports;
+                if let Some(run) = &running {
+                    let reason = match &r {
+                        _ if *stop.borrow() => Reason::Stopped,
+                        Ok(()) => Reason::Done,
+                        Err(_) => Reason::Failed,
+                    };
+                    if let Some(note) = here.end(run, reason) {
+                        notes.send(report::NAME, note);
+                    }
+                }
                 if w.once {
+                    if let Some(run) = running.filter(|run| run.send && !*stop.borrow()) {
+                        here.settle(&run.session).await;
+                    }
                     return r;
                 }
             }
@@ -292,7 +340,7 @@ fn older(state: &std::path::Path) -> Result<Option<former::Worker>> {
 
 enum End {
     Stopped,
-    Session(Result<()>),
+    Session(Result<()>, Option<Running>),
 }
 
 async fn check_files(plan: &Plan) -> Result<()> {
@@ -308,7 +356,7 @@ async fn check_files(plan: &Plan) -> Result<()> {
 }
 
 /// The engine to start, or why not. The details stay in this worker's log.
-async fn prepare(w: &Work, digest: &str, assignment: Option<&str>) -> std::result::Result<Worker, NotOpened> {
+async fn prepare(w: &Work, digest: &str, assignment: Option<&str>) -> std::result::Result<(Worker, Option<Assignment>), NotOpened> {
     let no = |why: NotOpened| move |e: crate::Error| {
         eprintln!("moenet_refused,{e}");
         why
@@ -316,7 +364,7 @@ async fn prepare(w: &Work, digest: &str, assignment: Option<&str>) -> std::resul
     match (&w.plan, assignment) {
         (Plan::Fixed(worker, plan), None) if plan == digest => {
             check_files(&w.plan).await.map_err(no(NotOpened::Files))?;
-            Ok(worker.clone())
+            Ok((worker.clone(), None))
         }
         (Plan::Offer(a), Some(text)) => {
             if crypto::text(crypto::sha(text.as_bytes())) != digest {
@@ -329,14 +377,14 @@ async fn prepare(w: &Work, digest: &str, assignment: Option<&str>) -> std::resul
                 .map_err(|e| no(NotOpened::Files)(e.into()))?;
             state::save(&plan, &file).map_err(no(NotOpened::Files))?;
             eprintln!("moenet_assigned,{},{},{}", asked.first, asked.end, asked.capacity);
-            Ok(Worker { exe: a.engine.file.clone(), sha256: a.engine.sha256.clone(), plan })
+            Ok((Worker { exe: a.engine.file.clone(), sha256: a.engine.sha256.clone(), plan }, Some(asked)))
         }
         _ => Err(NotOpened::Plan),
     }
 }
 
 /// Signs of life while this worker is busy with something else.
-async fn meanwhile<T>(out: &mut (impl AsyncWrite + Unpin), work: impl Future<Output = T>) -> Result<T> {
+pub async fn meanwhile<T>(out: &mut (impl AsyncWrite + Unpin), work: impl Future<Output = T>) -> Result<T> {
     let mut beat = ticker();
     tokio::pin!(work);
     loop {
@@ -347,11 +395,38 @@ async fn meanwhile<T>(out: &mut (impl AsyncWrite + Unpin), work: impl Future<Out
     }
 }
 
+/// The report goes on without its file if the disk is full.
+fn begin(w: &Work, asked: Option<&Assignment>, here: &Outbox) -> (Option<Running>, Shared<Part>) {
+    let product = match &w.plan {
+        Plan::Offer(a) => {
+            let all: Vec<_> = a.cards().collect();
+            offer::products(all.iter().map(|d| d.product.as_str()))
+        }
+        Plan::Fixed(..) => String::new(),
+    };
+    let blocks = asked.map_or((0, 0), |a| (a.first as u32, a.end as u32));
+    let session = asked.and_then(|a| a.session.as_deref());
+    let path = asked.map_or("", |a| a.path.as_str());
+    let all = here.tested.get().map_or(&[][..], Vec::as_slice);
+    let tested = all.iter().find(|(p, _)| p == path).map_or(Tested::UNKNOWN, |(_, t)| *t);
+    let (running, part) = match here.begin(session, blocks, &product, tested) {
+        Ok(r) => (Some(r.clone()), r.part),
+        Err(e) => {
+            eprintln!("moenet_warning,no report: {e}");
+            (None, Shared::new(report::part(blocks, &product, tested).into()))
+        }
+    };
+    report::lock(&part).attention = asked.map(|a| a.attention);
+    (running, part)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn session(
     w: &Work,
     server: &Address,
     pin: Digest,
     c: &Credentials,
+    notes: &Notes,
     code: &str,
     welcome: &mut bool,
     stop: &mut watch::Receiver<bool>,
@@ -362,7 +437,8 @@ async fn session(
     };
     *welcome = true;
     eprintln!("moenet_connected,{code}");
-    let (r, mut out) = io::split(tls);
+    let (r, out) = io::split(tls);
+    let mut out = Limited::new(out, notes.here.line.clone());
     let mut incoming = Box::pin(message(r));
     let mut beat = ticker();
     let end = stop.clone();
@@ -386,7 +462,7 @@ async fn session(
                 };
                 let engine = meanwhile(&mut out, prepare(w, &digest, assignment.as_deref())).await?;
                 put(&mut out, &Opened { open: engine.is_ok(), reason: engine.as_ref().err().copied() }).await?;
-                let engine = match engine {
+                let (engine, asked) = match engine {
                     Ok(e) => e,
                     Err(reason) => {
                         eprintln!("moenet_not_opened,{reason:?}");
@@ -396,13 +472,14 @@ async fn session(
                 };
                 let idle = Duration::from_millis(timeout_ms);
                 let timing = relay::Timing { idle, heartbeat: Some(heartbeat(idle)) };
-                let mut stop = end.clone();
-                let r = Cut {
-                    inner: r,
-                    stop: Box::pin(async move { drop(stop.wait_for(|s| *s).await) }),
-                };
+                let (r, out) = (Cut::new(r, &end), Cut::new(out, &end));
                 let grace = Duration::from_secs(30);
-                return Ok(End::Session(worker::run(&engine, io::join(r, out), timing, grace).await));
+                let _running = share::running(&w.state);
+                let (running, part) = begin(w, asked.as_ref(), &notes.here.reports);
+                let log = part.clone();
+                let line = move |l: &str| report::lock(&log).line(l);
+                let socket = Counted(io::join(r, out), part);
+                return Ok(End::Session(worker::run(&engine, socket, timing, grace, line).await, running));
             }
         }
     }
@@ -460,13 +537,36 @@ struct Cut<R> {
     stop: Pin<Box<dyn Future<Output = ()>>>,
 }
 
+impl<T> Cut<T> {
+    fn new(inner: T, stop: &watch::Receiver<bool>) -> Self {
+        let mut stop = stop.clone();
+        Self { inner, stop: Box::pin(async move { drop(stop.wait_for(|s| *s).await) }) }
+    }
+
+    // After this error the relay doesn't use either half again, so the
+    // finished future isn't polled twice.
+    fn check(&mut self, c: &mut Context<'_>) -> io::Result<()> {
+        if self.stop.as_mut().poll(c).is_ready() { Err(io::ErrorKind::ConnectionAborted.into()) } else { Ok(()) }
+    }
+}
+
+/// The stop also has to reach a worker that only waits for its limit.
+impl<W: AsyncWrite + Unpin> AsyncWrite for Cut<W> {
+    fn poll_write(mut self: Pin<&mut Self>, c: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        self.check(c)?;
+        Pin::new(&mut self.inner).poll_write(c, b)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, c: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(c)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, c: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(c)
+    }
+}
+
 impl<R: AsyncRead + Unpin> AsyncRead for Cut<R> {
     fn poll_read(mut self: Pin<&mut Self>, c: &mut Context<'_>, b: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        // After this error the relay doesn't read again, so the finished
-        // future isn't polled twice.
-        if self.stop.as_mut().poll(c).is_ready() {
-            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
-        }
+        self.check(c)?;
         Pin::new(&mut self.inner).poll_read(c, b)
     }
 }

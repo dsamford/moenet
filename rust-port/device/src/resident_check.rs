@@ -19,10 +19,13 @@ fn pair(a: Value, mut b: Value) -> Result<(Family, Plan, Plan)> {
     let slot_count = b
         .pointer_mut("/stages/0")
         .and_then(Value::as_object_mut)
-        .and_then(|stage| stage.remove("expert_slots"))
+        .and_then(|stage| {
+            stage.remove("expert_store_mib");
+            stage.remove("expert_slots")
+        })
         .and_then(|n| n.as_u64());
     if slot_count.is_none_or(|n| !(1..512).contains(&n)) || a != b {
-        return Err("plans must differ only by 1..511 expert_slots".into());
+        return Err("plans must differ only by 1..511 expert_slots and their store".into());
     }
     let eager: Plan = serde_json::from_value(a).map_err(|e| e.to_string())?;
     let f = match eager.family.as_str() {
@@ -56,7 +59,7 @@ pub(super) fn run(a: &Path, b: &Path, dir: &Path) -> Result<()> {
     let second = dir.join("paged.f32");
     for (mode, plan, path) in [("eager", &eager, &first), ("paged", &paged, &second)] {
         eprintln!("resident_phase,{mode}");
-        run_loaded(plan, f, &mut files, path, Instant::now())?;
+        run_loaded(plan, f, &mut files, path, Instant::now(), |_| Ok(()))?;
     }
     let mut a = File::open(first).map_err(|e| e.to_string())?;
     let mut b = File::open(second).map_err(|e| e.to_string())?;
@@ -87,6 +90,8 @@ fn only_slot_count_may_change() {
         assert_eq!(pair(a.clone(), b.clone()).is_ok(), (1..512).contains(&n));
     }
     b["stages"][0]["expert_slots"] = 7.into();
+    b["stages"][0]["expert_store_mib"] = 64.into();
+    assert!(pair(a.clone(), b.clone()).is_ok());
     b["tokens"][0] = 3.into();
     assert!(pair(a, b).is_err());
 }

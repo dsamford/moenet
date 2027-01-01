@@ -2,6 +2,8 @@
 //! Only the verus! regions carry machine-checked specifications.
 mod admission;
 mod attention_bounds;
+mod attention_reuse_bounds;
+mod recurrence_bounds;
 mod border_bounds;
 mod vocab_bounds;
 mod amd_vocab_bounds;
@@ -17,6 +19,10 @@ mod remote_bounds;
 mod remote_frame_bounds;
 mod enrolment_bounds;
 mod session_bounds;
+mod class_bounds;
+mod peer_bounds;
+mod share_bounds;
+mod report_bounds;
 mod transport_bounds;
 mod exchange_bounds;
 mod upload_bounds;
@@ -909,6 +915,34 @@ fn check_trace_tiles() {
 }
 
 fn check_device_bounds() {
+    for total in [1usize, 17, 2047, 2048, 2049, 2561, 4096, 4115, 131072, usize::MAX] {
+        for window in [0usize, 1, 2048, usize::MAX] {
+            for at in [0, total.saturating_sub(window), total - 1, total] {
+                for n in [0, 1, 512, total - at, usize::MAX] {
+                    let got = device_bounds::draft_tile(at,n,total,window);
+                    assert_eq!(got.is_some(), n > 0 && n <= total - at);
+                    if let Some(v) = got {
+                        let end = at + n;
+                        let keep = window != 0 && end > total.saturating_sub(window);
+                        assert_eq!(v.capture, keep);
+                        assert_eq!(v.enter, keep && window <= total - at);
+                        assert_eq!(v.feed, end < total && (window == 0 || keep));
+                    }
+                }
+            }
+        }
+    }
+    for free in [0, (8u64<<30)-1, 8<<30, (8<<30)+4095, (8<<30)+4096, 64<<30, u64::MAX] {
+        for commit in [0, 8<<30, (8<<30)+8191, 16<<30, u64::MAX] {
+            for limit in [0, 4095, 4096, 49152<<20, u64::MAX] {
+                for page in [0,1,4096,65536,u64::MAX] {
+                    let room = free.min(commit).saturating_sub(8<<30).min(limit);
+                    assert_eq!(device_bounds::pin_budget(free,commit,limit,page),
+                        room.checked_div(page).unwrap_or(0)*page);
+                }
+            }
+        }
+    }
     use device_bounds::{bank_chunk, history, proj_mx, reserve};
     // Word offsets include alignment slack. The oracle uses u128 to catch
     // even a maliciously large length that would wrap a u64 addition.
@@ -1026,6 +1060,16 @@ fn check_rnn_prepare() {
 
 fn check_attention() {
     use attention_bounds::attention_window;
+    for heads in [24u32,40] {
+        for rows in 1..=4096 {
+            let prep=recurrence_bounds::prepare_grid(rows,heads).unwrap();
+            let scan=recurrence_bounds::recurrence_grid(rows,heads).unwrap();
+            assert_eq!(prep*512,rows*heads*704);
+            assert_eq!(scan*2,heads*64);
+        }
+        assert_eq!(recurrence_bounds::prepare_grid(4097,heads),None);
+        assert_eq!(recurrence_bounds::recurrence_grid(0,heads),None);
+    }
     let mut windows=0;
     let mut scores=0;
     let mut values=0;
@@ -1040,6 +1084,16 @@ fn check_attention() {
                     covered+=count;
                     assert_eq!(end,pos+covered);
                     assert_eq!(parts,end.min(2048).div_ceil(64));
+                    let reuse=attention_reuse_bounds::attention_reuse_grid(count,heads,end.min(2048));
+                    // The generic window supports eight heads, the CUDA reuse
+                    // dispatch deliberately leaves that shape on the original path.
+                    if heads==8 {
+                        assert_eq!(reuse,None);
+                    } else {
+                        let (score,value)=reuse.unwrap();
+                        assert_eq!(value*4,count*heads);
+                        assert_eq!(score,value*parts);
+                    }
                     windows+=1;
                 }
                 assert_eq!(covered,rows);
@@ -1588,6 +1642,10 @@ fn main() {
     transport_bounds::check();
     enrolment_bounds::check();
     session_bounds::check();
+    class_bounds::check();
+    peer_bounds::check();
+    share_bounds::check();
+    report_bounds::check();
     remote_frame_bounds::check();
     check_int8_replies();
     check_exchange();

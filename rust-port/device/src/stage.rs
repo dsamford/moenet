@@ -2,7 +2,7 @@
 //! Unsplit stages keep residuals on device. Optional expert paging also
 //! exchanges route IDs and uploads the encoded weights of cache misses.
 use crate::{
-    device_bounds::{bank_chunk, history, reserve},
+    device_bounds::{bank_chunk, draft_tile, history, reserve, DraftTile},
     driver::Gpu,
     lifetime,
 };
@@ -150,7 +150,7 @@ impl Card {
         Ok(())
     }
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stage {
     // Set only by authenticated generate placement. Never read from a stage JSON.
@@ -160,6 +160,9 @@ pub struct Stage {
     /// head. Never read from a stage JSON.
     #[serde(skip)]
     later: u64,
+    #[cfg(all(windows, feature = "cuda"))]
+    #[serde(skip)]
+    pending_host: u64,
     pub first: usize,
     pub end: usize,
     device: Card,
@@ -170,6 +173,14 @@ pub struct Stage {
     /// GPU slots per unsplit layer or border owner's share. Helpers are static.
     #[serde(default)]
     expert_slots: Option<usize>,
+    /// Page-locked system memory for paged experts, already in the card's
+    /// layout. Experts beyond it are read from the checkpoint. CUDA only.
+    #[serde(default)]
+    expert_store_mib: Option<u64>,
+    /// Prompt rows that pass through one layer before the next layer begins.
+    /// A paged expert then crosses the link once per pass, not once per tile.
+    #[serde(default)]
+    pass_rows: Option<usize>,
 }
 /// A live prefill probe is single use. Only the same backend and ordinal
 /// can consume it. Product, PCI uniqueness and free memory are checked again.
@@ -179,9 +190,43 @@ pub(crate) struct Probe {
     gpu: Gpu,
 }
 impl Stage {
+    #[cfg(all(feature = "qualification", feature = "cuda"))]
+    pub(crate) fn resident_cuda(&self) -> bool {
+        self.device.backend == "cuda" && self.helpers.is_empty() && self.expert_slots.is_none()
+    }
     /// The owner first, then its helpers, as in `footprint`.
     fn cards(&self) -> impl Iterator<Item = &Card> {
         std::iter::once(&self.device).chain(self.helpers.iter().map(|h| &h.device))
+    }
+    /// Drop the experts of all blocks but `kept`, for example because another
+    /// machine has the others. Helpers without any work left go too, so that
+    /// no card is charged or opened for nothing.
+    pub(crate) fn keep_helpers(&mut self, kept: impl Fn(usize) -> bool) {
+        self.helpers.retain_mut(|h| {
+            h.blocks.retain(|&b, _| kept(b));
+            h.tensor_parallel || h.half_width || !h.blocks.is_empty()
+        });
+    }
+    /// Rows per pass, or 0 without passes.
+    fn pass(&self, f: Family, edges: &Borders, limits: Limits) -> Result<usize> {
+        let Some(rows) = self.pass_rows else {
+            return Ok(0);
+        };
+        if self.expert_slots.is_none()
+            || !self.helpers.is_empty()
+            || !self.offloaded.is_empty()
+            || edges.active()
+        {
+            return Err("pass_rows needs paged experts on one local card".into());
+        }
+        let blocks = self.first..self.end;
+        if !f.routed().iter().any(|id| blocks.contains(id)) {
+            return Err("pass_rows needs a paged layer".into());
+        }
+        if rows <= limits.max_rows || rows > limits.capacity {
+            return Err("pass_rows must exceed the tile and fit the context".into());
+        }
+        Ok(rows)
     }
     /// A local automatic plan may lower a CUDA card's budget to the live
     /// allowance. The engine checks product, binding and headroom again on open.
@@ -225,7 +270,7 @@ impl Stage {
         Ok(())
     }
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Helper {
     #[serde(default)]
@@ -367,7 +412,7 @@ fn layout_for(
     limits: Limits,
     edges: &Borders,
 ) -> Result<Layout> {
-    layout_except(span, family, limits, edges, &[])
+    layout_except(0, span, family, limits, edges, &[])
 }
 
 /// Whether overlapped prompts keep the next tile queued on every card.
@@ -376,16 +421,26 @@ pub(crate) fn run_ahead() -> bool {
 }
 
 fn layout_except(
+    pass: usize,
     span: std::ops::Range<usize>,
     family: Family,
     limits: Limits,
     edges: &Borders,
     offloaded: &[std::ops::Range<usize>],
 ) -> Result<Layout> {
-    layout_sized(span, family, family.config(), limits, edges, offloaded)
+    layout_sized(
+        pass,
+        span,
+        family,
+        family.config(),
+        limits,
+        edges,
+        offloaded,
+    )
 }
 
 fn layout_sized(
+    pass: usize,
     span: std::ops::Range<usize>,
     family: Family,
     d: Config,
@@ -423,8 +478,9 @@ fn layout_sized(
     } else {
         j * 10
     };
+    let rows = u32::try_from(pass).map_err(|_| "pass too long")?.max(r);
     let s = Scratch {
-        residual: alloc(r * e * 3)?,
+        residual: alloc(rows.checked_mul(e * 3).ok_or("pass too long")?)?,
         x: alloc(r * e)?,
         f: alloc(r * e)?,
         q: alloc(r * e)?,
@@ -550,6 +606,11 @@ fn plan_segment(
     if stage.expert_slots.is_some_and(|n| !(1..=512).contains(&n)) {
         return Err("expert_slots must be between 1 and 512".into());
     }
+    if stage.expert_store_mib.is_some()
+        && (stage.expert_slots.is_none() || stage.device.backend != "cuda")
+    {
+        return Err("expert_store_mib needs expert_slots on a CUDA card".into());
+    }
     edges.check(stage, f)?;
     if edges.active() && limits.max_rows > 16 {
         return Err("Flash borders require unjoined batches of at most 16 rows".into());
@@ -557,18 +618,28 @@ fn plan_segment(
     if stage.expert_slots.is_some() && files.iter().any(Gguf::has_drafters) {
         return Err("expert_slots does not support .rad files yet, use the MXFP4 GGUF file".into());
     }
+    let pass = stage.pass(f, edges, limits)?;
     let extra = usize::from(edges.outgoing.is_some());
     load::segment_bytes(f, files, stage.first..stage.end + extra, limits)?;
     if halves::requested(stage, f, edges)? {
-        halves::admit_rows(limits.max_rows)?;
+        halves::admit_rows(limits.max_rows, files.iter().any(Gguf::has_drafters))?;
         return plan_halves(stage, f, files, limits, edges);
     }
     let mut splits = Split::prepare(stage, f, edges)?;
     let scratch = layout(0..0, f, limits)?;
-    let mut owner = layout_except(stage.first..stage.end, f, limits, edges, &stage.offloaded)?;
+    let mut owner = layout_except(
+        pass,
+        stage.first..stage.end,
+        f,
+        limits,
+        edges,
+        &stage.offloaded,
+    )?;
     let mut bytes = vec![4 + 4 * u64::from(scratch.words); stage.helpers.len() + 1];
     bytes[0] = 4 + 4 * u64::from(owner.words);
+    let mut whole = 0;
     for layer in &mut owner.layers {
+        let mut paged = 0;
         let b = layer.block.id;
         layer.split = splits.remove(&b);
         if !edges.sends(b) {
@@ -610,11 +681,17 @@ fn plan_segment(
                     bytes[0] = bytes[0]
                         .checked_add(size / 512 * n as u64)
                         .ok_or("paged expert size overflow")?;
+                    paged += size;
+                    whole = whole.max(paged);
                     continue;
                 }
             }
             bytes[0] = bytes[0].checked_add(size).ok_or("segment size overflow")?;
         }
+    }
+    if pass > 0 {
+        // One pool serves every paged layer.
+        bytes[0] = bytes[0].checked_add(whole).ok_or("expert pool overflow")?;
     }
     for (size, card) in bytes.iter().zip(stage.cards()) {
         if *size > card.budget()? {
@@ -640,7 +717,7 @@ fn plan_halves(
     edges: &Borders,
 ) -> Result<(Layout, Vec<u64>)> {
     let span = stage.first..stage.end;
-    let plan = layout_sized(span, f, halves::config(f), limits, edges, &[])?;
+    let plan = layout_sized(0, span, f, halves::config(f), limits, edges, &[])?;
     let mut bytes = 4 + 4 * u64::from(plan.words);
     for layer in &plan.layers {
         for (full, half) in halves::shapes(f, layer.block)? {
@@ -654,12 +731,8 @@ fn plan_halves(
                 .ok_or("missing planned tensor")?;
             let kind = file.tensor_shape(&name)?.0;
             dtype(kind)?;
-            // The card holds these in another form, which is not cut yet.
-            if matches!(kind, DType::Int8Rotated | DType::Int8Group) {
-                return Err("half_width does not support grouped int8 files (IQ8R) yet".into());
-            }
             let split = (full.k, full.n) != (half.k, half.n);
-            let size = file.tensor_bytes(&name)? / if split { 2 } else { 1 };
+            let size = device_bytes(kind, file.tensor_bytes(&name)?) / if split { 2 } else { 1 };
             if !size.is_multiple_of(4 * full.m as u64) {
                 return Err("invalid native weight alignment".into());
             }
@@ -789,14 +862,14 @@ fn device_rows(w: &Weight) -> Result<(u32, Cow<'_, [u8]>)> {
     }
     Ok((kind, Cow::Owned(out)))
 }
-fn raw(x: &[f32]) -> &[u8] {
+pub(crate) fn raw(x: &[f32]) -> &[u8] {
     // SAFETY: binary32 has no padding. The borrowed bytes never escape x.
     unsafe { std::slice::from_raw_parts(x.as_ptr().cast(), std::mem::size_of_val(x)) }
 }
 // A signless binary32 with all exponent bits set sorts above every
 // finite number. Integer max is associative, so LLVM may vectorize this
 // check without changing the treatment of NaN, infinity or signed zero.
-fn all_finite(x: &[f32]) -> bool {
+pub(crate) fn all_finite(x: &[f32]) -> bool {
     x.iter()
         .map(|v| v.to_bits() & 0x7fff_ffff)
         .max()
@@ -821,6 +894,8 @@ struct Engine {
     carry: graph::Carry,
     /// The batch whose input residual this card holds.
     fed: Option<Batch>,
+    /// Slots for all experts of one layer, during a pass.
+    pool: Option<resident::Pool>,
 }
 impl Engine {
     fn open(card: &Card, plan: &Layout, multi: bool, pci: &mut BTreeSet<Pci>) -> Result<Self> {
@@ -871,6 +946,7 @@ impl Engine {
             chain: None,
             carry: Default::default(),
             fed: None,
+            pool: None,
         })
     }
     /// One packed matrix instead of the mixer products that share an input,
@@ -1000,7 +1076,8 @@ impl Engine {
         let share = |b: &Bank| {
             let buffer = owner.gpu.lend(b.buffer, &mut self.gpu)?;
             Ok(Bank {
-                buffer: buffer.ok_or("the matrix is not on the same HIP card")?,
+                buffer: buffer
+                    .ok_or("the matrix is not on the same card, or the card cannot share it")?,
                 ..*b
             })
         };
@@ -1030,6 +1107,8 @@ pub struct Segment {
     window: Window,
     max_rows: usize,
     bytes: u64,
+    /// Rows of a pass through one layer after the other, or 0.
+    pass: usize,
 }
 impl Drop for Segment {
     fn drop(&mut self) {
@@ -1043,6 +1122,17 @@ impl Drop for Segment {
         }
     }
 }
+/// A pass stores the residual on device and collects only the feature
+/// rows still needed for DFlash2. Each tile owns its four readouts while
+/// layers run, including across pool reassignment.
+struct SweepTile {
+    pos: usize,
+    rows: usize,
+    offset: u32,
+    draft: DraftTile,
+    taps: Option<Vec<draft::speculate::Tap>>,
+}
+
 impl Segment {
     /// Exact persistent mixer bytes for RDG3/RDG4. This excludes weights,
     /// transient buffers and the extra slot in the CPU reference layout.
@@ -1124,6 +1214,12 @@ impl Segment {
         } else {
             None
         };
+        #[cfg(feature = "cuda")]
+        if let (Some(mib), Some(gpu)) = (stage.expert_store_mib, engines[0].gpu.cuda_mut()) {
+            #[cfg(windows)]
+            gpu.reserve_host(stage.pending_host);
+            gpu.store_limit(mib.checked_mul(1 << 20).ok_or("expert store overflow")?);
+        }
         for layer in plan.layers.iter_mut().filter(|_| !half) {
             if layer.block.ffn == Ffn::Routed && layer.split.is_none() {
                 if let Some(slots) = stage.expert_slots {
@@ -1205,6 +1301,15 @@ impl Segment {
                     .insert(t.name, engines[0].upload(&t, kind, data, None)?);
             }
         }
+        if stage.pass_rows.is_some() {
+            let mut paged = plan.layers.iter().filter_map(|l| l.resident.as_ref());
+            let first = paged.next().ok_or("pass_rows needs a paged layer")?;
+            let pool = first.pool(&mut engines[0])?;
+            if !paged.all(|r| pool.serves(r)) {
+                return Err("pass_rows needs paged layers of one shape".into());
+            }
+            engines[0].pool = Some(pool);
+        }
         let submitted = std::time::Instant::now();
         for engine in &mut engines {
             engine.gpu.finish()?;
@@ -1247,6 +1352,7 @@ impl Segment {
             window: Window::seek(0, limits.capacity as u32, rollback),
             max_rows: limits.max_rows,
             bytes,
+            pass: stage.pass_rows.unwrap_or(0),
         })
     }
 
@@ -1265,11 +1371,37 @@ impl Segment {
         Ok(())
     }
 
+    #[cfg(all(feature = "qualification", feature = "cuda"))]
+    pub(crate) fn audit_cuda_profile(&mut self, profile: crate::cuda::Experiments) -> Result<u64> {
+        if self.multi
+            || self.ctx.ggml
+            || !self.ctx.matrix
+            || !self.remote.is_empty()
+            || !self.helpers.is_empty()
+            || self.borders.active()
+            || self.layers.iter().any(|l| l.resident.is_some())
+        {
+            return Err("expected one resident CUDA matrix segment".into());
+        }
+        self.reset()?;
+        let gpu = self
+            .ctx
+            .gpu
+            .cuda_mut()
+            .filter(|g| g.capability().0 >= 8)
+            .ok_or("expected SM80+ CUDA")?;
+        gpu.experiments = profile;
+        Ok(self.bytes)
+    }
+
     pub(crate) fn dispatch_count(&self) -> u64 {
         self.ctx.dispatches
     }
 
     pub fn audit(&self) -> Result<()> {
+        if let Some(pool) = &self.ctx.pool {
+            pool.audit();
+        }
         if self.relay_bytes != 0 {
             let direct = if self.incoming == split::Transfer::Peer {
                 self.relay_bytes
@@ -1540,18 +1672,24 @@ impl Engine {
     // `read_output` overwrites every byte or returns an error.
     fn read_floats_into(&mut self, base: u32, words: usize, mut out: Vec<f32>) -> Result<Vec<f32>> {
         out.resize(words, f32::NAN);
+        self.read_floats_to(base, &mut out)?;
+        Ok(out)
+    }
+
+    fn read_floats_to(&mut self, base: u32, out: &mut [f32]) -> Result<()> {
         // SAFETY: every f32 bit pattern is valid and padding-free. The
         // transfer borrows the vector exclusively until read finishes.
-        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), words * 4) };
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), size_of_val(out)) };
         self.gpu.read_output(self.arena, base as usize * 4, dst)?;
         #[cfg(target_endian = "big")]
-        for v in &mut out {
+        for v in &mut *out {
             *v = f32::from_bits(v.to_bits().swap_bytes());
         }
-        if !all_finite(&out) {
+        if !all_finite(out) {
             return Err("nonfinite GPU output".into());
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -1657,6 +1795,193 @@ impl Segment {
             begin.elapsed().as_millis()
         );
         Ok(())
+    }
+
+    /// Whether long prompts pass through one layer after the other here.
+    pub(crate) fn sweeps(stages: &[Self]) -> bool {
+        matches!(stages, [s] if s.pass > 0 && s.remote.is_empty())
+    }
+
+    /// None defers a whole tile until the next pass. A partial row would
+    /// write beyond the space charged to this tile in the residual arena.
+    fn pass_tile(
+        words: usize,
+        stride: usize,
+        tile: usize,
+        pass: usize,
+        used: usize,
+    ) -> Result<Option<usize>> {
+        if words == 0 || !words.is_multiple_of(stride) {
+            return Err("invalid tile in a pass".into());
+        }
+        let n = words / stride;
+        if n > tile || n > pass || used > pass {
+            return Err("invalid tile in a pass".into());
+        }
+        Ok((n <= pass - used).then_some(n))
+    }
+
+    fn pooled_rows(rows: usize, tiles: usize) -> usize {
+        if tiles > 1 {
+            rows
+        } else {
+            0
+        }
+    }
+
+    /// Like `overlap` on one card, but a whole pass of tiles goes through a
+    /// layer before the next layer begins, so paged experts arrive once per
+    /// pass. Each layer sees the same tiles in the same order, so its history
+    /// and all results stay the same.
+    ///
+    /// After a stop the layers may stand at different rows or ahead of the
+    /// retired cursor. The caller clears or restores the last saved history.
+    ///
+    /// Returns rows completed using the shared expert pool, counted once
+    /// across all layers. Single-tile passes use the layer's own slots.
+    pub(crate) fn sweep(
+        stages: &mut [Self],
+        total: usize,
+        window: usize,
+        mut next: impl FnMut(Vec<f32>) -> Result<Option<(usize, Vec<f32>)>>,
+        stopped: impl Fn() -> bool,
+        mut done: impl FnMut(&mut Self, usize, Vec<f32>, DraftTile) -> Result<Vec<f32>>,
+    ) -> Result<usize> {
+        let [stage] = stages else {
+            return Err("a pass needs one stage".into());
+        };
+        if stage.ctx.pool.is_none() || !stage.remote.is_empty() {
+            return Err("a pass needs a local expert pool".into());
+        }
+        let d = stage.family.config();
+        let stride = d.width * d.streams;
+        let base = stage.ctx.s.residual;
+        let mut pooled_rows = 0;
+        let mut spare = Vec::new();
+        let mut held = next(Vec::new())?;
+        while held.is_some() {
+            let (mut tiles, mut rows) = (vec![], 0);
+            while let Some((pos, input)) = held.take() {
+                if pos != stage.window.end as usize + rows {
+                    return Err("invalid tile in a pass".into());
+                }
+                let Some(n) =
+                    Self::pass_tile(input.len(), stride, stage.max_rows, stage.pass, rows)?
+                else {
+                    held = Some((pos, input));
+                    break;
+                };
+                if rows + n > (stage.window.capacity - stage.window.end) as usize {
+                    return Err("prompt exceeds the context".into());
+                }
+                let at = base + (rows * stride) as u32;
+                stage
+                    .ctx
+                    .gpu
+                    .write(stage.ctx.arena, at as usize * 4, raw(&input))?;
+                let draft = draft_tile(pos, n, total, window).ok_or("invalid draft tile")?;
+                tiles.push(SweepTile {
+                    pos,
+                    rows: n,
+                    offset: at,
+                    taps: draft.capture.then(Vec::new),
+                    draft,
+                });
+                rows += n;
+                held = next(input)?;
+            }
+            let pooled = Self::pooled_rows(rows, tiles.len());
+            let whole = stage.pass_layers(&mut tiles, pooled != 0, &d, &stopped);
+            // Discard partial captures on failure or cancellation.
+            stage.ctx.taps = None;
+            stage.ctx.s.residual = base;
+            if let Some(pool) = &mut stage.ctx.pool {
+                pool.assign(None);
+            }
+            if !whole? {
+                eprintln!("prompt_pass_stopped,{},{rows}", stage.window.end);
+                stage.ctx.settle()?;
+                return Ok(pooled_rows);
+            }
+            for SweepTile {
+                pos,
+                rows: n,
+                offset: at,
+                draft,
+                taps,
+            } in tiles
+            {
+                // A draft commit or readback can take long enough for a
+                // stop to arrive after the last layer finished. Never
+                // retire another tile or save a state inside a partial pass.
+                if stopped() {
+                    stage.ctx.settle()?;
+                    return Ok(pooled_rows);
+                }
+                stage.ctx.taps = taps;
+                let out = stage
+                    .ctx
+                    .read_floats_into(at, n * stride, std::mem::take(&mut spare))?;
+                if !stage.window.append(pos as u32, n as u32) {
+                    return Err("inconsistent pass cursor".into());
+                }
+                // `done` may read this tile's rows on the card.
+                stage.ctx.s.residual = at;
+                let used = done(stage, pos, out, draft);
+                stage.ctx.s.residual = base;
+                spare = used?;
+            }
+            pooled_rows += pooled;
+        }
+        Ok(pooled_rows)
+    }
+
+    /// Every tile through every layer, layer by layer. False if stopped.
+    fn pass_layers(
+        &mut self,
+        tiles: &mut [SweepTile],
+        pooled: bool,
+        d: &Config,
+        stopped: &impl Fn() -> bool,
+    ) -> Result<bool> {
+        let mut first = 0;
+        while first < self.layers.len() {
+            // Blocks without paged experts go along with the next paged one.
+            let paged = self.layers[first..]
+                .iter()
+                .position(|l| l.resident.is_some());
+            let end = paged.map_or(self.layers.len(), |n| first + n + 1);
+            let group = &self.layers[first..end];
+            if let (Some(_), Some(pool)) = (paged, &mut self.ctx.pool) {
+                // One tile finds more in the layer's own slots.
+                pool.assign(pooled.then(|| group[group.len() - 1].block.id));
+            }
+            for tile in tiles.iter_mut() {
+                let (pos, rows, at) = (tile.pos, tile.rows, tile.offset);
+                if stopped() {
+                    return Ok(false);
+                }
+                self.ctx.s.residual = at;
+                self.ctx.taps = tile.taps.take();
+                for (i, layer) in group.iter().enumerate() {
+                    lifetime::boundary()?;
+                    #[cfg(feature = "qualification")]
+                    checkpoint::planted_failure()?;
+                    self.ctx.block(
+                        layer,
+                        group.get(i + 1),
+                        d,
+                        pos as u32,
+                        rows as u32,
+                        &mut [],
+                        None,
+                    )?;
+                }
+                tile.taps = self.ctx.taps.take();
+            }
+            first = end;
+        }
+        Ok(true)
     }
 
     /// Whether every stage had room for the boxes of `overlap_ahead`.
@@ -1930,6 +2255,100 @@ mod tests {
     use super::{all_finite, layout, Family, Limits};
 
     #[test]
+    fn pass_needs_local_routed_layers_and_room_beyond_one_tile() {
+        use super::{Borders, Stage};
+        let edges = Borders::default();
+        let limits = Limits {
+            capacity: 4096,
+            max_rows: 512,
+            max_rollback: 7,
+            max_bytes: u64::MAX,
+        };
+        for f in [Family::Nano, Family::Flash] {
+            let mut stage: Stage = serde_json::from_value(serde_json::json!({
+                "first": 0, "end": f.blocks(), "expert_slots": 128,
+                "device": {"backend": "cuda", "index": 0, "product": "GPU", "budget_mib": 512}
+            }))
+            .unwrap();
+            let pass = |s: &Stage| s.pass(f, &edges, limits);
+            assert_eq!(pass(&stage), Ok(0));
+            for rows in [0, 512, 4097] {
+                stage.pass_rows = Some(rows);
+                assert!(pass(&stage).is_err());
+            }
+            stage.pass_rows = Some(4096);
+            assert_eq!(pass(&stage), Ok(4096));
+            stage.offloaded.push(3..8);
+            assert!(pass(&stage).is_err());
+            stage.offloaded.clear();
+            stage.end = 3;
+            assert!(pass(&stage).is_err());
+            stage.end = f.blocks();
+            stage.expert_slots = None;
+            assert!(pass(&stage).is_err());
+        }
+    }
+
+    #[test]
+    fn pass_retires_a_single_draft_suffix_even_across_marks_and_restores() {
+        use super::draft_tile;
+        for total in [1usize, 511, 512, 2047, 2048, 2049, 2561, 4096, 4115, 131072] {
+            for tile in [16, 127, 512, 1024, 4096] {
+                for from in [0, total.saturating_sub(2048), total.saturating_sub(17)] {
+                    for window in [0, 2048] {
+                        let mut cursor = from;
+                        let mut captured = 0;
+                        let mut enters = 0;
+                        for at in (from..total).step_by(tile) {
+                            let n = tile.min(total - at);
+                            let plan = draft_tile(at, n, total, window).unwrap();
+                            if plan.enter {
+                                enters += 1;
+                                assert!(total - at >= window);
+                                cursor = at;
+                            }
+                            if plan.capture {
+                                captured += n;
+                            } else if window > 0 {
+                                assert!(!plan.feed);
+                                assert!(total - (at + n) >= window);
+                                continue;
+                            }
+                            assert_eq!(at, cursor);
+                            assert_eq!(plan.feed, at + n < total);
+                            // The final tile is fed exactly once, with the anchor in decode.
+                            cursor += n;
+                        }
+                        assert_eq!(cursor, total);
+                        assert_eq!(enters, usize::from(window > 0 && total - from >= window));
+                        assert!(captured >= window.min(total - from));
+                        assert!(captured < window + tile);
+                    }
+                }
+            }
+        }
+        assert!(draft_tile(0, 0, 1, 0).is_none());
+        assert!(draft_tile(usize::MAX - 1, 2, usize::MAX, 2048).is_none());
+    }
+
+    #[test]
+    fn pass_keeps_tiles_whole_and_counts_single_tile_tails_outside_the_pool() {
+        use super::Segment;
+        let tile = |words, used| Segment::pass_tile(words, 3, 512, 1024, used);
+        for words in [0, 1, 512 * 3 + 1, 513 * 3] {
+            assert!(tile(words, 0).is_err());
+        }
+        assert_eq!(tile(512 * 3, 0), Ok(Some(512)));
+        assert_eq!(tile(512 * 3, 512), Ok(Some(512)));
+        assert_eq!(Segment::pooled_rows(1024, 2), 1024);
+        assert_eq!(tile(3, 1024), Ok(None));
+        assert_eq!(tile(3, 0), Ok(Some(1)));
+        assert_eq!(Segment::pooled_rows(1, 1), 0);
+        assert_eq!(tile(511 * 3, 514), Ok(None));
+        assert_eq!(Segment::pooled_rows(514, 2), 514);
+    }
+
+    #[test]
     fn incoming_policy_only_falls_back_on_unsupported_links() {
         use super::{split::Transfer::*, Segment};
         assert_eq!(Segment::resolve(Staged, || panic!()), Ok(Staged));
@@ -2007,6 +2426,7 @@ mod tests {
             chain: None,
             carry: Default::default(),
             fed: None,
+            pool: None,
             matrix: false,
         };
         let x: Vec<_> = (0..16 * 128)
@@ -2212,6 +2632,11 @@ impl Stage {
     }
     pub(crate) fn wants_peer(&self) -> bool {
         self.transfer == split::Transfer::Peer
+    }
+    /// Whether the cards and their layout are like those in which
+    /// `online,precise` attention passed the paired 840 questions.
+    pub(crate) fn scored(&self) -> bool {
+        !self.halved() && self.cards().all(|c| c.backend == "hip")
     }
     /// Whether two cards share every block of this stage.
     pub(crate) fn halved(&self) -> bool {

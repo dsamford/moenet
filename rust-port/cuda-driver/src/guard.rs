@@ -1,7 +1,7 @@
 //! Puts `bounds` between the worker and the CUDA driver. The worker's own
 //! code stays as it is, only the driver's entry points are replaced.
 use super::{
-    bounds::{self, Site, BUFFERS, FAULT, SHARED, TABLE},
+    bounds::{self, Site, BUFFERS, FAULT, TABLE},
     Driver, Handle, Status,
 };
 use libloading::Library;
@@ -119,6 +119,23 @@ pub fn halve() {
 pub fn narrow(start: u64, parts: Vec<(u64, u64)>) {
     let mut s = state();
     s.live.get_mut(&start).expect("a live buffer").1 = parts;
+    s.version += 1;
+}
+
+/// Mapped system memory that kernels may read too. It lives as long as the
+/// current context, or until `unmapped`.
+#[allow(dead_code)]
+pub fn mapped(at: u64, bytes: usize) {
+    let mut s = state();
+    // SAFETY: the driver is loaded.
+    let context = unsafe { context() };
+    s.live.insert(at, (bytes as u64, vec![], context));
+    s.version += 1;
+}
+#[allow(dead_code)]
+pub fn unmapped(at: u64) {
+    let mut s = state();
+    s.live.remove(&at);
     s.version += 1;
 }
 
@@ -350,8 +367,9 @@ unsafe extern "system" fn launch(
     let (version, whole) = (s.version, name == "matrix_pack");
     let State { live, modules, .. } = &mut *s;
     let m = modules.get_mut(&module).expect("a loaded module");
-    if m.shared.contains(&name) && shared != SHARED {
-        eprintln!("cuda_bounds,{name} asks for {shared} shared bytes, {SHARED} are checked");
+    if m.shared.contains(&name) && shared != bounds::shared_bytes(&name) {
+        let checked = bounds::shared_bytes(&name);
+        eprintln!("cuda_bounds,{name} asks for {shared} shared bytes, {checked} are checked");
         return ILLEGAL;
     }
     if m.holds != Some((version, whole)) {

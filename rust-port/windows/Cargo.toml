@@ -1,0 +1,23 @@
+[package]
+name = "moenet-windows"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[features]
+# For tests under Wine only, which accepts rights for folders but doesn't keep
+# them. It makes every folder look private, and refuses to run on Windows.
+wine = []
+
+# Empty on other systems.
+[target.'cfg(windows)'.dependencies]
+tokio = { version = "=1.54.2", features = ["net"] }
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }

@@ -56,7 +56,7 @@ The loopback uses disposable identities, the actual dialer, TLS listener and Rus
 }
 ```
 
-List disjoint intervals in ascending order, each inside one logical stage. Each local stage must retain at least one block. Each endpoint timeout bounds the readiness reply including remote loading, each complete response and shutdown. TLS heartbeats cannot extend a stalled inference deadline. Traffic is bounded by the smaller of the coordinator pipeline and the worker offer. `MOENET_COORDINATOR_ROWS=128` or `256` widens local prompt work with a large enough pipeline. Transport frames stay at most 16 rows.
+List disjoint intervals in ascending order, each inside one logical stage. Each local stage must retain at least one block. Each endpoint timeout bounds the readiness reply including remote loading, each complete response and shutdown. TLS heartbeats cannot extend a stalled inference deadline. Traffic is bounded by the smaller of the coordinator pipeline and the worker offer. Without `pipeline` the worker's offer alone counts. Prompts run [as a pipeline](SERVICE.md#layers-on-other-machines) unless it is 1. `MOENET_COORDINATOR_ROWS=128` or `256` widens local prompt work with a large enough pipeline. Transport frames stay at most 16 rows.
 
 Within a coordinator chunk the sender replaces each validated reply with at most one new frame. A stalled, truncated or out-of-order response cannot release credit. Each chunk covers at most 256 rows, so even a deeper window has at most 16 frames in flight. All replies retire in order before the next chunk or speculative round starts.
 

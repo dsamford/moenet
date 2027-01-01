@@ -67,13 +67,16 @@ test('lines that prove nothing are refused',()=>{
 test('a PTX kernel is tied to its own text',()=>{
   const ptx=b=>`.visible .entry a(\n)\n{\n ${b}\n}\n.visible .entry b(\n)\n{\n ret;\n}\n`;
   const [x,y]=[ptx('ret;'),ptx('nop;')].map(t=>builtKernels('cuda',t));
+  const windows=body=>builtKernels('cuda',ptx(body).replaceAll('\n','\r\n'));
+  assert.deepEqual(windows('ret;'),x);
+  assert.notEqual(windows('nop;').get('a'),x.get('a'));
   assert.deepEqual([...x.keys()],['a','b']);
   assert.notEqual(x.get('a'),y.get('a'));
   assert.equal(x.get('b'),y.get('b'));
 });
 
 test('numbers from elsewhere in a PTX module do not matter',()=>{
-  const ptx=(f,d,c)=>builtKernels('cuda',`.visible .entry a(\n)\n{\n mov.b64 %rd1, __local_depot${f};\n mov.b64 %rd2, anon_$_${d}_$_${f};\n$L__BB${f}_${c}:\n ret;\n}\n`).get('a');
+  const ptx=(f,d,c)=>builtKernels('cuda',`.visible .entry a(\n)\n{\n mov.b64 %rd1, __local_depot${f};\n mov.b64 %rd2, anon_$_${d}_$_${f};\n { // callseq ${f}, 0\n } // callseq ${f}\n$L__BB${f}_${c}:\n ret;\n}\n`).get('a');
   assert.equal(ptx(3,'0a1b',7),ptx(12,'ffe2',7));
   assert.notEqual(ptx(3,'0a1b',7),ptx(3,'0a1b',8));
 });

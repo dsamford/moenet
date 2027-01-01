@@ -118,6 +118,12 @@ trait Driver: std::any::Any {
         Ok(())
     }
     fn finish(&mut self) -> Result<()>;
+    /// Whether everything queued is complete. A device without a cheap query
+    /// waits for it.
+    fn idle(&mut self) -> Result<bool> {
+        self.finish()?;
+        Ok(true)
+    }
 }
 
 fn region(sizes: &[usize], id: u32, offset: usize, len: usize) -> Result<Range<usize>> {
@@ -454,6 +460,11 @@ impl Device {
     }
     pub fn finish(&mut self) -> Result<()> {
         self.execute(|d| d.finish())
+    }
+    /// Whether everything queued is complete, without waiting for it if the
+    /// device can tell. Only `finish` has a time limit.
+    pub fn idle(&mut self) -> Result<bool> {
+        self.execute(|d| d.idle())
     }
 }
 

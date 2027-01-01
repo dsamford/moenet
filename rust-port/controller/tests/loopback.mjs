@@ -20,6 +20,8 @@ const json = f => JSON.parse(readFileSync(f, 'utf8'));
 const root = mkdtempSync(join(tmpdir(), 'moenet-net-'));
 const children = new Set();
 let count = 0;
+/** What the stand-in of the engine noted, in all cases so far. */
+const events = () => existsSync(join(root, 'events')) ? readFileSync(join(root, 'events'), 'utf8').trim().split('\n').map(JSON.parse) : [];
 const folder = name => join(root, name + '-' + count++);
 const own = (state, ...f) => join(state, 'enrolment-2', ...f);
 
@@ -56,6 +58,7 @@ const freePort = async () => {
   await new Promise(r => s.close(r));
   return port;
 };
+const tool = run;
 async function serve(state, port = 0, enrol = '60') {
   port ||= await freePort();
   const s = start('serve', '--state', state, '--listen', host + ':' + port);
@@ -360,12 +363,21 @@ const cases = {
       assert.equal(await t.next(), null);
     }
     // The same proof for notes. Another module, and no proof.
-    for (const bad of ['proof', 'module', 'length']) {
+    const part = {first: 3, end: 4, product: 'x', tested: {verdict: 'passed', kernels: 'matrix'}, kernels: 'matrix', attention: null, started_s: 1, ended_s: 2, reason: 'done', links: 1, sent_bytes: 1,
+      received_bytes: 1, load_us: null, device_bytes: null, peak_bytes: null, frames: null, rows: null, gpu_us: null};
+    const reports = {
+      'a path': {part: {session: '0'.repeat(32), part: {...part, file: '/etc/passwd'}}},
+      'a line in a name': {part: {session: '0'.repeat(32), part: {...part, product: 'x\nmoenet_approved,1'}}},
+      'a large number': {part: {session: '0'.repeat(32), part: {...part, sent_bytes: 2 ** 53}}},
+      'a report': {report: {sha256: '0'.repeat(64), report: {}}},
+    };
+    for (const bad of ['proof', 'module', 'length', ...Object.keys(reports)]) {
       const t = await open();
       t.send({proof: bad === 'proof' ? '00'.repeat(32) : loginProof(t, m), purpose: 'notes'});
       const welcome = await t.next();
       assert.equal(welcome.accepted, bad !== 'proof', bad);
       if (bad === 'module') t.send({module: 'nothing', body: null});
+      if (reports[bad]) t.send({module: 'report', body: reports[bad]});
       if (bad === 'length') t.c.write(Buffer.from([0, 1, 0, 1]));
       await t.closed();
     }
@@ -584,7 +596,10 @@ const cases = {
   async 'a live plan for two workers, refusals, a lost range and an orderly end'() {
     const s = await serve(folder('server')), GiB = 2 ** 30;
     const model = join(root, 'model.gguf');
-    writeFileSync(model, 'not a model');
+    // The smallest file with an output matrix of 8 bits. Its digest is made up.
+    const u32 = n => Buffer.from(Uint32Array.of(n).buffer), u64 = n => Buffer.concat([u32(n), u32(0)]), name = Buffer.from('output.weight');
+    const header = Buffer.concat([Buffer.from('GGUF'), u32(3), u64(1), u64(0), u64(name.length), name, u32(1), u64(32), u32(8), u64(0)]);
+    writeFileSync(model, Buffer.concat([header, Buffer.alloc(-header.length & 31), Buffer.alloc(34)]));
     const target = sha('the model');
     const cards = {session: 2, cards: [0, 1, 2].map(i => ({backend: 'hip', product: 'Test card', pci: '0000:0' + i + ':00.0', free: 32 * GiB}))};
     const set = () => writeFileSync(join(root, 'cards.json'), JSON.stringify(cards));
@@ -593,11 +608,18 @@ const cases = {
       const file = folder('offer') + '.json';
       writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
         device: {backend: 'hip', index, product: 'Test card', pci: cards.cards[index].pci, budget_mib: 24_000, paths: ['auto', 'direct']},
-        capacity: 65536, available_mib: 4096, ...change}));
+        capacity: 65536, available_mib: 4096, skip_selftest: true, ...change}));
       return ['--offer', file];
     };
     const states = [folder('worker'), folder('worker'), folder('worker')], ids = [];
     for (const [i, w] of states.entries()) ids.push(await enrol(s, w, 'gpu-' + i));
+    // One link is local and the other one isn't, so their formats differ.
+    await start('links', '--state', states[0], '--local', 'all').done;
+    await start('links', '--state', states[1], '--internet', 'all').done;
+    // Without the owner's word, a card that can't be tested isn't used.
+    const untested = work(states[2], {args: allow(2, {skip_selftest: false})});
+    const failed = await untested.done;
+    assert.ok(failed.code && /this card failed its self-test/.test(failed.log), failed.log);
     const running = states.slice(0, 2).map((w, i) => work(w, {args: allow(i)}));
     // The third one has another model.
     running.push(work(states[2], {args: allow(2, {model: {file: model, sha256: '1'.repeat(64)}})}));
@@ -606,12 +628,27 @@ const cases = {
     const plan = ({device = {}, ...change} = {}) => {
       const file = folder('session') + '.json';
       writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha},
-        layer_ms: {prompt: 0.8, answer: 0.6}, network: 'wan', timeout_ms: 15_000, required: ids.slice(0, 2),
+        layer_ms: {prompt: 0.8, answer: 0.6}, network: 'wan', timeout_ms: 15_000, skip_selftest: true, required: ids.slice(0, 2),
         serve: {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
           stages: [{first: 0, end: 40, device: {budget_mib: 22_000, ...device}}]}, listen: '127.0.0.1:1'}, ...change}));
       return start('session', '--state', s.state, '--plan', file);
     };
-    const events = () => existsSync(join(root, 'events')) ? readFileSync(join(root, 'events'), 'utf8').trim().split('\n').map(JSON.parse) : [];
+    // The same bytes everywhere, and nothing private in them.
+    const report = async (one, ...sites) => {
+      const session = await one.line('moenet_reported,', 15_000);
+      const file = state => own(state, 'reports', 'report-' + session + '.json');
+      for (const w of sites) await until(() => existsSync(file(w)), 'no report for a worker');
+      const text = readFileSync(file(s.state), 'utf8');
+      for (const w of sites) assert.equal(readFileSync(file(w), 'utf8'), text);
+      for (const secret of [...ids, ...cards.cards.map(c => c.pci), host, root, 'gpu-', target]) assert.ok(!text.includes(secret), secret);
+      const all = JSON.parse(text);
+      for (const site of [all.coordinator, ...all.workers.map(w => w.part).filter(Boolean)]) {
+        assert.deepEqual(site.tested, {verdict: 'skipped', kernels: null});
+        assert.equal(site.kernels, 'matrix');
+        assert.equal(site.attention, 'exact');
+      }
+      return all;
+    };
     let run = plan();
     await run.line('moenet_serving,127.0.0.1:1');
     await run.line('answered,3');
@@ -623,23 +660,85 @@ const cases = {
     for (const {start: a} of events()) {
       assert.equal(a.capacity, 32768);
       assert.equal(a.residual_only, true); // no DFlash2 drafter
-      assert.equal(a.network, 'lan'); // 32-bit values, although this is an internet plan
+      assert.equal(a.network, 'wan'); // 8-bit values, because this is an internet plan
       assert.equal(a.stage.device.budget_mib, 24_000);
       assert.deepEqual(a.shards, [{file: model, sha256: target}]);
     }
     // Nothing that one owner set reaches another: no paths, no addresses.
-    assert.ok(run.log.includes('moenet_format,float32'));
+    assert.match(run.log.join('\n'), /moenet_format,int8,not yet proven/);
     const list = JSON.stringify(await s.list());
     for (const secret of [model, cards.cards[0].pci]) assert.ok(!list.includes(secret) && !run.log.join().includes(secret));
     run.kill('SIGTERM');
     let r = await run.done;
     assert.equal(r.code, 0, r.log);
     await until(() => events().filter(e => e.end).length === 2, 'orderly end');
+    // 24 batches of three answers. Two chats: tiles of 512 and 16 rows each, then three short answers.
+    const frames = 24 + 2 * 33 + 3, rows = 192 + 2 * 528 + 3 * 4;
     for (const {end} of events().filter(e => e.end)) {
-      // 24 batches of three answers. Two chats: tiles of 512 and 16 rows each, then three short answers.
-      assert.deepEqual([end.batches, end.resets, end.tiles], [24 + 2 * 33 + 3, 5, 4]);
+      assert.deepEqual([end.batches, end.resets, end.tiles], [frames, 5, 4]);
       assert.deepEqual(end.controls, {1: 4, 2: 5, 3: 3, 4: 2, 5: 5, 6: 3, 7: 2});
     }
+    let all = await report(run, states[0], states[1]);
+    const totals = {answers: 3, failed: 0, prompt: 112, reused: 0, output: 24, prompt_ms: 30, output_ms: 60, rounds: 12, guesses: 24, accepted: 7};
+    assert.deepEqual([all.coordinator.reason, all.coordinator.totals], ['stopped', totals]);
+    for (const [i, {part}] of all.workers.entries()) {
+      const r = all.coordinator.ranges[i];
+      assert.deepEqual([part.first, part.end, part.reason, part.links, part.frames, part.rows, part.load_us], [r.first, r.end, 'done', 1, frames, rows, 5000]);
+      assert.deepEqual([r.links, r.lost, r.stream.frames], [1, 0, frames]);
+      // Everything of the stream, and a little more for its frames.
+      const bytes = rows * 3 * (3072 + 384) + frames * 16;
+      for (const n of [part.sent_bytes, part.received_bytes]) assert.ok(n > bytes && n < bytes + 5000, n + ' of ' + bytes);
+    }
+    for (const state of [s.state, states[0]]) assert.match(await tool('report', '--state', state), /^Session [0-9a-f]{32}: stopped[^]*Prompt 112 tokens[^]*Worker 2: /);
+
+    // The faster attention needs the yes of every machine, 32-bit values and
+    // a Q8_0 file. Otherwise all of them use the usual one.
+    const here = {backend: 'hip', index: 0};
+    const kinds = async (expected, change = {}) => {
+      for (const id of ids.slice(0, 2)) await ready(s, id);
+      const before = events().filter(e => e.start).length;
+      const run = plan({device: here, link_format: 'float32', ...change});
+      await run.line('answered,3');
+      assert.ok(run.log.some(l => l.startsWith('moenet_attention,' + expected)), run.log.filter(l => /attention/.test(l)).join());
+      const kind = expected.split(',')[0], used = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json'))).attention;
+      run.kill('SIGTERM');
+      assert.equal((await run.done).code, 0);
+      // The two engines start at the same time.
+      return [used, kind, events().filter(e => e.start).slice(before).map(e => e.start.attention).sort()];
+    };
+    // Engines that don't know the word never see it.
+    assert.deepEqual(await kinds("exact,this machine's engine has no other"), [undefined, 'exact', [undefined, undefined]]);
+    cards.cards[0].attention = ['exact', 'precise'];
+    set();
+    // This machine and the first worker have such a card here.
+    for (const i of [0, 1]) { running[i].kill('SIGTERM'); await running[i].done; running[i] = work(states[i], {args: allow(i)}); }
+    assert.deepEqual(await kinds("exact,a worker's card, owner or engine"), ['exact', 'exact', ['exact', undefined]]);
+    cards.cards[1].attention = ['exact', 'precise'];
+    set();
+    running[1].kill('SIGTERM'); await running[1].done; running[1] = work(states[1], {args: allow(1)});
+    assert.deepEqual(await kinds('precise'), ['precise', 'precise', ['precise', 'precise']]);
+    assert.deepEqual(events().filter(e => e.start).slice(-2).map(e => e.start.network), ['lan', 'lan']);
+    assert.deepEqual(await kinds("exact,not allowed with this link's format", {link_format: undefined}), ['exact', 'exact', ['exact', 'exact']]);
+    for (const change of [{attention: 'exact'}, {device: {...here, path: 'direct'}}])
+      assert.deepEqual(await kinds("exact,this machine's card, owner", change), ['exact', 'exact', ['exact', 'exact']]);
+    const q8 = readFileSync(model);
+    writeFileSync(model, 'not a model');
+    assert.deepEqual((await kinds("exact,the model isn't a Q8_0 file"))[0], 'exact');
+    writeFileSync(model, q8);
+    // The worker checks it too, whatever its coordinator sends.
+    const asked = async change => {
+      await ready(s, ids[1]);
+      const assignment = JSON.stringify({version: 1, family: 'nano', target_sha256: target, first: 32, end: 38, capacity: 32768, network: 'lan', readouts: false, path: 'auto', attention: 'precise', ...change});
+      return link(s, ids[1], {sha: sha(assignment)}, {assignment});
+    };
+    await refused(await asked({network: 'wan'}), /doesn't allow this assignment/);
+    await refused(await asked({attention: 'fast'}), /doesn't allow this assignment/);
+    running[1].kill('SIGTERM'); await running[1].done; running[1] = work(states[1], {args: allow(1, {attention: 'exact'})});
+    await refused(await asked({}), /missing or full|doesn't allow/);
+    assert.deepEqual((await kinds("exact,a worker's card, owner or engine"))[2], ['exact', 'exact']);
+    for (const c of cards.cards) delete c.attention;
+    set();
+    for (const i of [0, 1]) { running[i].kill('SIGTERM'); await running[i].done; running[i] = work(states[i], {args: allow(i)}); }
 
     // With a DFlash2 file and no strategy, both sides know that it needs the
     // states inside of the ranges.
@@ -647,8 +746,8 @@ const cases = {
     const count = events().filter(e => e.start).length;
     const drafted = {plan: {family: 'nano', capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
       stages: [{first: 0, end: 40, device: {budget_mib: 22_000, path: 'direct'}}]}, listen: '127.0.0.1:1', draft: {dflash2: model, depth: 3, device: {}}};
-    // 8-bit values only if the owner asks for them. Then they go both ways.
-    run = plan({serve: drafted, link_format: 'int8'});
+    // The 8-bit values go both ways, and the drafter's states have them too.
+    run = plan({serve: drafted});
     await until(() => events().filter(e => e.start).length === count + 2, 'two more parts');
     for (const {start: a} of events().filter(e => e.start).slice(count)) assert.deepEqual([a.residual_only, a.stage.device.path, a.network], [false, 'direct', 'wan']);
     const written = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json')));
@@ -662,8 +761,10 @@ const cases = {
     // One worker disappears and comes back. The engine keeps running, and
     // uses the same links again.
     for (const id of ids.slice(0, 2)) await ready(s, id);
-    run = plan();
+    run = plan({network: undefined, link_format: 'int8'});
     await run.line('answered,3');
+    assert.deepEqual(run.log.filter(l => l.startsWith('moenet_way,')).sort(), ['moenet_way,' + ids[0] + ',local,Int8', 'moenet_way,' + ids[1] + ',internet,Int8'].sort());
+    assert.deepEqual(events().filter(e => e.start).slice(-2).map(e => e.start.network), ['wan', 'wan']);
     running[0].kill('SIGKILL');
     await running[0].done;
     await run.line('remote_lost,');
@@ -673,20 +774,47 @@ const cases = {
     assert.equal(run.log.filter(l => l.startsWith('moenet_serving,')).length, 1);
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
+    // One session over two connections, and over two processes of one worker.
+    all = await report(run, states[0], states[1]);
+    assert.equal(all.coordinator.totals.answers, 6);
+    assert.deepEqual(all.workers.map(w => [w.part.reason, w.part.links]), [['done', 2], ['done', 2]]);
+    assert.deepEqual(all.coordinator.ranges.map(r => r.lost).sort(), [0, 1]);
 
     // The other one stays away. A third worker takes its layers.
     for (const id of ids.slice(0, 2)) await ready(s, id);
-    run = plan({required: [ids[0]]});
+    run = plan({required: [ids[0]], network: undefined});
     await run.line('answered,3');
+    assert.deepEqual(run.log.filter(l => l.startsWith('moenet_way,')).map(l => l.split(',').slice(2).join()).sort(), ['internet,Int8', 'local,Float32']);
     running[1].kill('SIGKILL');
     await running[1].done;
+    // The first one starts again, but its connection for notes never lasts.
+    // It was local before, and the next engine still uses that.
+    running[0].kill('SIGKILL');
+    await running[0].done;
+    running[0] = work(states[0], {args: allow(0)});
+    const first = member(states[0]);
+    let flaps = 0, flapping = true;
+    const flap = (async () => {
+      for (; flapping; await delay(5)) {
+        const t = await dial(s, 'moenet-tunnel/3', loginOptions(first)).catch(() => null);
+        if (!t) continue;
+        t.send({proof: loginProof(t, first), purpose: 'notes'});
+        if ((await t.next().catch(() => null))?.accepted) flaps++;
+        t.c.destroy();
+      }
+    })();
     running[2].kill('SIGTERM');
     await running[2].done;
     running[2] = work(states[2], {args: allow(2)});
-    await run.line('moenet_session,changed', 90_000);
+    await run.line('moenet_session,changed', 180_000);
     await answers(2);
     const last = run.log.filter(l => l.startsWith('moenet_range,')).slice(-2).map(l => l.split(',')[1]);
     assert.deepEqual(last.sort(), [ids[0], ids[2]].sort());
+    flapping = false;
+    await flap;
+    console.log('  ' + flaps + ' short connections for notes');
+    assert.ok(flaps > 20);
+    assert.ok(!run.log.some(l => l.includes(ids[0] + " hasn't agreed")));
     // That engine had lost a worker, so it ended with an error. The session goes on.
     assert.match(run.log.join('\n'), /moenet_warning,the engine ended with an error/);
 
@@ -699,7 +827,7 @@ const cases = {
     running[2].kill('SIGKILL');
     await running[2].done;
     running[2] = work(states[2], {args: allow(2, {capacity: 4096})});
-    await until(() => run.log.filter(l => l === 'moenet_session,changed').length === 2, 'another chain', 90_000);
+    await until(() => run.log.filter(l => l === 'moenet_session,changed').length === 2, 'another chain', 180_000);
     await answers(3);
     rmSync(join(root, 'both'));
     assert.match(run.log.join('\n'), /doesn't allow this assignment/);
@@ -707,6 +835,18 @@ const cases = {
     assert.deepEqual(run.log.filter(l => l.startsWith('moenet_range,')).slice(-2).map(l => l.split(',')[1]).sort(), ids.slice(0, 2).sort());
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
+    assert.equal((await report(run, states[0], states[1])).coordinator.reason, 'stopped');
+    // The killed ones get the reports of their sessions too, without their ends.
+    const changed = state => readdirSync(own(state, 'reports')).filter(f => f.startsWith('report-') && f.endsWith('.json'))
+      .map(f => JSON.parse(readFileSync(own(state, 'reports', f), 'utf8'))).filter(r => r.coordinator.reason === 'changed');
+    await until(() => changed(states[1]).length === 1 && changed(states[2]).length === 1, 'no late report');
+    assert.equal(changed(s.state).length, 2);
+    for (const r of changed(s.state)) {
+      const reasons = r.workers.map(w => w.part.reason);
+      assert.equal(reasons.filter(x => x === 'running').length, 1);
+      // The coordinator's engine ended with an error, so the other link may have been cut.
+      assert.ok(reasons.every(x => ['running', 'done', 'failed'].includes(x)), String(reasons));
+    }
 
     // The owner stops it while it loads.
     for (const id of ids.slice(0, 2)) await ready(s, id);
@@ -770,21 +910,35 @@ const cases = {
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
     // Its engine starts now, but fails during every second answer. It comes
-    // back each time, and after three losses others take its layers.
+    // back each time, and after three losses others take its layers. After the
+    // third one it's away at each look, and the healthy worker for 8 s too.
     delete cards.broken;
     cards.flaky = 2;
     set();
     for (const id of ids) await ready(s, id);
-    const first = ({log}) => log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).some(l => l.includes(ids[2]));
+    const fast = ({log}) => log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).some(l => l.includes(ids[2]));
     run = plan({required: []});
     await run.line('moenet_serving,');
-    assert.ok(first(run), 'the fast worker takes part');
-    await run.line('moenet_session,changed', 120_000);
+    assert.ok(fast(run), 'the fast worker takes part: ' + run.log.join('\n'));
+    const [[, from], [healthy]] = run.log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).map(l => l.split(',').slice(1))
+      .sort(([id]) => id === ids[2] ? -1 : 1);
+    await until(() => run.log.filter(l => l.startsWith(`remote_lost,${from},`)).length >= 3, 'three losses', 60_000);
+    const at = ids.indexOf(healthy), third = Date.now();
+    for (const i of [2, at]) running[i].kill('SIGKILL');
+    for (const i of [2, at]) await running[i].done;
+    await new Promise(r => setTimeout(r, 8000));
+    running[at] = work(states[at], {args: allow(at)});
+    await run.line('moenet_session,changed', 180_000);
+    console.log(`  another chain ${((Date.now() - third) / 1000).toFixed(0)} s after the third loss`);
     await run.line('answered,3');
     assert.match(run.log.join('\n'), new RegExp('moenet_doubt,' + ids[2] + ',its part failed repeatedly,left out'));
+    assert.ok(!run.log.join('\n').includes('repeatedly,used'));
+    assert.ok(!fast({log: run.log.slice(run.log.indexOf('moenet_session,changed'))}), 'the failing worker is left out');
     assert.ok(run.log.filter(l => l.startsWith('remote_back,')).length >= 2);
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
+    running[2] = work(states[2], {args: allow(2, {layer_ms: {prompt: 0.1, answer: 0.1}, states_mib: 64, chats_mib: 0})});
+    await ready(s, ids[2]);
     delete cards.flaky;
     cards.broken = 2;
     set();
@@ -793,6 +947,13 @@ const cases = {
     assert.equal(named.code, 1);
     assert.match(named.log, new RegExp(`the part of worker ${ids[2]} failed 2 times while it loaded, and no chain without it`));
 
+    // It waits for a worker that isn't there, longer than five failed starts would take.
+    const early = plan({required: ['5'.repeat(32)]});
+    await early.line("moenet_waiting,the required worker " + '5'.repeat(32) + " isn't ready");
+    await new Promise(done => setTimeout(done, 40_000));
+    assert.equal(early.log.filter(l => l.startsWith('moenet_waiting,')).length, 1);
+    early.kill('SIGTERM');
+    assert.equal((await early.done).code, 0);
     // Sessions that can't work end with a reason.
     for (const [change, why] of [[{device: {budget_mib: 8000}}, /5 starts in a row/], [{device: {budget_mib: 5000}}, /insufficient device budget/],
       [{device: {path: 'baseline'}}, /must be auto, matrix or direct/], [{device: {path: 'matrix'}}, /owner doesn't allow these kernels/], [{engine: {file: process.execPath, sha256: '4'.repeat(64)}}, /missing or changed/],
@@ -800,6 +961,104 @@ const cases = {
       assert.match((r = await plan(change).done).log + r.code, why);
     for (const w of running) w.kill('SIGTERM');
     for (const w of running) assert.equal((await w.done).code, 0);
+    await s.stop();
+  },
+
+  async 'several cards in each computer'() {
+    const s = await serve(folder('server')), GiB = 2 ** 30;
+    const model = join(root, 'model.gguf'), target = sha('the model'), pci = i => '0000:0' + i + ':00.0';
+    writeFileSync(model, 'not a model');
+    const cards = {session: 2, cards: [0, 1, 2].map(i => ({backend: 'hip', product: 'Test card ' + i, pci: pci(i), free: 32 * GiB}))};
+    const set = () => writeFileSync(join(root, 'cards.json'), JSON.stringify(cards));
+    set();
+    let skip_selftest = true;
+    const offer = (...device) => {
+      const file = folder('offer') + '.json';
+      writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
+        device, capacity: 32768, available_mib: 4096, skip_selftest, layer_ms: {prompt: 0.8, answer: 0.6}}));
+      return {args: ['--offer', file]};
+    };
+    const card = (i, change = {}) => ({backend: 'hip', index: i, product: 'Test card ' + i, pci: pci(i), budget_mib: 20_000, ...change});
+    const state = folder('worker'), id = await enrol(s, state, 'pair');
+    for (const [list, why] of [[[card(0), card(1, {pci: pci(0).toUpperCase()})], /names a card twice/], [[], /expected 1 to 8 cards/],
+      [[card(0, {helpers: [{...card(1), blocks: {3: [1]}}]}), card(1)], /names a card twice/], [[card(0, {helpers: [{...card(1), blocks: {6: [1]}}]})], /experts of block 6 are empty, unknown or named twice/],
+      [[card(0), card(1, {paths: ['direct']})], /no kernels in common/], [[card(0), card(1, {paths: ['x']})], /may name auto/]]) {
+      const r = await work(state, offer(...list)).done;
+      assert.ok(r.code === 1 && why.test(r.log), r.log);
+    }
+    // Every card is tested, and one that fails keeps the worker out.
+    skip_selftest = false;
+    const untested = await work(state, offer(card(0), card(1))).done;
+    assert.ok(untested.code && /this card failed its self-test/.test(untested.log), untested.log);
+    skip_selftest = true;
+    const w = work(state, offer(card(0), card(1, {layer_ms: {prompt: 1.6, answer: 1.2}})));
+    await ready(s, id);
+
+    const config = folder('session') + '.json', device = (budget_mib, change) => ({device: {budget_mib, ...change}});
+    const run = stages => {
+      writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layer_ms: {prompt: 0.8, answer: 0.6},
+        network: 'lan', timeout_ms: 15_000, skip_selftest: true, required: [id], serve: {plan: {family: 'nano', capacity: 32768, tokens: [], logits: true,
+          shards: [{file: model, sha256: target}], stages}, listen: '127.0.0.1:1'}}));
+      return start('session', '--state', s.state, '--plan', config);
+    };
+    for (const [stages, why] of [[[], /one stage for each card/], [Array(9).fill(device(1)), /one stage for each card/],
+      [[device(9000), device(9000, {path: 'direct'})], /the same for all/]])
+      assert.match((await run(stages).done).log, why);
+
+    const before = events().length, r = run([device(16_000), device(16_000)]);
+    await r.line('answered,3');
+    assert.match(r.log.join('\n'), /moenet_offer,\w+,Test card 0 \+ Test card 1,40000 MiB/);
+    const [{start: part}] = events().slice(before).filter(e => e.start);
+    assert.deepEqual([part.stage.device.index, part.more.length, part.more[0].device.index, part.more[0].first], [0, 1, 1, part.stage.end]);
+    assert.ok(part.stage.end > part.stage.first && part.more[0].end === 38 && part.more[0].end > part.more[0].first);
+    // The engine gets one stage for each card here, and no choice of its own.
+    const {plan: {stages: here, tile}, remote} = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json')));
+    assert.deepEqual([here[0].first, here[0].end, here[1].end, tile, remote.length], [0, here[1].first, 40, 512, 1]);
+    assert.ok(here[1].first < part.stage.first);
+    r.kill('SIGTERM');
+    assert.equal((await r.done).code, 0);
+
+    // Cuts outside of the range or through a layer, none, or too many.
+    const good = {version: 1, family: 'nano', target_sha256: target, first: 17, end: 38, cuts: [25], capacity: 32768, network: 'lan', readouts: false, path: 'auto'};
+    const ask = async (cuts, why) => {
+      await ready(s, id);
+      const assignment = JSON.stringify({...good, cuts});
+      await refused(await link(s, id, {sha: sha(assignment)}, {assignment}), why);
+    };
+    for (const cuts of [undefined, [], [17], [38], [16], [39], [26], [25, 30]]) await ask(cuts, /doesn't allow this assignment/);
+    // Too much for the second card.
+    await ask([18], /card is missing or full/);
+    // One of two cards has too little free memory now.
+    cards.cards[1].free = 3 * GiB;
+    set();
+    await ask([25], /card is missing or full/);
+    w.kill('SIGTERM');
+    assert.equal((await w.done).code, 0);
+
+    // Cards with experts of other cards' layers. Each keeps only those of the
+    // blocks that its card got, and one without any stays out.
+    cards.cards[1].free = 32 * GiB;
+    set();
+    const helper = (i, blocks) => ({...card(i), blocks}), start2 = events().length;
+    const v = work(state, offer(card(0, {helpers: [helper(1, {3: [1, 2], 37: [5]}), helper(2, {3: [9]})]})));
+    await ready(s, id);
+    const q = run([{...device(20_000), helpers: [{device: {budget_mib: 9000}, blocks: {3: [7], 36: [8]}}]}, {...device(20_000), helpers: [{device: {budget_mib: 9000}, blocks: {3: [6]}}]}]);
+    await q.line('answered,3');
+    assert.match(q.log.join('\n'), /moenet_offer,\w+,Test card 0 \+ 2x helper card,20000 MiB/);
+    const [{start: helped}] = events().slice(start2).filter(e => e.start);
+    assert.deepEqual([helped.host_cards, helped.stage.helpers.map(h => [h.device.index, h.blocks])], [2, [[1, {37: [5]}]]]);
+    const used = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json'))).plan.stages.map(t => t.helpers.map(h => h.blocks));
+    assert.deepEqual(used, [[{3: [7]}], []]);
+    q.kill('SIGTERM');
+    assert.equal((await q.done).code, 0);
+    // The helper's memory is gone.
+    cards.cards[1].free = GiB;
+    set();
+    await ready(s, id);
+    const whole = JSON.stringify({version: 1, family: 'nano', target_sha256: target, first: 30, end: 38, capacity: 32768, network: 'lan', readouts: false, path: 'auto'});
+    await refused(await link(s, id, {sha: sha(whole)}, {assignment: whole}), /card is missing or full/);
+    v.kill('SIGTERM');
+    assert.equal((await v.done).code, 0);
     await s.stop();
   },
 
@@ -828,13 +1087,13 @@ const cases = {
     const model = join(root, 'model.gguf'), file = folder('offer') + '.json', target = sha('the model');
     writeFileSync(model, '');
     writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
-      device: {backend: 'hip', index: 0, product: 'Test card', pci: 'x', budget_mib: 24_000}, capacity: 65536, available_mib: 4096}));
+      device: {backend: 'hip', index: 0, product: 'Test card', pci: 'x', budget_mib: 24_000}, capacity: 65536, available_mib: 4096, skip_selftest: true}));
     const w = work(worker, {args: ['--offer', file]});
     await ready(s, id);
     const config = folder('session') + '.json';
     // Too little memory here, so it only asks and measures.
     writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layer_ms: {prompt: 1, answer: 1},
-      network: 'wan', timeout_ms: 15_000, serve: {plan: {family: 'nano', capacity: 32768, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40, device: {budget_mib: 7100}}]}}}));
+      network: 'wan', timeout_ms: 15_000, skip_selftest: true, serve: {plan: {family: 'nano', capacity: 32768, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40, device: {budget_mib: 7100}}]}}}));
     const run = start('session', '--state', s.state, '--plan', config);
     const [, , , ms, to, back] = (await run.line('moenet_offer,')).split(',').map(parseFloat);
     console.log('  ' + ms + ' ms, ' + to + ' Mbit/s to the worker, ' + back + ' back');
@@ -848,6 +1107,100 @@ const cases = {
     await s.stop();
     for (const c of open) c.destroy();
     await new Promise(r => proxy.close(r));
+  },
+
+  async 'local or internet, and bandwidth limits'() {
+    const e = engine('echo'), s = await serve(folder('server')), worker = folder('worker'), id = await enrol(s, worker);
+    const rules = (state, ...flags) => run('links', '--state', state, ...flags);
+    const seen = async () => {
+      let l;
+      await until(async () => (l = JSON.parse((await rules(s.state)).match(/^\[[^]*/m)[0]).find(l => l.id === id))?.agreed, 'no class');
+      return l;
+    };
+    // The program reads its rules when it starts.
+    let w = work(worker, e), here = s;
+    await ready(here, id);
+    const first = await seen();
+    // A very busy computer needs more than 5 ms. Then both say internet.
+    if (first.here === 'private-near' && first.there === 'private-near') assert.deepEqual([first.class, first.formats.prompt], ['local', 'float32']);
+    const both = async (reason, text) => {
+      const l = await seen(), log = new RegExp('^moenet_link,[0-9a-f]{32},' + text, 'i');
+      assert.deepEqual([l.class, l.there], [text.toLowerCase(), reason]);
+      await until(() => w.log.some(x => log.test(x)) && here.log.some(x => log.test(x)), 'the same class on both sides');
+      assert.ok(![...w.log, ...here.log].some(x => x.startsWith('moenet_link,') && x.includes('127.0')));
+    };
+    const again = async (state, ...flags) => {
+      await rules(state, ...flags);
+      w.kill('SIGTERM');
+      const r = await w.done;
+      assert.equal(r.code, 0, r.log);
+      await here.stop();
+      here = await serve(s.state, s.port);
+      w = work(worker, e);
+      await ready(here, id);
+    };
+    // The worker's owner says internet, and the coordinator can't change that.
+    await rules(s.state, '--local', id, '--internet-format', 'int8');
+    await again(worker, '--internet', 'all', '--internet-mbps', '50');
+    await both('peer', 'Internet');
+    assert.equal((await seen()).formats.answer, 'int8');
+    // The echo is limited, the way to the worker isn't.
+    const l = await link(here, id, e, {timeout_ms: 60_000}), all = Buffer.alloc(12_000_000, 7);
+    let n = 0, from, to;
+    await new Promise(done => {
+      l.p.stdout.on('data', b => {
+        // The first part fills buffers.
+        if (n < 2_000_000 && n + b.length >= 2_000_000) from = [performance.now(), n + b.length];
+        n += b.length;
+        to = [performance.now(), n];
+        if (n === all.length + greeting.length) done();
+      });
+      l.p.stdin.end(all);
+    });
+    assert.equal((await l.done).code, 0);
+    const payload = (to[1] - from[1]) * 8 / 1000 / (to[0] - from[0]), line = payload * (16384 + 22 + 52 * 12) / 16384;
+    console.log('  limit 50 Mbit/s: ' + payload.toFixed(1) + ' of payload, ' + line.toFixed(1) + ' on the line');
+    assert.ok(line < 52.5 && line > 35, line);
+    // A full budget doesn't hold up the end. At 1 Mbit/s the rest would take a minute.
+    const stop = async mbps => {
+      await again(worker, '--internet-mbps', mbps);
+      const l = await link(here, id, e, {timeout_ms: 60_000});
+      let n = 0;
+      l.p.stdout.on('data', b => { n += b.length; });
+      l.p.stdin.write(Buffer.alloc(8_000_000));
+      await until(() => n > greeting.length, 'an echo');
+      await delay(1000);
+      const t = performance.now();
+      w.kill('SIGTERM');
+      assert.equal((await l.done).code, 1);
+      const ms = performance.now() - t;
+      assert.equal((await w.done).code, 0);
+      w = work(worker, e);
+      await ready(here, id);
+      return ms;
+    };
+    const free = await stop('auto'), full = await stop('1');
+    console.log('  stopped after ' + full.toFixed(0) + ' ms with a full budget, ' + free.toFixed(0) + ' ms without a limit');
+    assert.ok(full < free + 300);
+    // Without the worker's rule the coordinator's counts.
+    await again(worker, '--internet', 'auto', '--internet-mbps', 'auto');
+    assert.equal((await seen()).class, 'local');
+    for (const bad of [['--internet-mbps', '0'], ['--local', 'x'], ['--internet', '10.0.0.0/40'], ['--color', 'red']])
+      assert.equal((await start('links', '--state', worker, ...bad).done).code, 1);
+    // A hostile worker: notes out of their order end the connection.
+    w.kill('SIGTERM');
+    await w.done;
+    const m = member(worker);
+    for (const bad of [{pong: 7}, {ping: 1}, {view: {class: 'local', reason: 'public-address'}}, {view: {class: 'local', reason: 'peer', note: 'x'}}]) {
+      const t = await dial(s, 'moenet-tunnel/3', loginOptions(m));
+      t.send({proof: loginProof(t, m), purpose: 'notes'});
+      assert.ok((await t.next()).accepted);
+      assert.deepEqual(await t.next(), {module: 'class', body: {ping: 0}});
+      t.send({module: 'class', body: bad});
+      await t.closed();
+    }
+    assert.equal((await here.list()).workers.length, 1);
+    await here.stop();
   },
 
   async 'a flood of handshakes slows nobody down'() {
@@ -1021,6 +1374,143 @@ const cases = {
     await s.stop();
     const private_ = [member(worker).secret, ...['ca', 'coordinator'].map(k => readFileSync(own(s.state, 'authority', k + '.key'), 'utf8').split('\n')[1])];
     for (const x of private_) assert.ok(!(s.log.join() + w.log.join()).includes(x));
+  },
+  async 'model files in both directions'() {
+    const e = engine('echo'), s = await serve(folder('server')), worker = folder('worker');
+    const id = await enrol(s, worker), other = folder('other');
+    await enrol(s, other, 'gpu-2');
+    const models = folder('models'), secret = randomBytes(5_000_000);
+    mkdirSync(models);
+    const big = randomBytes(100_000_001);
+    writeFileSync(join(models, 'big.rad'), big);
+    writeFileSync(join(models, 'small.txt'), 'small');
+    writeFileSync(join(models, 'private'), secret);
+    const model = await run('layout', '--dir', models, '--files', 'big.rad,small.txt');
+    const same = dir => {
+      assert.equal(sha(readFileSync(join(dir, 'big.rad'))), sha(big));
+      assert.deepEqual(readdirSync(dir).sort(), ['big.rad', 'moenet-files.json', 'small.txt']);
+    };
+    const fetch = (state, to, ...more) => start('fetch', '--state', state, '--model', model, '--to', to, ...more);
+    const fails = async (f, text) => {
+      const r = await f.done;
+      assert.equal(r.code, 1);
+      assert.match(r.log, text);
+    };
+    const size = f => existsSync(f) ? statSync(f).size : 0;
+
+    // From the coordinator, once its owner shares and only for this worker.
+    const a = folder('a');
+    await fails(fetch(worker, a), /doesn't share this model/);
+    assert.deepEqual(readdirSync(a), []);
+    const share = (...more) => run('share', '--state', s.state, '--dir', models, '--model', model, ...more);
+    await assert.rejects(share('--workers', 'x'), /code/);
+    assert.match(await share('--workers', id, '--parts', 'small.txt'), /Sharing 1 files/);
+    await fails(fetch(other, a), /doesn't share this model/);
+    await fails(fetch(worker, a), /doesn't have or share: big\.rad/);
+    assert.match(await share('--workers', id), /Sharing 2 files/);
+    // Killed twice on its way.
+    let least = 0;
+    for (const more of [10_000_000, 30_000_000]) {
+      const f = fetch(worker, a);
+      const partial = join(a, 'big.rad.partial');
+      await until(() => size(partial) > least + more, 'nothing arrives');
+      f.kill('SIGKILL');
+      await f.done;
+      least = size(partial);
+      assert.ok(least < big.length && !existsSync(join(a, 'big.rad')));
+    }
+    let r = await fetch(worker, a, '--verify', 'yes').done;
+    assert.equal(r.code, 0, r.log);
+    const begin = Number(/big\.rad,(\d+) of/.exec(r.log)[1]);
+    assert.ok(begin >= 30, 'began at ' + begin + ' MB');
+    same(a);
+    assert.equal((await fetch(worker, a).done).code, 0); // nothing left to do
+    writeFileSync(join(a, 'big.rad'), 'mine');
+    await fails(fetch(worker, a), /another size/);
+    assert.equal(readFileSync(join(a, 'big.rad'), 'utf8'), 'mine');
+
+    // From a worker.
+    const b = folder('b');
+    await fails(fetch(s.state, b, '--worker', '1'.repeat(32)), /unknown worker/);
+    let w = work(worker, e);
+    await ready(s, id);
+    await until(async () => (await fetch(s.state, b, '--worker', id).done).log.includes("owner doesn't share files"), 'no answer');
+    w.kill('SIGTERM');
+    await w.done;
+    w = work(worker, e, '--share', models, '--share-model', model);
+    await ready(s, id);
+    // A session pauses both directions, unless the owners allow it.
+    await run('unshare', '--state', s.state);
+    await share('--workers', 'all');
+    const session = await link(s, id, e);
+    await ready(s, id, 'running');
+    const c = folder('c'), d = folder('d');
+    const waits = [fetch(s.state, b, '--worker', id), fetch(other, c), fetch(other, d)];
+    await delay(3000);
+    for (const dir of [b, c, d]) assert.ok(size(join(dir, 'big.rad.partial')) === 0 && !existsSync(join(dir, 'big.rad')));
+    await share('--workers', 'all', '--during-sessions', 'yes');
+    // Sharing anew ended the connections by the old rule. Both come back, one after the other.
+    for (const f of waits.slice(1)) assert.equal((await f.done).code, 0);
+    same(c), same(d);
+    assert.ok(!existsSync(join(b, 'big.rad')));
+    session.p.stdin.end(payload);
+    assert.equal((await session.done).code, 0);
+    r = await waits[0].done;
+    assert.equal(r.code, 0, r.log);
+    same(b);
+
+    // A revoked worker gets and gives nothing more.
+    const f = fetch(worker, folder('e'));
+    await f.line('moenet_file,');
+    await s.tell('revoke', id);
+    r = await f.done;
+    assert.equal(r.code, 1);
+    await w.done;
+    for (const dir of [a, b, c, d]) assert.ok(!existsSync(join(dir, 'private')));
+    await s.stop();
+  },
+  async 'model files keep to the upload limits'() {
+    const e = engine('echo'), worker = folder('worker'), models = folder('models');
+    let s = await serve(folder('server'));
+    const id = await enrol(s, worker);
+    mkdirSync(models);
+    writeFileSync(join(models, 'a.rad'), randomBytes(12_000_000));
+    const model = await run('layout', '--dir', models, '--files', 'a.rad');
+    const share = (...more) => run('share', '--state', s.state, '--dir', models, '--model', model, '--workers', 'all', ...more);
+    const give = (...more) => work(worker, e, '--share', models, '--share-model', model, ...more);
+    let n = 0;
+    const rate = async (state, ...more) => {
+      const r = await start('fetch', '--state', state, '--model', model, '--to', folder('to' + n++), ...more).done;
+      assert.equal(r.code, 0, r.log);
+      return Number(/a\.rad,complete,(\d+) Mbit/.exec(r.log)[1]);
+    };
+    const limited = (x, who) => {
+      console.log('  limit 40 Mbit/s, ' + who + ': ' + x + ' of payload');
+      assert.ok(x <= 42 && x > 15, x);
+    };
+    for (const bad of ['0', '1.5', '100001']) await assert.rejects(share('--max-mbps', bad), /Mbit/);
+    await share();
+    const free = await rate(worker);
+    assert.ok(free > 60, free);
+    await share('--max-mbps', '40');
+    limited(await rate(worker), 'the files of the coordinator');
+    let w = give('--share-max-mbps', '40');
+    await ready(s, id);
+    limited(await rate(s.state, '--worker', id), 'the files of the worker');
+    // The limits for the line count without any for files. They are read at the start.
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+    for (const state of [s.state, worker]) await run('links', '--state', state, '--internet', 'all', '--internet-mbps', '40');
+    s = await serve(s.state, s.port);
+    w = give();
+    await ready(s, id);
+    await share();
+    limited(await rate(worker), 'the line of the coordinator');
+    limited(await rate(s.state, '--worker', id), 'the line of the worker');
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
   },
   /** Another 21 ms in each direction. The end of one direction must not end the other. */
   async 'a session over a slow link ends in order'() {

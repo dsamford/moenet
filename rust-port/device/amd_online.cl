@@ -246,9 +246,7 @@ MN_ENTRY void amd_attn_online(__global uint *a, __global const uint *w, mn_param
 #define ONLINE_ACROSS(x) as_float(__builtin_amdgcn_permlanex16(0, as_uint(x), 0x76543210u, 0xfedcba98u, false, false))
 // Keeps the additions in this order. Without it the compiler holds all sixteen
 // products at once and runs out of registers.
-#ifndef ONLINE_KEEP
 #define ONLINE_KEEP(x) __asm__ volatile("" : "+v"(x))
-#endif
 
 MN_ENTRY void amd_attn_half(__global uint *a, __global const uint *w, mn_parameters params) {
     __private const uint *p = params.words;

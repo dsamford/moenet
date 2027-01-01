@@ -2,7 +2,6 @@
 //! and whether another process still runs.
 use crate::Result;
 use std::path::Path;
-use tokio::process::Child;
 
 #[cfg(unix)]
 mod system {
@@ -90,36 +89,27 @@ mod system {
         }
     }
 
-    /// Asks an engine to end in order.
-    pub fn stop(child: &Child) -> Result<()> {
-        let pid = child.id().and_then(|n| rustix::process::Pid::from_raw(n as i32));
-        // Without an ID it has already ended.
-        pid.map_or(Ok(()), |pid| Ok(rustix::process::kill_process(pid, rustix::process::Signal::TERM)?))
+    /// Bytes that this user may still write there.
+    pub fn free(dir: &Path) -> Result<u64> {
+        let s = rustix::fs::statvfs(dir)?;
+        Ok(s.f_bavail.saturating_mul(s.f_frsize))
     }
 }
 
 #[cfg(windows)]
 mod system {
     use super::*;
+    use crate::framed::Framed;
+    use moenet_windows as calls;
     use std::{
         pin::Pin,
-        process::{Command, Output},
         task::{Context, Poll},
         time::Duration,
     };
     use tokio::{
         io::{AsyncRead, AsyncWrite, ReadBuf},
-        net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
+        net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer},
     };
-
-    fn tool(name: &str, args: &[&str]) -> Result<Output> {
-        let root = std::env::var_os("SystemRoot").ok_or("SystemRoot isn't set")?;
-        let out = Command::new(Path::new(&root).join("System32").join(name)).args(args).output()?;
-        if !out.status.success() {
-            return Err(format!("{name} failed").into());
-        }
-        Ok(out)
-    }
 
     /// A new folder inherits nothing and belongs to one user. Its rights and
     /// those of its files are checked at every start, also after a start that
@@ -129,32 +119,20 @@ mod system {
         if !std::fs::symlink_metadata(dir)?.is_dir() {
             return Err("use a private state folder".into());
         }
-        let out = tool("whoami.exe", &["/user", "/fo", "csv", "/nh"])?;
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let sid: String = text
-            .find("S-1-")
-            .map(|i| text[i..].chars().take_while(|c| *c == 'S' || *c == '-' || c.is_ascii_digit()).collect())
-            .ok_or("cannot identify the owner of the state folder")?;
-        let path = dir.to_str().ok_or("expected a readable state path")?;
+        let user = calls::user()?;
         if std::fs::read_dir(dir)?.next().is_none() {
-            tool("icacls.exe", &[path, "/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F")])?;
+            calls::protect(dir, &user)?;
         }
-        // The path goes through the environment, never into the script.
-        let script = "$ErrorActionPreference='Stop'; $d=$env:MOENET_DIR; \
-            [Console]::WriteLine([IO.Directory]::GetAccessControl($d).Sddl); \
-            foreach($f in [IO.Directory]::GetFiles($d)){[Console]::WriteLine([IO.File]::GetAccessControl($f).Sddl)}";
-        let root = std::env::var_os("SystemRoot").ok_or("SystemRoot isn't set")?;
-        let out = Command::new(Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("MOENET_DIR", path)
-            .output()?;
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let mut all = text.lines();
-        let good = out.status.success()
-            && all.next().is_some_and(|l| private_sddl(l, &sid, true))
-            && all.all(|l| private_sddl(l, &sid, false));
+        let mut good = private_sddl(&calls::rights(dir)?, &user, true);
+        for f in std::fs::read_dir(dir)? {
+            let f = f?;
+            // Folders are checked when they are opened as state folders.
+            if !f.file_type()?.is_dir() {
+                good &= private_sddl(&calls::rights(&f.path())?, &user, false);
+            }
+        }
         if !good {
-            return Err(format!("other users may open {path}. Use a new state folder").into());
+            return Err(format!("other users may open {}. Use a new state folder on an NTFS disk", dir.display()).into());
         }
         Ok(())
     }
@@ -165,7 +143,7 @@ mod system {
         Ok(())
     }
 
-    pub enum Stream {
+    pub enum Pipe {
         Server(NamedPipeServer),
         Client(NamedPipeClient),
     }
@@ -173,19 +151,19 @@ mod system {
     macro_rules! either {
         ($self:ident, $s:ident => $e:expr) => {
             match $self.get_mut() {
-                Stream::Server($s) => $e,
-                Stream::Client($s) => $e,
+                Pipe::Server($s) => $e,
+                Pipe::Client($s) => $e,
             }
         };
     }
 
-    impl AsyncRead for Stream {
+    impl AsyncRead for Pipe {
         fn poll_read(self: Pin<&mut Self>, c: &mut Context<'_>, b: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
             either!(self, s => Pin::new(s).poll_read(c, b))
         }
     }
 
-    impl AsyncWrite for Stream {
+    impl AsyncWrite for Pipe {
         fn poll_write(self: Pin<&mut Self>, c: &mut Context<'_>, b: &[u8]) -> Poll<std::io::Result<usize>> {
             either!(self, s => Pin::new(s).poll_write(c, b))
         }
@@ -197,13 +175,16 @@ mod system {
         }
     }
 
+    pub type Stream = Framed<Pipe>;
+
     pub struct Listener(NamedPipeServer, String);
 
     impl Listener {
-        /// The pipe has an unguessable name. Its token is in the private folder.
+        /// Only this user can open the pipe. It also has an unguessable name,
+        /// and its token is in the private folder.
         pub fn bind(_state: &Path, name: &str) -> Result<Self> {
             let path = format!(r"\\.\pipe\{name}");
-            let first = ServerOptions::new().first_pipe_instance(true).create(&path)?;
+            let first = calls::pipe(&path, true)?;
             Ok(Self(first, path))
         }
 
@@ -213,8 +194,8 @@ mod system {
 
         pub async fn accept(&mut self) -> Result<Stream> {
             self.0.connect().await?;
-            let next = ServerOptions::new().create(&self.1)?;
-            Ok(Stream::Server(std::mem::replace(&mut self.0, next)))
+            let next = calls::pipe(&self.1, false)?;
+            Ok(Framed::new(Pipe::Server(std::mem::replace(&mut self.0, next))))
         }
     }
 
@@ -223,7 +204,7 @@ mod system {
         for _ in 0..40 {
             match ClientOptions::new().open(path) {
                 Err(e) if e.raw_os_error() == Some(BUSY) => tokio::time::sleep(Duration::from_millis(50)).await,
-                other => return other.map(Stream::Client),
+                other => return other.map(|c| Framed::new(Pipe::Client(c))),
             }
         }
         Err(std::io::ErrorKind::TimedOut.into())
@@ -233,13 +214,24 @@ mod system {
         std::env::var("COMPUTERNAME").unwrap_or_default()
     }
 
-    pub async fn stopped() {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+    pub use moenet_windows::free;
 
-    /// Windows has nothing for this. The engine ends once it has loaded.
-    pub fn stop(_: &Child) -> Result<()> {
-        Ok(())
+    /// Ctrl-C, Ctrl-Break, a closed window, or the end of the login session.
+    /// For the last two, Windows ends this program after some seconds. An
+    /// engine has no window, sees its closed input and ends in order.
+    pub async fn stopped() {
+        use tokio::signal::windows as on;
+        let all = || Ok::<_, std::io::Error>((on::ctrl_break()?, on::ctrl_close()?, on::ctrl_logoff()?, on::ctrl_shutdown()?));
+        match all() {
+            Ok((mut a, mut b, mut c, mut d)) => tokio::select! {
+                _ = tokio::signal::ctrl_c() => (),
+                _ = a.recv() => (),
+                _ = b.recv() => (),
+                _ = c.recv() => (),
+                _ = d.recv() => (),
+            },
+            Err(_) => drop(tokio::signal::ctrl_c().await),
+        }
     }
 }
 
@@ -265,11 +257,50 @@ fn private_sddl(text: &str, user: &str, folder: bool) -> bool {
         })
 }
 
+pub use moenet_transport::stop::{engine, one_engine, Stop};
 pub use system::*;
 
 #[cfg(test)]
 mod tests {
     use super::private_sddl;
+
+    /// The last write before a pipe is closed can get lost. It may only be
+    /// the end marker.
+    #[cfg(windows)]
+    #[test]
+    fn all_data_arrives_before_the_pipe_closes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let name = format!("moenet-test-{}", std::process::id());
+            let mut l = super::Listener::bind(std::path::Path::new(""), &name).unwrap();
+            let path = l.path().to_string();
+            for (n, slow) in [(1, false), (70_000, false), (3_000_000, false), (1, true), (70_000, true), (3_000_000, true)] {
+                let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+                for from_client in [true, false] {
+                    let (client, server) = tokio::join!(super::connect(&path), l.accept());
+                    let (mut a, mut b) = (client.unwrap(), server.unwrap());
+                    if !from_client {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    let write = async {
+                        a.write_all(&data).await.unwrap();
+                        a.shutdown().await.unwrap();
+                        drop(a);
+                    };
+                    let read = async {
+                        if slow {
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        }
+                        let mut got = vec![];
+                        b.read_to_end(&mut got).await.unwrap();
+                        assert!(got == data, "{} of {n} bytes", got.len());
+                    };
+                    tokio::join!(write, read);
+                }
+            }
+        });
+    }
 
     #[test]
     fn only_this_user_may_open_the_folder() {

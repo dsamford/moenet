@@ -47,6 +47,12 @@ struct Config {
     /// Layers on other machines, as for `generate`.
     #[serde(default)]
     remote: Vec<answer::remote::Peer>,
+    /// Attention kernels, as for `generate`.
+    attention: Option<crate::driver::r9700::Attention>,
+    /// Most frames on the way to a remote machine during a prompt. 1: one tile
+    /// at a time. Default: what the worker allows.
+    #[serde(default)]
+    pipeline: Option<u32>,
     draft: Option<draft::speculate::Options>,
     /// `127.0.0.1:PORT`, `[::1]:PORT` or `unix:/absolute/path`.
     listen: String,
@@ -315,17 +321,23 @@ pub(crate) fn run(path: &Path) -> Result<()> {
     let address = listener.address();
     let accepting = shared.clone();
     std::thread::spawn(move || accept(&listener, &accepting));
-    let chat_bytes = chats::budget(config.chats_mib, 16)?;
+    // Check explicit limits before opening a card. Automatic limits depend
+    // on how much host memory is left after loading all stages.
+    let chat_bytes = config
+        .chats_mib
+        .map(|mib| chats::budget(Some(mib), 16))
+        .transpose()?;
     let mut loaded = Loaded::open(
         Setup {
             longest: plan.capacity,
             plan,
             remote: config.remote,
             draft: config.draft,
-            pipeline: None,
+            pipeline: config.pipeline,
             state_bytes,
             chat_bytes,
             many: true,
+            attention: config.attention,
         },
         files,
         &shared.tok,
