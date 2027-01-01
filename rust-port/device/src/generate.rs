@@ -374,7 +374,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
             pos += n;
             Ok(std::mem::replace(&mut residual, rows))
         };
-        if super::run_ahead() {
+        if super::run_ahead() && Segment::has_boxes(&stages) {
             Segment::overlap_ahead(&mut stages, still, next, done)?;
         } else {
             Segment::overlap(&mut stages, next, done)?;

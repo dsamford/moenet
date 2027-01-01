@@ -241,7 +241,7 @@ fn run_loaded(p: &Plan, f: Family, files: &mut [Gguf], out: &Path, start: Instan
                 checked += 1;
                 Ok(rows)
         };
-        if overlap == "2" {
+        if overlap == "2" && Segment::has_boxes(&segments) {
             let still = std::env::var_os("MOENET_TEST_STILL").is_some();
             Segment::overlap_ahead(&mut segments, still, next, done)?;
         } else {
