@@ -491,6 +491,257 @@ fn gfx1201_online_attention() -> Result<()> {
     q.gpu.finish()
 }
 
+/// The selection with a sample against the full search on planted scores. Both
+/// must pick the same keys. Many cases mislead the sample or crowd its bounds.
+#[test]
+#[ignore = "requires an idle gfx1201 HIP GPU"]
+fn gfx1201_planted_selection() -> Result<()> {
+    let mut gpu = Gpu::open("hip", 0)?;
+    let (index, rows, most) = (4u32, 16u32, 130_048u32);
+    let sizes = [
+        rows * index * 128,
+        rows * index,
+        most * 64,
+        rows * most,
+        rows * TOP,
+        256,
+    ];
+    let mut at = [16u32; 7];
+    for (i, n) in sizes.iter().enumerate() {
+        at[i + 1] = at[i] + n;
+    }
+    let arena = gpu.alloc(at[6] as usize * 4)?;
+    let dummy = gpu.alloc(4)?;
+    let mut q = Queue { gpu, arena, dummy };
+    // Small deterministic generator, values in 0..1.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / 16_777_216.0
+    };
+    let words = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let query: Vec<f32> = (0..sizes[0]).map(|_| next() - 0.5).collect();
+    q.write(at[0], &words(&query))?;
+    q.write(at[1], &words(&vec![1.0; sizes[1] as usize]))?;
+    q.write(at[2], &inputs(at[3] - at[2], 0))?;
+    let cases = [
+        "random",
+        "sample high",
+        "sample low",
+        "all equal",
+        "ties at the cutoff",
+        "few levels",
+        "zeros",
+        "nan some",
+        "nan many",
+        "nan negative",
+        "infinite",
+        "negative",
+        "rising",
+        "falling",
+        "late",
+        "two values",
+        "wide slack",
+        "upper edge",
+        "lower edge",
+        "crowded",
+    ];
+    // The slack amd_idx_take gives each row, to plant scores at its edges.
+    let slack: Vec<f32> = query
+        .chunks_exact(index as usize * 128)
+        .map(|row| {
+            let heads = row.chunks_exact(128).map(|h| {
+                let (mut d, mut x) = (0f32, 0f32);
+                for v in h {
+                    let ulp = v.abs().max(f32::MIN_POSITIVE).log2().floor().max(-14.0) - 10.0;
+                    let ulp = ulp.exp2();
+                    d += (v - (v / ulp).round_ties_even() * ulp).powi(2);
+                    x += v * v;
+                }
+                d.sqrt() * 1.01 + x.sqrt() * 3e-5 + 1e-6
+            });
+            heads.sum::<f32>() * 0.01 * 11.314 * 1.01 * 2.0 / (index as f32 * 128.0).sqrt()
+        })
+        .collect();
+    let chosen = std::env::var("MOENET_TEST_ENDS").unwrap_or_default();
+    let chosen: Vec<u32> = chosen.split(',').filter_map(|v| v.parse().ok()).collect();
+    for end in [2_050u32, 2_064, 4_096, 9_000, 16_383, 32_768, 130_048] {
+        if !chosen.is_empty() && !chosen.contains(&end) {
+            continue;
+        }
+        let pos = end - rows;
+        for case in cases {
+            if (case.ends_with("edge") || case == "crowded") && end != 16_383 {
+                continue;
+            }
+            // The bound on the key length sets the slack around the cutoff.
+            let mut vectors = [0f32; 256];
+            vectors[..128].fill(if case == "wide slack" { 30.0 } else { 0.01 });
+            q.write(at[5], &words(&vectors))?;
+            let mut p = [0u32; 32];
+            p[4] = at[0];
+            p[5] = at[1];
+            p[8] = at[2];
+            p[9] = at[3];
+            p[10] = at[4];
+            p[15] = index;
+            p[16] = pos;
+            p[17] = rows;
+            p[18] = end;
+            p[19] = TOP;
+            p[21] = at[5];
+            p[22] = at[5] + 128;
+            let mut scores = Vec::with_capacity((rows * end) as usize);
+            for row in 0..rows {
+                let held = pos + row + 1;
+                let drawn = held.min(8192);
+                let mut drawn_at =
+                    (0..drawn).map(|n| n * (held / drawn) + n * (held % drawn) / drawn);
+                let mut coming = drawn_at.next();
+                // The sample puts both bounds at one value. The cutoff then
+                // lies outside, but by less than the slack the bounds allow.
+                let (mut inside, mut others) = (0, 0);
+                let high = f32::from_bits(1f32.to_bits() | 255);
+                let s = slack[row as usize];
+                for col in 0..end {
+                    let u = next();
+                    let sampled = coming == Some(col);
+                    if sampled {
+                        coming = drawn_at.next();
+                    }
+                    let n = if sampled { &mut inside } else { &mut others };
+                    *n += 1;
+                    scores.push(match case {
+                        "upper edge" => match (sampled, *n) {
+                            (true, 0..=1200) => high,
+                            (false, 0..=1900) => high + s * (2.1 + 0.4 * u),
+                            (false, 1901..=2200) => high + s * (1.5 + 0.4 * u),
+                            _ => u * 0.5,
+                        },
+                        // Far more between the bounds than there is room for.
+                        "crowded" => match (sampled, *n) {
+                            (true, _) => u,
+                            (false, 0..=6000) => 0.862 + 0.026 * u,
+                            _ => u * 0.5,
+                        },
+                        "lower edge" => match (sampled, *n) {
+                            (true, 0..=1200) => 1.0,
+                            (false, 0..=400) => 2.0 + u,
+                            (false, 401..=1000) => 1.0 - s * (1.4 + 0.4 * u),
+                            (false, 1001..=1300) => 1.0 - s * (2.1 + 0.3 * u),
+                            _ => u * 0.5,
+                        },
+                        "sample high" => {
+                            if sampled {
+                                10.0 + u
+                            } else {
+                                u
+                            }
+                        }
+                        "sample low" => {
+                            if sampled {
+                                u
+                            } else {
+                                10.0 + u
+                            }
+                        }
+                        "all equal" => 1.0,
+                        "ties at the cutoff" => {
+                            if col % 97 < 2 {
+                                2.0 + u
+                            } else if col % 97 < 9 {
+                                1.0
+                            } else {
+                                u * 0.5
+                            }
+                        }
+                        "few levels" => (u * 40.0).floor(),
+                        "zeros" => {
+                            if u > 0.99 {
+                                u
+                            } else {
+                                0.0
+                            }
+                        }
+                        "nan some" => {
+                            if col % 501 == 3 {
+                                f32::NAN
+                            } else {
+                                u
+                            }
+                        }
+                        "nan many" => {
+                            if u > 0.5 {
+                                f32::NAN
+                            } else {
+                                u
+                            }
+                        }
+                        "nan negative" => {
+                            if col % 301 == 7 {
+                                -f32::NAN
+                            } else {
+                                u
+                            }
+                        }
+                        "infinite" => {
+                            if col % 211 == 1 {
+                                f32::INFINITY
+                            } else if u < 0.1 {
+                                f32::NEG_INFINITY
+                            } else {
+                                u
+                            }
+                        }
+                        "negative" => -u,
+                        "rising" => col as f32 + u,
+                        "falling" => (end - col) as f32 + u,
+                        "late" => {
+                            if col + 2_500 > held {
+                                5.0 + u
+                            } else {
+                                u
+                            }
+                        }
+                        "two values" => {
+                            if col % 64 == 0 {
+                                2.0
+                            } else {
+                                1.0
+                            }
+                        }
+                        _ => u,
+                    });
+                }
+            }
+            let scores = words(&scores);
+            let mut picks = Vec::new();
+            for mode in [1, 2, 0] {
+                p[23] = mode;
+                q.write(at[3], &scores)?;
+                q.write(at[4], &vec![0xff; (rows * TOP * 4) as usize])?;
+                q.launch("amd_idx_take", rows, &p)?;
+                picks.push(q.read(at[4], rows * TOP)?);
+            }
+            for (i, way) in [(1, "the sample"), (2, "the default")] {
+                let same = picks[0] == picks[i];
+                eprintln!(
+                    "planted,{end},{case},{way},{}",
+                    if same { "same" } else { "DIFFERENT" }
+                );
+                // To see every case that finds a planted error.
+                assert!(
+                    same || std::env::var_os("MOENET_TEST_KEEP_GOING").is_some(),
+                    "{case} at {end}: {way} picked other keys"
+                );
+            }
+        }
+    }
+    q.gpu.finish()
+}
+
 /// Time score, selection and attention at several context lengths, on index
 /// keys, queries and picks recorded from a real prompt. K and V are made up.
 /// MOENET_TEST_KEYS is the directory, files are LAYER-HELD-POS-ROWS-*.bin.
@@ -531,7 +782,8 @@ fn gfx1201_recorded_index() -> Result<()> {
     let quick = std::env::var_os("MOENET_TEST_QUICK").is_some();
     for layer in if quick { vec![12] } else { vec![12, 36] } {
         for held in [4096u32, 16_384, 32_768, 65_536, 98_304, 130_048] {
-            if quick && held != 4096 && held != 32_768 {
+            let all = std::env::var_os("MOENET_TEST_ALL").is_some();
+            if quick && !all && held != 4096 && held != 32_768 {
                 continue;
             }
             let file = |held: u32, name: &str| {
@@ -612,31 +864,46 @@ fn gfx1201_recorded_index() -> Result<()> {
                 continue;
             }
             // Back to back, at the clock of a real prompt.
+            // A selection changes the scores, so each follows a fresh scan: with
+            // the full search, and with the sample.
             let mut steady = Vec::new();
-            for (name, groups) in [
-                ("amd_idx_near", rows / 32 * held.div_ceil(512)),
-                ("amd_idx_take", rows),
-                ("amd_attn_online", rows * heads / 16 + 1),
+            let scan = ("amd_idx_near", rows / 32 * held.div_ceil(512), 0);
+            for (label, steps) in [
+                ("scan", vec![scan]),
+                ("scan + full", vec![scan, ("amd_idx_take", rows, 1)]),
+                ("scan + sample", vec![scan, ("amd_idx_take", rows, 2)]),
+                (
+                    "attend",
+                    vec![("amd_attn_online", rows * heads / 16 + 1, 0)],
+                ),
             ] {
+                let steps: Vec<_> = steps
+                    .into_iter()
+                    .map(|(name, groups, mode)| {
+                        let mut all = [0u32; 24];
+                        all[..23].copy_from_slice(&p);
+                        all[23] = mode;
+                        (name, groups, all)
+                    })
+                    .collect();
+                let all = |q: &mut Queue| -> Result<()> {
+                    for (name, groups, p) in steps.iter().cycle().take(64 * steps.len()) {
+                        q.launch(name, *groups, p)?;
+                    }
+                    q.gpu.finish()
+                };
                 let mut best = f64::MAX;
                 for _ in 0..3 {
-                    q.gpu.finish()?;
-                    for _ in 0..64 {
-                        q.launch(name, groups, &p)?;
-                    }
-                    q.gpu.finish()?;
+                    all(&mut q)?;
                     let t = std::time::Instant::now();
-                    for _ in 0..64 {
-                        q.launch(name, groups, &p)?;
-                    }
-                    q.gpu.finish()?;
+                    all(&mut q)?;
                     best = best.min(t.elapsed().as_secs_f64() * 1e3 / 64.);
                 }
-                steady.push(format!("{name} {best:.3}"));
+                steady.push(format!("{label} {best:.3}"));
             }
             eprintln!("index_steady_ms,{layer},{held},{}", steady.join(", "));
             // Short batches, as in the output. The last rows of the recording.
-            for few in [1u32, 4, 16] {
+            for few in [1u32, 2, 3, 4, 16] {
                 let mut p = p;
                 p[4] += (rows - few) * index * 128;
                 p[5] += (rows - few) * index;
