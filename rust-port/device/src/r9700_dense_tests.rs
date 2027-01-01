@@ -627,6 +627,7 @@ fn gfx1201_gate_choice() -> Result<()> {
                     let reference = capture(&mut gpu, "route", (rows, 256), buffers, &q, out)?;
                     let clear = vec![0xff; max as usize * 2048];
                     gpu.write(arena, logits as usize * 4, &clear)?;
+                    p[2] = ids;
                     gpu.launch(
                         "amd_gate_near",
                         rows.div_ceil(64) * 8 + 1,
@@ -637,7 +638,7 @@ fn gfx1201_gate_choice() -> Result<()> {
                     )?;
                     let mut q = [0; 32];
                     q[..8].copy_from_slice(&[input, logits, ids, probs, k, bias, flash, norm]);
-                    let actual = capture(&mut gpu, "amd_gate_pick", (rows, 32), buffers, &q, out)?;
+                    let actual = capture(&mut gpu, "amd_gate_pick", (rows, 128), buffers, &q, out)?;
                     let what = format!("K={k} bias={with_bias} flash={flash} rows={rows}");
                     exact(&reference, &actual, &what);
                 }
@@ -667,6 +668,7 @@ fn gfx1201_gate_timing() -> Result<()> {
     let gate = |rows: u32, kind: u32, n: u32| {
         let mut p = [0; 32];
         p[1] = logits;
+        p[2] = ids;
         p[4..8].copy_from_slice(&[k, n, n, kind]);
         (p[11], p[13]) = (1, rows);
         p
@@ -709,7 +711,7 @@ fn gfx1201_gate_timing() -> Result<()> {
                         new,
                         gate(rows, 30, 512),
                     ),
-                    ("amd_gate_pick", rows, 32, new, pick),
+                    ("amd_gate_pick", rows, 128, new, pick),
                 ],
             ),
             (

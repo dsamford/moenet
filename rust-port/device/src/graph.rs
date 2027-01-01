@@ -1286,14 +1286,14 @@ impl Engine {
         let norm = l.gate.filter(|_| rows >= r9700::GATE_ROWS);
         if let (Some(norm), [bank]) = (norm, &gate.banks[..]) {
             let mut p = [0; 16];
-            p[..2].copy_from_slice(&[s.q, s.logits]);
+            p[..3].copy_from_slice(&[s.q, s.logits, s.ids]);
             (p[4], p[13]) = (gate.k, rows);
             let groups = r9700::unfilled(rows.div_ceil(64) * 8);
             self.launch("amd_gate_near", groups, 256, bank.buffer, &p)?;
             let bias = v["exp_probs_b.bias"];
             let flash = u32::from(d.decay_min < 0.);
             let p = [s.q, s.logits, s.ids, s.probs, gate.k, bias, flash, norm];
-            self.launch("amd_gate_pick", rows, 32, bank.buffer, &p)?;
+            self.launch("amd_gate_pick", rows, 128, bank.buffer, &p)?;
         } else {
             self.project_input(gate, &mut q, s.logits, gate.n, 0, false)?;
             self.route(l, d, rows)?;
@@ -1329,7 +1329,7 @@ impl Engine {
         if rows == 0 || m.k == 0 || !m.k.is_multiple_of(128) {
             return None;
         }
-        if rows > r9700::WIDE_ROUTER_ROWS && m.n.is_multiple_of(16) {
+        if rows > r9700::WIDE_ROUTER_ROWS && rows * m.n > 96 * 128 && m.n.is_multiple_of(16) {
             let groups = rows.div_ceil(32).checked_mul(m.n / 16)?;
             return Some(("amd_float_wide", r9700::unfilled(groups), 256));
         }

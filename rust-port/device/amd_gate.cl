@@ -97,7 +97,8 @@ MN_ENTRY void amd_float_wide(__global uint *a, __global const uint *w, mn_parame
 // The choice of ten experts needs few of the 512 sums exactly. The first
 // launch gives all of them from inputs rounded to BF16, 64 rows by 64 columns
 // per group. amd_gate_pick bounds their error, finds every expert that could
-// belong to the ten, and computes those as float_project does.
+// belong to the ten, and computes those as float_project does. The first two
+// of a row's ten words for the IDs carry the sums for that bound.
 static inline uint gate_narrow(float x) {
     uint v = as_uint(x);
     return (v + 0x7fffu + ((v >> 16) & 1u)) >> 16;
@@ -126,7 +127,18 @@ MN_ENTRY void amd_gate_near(__global uint *a, __global const uint *w, mn_paramet
     float8 acc[2];
 #pragma unroll
     for (uint j = 0u; j < 2u; ++j) acc[j] = (float8)(0.0f);
+    // The first column group also measures the rounding of its inputs.
+    float8 lost8 = (float8)(0.0f), size8 = (float8)(0.0f);
+#define GATE_MEASURE(x) \
+    if (gid % 8u == 0u) { \
+        _Pragma("unroll") for (uint i = 0u; i < 8u; ++i) { \
+            float d = x[i] - as_float(gate_narrow(x[i]) << 16); \
+            lost8[i] = fma(d, d, lost8[i]); \
+            size8[i] = fma(x[i], x[i], size8[i]); \
+        } \
+    }
     float8 x = GATE_FETCH(0u);
+    GATE_MEASURE(x)
     GATE_PUT(0u, x);
     x = GATE_FETCH(min(1u, steps - 1u));
     uint4 now[2], next[2];
@@ -140,6 +152,7 @@ MN_ENTRY void amd_gate_near(__global uint *a, __global const uint *w, mn_paramet
         uint t = s & 1u, after = min(s + 2u, steps - 1u);
         barrier(CLK_LOCAL_MEM_FENCE);
         GATE_PUT(t ^ 1u, x);
+        if (s + 1u < steps) GATE_MEASURE(x)
         x = GATE_FETCH(after);
 #pragma unroll
         for (uint j = 0u; j < 2u; ++j) {
@@ -155,6 +168,21 @@ MN_ENTRY void amd_gate_near(__global uint *a, __global const uint *w, mn_paramet
     }
 #undef GATE_FETCH
 #undef GATE_PUT
+#undef GATE_MEASURE
+    if (gid % 8u == 0u) {
+        // Lanes 4r to 4r + 3 of a wave hold parts of one row.
+        __local float *l = 0;
+        float2 sum = (float2)(0.0f);
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) sum += (float2)(lost8[i], size8[i]);
+#pragma unroll
+        for (uint mask = 1u; mask < 4u; mask <<= 1)
+            sum += (float2)(mn_xor(sum.s0, mask, tid, l), mn_xor(sum.s1, mask, tid, l));
+        if (part == 0u && first + own < rows) {
+            a[p[2] + (first + own) * 10u] = as_uint(sum.s0);
+            a[p[2] + (first + own) * 10u + 1u] = as_uint(sum.s1);
+        }
+    }
 #pragma unroll
     for (uint j = 0u; j < 2u; ++j) {
         uint row = first + band + j * 16u + c;
@@ -188,8 +216,36 @@ static inline __attribute__((always_inline)) float gate_best(
     return score;
 }
 
+// The sums of up to four experts as float_project computes them, 16 steps of K
+// per round trip to memory.
+static inline __attribute__((always_inline)) float4 gate_exact(
+    __global const uint *a, __global const uint *w, uint src, uint4 expert, uint k, uint tid) {
+    uint lane = tid & 31u;
+    uint4 gate = (expert * k + lane) / 2u;
+    float4 acc = (float4)(0.0f);
+#pragma clang loop unroll(disable)
+    for (uint base = 0u; base < k; base += 512u) {
+        uint4 v[16];
+        float x[16];
+#pragma unroll
+        for (uint i = 0u; i < 16u; ++i) {
+            x[i] = as_float(a[src + lane + base + i * 32u]);
+            uint at = base / 2u + i * 16u;
+            v[i] = (uint4)(w[gate.s0 + at], w[gate.s1 + at], w[gate.s2 + at], w[gate.s3 + at]);
+        }
+#pragma unroll
+        for (uint i = 0u; i < 16u; ++i) {
+            float4 value = (float4)(gate_wide(v[i].s0, lane), gate_wide(v[i].s1, lane), gate_wide(v[i].s2, lane), gate_wide(v[i].s3, lane));
+            acc = fma(value, (float4)(x[i]), acc);
+        }
+    }
+    __local float *s = 0;
+    return (float4)(mn_sum(acc.s0, tid, s), mn_sum(acc.s1, tid, s), mn_sum(acc.s2, tid, s), mn_sum(acc.s3, tid, s));
+}
+
 // [input, logits, ids, probabilities, K, bias, flash, largest column norm].
-// One wave per row. A lane holds experts lane + 32 * i.
+// Four waves per row. The first one chooses, and there a lane holds experts
+// lane + 32 * i. All four compute the exact sums.
 MN_ENTRY void amd_gate_pick(__global uint *a, __global const uint *w, mn_parameters params) {
     __private const uint *p = params.words;
     uint tid = MN_LANE, gid = (uint)get_group_id(0), dim = MN_WIDTH, k = p[4];
@@ -202,93 +258,76 @@ MN_ENTRY void amd_gate_pick(__global uint *a, __global const uint *w, mn_paramet
     q[4] = p[6];
     __local float ordered[10];
     __local uint list[512];
+    __local float exact[512];
+    __local uint found[1];
     __local float *s = 0;
     const float least = -as_float(0x7f800000u);
 
-    // |w * dx| <= |w| * |dx| for the rounded input. The second part allows
-    // every addition of both sums an error of 2^-23 of the largest sum.
-    float4 lost4 = (float4)(0.0f), size4 = (float4)(0.0f);
-    for (uint j = 0u; j < k; j += 128u) {
-        float4 x = as_float4(vload4(0, a + src + tid * 4u + j));
-        uint4 v = as_uint4(x);
-        float4 d = x - as_float4(((v + 0x7fffu + ((v >> 16) & 1u)) >> 16) << 16);
-        lost4 = fma(d, d, lost4);
-        size4 = fma(x, x, size4);
-    }
-    float lost = mn_sum(lost4.s0 + lost4.s1 + lost4.s2 + lost4.s3, tid, s);
-    float size = mn_sum(size4.s0 + size4.s1 + size4.s2 + size4.s3, tid, s);
-    float error = as_float(p[7]) * 1.001f * (MN_SQRT(lost) + ((float)(k) * 0x1p-23f + 0x1p-17f) * MN_SQRT(size));
+    if (tid < 32u) {
+        // |w * dx| <= |w| * |dx| for the rounded input. The second part allows
+        // every addition of both sums an error of 2^-23 of the largest sum.
+        float lost = as_float(a[ids]), size = as_float(a[ids + 1u]);
+        float error = as_float(p[7]) * 1.001f * (MN_SQRT(lost) + ((float)(k) * 0x1p-23f + 0x1p-17f) * MN_SQRT(size));
 
-    // Ten experts score at least `limit`, so the ten best do as well.
-    float low[16], high[16];
-#pragma unroll
-    for (uint i = 0u; i < 16u; ++i) {
-        float y = as_float(a[logits + tid + i * 32u]), lo = y - error, hi = y + error;
-        float add = as_float(a[q[1] + tid + i * 32u]);
-        if (q[4] == 0u) {
-            lo = resid_sigmoid(a, w, q, ordered, tid, gid, dim, lo) - 0x1p-20f;
-            hi = resid_sigmoid(a, w, q, ordered, tid, gid, dim, hi) + 0x1p-20f;
-        }
-        low[i] = fmax(lo + add, -0x1.fffffep127f);
-        high[i] = hi + add;
-    }
-    float limit = 0.0f;
-#pragma clang loop unroll(disable)
-    for (uint rank = 0u; rank < 10u; ++rank) {
-        uint expert;
-        limit = gate_best(low, tid, &expert);
+        // Ten experts score at least `limit`, so the ten best do as well.
+        float low[16], high[16];
 #pragma unroll
         for (uint i = 0u; i < 16u; ++i) {
-            if (expert == tid + i * 32u) low[i] = least;
+            float y = as_float(a[logits + tid + i * 32u]), lo = y - error, hi = y + error;
+            float add = as_float(a[q[1] + tid + i * 32u]);
+            if (q[4] == 0u) {
+                lo = resid_sigmoid(a, w, q, ordered, tid, gid, dim, lo) - 0x1p-20f;
+                hi = resid_sigmoid(a, w, q, ordered, tid, gid, dim, hi) + 0x1p-20f;
+            }
+            low[i] = fmax(lo + add, -0x1.fffffep127f);
+            high[i] = hi + add;
         }
-    }
-    // The sum with the bias rounds as well. Keep a score that is not a number.
-    limit -= fabs(limit) * 0x1p-20f;
-    uint mine = 0u;
+        float limit = 0.0f;
+#pragma clang loop unroll(disable)
+        for (uint rank = 0u; rank < 10u; ++rank) {
+            uint expert;
+            limit = gate_best(low, tid, &expert);
 #pragma unroll
-    for (uint i = 0u; i < 16u; ++i) mine |= (uint)(!(high[i] < limit)) << i;
-
-    uint before = 0u, total = popcount(mine);
-#pragma unroll
-    for (uint mask = 1u; mask < 32u; mask <<= 1) {
-        uint other = as_uint(__builtin_amdgcn_ds_bpermute((tid ^ mask) * 4u, as_int(total)));
-        if ((tid & mask) != 0u) before += other;
-        total += other;
-    }
-#pragma unroll
-    for (uint i = 0u; i < 16u; ++i) {
-        if (((mine >> i) & 1u) != 0u) list[before++] = tid + i * 32u;
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    float scores[16];
-#pragma unroll
-    for (uint i = 0u; i < 16u; ++i) scores[i] = least;
-    for (uint at = 0u; at < total; at += 4u) {
-        uint4 expert = (uint4)(list[at], list[min(at + 1u, total - 1u)], list[min(at + 2u, total - 1u)], list[min(at + 3u, total - 1u)]);
-        uint4 gate = (expert * k + tid) / 2u;
-        float4 acc = (float4)(0.0f);
-        for (uint base = 0u; base < k; base += 128u) {
-#pragma unroll
-            for (uint stripe = 0u; stripe < 4u; ++stripe) {
-                uint j = base + stripe * 32u;
-                float x = as_float(a[src + tid + j]);
-                float4 value = (float4)(
-                    gate_wide(w[gate.s0 + j / 2u], tid), gate_wide(w[gate.s1 + j / 2u], tid),
-                    gate_wide(w[gate.s2 + j / 2u], tid), gate_wide(w[gate.s3 + j / 2u], tid));
-                acc = fma(value, (float4)(x), acc);
+            for (uint i = 0u; i < 16u; ++i) {
+                if (expert == tid + i * 32u) low[i] = least;
             }
         }
+        // The sum with the bias rounds as well. Keep a score that is not a number.
+        limit -= fabs(limit) * 0x1p-20f;
+        uint mine = 0u;
 #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            float y = mn_sum(acc[i], tid, s);
-            if (tid == (expert[i] & 31u)) a[logits + expert[i]] = as_uint(y);
+        for (uint i = 0u; i < 16u; ++i) mine |= (uint)(!(high[i] < limit)) << i;
+
+        uint before = 0u, total = popcount(mine);
+#pragma unroll
+        for (uint mask = 1u; mask < 32u; mask <<= 1) {
+            uint other = as_uint(__builtin_amdgcn_ds_bpermute((tid ^ mask) * 4u, as_int(total)));
+            if ((tid & mask) != 0u) before += other;
+            total += other;
         }
+#pragma unroll
+        for (uint i = 0u; i < 16u; ++i) {
+            exact[tid + i * 32u] = least;
+            if (((mine >> i) & 1u) != 0u) list[before++] = tid + i * 32u;
+        }
+        if (tid == 0u) found[0] = total;
     }
-    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint total = found[0];
+    for (uint at = (tid >> 5) * 4u; at < total; at += 16u) {
+        uint4 expert = (uint4)(list[at], list[min(at + 1u, total - 1u)], list[min(at + 2u, total - 1u)], list[min(at + 3u, total - 1u)]);
+        float4 y = gate_exact(a, w, src, expert, k, tid);
+        if ((tid & 31u) < 4u && at + (tid & 31u) < total) exact[expert[tid & 31u]] = y[tid & 31u];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid >= 32u) return;
+    float scores[16];
 #pragma unroll
     for (uint i = 0u; i < 16u; ++i) {
-        if (((mine >> i) & 1u) != 0u) scores[i] = resid_score(a, w, q, ordered, tid, gid, dim, logits, tid + i * 32u);
+        float y = exact[tid + i * 32u];
+        float z = q[4] == 0u ? resid_sigmoid(a, w, q, ordered, tid, gid, dim, y) : y;
+        z = fmax(z + as_float(a[q[1] + tid + i * 32u]), -0x1.fffffep127f);
+        scores[i] = y == least ? least : z;
     }
 
     // From here on as amd_route.
@@ -311,9 +350,10 @@ MN_ENTRY void amd_gate_pick(__global uint *a, __global const uint *w, mn_paramet
     }
     if (tid < 10u) {
         a[ids + slot] = winner;
-        ordered[slot] = resid_sigmoid(a, w, q, ordered, tid, gid, dim, as_float(a[logits + winner]));
+        ordered[slot] = resid_sigmoid(a, w, q, ordered, tid, gid, dim, exact[winner]);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    // Only this wave is left and only it uses `ordered`.
+    atomic_work_item_fence(CLK_LOCAL_MEM_FENCE, memory_order_acq_rel, memory_scope_sub_group);
     if (tid < 10u) {
         float sum = 0.0f;
 #pragma unroll
