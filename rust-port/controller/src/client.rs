@@ -342,7 +342,7 @@ async fn session(
                     stop: Box::pin(async move { drop(stop.wait_for(|s| *s).await) }),
                 };
                 let grace = Duration::from_secs(30);
-                return Ok(End::Session(worker::run(&engine, io::join(r, out), timing, grace).await));
+                return Ok(End::Session(worker::run(&engine, io::join(r, out), timing, grace, |_| ()).await));
             }
         }
     }

@@ -6,23 +6,58 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{self, AsyncRead, AsyncWrite},
+    io::{self, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader},
     process::{Child, ChildStdout, Command},
     time::{sleep_until, timeout, timeout_at, Instant},
 };
 
+/// Longest part of a log line that is passed on at once.
+const LINE: u64 = 4096;
+
+/// The worker's log goes to ours, and each line to `line` as well. Only its end
+/// stops this, because a worker that can't write its log stands still.
+async fn follow(log: impl AsyncRead + Unpin, mut line: impl FnMut(&str)) {
+    let mut log = BufReader::new(log);
+    let mut bytes = vec![];
+    while let Ok(1..) = (&mut log).take(LINE).read_until(b'\n', &mut bytes).await {
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim_end();
+        eprintln!("{text}");
+        line(text);
+        bytes.clear();
+    }
+}
+
+/// `line` sees every line of the worker's log.
 pub async fn run(
     worker: &Worker,
     socket: impl AsyncRead + AsyncWrite + Unpin,
     timing: relay::Timing,
     grace: Duration,
+    line: impl FnMut(&str) + Send + 'static,
 ) -> Result<()> {
     let mut child = Command::new(&worker.exe)
         .arg("prefill")
         .arg(&worker.plan)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()?;
+    let log = child.stderr.take().map(|log| tokio::spawn(follow(log, line)));
+    let result = session(&mut child, socket, timing, grace).await;
+    if let Some(log) = log {
+        // A process that the worker left behind could hold it open.
+        let _ = timeout(Duration::from_secs(5), log).await;
+    }
+    result
+}
+
+async fn session(
+    child: &mut Child,
+    socket: impl AsyncRead + AsyncWrite + Unpin,
+    timing: relay::Timing,
+    grace: Duration,
+) -> Result<()> {
     // Both pipes are requested at spawn. Even a local pipe setup failure
     // must not bypass the bounded wait and reap path.
     let input = child.stdin.take();
@@ -68,7 +103,7 @@ pub async fn run(
     };
     if exited.is_none() {
         let by = end.at.get().unwrap_or_else(Instant::now) + grace;
-        let status = reap(&mut child, output, by, transfer.is_err()).await?;
+        let status = reap(child, output, by, transfer.is_err()).await?;
         if !status.success() {
             return Err(worker_failure(status));
         }
@@ -174,6 +209,16 @@ async fn reap(
         }
         Err(_) => Err("prefill worker shutdown timeout, worker did not exit".into()),
     }
+}
+
+#[test]
+fn a_log_is_passed_on_line_by_line_and_in_bounded_parts() {
+    let long = "x".repeat(LINE as usize + 5);
+    let log = format!("first\r\n{long}\n\nlast");
+    let mut seen = vec![];
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    rt.block_on(follow(log.as_bytes(), |l| seen.push(l.to_string())));
+    assert_eq!(seen, ["first", &long[..LINE as usize], "xxxxx", "", "last"]);
 }
 
 #[test]
