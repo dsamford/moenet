@@ -1,6 +1,7 @@
 //! Native DFlash2 and MTP sessions. A caller supplies only target-confirmed
 //! tokens and states. Draft KV writes after the cursor are never committed.
 use super::*;
+use crate::private::Private;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,7 +22,6 @@ use rough_head::RoughHead;
 #[cfg(unix)]
 #[path = "draft_pipe.rs"]
 mod draft_pipe;
-#[cfg(feature = "qualification")]
 #[path = "speculate.rs"]
 pub(crate) mod speculate;
 
@@ -284,11 +284,12 @@ impl Verification {
 }
 
 struct Session {
-    #[cfg(feature = "qualification")]
     device_bytes: u64,
     proposal: Option<Proposal>,
     fork_native_q8: bool,
     commit_limit: u32,
+    /// Widest commit of a prompt. A proposal narrows `commit_limit`.
+    prompt_rows: u32,
     state_digest: bool,
     ctx: Engine,
     helpers: Vec<Engine>,
@@ -371,7 +372,7 @@ impl Session {
         };
         let mut alloc = |n: u32| -> Result<u32> {
             let (start, end) = reserve(plan.words, n as u64).ok_or("draft arena overflow")?;
-            plan.words = end;
+            plan.words = crate::arena_map::after(plan.words, start, end);
             Ok(start)
         };
         let tokens = alloc(p.prompt_rows)?;
@@ -529,11 +530,11 @@ impl Session {
             eprintln!("draft_prefill,rows,{},frame,{ROWS}", p.prompt_rows);
         }
         Ok(Self {
-            #[cfg(feature = "qualification")]
             device_bytes: bytes,
             proposal: None,
             fork_native_q8: p.fork_native_q8,
             commit_limit: p.prompt_rows,
+            prompt_rows: p.prompt_rows,
             state_digest: p.state_digest,
             ctx,
             helpers: engines,
@@ -549,6 +550,42 @@ impl Session {
             logits,
             rough,
         })
+    }
+    /// The last confirmed hidden state is the only thing that later rows
+    /// overwrite. The draft's K/V rows are addressed by absolute position.
+    fn save(&mut self) -> Result<Vec<u8>> {
+        self.read(self.carry, self.config.width as u32)
+    }
+    /// Continue at `pos`, or start anew at zero. Wide commits are allowed
+    /// again until the next proposal.
+    fn restore(&mut self, pos: u32, carry: &[u8]) -> Result<()> {
+        if carry.len() != self.config.width * 4 {
+            return Err("saved draft state of another plan".into());
+        }
+        self.ctx.settle()?;
+        for h in &mut self.helpers {
+            h.settle()?;
+        }
+        self.write(self.carry, carry)?;
+        (self.pos, self.proposal, self.commit_limit) = (pos, None, self.prompt_rows);
+        Ok(())
+    }
+    /// The K/V rows of confirmed positions, between answers only.
+    fn rows(&self, at: usize, rows: usize) -> Result<[(usize, usize); 3]> {
+        if at + rows > self.ctx.s.capacity as usize {
+            return Err("draft rows outside the context".into());
+        }
+        Ok(checkpoint::cached(self.layer.persistent, at, rows))
+    }
+    fn read_rows(&mut self, at: usize, rows: usize) -> Result<Private<u8>> {
+        let ranges = self.rows(at, rows)?;
+        self.ctx.settle()?;
+        self.ctx.read_ranges(&ranges)
+    }
+    fn write_rows(&mut self, at: usize, rows: usize, data: &[u8]) -> Result<()> {
+        let ranges = self.rows(at, rows)?;
+        self.ctx.settle()?;
+        self.ctx.write_ranges(&ranges, data)
     }
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<()> {
         self.ctx

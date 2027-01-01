@@ -70,6 +70,12 @@ test('a PTX kernel is tied to its own text',()=>{
   assert.equal(x.get('b'),y.get('b'));
 });
 
+test('numbers from elsewhere in a PTX module do not matter',()=>{
+  const ptx=(f,d,c)=>builtKernels('cuda',`.visible .entry a(\n)\n{\n mov.b64 %rd1, __local_depot${f};\n mov.b64 %rd2, anon_$_${d}_$_${f};\n$L__BB${f}_${c}:\n ret;\n}\n`).get('a');
+  assert.equal(ptx(3,'0a1b',7),ptx(12,'ffe2',7));
+  assert.notEqual(ptx(3,'0a1b',7),ptx(3,'0a1b',8));
+});
+
 test('a kernel in two modules needs a line for each text',()=>{
   const ptx=b=>builtKernels('cuda',`.visible .entry a(\n)\n{\n ${b}\n}\n`);
   const [x,y]=[ptx('ret;'),ptx('nop;')], run=k=>({...line,maker:'cuda',kernel:'a',text:k.get('a')});

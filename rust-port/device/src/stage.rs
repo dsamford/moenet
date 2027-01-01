@@ -23,6 +23,8 @@ mod beside;
 mod border;
 pub(crate) use border::Borders;
 use moenet_reference::border::Message;
+#[path = "checkpoint.rs"]
+pub(crate) mod checkpoint;
 #[path = "draft.rs"]
 pub(crate) mod draft;
 #[path = "draft_weights.rs"]
@@ -31,18 +33,18 @@ mod draft_weights;
 mod exchange_bounds;
 #[path = "gate.rs"]
 mod gate;
-#[cfg(feature = "qualification")]
 #[path = "generate.rs"]
 pub(crate) mod generate;
 #[path = "halves.rs"]
 mod halves;
 #[path = "operators.rs"]
 pub(crate) mod operators;
-#[cfg(feature = "qualification")]
 #[path = "remote_wire.rs"]
 pub(crate) mod remote_wire;
 #[path = "resident.rs"]
 mod resident;
+#[path = "serve.rs"]
+pub(crate) mod serve;
 #[path = "split.rs"]
 mod split;
 #[allow(clippy::manual_is_multiple_of)]
@@ -389,7 +391,7 @@ fn layout_sized(
     let mut alloc = |n: u32| -> Result<u32> {
         let (start, end) =
             reserve(cursor, u64::from(n)).ok_or("GPU arena exceeds 32-bit word index")?;
-        cursor = end;
+        cursor = crate::arena_map::after(cursor, start, end);
         Ok(start)
     };
     let group_words = if j > 160 {
@@ -768,7 +770,6 @@ fn all_finite(x: &[f32]) -> bool {
 }
 
 struct Engine {
-    #[cfg(feature = "qualification")]
     taps: Option<Vec<draft::speculate::Tap>>,
     gpu: Gpu,
     arena: u32,
@@ -809,6 +810,7 @@ impl Engine {
         }
         let fusion = graph::Fusion::select(&gpu, matrix)?;
         eprintln!("kernel_fusion,{fusion:?}");
+        crate::arena_map::publish(plan.words)?;
         let arena = gpu.alloc(plan.words as usize * 4)?;
         let dummy = gpu.alloc(4)?;
         Ok(Self {
@@ -816,7 +818,6 @@ impl Engine {
             arena,
             dummy,
             s: plan.s,
-            #[cfg(feature = "qualification")]
             taps: None,
             ggml: false,
             dispatches: 0,
@@ -946,7 +947,6 @@ impl Engine {
 }
 pub struct Segment {
     logical_first: usize,
-    #[cfg(feature = "qualification")]
     pub(crate) remote: Vec<generate::remote::Session>,
     borders: Borders,
     sender: Option<Layer>,
@@ -1159,7 +1159,6 @@ impl Segment {
             None
         };
         Ok(Self {
-            #[cfg(feature = "qualification")]
             remote: Vec::new(),
             logical_first: stage.first,
             borders,
@@ -1245,15 +1244,37 @@ impl Segment {
         }
         Ok(())
     }
-    #[cfg(feature = "qualification")]
-    pub(crate) fn enable_readouts(&mut self) {
-        self.ctx.taps = Some(Vec::new());
+    pub(crate) fn collect_readouts(&mut self, on: bool) {
+        self.ctx.taps = on.then(Vec::new);
     }
-    #[cfg(feature = "qualification")]
     pub(crate) fn take_readouts(&mut self) -> Result<Vec<draft::speculate::Tap>> {
         Ok(std::mem::take(
             self.ctx.taps.as_mut().ok_or("readouts disabled")?,
         ))
+    }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn set_steps(&mut self, mode: crate::cuda::step::Mode) -> Result<()> {
+        self.ctx
+            .gpu
+            .cuda_mut()
+            .ok_or("the step comparison needs a CUDA stage")?
+            .set_steps(mode)
+    }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn host_cost(&mut self) -> [u64; 3] {
+        self.ctx.gpu.cuda_mut().map_or([0; 3], |g| g.host_cost())
+    }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn card(&self) -> String {
+        self.ctx.gpu.name().to_string()
+    }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn kernels(&self) -> &'static str {
+        if self.ctx.matrix {
+            "matrix"
+        } else {
+            "direct"
+        }
     }
     pub fn reset(&mut self) -> Result<()> {
         self.ctx.gpu.finish()?;
@@ -1394,7 +1415,6 @@ impl Segment {
             if incoming.is_some() {
                 return Err("half_width stages have no border".into());
             }
-            #[cfg(feature = "qualification")]
             if !self.remote.is_empty() || self.ctx.taps.is_some() {
                 return Err("half_width supports neither remote peers nor DFlash2 yet".into());
             }
@@ -1403,13 +1423,14 @@ impl Segment {
             };
             return twin.run(&mut self.ctx, h, &self.layers, pos as u32, rows as u32);
         }
-        #[cfg(feature = "qualification")]
         if !self.remote.is_empty() {
             return generate::remote::run(self, pos, rows, None);
         }
         let d = self.family.config();
         for (i, layer) in self.layers.iter().enumerate() {
             lifetime::boundary()?;
+            #[cfg(feature = "qualification")]
+            checkpoint::planted_failure()?;
             self.ctx.block(
                 layer,
                 self.layers.get(i + 1),
@@ -1436,7 +1457,6 @@ impl Segment {
 }
 
 impl Engine {
-    #[cfg(feature = "qualification")]
     fn shift(&mut self, from: u32, to: u32, words: usize) -> Result<()> {
         let words = u32::try_from(words).map_err(|_| "tile too large")?;
         self.op("resid_move", words.div_ceil(4096), &[from, to, words])
@@ -1483,7 +1503,6 @@ impl Segment {
     /// while stage i + 1 works on tile n - 1. One thread owns all queues. Each
     /// residual buffer is rewritten only after its complete download, so the
     /// launches, their order per device and all results equal `pipeline`.
-    #[cfg(feature = "qualification")]
     pub(crate) fn overlap(
         stages: &mut [Self],
         mut next: impl FnMut(Vec<f32>) -> Result<Option<(usize, Vec<f32>)>>,
@@ -1565,7 +1584,6 @@ impl Segment {
     }
 
     /// Whether every stage had room for the boxes of `overlap_ahead`.
-    #[cfg(feature = "qualification")]
     pub(crate) fn has_boxes(stages: &[Self]) -> bool {
         let fit = stages.iter().all(|s| s.ctx.s.boxes.is_some());
         if !fit {
@@ -1582,7 +1600,6 @@ impl Segment {
     ///
     /// `still`: `done` uses the last stage's card, which then has to finish
     /// every tile first.
-    #[cfg(feature = "qualification")]
     pub(crate) fn overlap_ahead(
         stages: &mut [Self],
         still: bool,
@@ -1666,7 +1683,6 @@ impl Segment {
     }
 
     /// Put a tile behind the work already queued on this card.
-    #[cfg(feature = "qualification")]
     fn queue_ahead(
         &mut self,
         tile: Option<(usize, Vec<f32>)>,
@@ -1701,7 +1717,6 @@ impl Segment {
     }
 
     /// Queue the copy of a finished residual to the output box.
-    #[cfg(feature = "qualification")]
     fn post(&mut self, words: usize) -> Result<u64> {
         let [_, outbox] = self.ctx.s.boxes.ok_or("missing transfer box")?;
         self.ctx.shift(self.ctx.s.residual, outbox, words)?;
@@ -1709,7 +1724,6 @@ impl Segment {
     }
 
     /// Read the output box. Its mark must have been reached.
-    #[cfg(feature = "qualification")]
     fn fetch(&mut self, words: usize, spare: Option<Vec<f32>>) -> Result<Vec<f32>> {
         let [_, outbox] = self.ctx.s.boxes.ok_or("missing transfer box")?;
         let mut out = spare.unwrap_or_default();
@@ -1729,7 +1743,6 @@ impl Segment {
         Ok(out)
     }
 
-    #[cfg(feature = "qualification")]
     fn accepts(&self, pos: usize, input: &[f32], stride: usize) -> Result<usize> {
         let rows = input.len() / stride;
         if rows == 0
@@ -1744,7 +1757,6 @@ impl Segment {
         Ok(rows)
     }
 
-    #[cfg(feature = "qualification")]
     fn start(&mut self, pos: usize, input: &[f32], stride: usize) -> Result<()> {
         let rows = self.accepts(pos, input, stride)?;
         lifetime::boundary()?;
@@ -1902,6 +1914,7 @@ mod tests {
             },
         )?;
         let s = plan.s;
+        crate::arena_map::publish(plan.words)?;
         let arena = gpu.alloc(plan.words as usize * 4)?;
         let dummy = gpu.alloc(4)?;
         let mut e = Engine {
@@ -1909,7 +1922,6 @@ mod tests {
             arena,
             dummy,
             s,
-            #[cfg(feature = "qualification")]
             taps: None,
             ggml: false,
             dispatches: 0,
