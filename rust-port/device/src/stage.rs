@@ -707,7 +707,7 @@ fn gather(
     Ok((count > 1).then_some((shape, kind, count, data)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hip"))]
 pub(crate) fn router_weights(short: &[u8], k: usize) -> Vec<u8> {
     gate::narrow(30, short, k).unwrap()
 }
@@ -935,6 +935,8 @@ pub struct Segment {
     multi: bool,
     incoming: split::Transfer,
     relay_bytes: u64,
+    /// A finished result vector for the next download.
+    spare: Vec<f32>,
     rollback: u32,
     ctx: Engine,
     layers: Vec<Layer>,
@@ -1147,6 +1149,7 @@ impl Segment {
             multi,
             incoming: stage.transfer,
             relay_bytes: 0,
+            spare: Vec::new(),
             rollback,
             layers: plan.layers,
             family: f,
@@ -1400,7 +1403,14 @@ impl Segment {
     }
 
     fn download(&mut self, words: usize) -> Result<Vec<f32>> {
-        self.ctx.read_floats(self.ctx.s.residual, words)
+        let out = std::mem::take(&mut self.spare);
+        self.ctx.read_floats_into(self.ctx.s.residual, words, out)
+    }
+
+    /// Hand a result back once it is used. The next download writes into it
+    /// instead of taking new pages from the system.
+    pub fn recycle(&mut self, out: Vec<f32>) {
+        self.spare = out;
     }
 }
 
@@ -1757,6 +1767,7 @@ impl Segment {
                 split::Transfer::Staged => {
                     let host = src.download(input.len())?;
                     dst.upload_input(&host)?;
+                    src.recycle(host);
                     dst.run_layers(pos, rows, None)?;
                 }
                 split::Transfer::Auto => return Err("stage link was not admitted".into()),

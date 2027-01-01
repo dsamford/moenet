@@ -218,11 +218,13 @@ pub(crate) fn run(path: &Path) -> Result<()> {
     let file = File::open(path).map_err(|_| "cannot read the service config")?;
     let config: Config = serde_json::from_reader(file.take(16 << 20))
         .map_err(|e| format!("invalid service config: {e}"))?;
-    let plan = config.plan;
+    let mut plan = config.plan;
     answer::family(&plan)?;
     if plan.shards.is_empty() || !plan.tokens.is_empty() || plan.capacity < 2 {
         return Err("the service needs a complete target and an empty token list".into());
     }
+    // The plan's checks want a prompt. Every request brings its own.
+    plan.tokens = vec![0];
     if config.queue > CONNECTIONS || config.timeout_ms == 0 || config.max_output == Some(0) {
         return Err("invalid queue, timeout_ms or max_output".into());
     }

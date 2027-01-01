@@ -957,3 +957,51 @@ fn real_vocabulary_equals_the_public_gguf() {
     let open = |name| crate::tokenizer::Tokenizer::open(&path(name)).unwrap();
     assert!(open("MOENET_RAD") == open("MOENET_NANO_MX"));
 }
+
+/// Every tensor of both drafters, the MTP one against its own GGUF. Unrotated
+/// values are the same bytes, calibrated rows differ by their rounding only.
+#[test]
+#[ignore = "requires the published IQ8R file and the calibrated Nano MTP GGUF"]
+fn real_drafters_have_the_known_tensors() {
+    let path = |name| std::path::PathBuf::from(std::env::var_os(name).expect(name));
+    let family = Family::Nano;
+    let mut file = Gguf::from_rad(Rad::open(&path("MOENET_RAD")).unwrap(), family).unwrap();
+    let mut other = Gguf::open(&path("MOENET_MTP")).unwrap();
+    let mut mtp = file.mtp().unwrap();
+    assert!(mtp.blocks().eq([family.blocks()]));
+    assert!(mtp.mtp().is_ok() && other.mtp().is_err());
+    let names: Vec<_> = mtp.tensor_names().map(str::to_owned).collect();
+    assert!(other.tensor_names().eq(names.iter().map(String::as_str)));
+    let (mut same, mut rounded) = (0, 0);
+    for name in &names {
+        let (a, b) = (
+            mtp.load_tensor(name, u64::MAX).unwrap(),
+            other.load_tensor(name, u64::MAX).unwrap(),
+        );
+        assert_eq!(a.shape(), b.shape(), "{name}");
+        let (_, n, m) = a.shape();
+        let mut worst = 0f64;
+        for (row, id) in [(0, 0), (n / 2, m / 2), (n - 1, m - 1)] {
+            worst = worst.max(distance(&a.row(id, row).unwrap(), &b.row(id, row).unwrap()));
+        }
+        if matches!(a.kind(), DType::Int8Rotated | DType::Int8Group) {
+            assert!(worst > 0. && worst < 0.03, "{name}: {worst}");
+            rounded += 1;
+        } else if b.kind() == DType::Q8_0 {
+            assert!(worst < 0.03, "{name}: {worst}");
+            rounded += 1;
+        } else {
+            assert_eq!(worst, 0., "{name}");
+            same += 1;
+        }
+    }
+    println!("MTP: {same} tensors with equal values, {rounded} within rounding");
+    let list = file.dflash_listing().unwrap();
+    assert_eq!(list.len(), 6 + 5 * 14);
+    for (name, (kind, shape)) in list {
+        let w = file.dflash(&name).unwrap();
+        let (k, n, m) = w.shape();
+        assert_eq!(k * n * m, shape.iter().product::<usize>(), "{name}");
+        assert_eq!(w.kind(), kind, "{name}");
+    }
+}

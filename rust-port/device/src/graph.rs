@@ -740,9 +740,18 @@ impl Engine {
         self.pieces(pieces, rows, stride)
     }
     fn pieces(&mut self, pieces: &[(&Matrix, u32)], rows: u32, stride: u32) -> Result<()> {
-        let s = self.s;
-        let mut x = ProjectionInput::new(s.x, rows);
-        if self.carry.x {
+        self.products(self.s.x, pieces, rows, stride)
+    }
+    /// Products of one input. It's packed once for all of them.
+    pub(super) fn products(
+        &mut self,
+        input: u32,
+        pieces: &[(&Matrix, u32)],
+        rows: u32,
+        stride: u32,
+    ) -> Result<()> {
+        let mut x = ProjectionInput::new(input, rows);
+        if self.carry.x && input == self.s.x {
             x.packed = Some((rows, pieces[0].0.k, 0));
         }
         for &(m, dst) in pieces {
@@ -1730,7 +1739,8 @@ impl Engine {
         let chain = self.chain.take().unwrap_or_default();
         mixer?;
         let (a, b) = (chain, experts?);
-        for (i, j) in beside::plan(&beside::costs(&a), &beside::costs(&b)) {
+        let wide = self.gpu.gfx1201(r9700::TIMES);
+        for (i, j) in beside::plan(&beside::costs(&a, wide), &beside::costs(&b, wide)) {
             let calls = [i.map(|i| &a[i]), j.map(|j| &b[j])];
             for (n, c) in calls.into_iter().flatten().enumerate() {
                 let (name, arena) = (&c.name, c.arena);

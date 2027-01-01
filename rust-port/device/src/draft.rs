@@ -12,6 +12,9 @@ use std::{
 
 #[path = "dflash.rs"]
 mod dflash;
+#[cfg(all(test, feature = "qualification"))]
+#[path = "drafter_tests.rs"]
+mod drafter_tests;
 #[path = "rough_head.rs"]
 mod rough_head;
 use rough_head::RoughHead;
@@ -57,6 +60,9 @@ struct Plan {
     state_digest: bool,
     #[serde(default)]
     checkpoint: PathBuf,
+    /// Use the drafter inside the target's own file.
+    #[serde(skip)]
+    inside: bool,
     /// Radiance file with a 2-bit output matrix for the MTP drafter.
     #[serde(default)]
     draft_head: Option<PathBuf>,
@@ -142,13 +148,14 @@ impl Plan {
         if !(4096..=1048576).contains(&self.capacity) {
             return Err("invalid draft context".into());
         }
-        let enabled = primary(family, self.strategy, self.dflash2.is_some())?;
+        let inside = self.inside && self.strategy == Strategy::Dflash2;
+        let enabled = primary(family, self.strategy, self.dflash2.is_some() || inside)?;
         if enabled && (self.ggml || self.fork_native_q8 || !self.helpers.is_empty()) {
             return Err(
                 "DFlash2 uses one native GPU. Select mtp explicitly for MTP-only profiles".into(),
             );
         }
-        if !enabled && self.checkpoint.as_os_str().is_empty() {
+        if !enabled && !self.inside && self.checkpoint.as_os_str().is_empty() {
             return Err("supply an MTP checkpoint for this target".into());
         }
         self.strategy = if enabled {
@@ -400,8 +407,10 @@ impl Session {
                     .vectors
                     .insert(t.name, alloc((t.k * t.n * t.m) as u32)?);
             } else {
-                let size = file.tensor_bytes(&draft_weights::name(f, t.name))?;
+                let name = draft_weights::name(f, t.name);
+                let size = file.tensor_bytes(&name)?;
                 max_tensor = max_tensor.max(size);
+                let size = device_bytes(file.tensor_shape(&name)?.0, size);
                 if let Some(q) = &layer.parallel {
                     if q.charge(t, size, &mut sizes)? {
                         continue;
@@ -421,13 +430,14 @@ impl Session {
         sizes[0] += 4 * plan.words as u64;
         let rough = match &p.draft_head {
             Some(_) if p.ggml => return Err("GGML has no 2-bit draft matrix".into()),
-            Some(path) => {
-                let w = rough_head::read(path, VOCAB as usize, config.width)?;
-                sizes[0] += w.len() as u64 * 4;
-                Some(w)
-            }
+            Some(path) => Some(rough_head::read(path, VOCAB as usize, config.width)?),
             None => None,
         };
+        // A published file brings this matrix with its drafter.
+        let inside = rough.is_none() && file.has_mtp();
+        if rough.is_some() || inside {
+            sizes[0] += rough_head::bytes(VOCAB as usize, config.width);
+        }
         let cards = std::iter::once(&p.device).chain(p.helpers.iter().map(|h| &h.device));
         for (size, card) in sizes.iter().zip(cards.clone()) {
             if p.ggml && card.backend != "cuda" {
@@ -462,15 +472,16 @@ impl Session {
         for t in &shapes {
             lifetime::boundary()?;
             let w = file.load_tensor(&draft_weights::name(f, t.name), max_tensor)?;
+            let (kind, rows) = device_rows(&w)?;
             if t.m == 512 {
                 if let Some(split) = &mut layer.split {
-                    split.upload(&mut engines, t, dtype(w.kind())?, w.encoded())?;
+                    split.upload(&mut engines, t, kind, &rows)?;
                     continue;
                 }
             }
             if t.linear {
                 if let Some(q) = &mut layer.parallel {
-                    if let Some(m) = q.upload(&mut engines, t, dtype(w.kind())?, w.encoded())? {
+                    if let Some(m) = q.upload(&mut engines, t, kind, &rows)? {
                         layer.matrices.insert(t.name, m);
                         continue;
                     }
@@ -492,11 +503,18 @@ impl Session {
                 }
                 embeddings = Some(b);
             } else {
-                let m = ctx.upload(t, dtype(w.kind())?, w.encoded(), None)?;
+                let m = ctx.upload(t, kind, &rows, None)?;
                 layer.matrices.insert(t.name, m);
             }
         }
         let mut ctx = engines.remove(0);
+        let rough = match rough {
+            None if inside && RoughHead::supported(&ctx) => {
+                let head = file.draft_head(VOCAB as usize, config.width)?;
+                Some(rough_head::words(&head)?)
+            }
+            rough => rough,
+        };
         let rough = rough
             .map(|w| RoughHead::new(&mut ctx, &layer.matrices["output.weight"], &w))
             .transpose()?;

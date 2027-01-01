@@ -213,6 +213,9 @@ fn run_loaded(p: &Plan, f: Family, files: &mut [Gguf], out: &Path, start: Instan
                 return Err(format!("reset changed output at {pos}"));
             }
             eprintln!("segment_ns,{pass},{pos},{}", elapsed.as_nanos());
+            if let Some(last) = segments.last_mut() {
+                last.recycle(x);
+            }
         }
         eprintln!("pass_sha256,{pass},{:x}", sha.finalize());
     }

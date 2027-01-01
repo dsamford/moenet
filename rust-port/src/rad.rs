@@ -83,6 +83,7 @@ impl Format {
 /// Sublayers of a block's mixer and of its feed-forward part.
 type Place = (usize, usize);
 
+#[derive(Clone)]
 struct Entry {
     format: Format,
     shape: Vec<u64>,
@@ -205,10 +206,40 @@ fn origin(name: &str) -> Option<Origin> {
     })
 }
 
+/// The 2-bit matrix that ranks the MTP drafter's tokens.
+const DRAFT_HEAD: &str = "mtp.draft_head.weight";
+
+/// What the MTP drafter has besides its block: GGUF name, RAD name, columns
+/// in model widths, and whether it is a matrix or one row.
+const MTP_INPUTS: [(&str, &str, usize, bool); 4] = [
+    ("nextn.enorm.weight", "mtp.enorm.weight", 1, false),
+    ("nextn.hnorm.weight", "mtp.hnorm.weight", 1, false),
+    (
+        "nextn.shared_head_norm.weight",
+        "mtp.output_norm.weight",
+        1,
+        false,
+    ),
+    ("nextn.eh_proj.weight", "mtp.eh_proj.weight", 2, true),
+];
+
 /// Encoding and `[k, n, m]` of one tensor in the engine's layout.
 pub(crate) type Listing = BTreeMap<String, (DType, [usize; 3])>;
+/// Encoding and stored shape of every tensor of a drafter.
+pub type Drafter = BTreeMap<String, (DType, Vec<usize>)>;
 
 impl Rad<File> {
+    /// The same authenticated file through the same handle. Both readers
+    /// move one file position, so only one of them may read at a time.
+    pub(crate) fn share(&self) -> Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone().map_err(|e| e.to_string())?,
+            tensors: self.tensors.clone(),
+            text: self.text.clone(),
+            numbers: self.numbers.clone(),
+        })
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         Self::read(File::open(path).map_err(|_| "cannot open RAD file")?)
     }
@@ -617,7 +648,7 @@ impl<R: Read + Seek> Rad<R> {
         let stored = self.stored(place).count();
         let mut r = Reader {
             file: self,
-            layer: place.0,
+            prefix: format!("blk.{}.", place.0),
             seen: BTreeSet::new(),
             out: Weights::new(),
         };
@@ -628,7 +659,7 @@ impl<R: Read + Seek> Rad<R> {
             MixerKind::Recurrent => r.recurrent(d)?,
             MixerKind::Attention => r.attention(d)?,
         }
-        r.layer = place.1;
+        r.prefix = format!("blk.{}.", place.1);
         if b.ffn != Ffn::None {
             r.copy("ffn_norm.weight", "ffn_read_norm.weight", 1, w)?;
             r.streams(d, "ffn")?;
@@ -639,12 +670,204 @@ impl<R: Read + Seek> Rad<R> {
                 r.copy("ffn_up.weight", "ffn_up.weight", d.dense_width, w)?;
                 r.copy("ffn_down.weight", "ffn_down.weight", w, d.dense_width)?;
             }
-            Ffn::Routed => r.routed(d)?,
+            Ffn::Routed => {
+                let read = r.values("route_read.logit", d.streams)?;
+                r.out.insert("hc_moe_read.weight", gate(&read, 1.)?)?;
+                r.copy("ffn_pre_exp_norm.weight", "route_read_norm.weight", 1, w)?;
+                r.router(d)?;
+                r.experts(d)?
+            }
         }
         if r.seen.len() != stored {
             return Err(format!("unexpected RAD tensors in block {}", b.id));
         }
         Ok(r.out)
+    }
+
+    /// Compare a drafter's metadata with the engine's own constants.
+    fn expect(&self, part: &str, fields: &[(&str, &str)]) -> Result<()> {
+        for (name, expected) in fields {
+            let name = format!("{part}.{name}");
+            if self.field(&name)? != *expected {
+                return Err(format!("unsupported RAD drafter choice {name}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the MTP drafter's metadata. Returns its block's name prefix.
+    fn mtp(&self, family: Family, d: &Config) -> Result<String> {
+        if family != Family::Nano {
+            return Err("no RAD drafter for this model".into());
+        }
+        self.model(family, d)?;
+        self.expect(
+            "mtp",
+            &[
+                ("n_layers", "1"),
+                ("target_activation_layers", "-1"),
+                ("norm_strategy", "megatron"),
+                ("is_moe", "1"),
+                ("nope", "nope"),
+                ("shortcut_moe", "1"),
+                ("dsa.topk", &d.index_top_k.to_string()),
+                ("dsa.n_heads", &d.index_heads.to_string()),
+                ("dsa.head_dim", &d.index_dim.to_string()),
+                ("dsa.rope_head_dim", "0"),
+                ("dsa.match_nope", "1"),
+                ("dsa.ssmax_scaling", "0"),
+            ],
+        )?;
+        if self
+            .field("mtp.dsa.norm_eps")?
+            .parse()
+            .map(|v: f64| v as f32)
+            != Ok(d.norm_eps)
+        {
+            return Err("wrong RAD parameter mtp.dsa.norm_eps".into());
+        }
+        let layers = self.field("hybrid_layer_pattern")?.len();
+        Ok(format!("mtp.blk.{layers}."))
+    }
+
+    /// The MTP drafter's tensors under the names of its own GGUF, where its
+    /// block follows the trunk. It shares the embedding and output matrices
+    /// with the trunk.
+    pub(crate) fn mtp_listing(&self, family: Family) -> Result<Listing> {
+        let d = family.config();
+        let w = d.width;
+        let stored = self.mtp(family, &d)?;
+        let id = family.blocks();
+        let b = Block {
+            id,
+            mixer: MixerKind::Attention,
+            ffn: Ffn::Routed,
+        };
+        let mut all = Vec::new();
+        for t in d.shapes(b)? {
+            let from = match t.name {
+                name if name.starts_with("hc_") => continue,
+                "attn_norm.weight" | "attn_output.weight" | "ffn_norm.weight" => t.name,
+                "attn_q.weight" | "attn_k.weight" | "attn_v.weight" => "attn_qkv.weight",
+                "ffn_pre_exp_norm.weight" => "route_norm.weight",
+                name => match origin(name) {
+                    Some(Origin::Mixer(from) | Origin::Ffn(from)) => from,
+                    _ => return Err(format!("no RAD source for {name}")),
+                },
+            };
+            let outer = if from.starts_with("glm_router.") {
+                "mtp."
+            } else {
+                ""
+            };
+            let name = format!("blk.{id}.{}", t.name);
+            all.push((name, format!("{outer}{stored}{from}"), [t.k, t.n, t.m]));
+        }
+        for (to, from, k, matrix) in MTP_INPUTS {
+            let n = if matrix { w } else { 1 };
+            all.push((format!("blk.{id}.{to}"), from.into(), [k * w, n, 1]));
+        }
+        for name in ["token_embd.weight", "output.weight"] {
+            all.push((name.into(), name.into(), [w, 262_144, 1]));
+        }
+        all.into_iter()
+            .map(|(to, from, shape)| {
+                let e = self
+                    .tensors
+                    .get(&from)
+                    .ok_or_else(|| format!("missing RAD tensor {from}"))?;
+                Ok((to, (e.format.kind(), shape)))
+            })
+            .collect()
+    }
+
+    pub(crate) fn load_mtp(&mut self, family: Family) -> Result<Weights> {
+        let d = family.config();
+        let w = d.width;
+        let prefix = self.mtp(family, &d)?;
+        // The 2-bit draft matrix is read on its own.
+        let stored = self.tensors.keys().filter(|n| n.starts_with("mtp."));
+        let stored = stored.filter(|n| *n != DRAFT_HEAD).count();
+        let mut r = Reader {
+            file: self,
+            prefix: prefix.clone(),
+            seen: BTreeSet::new(),
+            out: Weights::new(),
+        };
+        r.copy("attn_norm.weight", "attn_norm.weight", 1, w)?;
+        r.attention(&d)?;
+        r.copy("ffn_norm.weight", "ffn_norm.weight", 1, w)?;
+        r.copy("ffn_pre_exp_norm.weight", "route_norm.weight", 1, w)?;
+        r.experts(&d)?;
+        r.prefix = format!("mtp.{prefix}");
+        r.router(&d)?;
+        r.prefix.clear();
+        for (to, from, k, matrix) in MTP_INPUTS {
+            r.copy(to, from, if matrix { w } else { 1 }, k * w)?;
+        }
+        if r.seen.len() != stored {
+            return Err("unexpected RAD tensors in the MTP drafter".into());
+        }
+        Ok(r.out)
+    }
+
+    /// Names, encodings and shapes of the DFlash2 drafter's tensors, without `dflash.`.
+    pub(crate) fn dflash_listing(&self) -> Result<Drafter> {
+        self.model(Family::Nano, &Family::Nano.config())?;
+        self.expect(
+            "draft",
+            &[
+                ("architectures", "DFlash2DraftModel"),
+                ("hidden_size", "3072"),
+                ("intermediate_size", "6144"),
+                ("num_hidden_layers", "5"),
+                ("num_attention_heads", "16"),
+                ("num_key_value_heads", "2"),
+                ("head_dim", "128"),
+                ("hidden_act", "silu"),
+                ("rope_theta", "10000"),
+                ("sliding_window", "2048"),
+                ("attention_bias", "0"),
+                ("dflash_config.block_size", "16"),
+                ("dflash_config.mask_token_id", "999"),
+                ("dflash_config.target_layer_ids", "2 11 21 31 39"),
+                ("dflash_config.tap_mode", "block_readout"),
+                ("dflash_config.conv_kernel_size", "2"),
+                ("dflash_config.conv_group_size", "16"),
+                ("dflash_config.selector_rank", "256"),
+                ("dflash_config.selector_top_k", "32"),
+            ],
+        )?;
+        if self
+            .field("draft.rms_norm_eps")?
+            .parse()
+            .map(|v: f64| v as f32)
+            != Ok(1e-6)
+        {
+            return Err("wrong RAD parameter draft.rms_norm_eps".into());
+        }
+        Ok(self
+            .tensors
+            .iter()
+            .filter_map(|(name, e)| {
+                let shape = e.shape.iter().map(|&n| n as usize).collect();
+                Some((
+                    name.strip_prefix("dflash.")?.to_owned(),
+                    (e.format.kind(), shape),
+                ))
+            })
+            .collect())
+    }
+
+    /// One tensor of the DFlash2 drafter, with all row extents in one.
+    pub(crate) fn dflash(&mut self, name: &str) -> Result<Weight> {
+        let full = format!("dflash.{name}");
+        let shape = self.tensors.get(&full).map(|e| &e.shape[..]);
+        let (k, rows) = shape
+            .and_then(<[u64]>::split_last)
+            .ok_or_else(|| format!("missing RAD tensor {full}"))?;
+        let (k, n) = (*k as usize, rows.iter().product::<u64>() as usize);
+        self.matrix(&full, n, k)?.take(0..n)
     }
 
     fn plane(&mut self, span: &Range<u64>) -> Result<Vec<u8>> {
@@ -670,7 +893,7 @@ impl<R: Read + Seek> Rad<R> {
     /// The 2-bit output matrix for the MTP drafter. Token rows, lowest code
     /// bits first, see `grouped`.
     pub fn draft_head(&mut self, n: usize, k: usize) -> Result<Weight> {
-        let rows = self.matrix("mtp.draft_head.weight", n, k)?;
+        let rows = self.matrix(DRAFT_HEAD, n, k)?;
         if rows.kind != DType::Uint2Group {
             return Err("the draft matrix is not 2-bit".into());
         }
@@ -683,12 +906,9 @@ impl<R: Read + Seek> Rad<R> {
             .get(name)
             .ok_or_else(|| format!("missing RAD tensor {name}"))?;
         let (format, spans) = (e.format, e.planes.clone());
-        let fits = match e.shape[..] {
-            [len] => n == 1 && len == k as u64,
-            [rows, columns] => (rows, columns) == (n as u64, k as u64),
-            _ => false,
-        };
-        if !fits {
+        // `read` has checked that the product of the row extents fits.
+        let (columns, rows) = e.shape.split_last().ok_or("RAD tensor without a shape")?;
+        if (*columns, rows.iter().product::<u64>()) != (k as u64, n as u64) {
             return Err(format!("wrong RAD shape for {name}"));
         }
         let planes = spans
@@ -937,14 +1157,15 @@ impl Rows {
 
 struct Reader<'a, R> {
     file: &'a mut Rad<R>,
-    layer: usize,
+    /// Start of the stored names, such as `blk.7.`.
+    prefix: String,
     seen: BTreeSet<String>,
     out: Weights,
 }
 
 impl<R: Read + Seek> Reader<'_, R> {
     fn rows(&mut self, name: &str, n: usize, k: usize) -> Result<Rows> {
-        let full = format!("blk.{}.{name}", self.layer);
+        let full = format!("{}{name}", self.prefix);
         let rows = self.file.matrix(&full, n, k)?;
         self.seen.insert(full);
         Ok(rows)
@@ -1059,14 +1280,15 @@ impl<R: Read + Seek> Reader<'_, R> {
         Ok(())
     }
 
-    fn routed(&mut self, d: &Config) -> Result<()> {
+    fn router(&mut self, d: &Config) -> Result<()> {
+        let (to, from) = ("ffn_gate_inp.weight", "glm_router.weight");
+        self.copy(to, from, d.experts, d.width)?;
+        self.copy("exp_probs_b.bias", "glm_router.correction", 1, d.experts)
+    }
+
+    fn experts(&mut self, d: &Config) -> Result<()> {
         let (w, l, f) = (d.width, d.latent, d.expert_width);
-        let read = self.values("route_read.logit", d.streams)?;
-        self.out.insert("hc_moe_read.weight", gate(&read, 1.)?)?;
         for (to, from, n, k) in [
-            ("ffn_pre_exp_norm.weight", "route_read_norm.weight", 1, w),
-            ("ffn_gate_inp.weight", "glm_router.weight", d.experts, w),
-            ("exp_probs_b.bias", "glm_router.correction", 1, d.experts),
             ("ffn_latent_down.weight", "ffn_latent_in.weight", l, w),
             ("ffn_latent_up.weight", "ffn_latent_out.weight", w, l),
             ("ffn_routed_norm.weight", "ffn_latent_norm.weight", 1, l),

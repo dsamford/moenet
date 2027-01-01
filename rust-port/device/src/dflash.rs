@@ -1,8 +1,10 @@
 //! Nano tlwu DFlash2, revision 9ab9d4aa5aa89e631f4f2e8b640e96e03943abd6.
 //! The signed/quantized target matrices stay in their original encoding.
-//! Draft-only weights are BF16. No GGML libraries or model code are loaded.
+//! Draft-only weights are BF16, or calibrated INT8 rows from the target's own
+//! published file. No GGML libraries or model code are loaded.
 use super::*;
 use crate::{open_shards, Artifact};
+use moenet_reference::{rad::Drafter, weights::row_bytes};
 
 pub(super) const FEATURES: usize = 5 * 3072;
 const PIN: &str = "928390b772c95b052c76b27d497ac7e5ba568f4556c11dc439517a38f58bcf53";
@@ -14,6 +16,8 @@ const CACHE: u32 = 2064 * 256;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Model {
+    /// Empty for the drafter inside the target's file.
+    #[serde(default)]
     pub(super) checkpoint: PathBuf,
     pub(super) target: Vec<Artifact>,
 }
@@ -97,31 +101,124 @@ impl Weights {
     }
 }
 
-struct Dense {
-    weight: u32,
-    k: u32,
-    n: u32,
+/// The published file's name of an original tensor.
+fn published(name: &str) -> Option<String> {
+    if let Some((i, part)) = name
+        .strip_prefix("layers.")
+        .and_then(|rest| rest.split_once('.'))
+    {
+        let part = match part {
+            "attention_conv.base_kernel" => "attn_conv_base",
+            "attention_conv.kernel_projection.weight" => "attn_conv_proj.weight",
+            "input_layernorm.weight" => "attn_norm.weight",
+            "mlp.down_proj.weight" => "ffn_down.weight",
+            // Gate rows, then up rows, see `gate_up`.
+            "mlp.gate_proj.weight" | "mlp.up_proj.weight" => "ffn_gate_up.weight",
+            "mlp_conv.base_kernel" => "ffn_conv_base",
+            "mlp_conv.kernel_projection.weight" => "ffn_conv_proj.weight",
+            "post_attention_layernorm.weight" => "ffn_norm.weight",
+            "self_attn.k_norm.weight" => "attn_k_norm.weight",
+            "self_attn.k_proj.weight" => "attn_k.weight",
+            "self_attn.o_proj.weight" => "attn_output.weight",
+            "self_attn.q_norm.weight" => "attn_q_norm.weight",
+            "self_attn.q_proj.weight" => "attn_q.weight",
+            "self_attn.v_proj.weight" => "attn_v.weight",
+            _ => return None,
+        };
+        return Some(format!("blk.{i}.{part}"));
+    }
+    let name = match name {
+        "candidate_selector.hidden_projection.weight" => "sel_proj.weight",
+        "candidate_selector.predecessor_codebook" => "sel_pred",
+        "candidate_selector.successor_codebook" => "sel_succ",
+        "fc.weight" | "hidden_norm.weight" | "norm.weight" => name,
+        _ => return None,
+    };
+    Some(name.into())
+}
+
+/// Where the drafter's tensors come from. Names are those of the original.
+enum Source<'a> {
+    Original(Weights),
+    Published {
+        file: &'a mut Gguf,
+        left: Drafter,
+        /// The up rows of the last joined matrix.
+        up: Option<(String, Weight)>,
+    },
+}
+impl Source<'_> {
+    fn take(&mut self, name: &str, shape: &[usize]) -> Result<Weight> {
+        let (k, rows) = shape.split_last().ok_or("empty DFlash2 shape")?;
+        let (k, n) = (*k, rows.iter().product());
+        let (file, left, up) = match self {
+            Self::Original(w) => {
+                return Weight::new(DType::BF16, k, n, 1, w.take(name, shape)?.to_vec())
+            }
+            Self::Published { file, left, up } => (file, left, up),
+        };
+        let stored = published(name).ok_or_else(|| format!("unknown DFlash2 tensor {name}"))?;
+        if name.ends_with("mlp.up_proj.weight") {
+            return match up.take() {
+                Some((held, w)) if held == stored && w.shape() == (k, n, 1) => Ok(w),
+                _ => Err("DFlash2 up rows without their gate rows".into()),
+            };
+        }
+        let joined = name.ends_with("mlp.gate_proj.weight");
+        let mut expected = shape.to_vec();
+        if joined {
+            expected[0] *= 2;
+        }
+        if left.remove(&stored).map(|(_, shape)| shape) != Some(expected) {
+            return Err(format!("missing or wrong DFlash2 tensor {stored}"));
+        }
+        let w = file.dflash(&stored)?;
+        if !joined {
+            return Ok(w);
+        }
+        let (gate, rest) = w.encoded().split_at(w.encoded().len() / 2);
+        *up = Some((stored, Weight::new(w.kind(), k, n, 1, rest.to_vec())?));
+        Weight::new(w.kind(), k, n, 1, gate.to_vec())
+    }
+    fn finished(&self) -> bool {
+        match self {
+            Self::Original(w) => w.tensors.is_empty(),
+            Self::Published { left, up, .. } => left.is_empty() && up.is_none(),
+        }
+    }
+}
+
+enum Dense {
+    Float { weight: u32, k: u32, n: u32 },
+    Coded(Matrix),
 }
 impl Dense {
+    /// Several products of the same input. Coded rows share its codes.
+    fn run_all(ctx: &mut Engine, input: u32, rows: u32, all: &[(&Self, u32)]) -> Result<()> {
+        let mut coded = Vec::with_capacity(all.len());
+        for &(d, output) in all {
+            match d {
+                Self::Float { .. } => d.run(ctx, input, output, rows)?,
+                Self::Coded(m) => coded.push((m, output)),
+            }
+        }
+        ctx.products(input, &coded, rows, 0)
+    }
     fn run(&self, ctx: &mut Engine, input: u32, output: u32, rows: u32) -> Result<()> {
-        let p = [input, output, self.k, self.n, rows];
+        let (weight, k, n) = match self {
+            Self::Float { weight, k, n } => (*weight, *k, *n),
+            Self::Coded(m) => return ctx.project(m, input, output, m.n, rows, 0, false),
+        };
+        let p = [input, output, k, n, rows];
         if ctx.matrix && rows >= 2 {
-            ctx.launch(
-                "df_project",
-                rows.div_ceil(4) * (self.n / 8),
-                256,
-                self.weight,
-                &p,
-            )
+            ctx.launch("df_project", rows.div_ceil(4) * (n / 8), 256, weight, &p)
         } else {
             ctx.launch(
                 "float_project",
-                rows * (self.n / 8),
+                rows * (n / 8),
                 256,
-                self.weight,
-                &[
-                    input, output, 0, 0, self.k, self.n, self.n, 30, 0, 0, 0, 1, 0, rows, 0, 0,
-                ],
+                weight,
+                &[input, output, 0, 0, k, n, n, 30, 0, 0, 0, 1, 0, rows, 0, 0],
             )
         }
     }
@@ -149,27 +246,39 @@ struct BlockWeights {
 
 struct Loader<'a> {
     ctx: &'a mut Engine,
-    weights: Weights,
+    weights: Source<'a>,
     next: u32,
     end: u32,
 }
 impl Loader<'_> {
     fn dense(&mut self, name: &str, k: u32, n: u32) -> Result<Dense> {
-        let data = self
+        let (rows, columns) = (n as usize, k as usize);
+        let w = self
             .weights
-            .take(&format!("{name}.weight"), &[n as usize, k as usize])?;
-        Ok(Dense {
-            weight: upload(self.ctx, data)?,
-            k,
-            n,
-        })
+            .take(&format!("{name}.weight"), &[rows, columns])?;
+        if w.kind() == DType::BF16 {
+            let weight = upload(self.ctx, w.encoded())?;
+            return Ok(Dense::Float { weight, k, n });
+        }
+        if w.kind() != DType::Int8Rotated {
+            return Err(format!("unsupported DFlash2 encoding of {name}"));
+        }
+        let shape = Shape {
+            name: "draft",
+            k: columns,
+            n: rows,
+            m: 1,
+            linear: true,
+        };
+        let (kind, data) = device_rows(&w)?;
+        Ok(Dense::Coded(self.ctx.upload(&shape, kind, &data, None)?))
     }
     fn vector(&mut self, name: &str, shape: &[usize]) -> Result<u32> {
-        let data = self.weights.take(name, shape)?;
-        let v: Vec<f32> = data
-            .chunks_exact(2)
-            .map(|x| f32::from_bits(u32::from(u16::from_le_bytes([x[0], x[1]])) << 16))
-            .collect();
+        let w = self.weights.take(name, shape)?;
+        if w.kind() != DType::BF16 {
+            return Err(format!("unsupported DFlash2 encoding of {name}"));
+        }
+        let v = w.floats()?;
         let start = self.next;
         self.next += v.len() as u32;
         if self.next > self.end {
@@ -206,8 +315,8 @@ impl Loader<'_> {
             k: self.dense(&format!("{p}.k_proj"), 3072, 256)?,
             v: self.dense(&format!("{p}.v_proj"), 3072, 256)?,
             o: self.dense(&format!("{p}.o_proj"), 2048, 3072)?,
-            up: self.dense(&format!("{a}.mlp.up_proj"), 3072, 6144)?,
             gate: self.dense(&format!("{a}.mlp.gate_proj"), 3072, 6144)?,
+            up: self.dense(&format!("{a}.mlp.up_proj"), 3072, 6144)?,
             down: self.dense(&format!("{a}.mlp.down_proj"), 6144, 3072)?,
             key,
             value: key + CACHE,
@@ -261,8 +370,9 @@ struct Memory {
     bytes: u64,
 }
 impl Memory {
-    /// `matrices` are the bytes of the two target matrices the draft copies.
-    fn plan(matrices: u64) -> Result<Self> {
+    /// `matrices` are the bytes of the two target matrices the draft copies,
+    /// `own` those of the drafter's tensors.
+    fn plan(matrices: u64, own: u64) -> Result<Self> {
         let mut arena = layout(
             0..0,
             Family::Nano,
@@ -286,8 +396,9 @@ impl Memory {
         let features = alloc(16 * FEATURES as u32)?;
         let logits = alloc(16 * VOCAB)?;
         let vectors = alloc(2 * 3072 + 5 * (2 * (3072 + 4 * 3072) + 2 * 128))?;
-        let bytes = (SIZE as u64 + 4 + arena.words as u64 * 4)
+        let bytes = (4 + arena.words as u64 * 4)
             .checked_add(matrices)
+            .and_then(|n| n.checked_add(own))
             .ok_or("DFlash2 size overflow")?;
         Ok(Self {
             arena,
@@ -313,8 +424,24 @@ impl Memory {
 }
 
 /// Check the budget for this target. Opens neither the draft file nor a device.
-pub(super) fn price(card: &Card, files: &[Gguf]) -> Result<()> {
-    Memory::plan(matrices(files)?)?.admit(card).map(|_| ())
+pub(super) fn price(card: &Card, files: &[Gguf], inside: bool) -> Result<()> {
+    let own = own_bytes(files, inside)?;
+    Memory::plan(matrices(files)?, own)?.admit(card).map(|_| ())
+}
+fn own_bytes(files: &[Gguf], inside: bool) -> Result<u64> {
+    if !inside {
+        return Ok(SIZE as u64);
+    }
+    let [file] = files else {
+        return Err("DFlash2 requires one Nano target".into());
+    };
+    let mut bytes = 0;
+    for (kind, shape) in file.dflash_listing()?.values() {
+        let (k, rows) = shape.split_last().ok_or("empty DFlash2 shape")?;
+        let size = row_bytes(*kind, *k)? * rows.iter().product::<usize>();
+        bytes += device_bytes(*kind, size as u64);
+    }
+    Ok(bytes)
 }
 fn matrices(files: &[Gguf]) -> Result<u64> {
     let size = |name| load::global_bytes(files, name, [3072, VOCAB as usize, 1]);
@@ -330,15 +457,19 @@ impl Session {
             return Err("DFlash2 needs the Nano target GGUF".into());
         }
         let mut files = open_shards(&model.target)?;
-        Self::load(p, &model.checkpoint, &mut files)
+        let path = &*model.checkpoint;
+        let path = (!path.as_os_str().is_empty()).then_some(path);
+        Self::load(p, path, &mut files)
     }
-    pub(super) fn load(p: &Plan, path: &Path, files: &mut [Gguf]) -> Result<Self> {
+    pub(super) fn load(p: &Plan, path: Option<&Path>, files: &mut [Gguf]) -> Result<Self> {
         if files.len() != 1 {
             return Err("DFlash2 requires one Nano target".into());
         }
-        let weights = Weights::open(path)?;
+        let original = path.map(Weights::open).transpose()?;
         let f = &files[0];
-        if f.text("general.architecture")? != "nemochonk" || !f.blocks().eq(0..40) {
+        // A RAD file's model is checked on opening.
+        let known = f.has_drafters() || f.text("general.architecture")? == "nemochonk";
+        if !known || !f.blocks().eq(0..40) {
             return Err("invalid Nano DFlash2 target".into());
         }
         let shape = Shape {
@@ -369,7 +500,7 @@ impl Session {
             logits,
             vectors,
             bytes,
-        } = Memory::plan(matrices)?.admit(&p.device)?;
+        } = Memory::plan(matrices, own_bytes(files, original.is_none())?)?.admit(&p.device)?;
         let mut ctx = Engine::open(&p.device, &arena, false, &mut BTreeSet::new())?;
         let embedding = upload(
             &mut ctx,
@@ -382,6 +513,14 @@ impl Session {
             .map(|i| 10000f64.powf(-f64::from(i) / 64.) as f32)
             .collect();
         ctx.gpu.write(ctx.arena, 4 * freq as usize, raw(&inv))?;
+        let weights = match original {
+            Some(w) => Source::Original(w),
+            None => Source::Published {
+                left: files[0].dflash_listing()?,
+                file: &mut files[0],
+                up: None,
+            },
+        };
         let mut loader = Loader {
             ctx: &mut ctx,
             weights,
@@ -397,10 +536,14 @@ impl Session {
             .collect::<Result<Vec<_>>>()?;
         let books = loader.ctx.gpu.alloc_weight(2 * 262144 * 256 * 2)?;
         for (i, name) in ["predecessor", "successor"].iter().enumerate() {
-            let chunk = loader.weights.take(
+            let book = loader.weights.take(
                 &format!("candidate_selector.{name}_codebook"),
                 &[262144, 256],
             )?;
+            if book.kind() != DType::BF16 {
+                return Err("unsupported DFlash2 codebook".into());
+            }
+            let chunk = book.encoded();
             for (j, part) in chunk.chunks(16 << 20).enumerate() {
                 loader
                     .ctx
@@ -408,7 +551,7 @@ impl Session {
                     .write(books, i * chunk.len() + j * (16 << 20), part)?;
             }
         }
-        if !loader.weights.tensors.is_empty() || loader.next != loader.end {
+        if !loader.weights.finished() || loader.next != loader.end {
             return Err("DFlash2 weight accounting".into());
         }
         ctx.gpu.finish()?;
@@ -513,7 +656,6 @@ impl Session {
         for l in &self.layers {
             lifetime::boundary()?;
             l.attention.start(ctx, rows)?;
-            l.q.run(ctx, s.f, s.q, rows)?;
             l.kv(ctx, s.f, self.angles, pos, rows, true)?;
             let a = [s.q, l.key, l.value, s.more, self.scratch, pos, rows];
             ctx.op(
@@ -525,9 +667,8 @@ impl Session {
             l.o.run(ctx, s.more, s.out, rows)?;
             l.attention.end(ctx, rows)?;
             l.mlp.start(ctx, rows)?;
-            l.gate.run(ctx, s.f, s.hidden, rows)?;
             let up = s.hidden + rows * 6144;
-            l.up.run(ctx, s.f, up, rows)?;
+            Dense::run_all(ctx, s.f, rows, &[(&l.gate, s.hidden), (&l.up, up)])?;
             ctx.op("df_swiglu", rows * 24, &[s.hidden, up])?;
             l.down.run(ctx, s.hidden, s.out, rows)?;
             l.mlp.end(ctx, rows)?;
@@ -545,6 +686,15 @@ impl Session {
             self.books,
             &[s.f, s.attn[1], anchor, n, s.out],
         )
+    }
+
+    /// Final states of the last `depth` guesses.
+    #[cfg(all(test, feature = "qualification"))]
+    pub(super) fn states(&mut self, depth: u32) -> Result<Vec<f32>> {
+        if depth == 0 {
+            return Ok(vec![]);
+        }
+        self.ctx.read_floats(self.ctx.s.x, (depth * WIDTH) as usize)
     }
 
     pub(super) fn round(&mut self, r: &Round) -> Result<Value> {
@@ -617,8 +767,9 @@ impl BlockWeights {
         speculative: bool,
     ) -> Result<()> {
         let s = ctx.s;
-        self.k.run(ctx, src, s.attn[1], rows)?;
-        self.v.run(ctx, src, s.attn[2], rows)?;
+        let all = [(&self.q, s.q), (&self.k, s.attn[1]), (&self.v, s.attn[2])];
+        // Confirmed rows only fill the keys and values.
+        Dense::run_all(ctx, src, rows, &all[usize::from(!speculative)..])?;
         ctx.op(
             "df_rope",
             rows * if speculative { 9 } else { 1 },
@@ -646,13 +797,12 @@ fn a_budget_below_the_real_size_is_refused_before_loading() -> Result<()> {
     };
     // Q8_0 embedding and head of the target.
     let matrices = 2 * 262_144 * 3072 / 32 * 34;
-    let bytes = Memory::plan(matrices)?.bytes;
+    let plan = |matrices| Memory::plan(matrices, SIZE as u64);
+    let bytes = plan(matrices)?.bytes;
     assert!(bytes > matrices + SIZE as u64);
-    assert!(Memory::plan(matrices)?.admit(&card(1024)).is_err());
-    assert!(Memory::plan(matrices)?.admit(&card(bytes >> 20)).is_err());
-    assert!(Memory::plan(matrices)?
-        .admit(&card((bytes >> 20) + 1))
-        .is_ok());
-    assert!(Memory::plan(u64::MAX).is_err());
+    assert!(plan(matrices)?.admit(&card(1024)).is_err());
+    assert!(plan(matrices)?.admit(&card(bytes >> 20)).is_err());
+    assert!(plan(matrices)?.admit(&card((bytes >> 20) + 1)).is_ok());
+    assert!(plan(u64::MAX).is_err());
     Ok(())
 }
