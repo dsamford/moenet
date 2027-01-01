@@ -101,6 +101,7 @@ impl Host {
             },
             check.groups,
             THREADS,
+            false,
         )
     }
 

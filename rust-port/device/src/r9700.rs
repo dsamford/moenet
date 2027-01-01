@@ -16,6 +16,8 @@ pub(crate) const EXPERTS: u16 = 256;
 pub(crate) const SHORT: u16 = 512;
 // One packed matrix for the six products of a recurrent mixer. Same bits, opt-in until qualified.
 pub(crate) const JOINED: u16 = 1024;
+// Mixer and routed experts of a block at the same time. Same bits, opt-in until qualified.
+pub(crate) const BESIDE: u16 = 2048;
 const ALL: u16 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
 #[cfg(any(feature = "hip", test))]
@@ -23,13 +25,11 @@ fn parse(value: &str) -> Option<u16> {
     match value {
         "off" => Some(0),
         "all" => Some(ALL),
-        "all,short" => Some(ALL | SHORT),
-        "all,joined" => Some(ALL | JOINED),
-        "all,short,joined" => Some(ALL | SHORT | JOINED),
         _ => value
             .split(',')
             .try_fold(0, |flags, item| {
                 let bit = match item {
+                    "all" => ALL,
                     "experts" => EXPERTS,
                     "matrix" => MATRIX,
                     "attention" => ATTENTION,
@@ -41,6 +41,7 @@ fn parse(value: &str) -> Option<u16> {
                     "reuse" => REUSE,
                     "short" => SHORT,
                     "joined" => JOINED,
+                    "beside" => BESIDE,
                     _ => return None,
                 };
                 (flags & bit == 0).then_some(flags | bit)
@@ -70,6 +71,16 @@ pub(super) fn initialize() -> Result<(), String> {
         })
         .clone()
         .map(|_| ())
+}
+
+/// Whether this process asked for a profile, before any device is open.
+pub(crate) fn requested(bit: u16) -> bool {
+    #[cfg(feature = "hip")]
+    if initialize().is_ok() {
+        return matches!(PROFILE.get(), Some(Ok(flags)) if flags & bit != 0);
+    }
+    let _ = bit;
+    false
 }
 
 impl super::Gpu {
@@ -103,10 +114,15 @@ mod tests {
         assert_eq!(parse("all,joined"), Some(ALL | JOINED));
         assert_eq!(parse("all,short,joined"), Some(ALL | SHORT | JOINED));
         assert_eq!(parse("dense,joined"), Some(DENSE | JOINED));
-        assert_eq!(ALL & (SHORT | JOINED), 0);
+        assert_eq!(parse("all,beside"), Some(ALL | BESIDE));
+        assert_eq!(parse("all,joined,beside"), Some(ALL | JOINED | BESIDE));
+        assert_eq!(parse("beside"), Some(BESIDE));
+        assert_eq!(ALL & (SHORT | JOINED | BESIDE), 0);
         for invalid in [
             "",
             "all,index",
+            "all,all",
+            "all,beside,beside",
             "matrix,",
             "matrix,matrix",
             "indexer",

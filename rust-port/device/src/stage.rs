@@ -17,6 +17,8 @@ use moenet_reference::{
 use serde::Deserialize;
 #[path = "../../attention_bounds.rs"]
 mod attention_bounds;
+#[path = "beside.rs"]
+mod beside;
 #[path = "border.rs"]
 mod border;
 pub(crate) use border::Borders;
@@ -189,6 +191,9 @@ struct Scratch {
     capacity: u32,
     slots: u32,
     columns: u32,
+    /// Hidden values, codes and scales of the mixer's chain while the
+    /// experts use the ordinary ones.
+    beside: Option<[u32; 3]>,
 }
 struct Bank {
     buffer: u32,
@@ -331,6 +336,11 @@ fn layout_sized(
         // Preserve zero-initialized inactive expert slots. The CUDA repacker
         // borrows the prefix ending before partials during initialization.
         products: alloc(j * l)?,
+        beside: if crate::driver::r9700::requested(crate::driver::r9700::BESIDE) {
+            Some([alloc(r * 4 * e)?, alloc(r * e)?, alloc(r * e / 8)?])
+        } else {
+            None
+        },
         capacity,
         slots,
         columns,
@@ -552,6 +562,8 @@ struct Engine {
     dispatches: u64,
     fusion: graph::Fusion,
     matrix: bool,
+    /// Launches go here instead of to the device while a block is planned.
+    chain: Option<Vec<beside::Call>>,
 }
 impl Engine {
     fn open(card: &Card, plan: &Layout, multi: bool, pci: &mut BTreeSet<Pci>) -> Result<Self> {
@@ -593,6 +605,7 @@ impl Engine {
             dispatches: 0,
             fusion,
             matrix,
+            chain: None,
         })
     }
     /// One packed matrix instead of the mixer products that share an input,
@@ -1369,6 +1382,7 @@ mod tests {
             ggml: false,
             dispatches: 0,
             fusion: super::graph::Fusion::All,
+            chain: None,
             matrix: false,
         };
         let x: Vec<_> = (0..16 * 128)

@@ -55,6 +55,8 @@ Both DFlash2 runs accepted 722 of 906 guesses. Compare equal drafters and report
 
 `all,joined` (or `joined` with `dense`) stores the mixer weights that share an input as one packed matrix: six in a recurrent layer, four in an attention layer. They then need one launch instead of six or four. The joined matrix replaces the separate ones and takes the same memory, and the arithmetic is the same. It needs Q8_0 mixer weights, otherwise the layer keeps its separate matrices. Column splits do not divide these weights, so they work with it. Compare `all` against `all,joined` and require identical bits.
 
+`beside` (for example `all,joined,beside`) runs the two independent parts of a routed block at the same time: the mixer with the shared feed-forward part, and the routed experts. The experts read the residual before the mixer writes to it, so no result depends on the order. Each part keeps its own launch order. A small planner pairs long launches of one part with long launches of the other, and the second launch of a pair carries no barrier bit (`hipExtAnyOrderLaunch`). The next ordinary launch waits for both. The mixer's part gets its own hidden values, codes and scales, 63 KB per row of the tile. It applies to blocks that one card runs alone, not to splits, helpers, paged experts or borders. Compare `all,joined` against `all,joined,beside` and require identical bits.
+
 | Flag | Change and exactness constraint |
 |---|---|
 | `matrix` | Use 16 live WMMA rows on eligible dense work. For compact expert batches pair adjacent eight-job records relative to each expert's first record. Keep the 10-word record and skip the second record in each pair. Short ungrouped prompts retain the old grouping. |

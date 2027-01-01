@@ -66,6 +66,10 @@ trait Driver: std::any::Any {
     fn write(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()>;
     fn read(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()>;
     fn enqueue(&mut self, call: Launch<'_>) -> Result<()>;
+    /// May start before earlier launches have finished. Running in order is always allowed.
+    fn enqueue_beside(&mut self, call: Launch<'_>) -> Result<()> {
+        self.enqueue(call)
+    }
     fn peer_copy(&mut self, _src: &mut dyn Driver, _copy: PeerCopy) -> Result<bool> {
         Ok(false)
     }
@@ -328,6 +332,19 @@ impl Device {
     ) -> Result<()> {
         let call = validate(self.sizes.len(), name, groups, threads, buffers, params)?;
         self.execute(|d| d.enqueue(call))
+    }
+    /// Like `launch`, but independent of the launch before it: the two may
+    /// run at the same time. The next ordinary launch waits for both.
+    pub fn launch_beside(
+        &mut self,
+        name: &str,
+        groups: [u32; 3],
+        threads: u32,
+        buffers: &[u32],
+        params: &[u32],
+    ) -> Result<()> {
+        let call = validate(self.sizes.len(), name, groups, threads, buffers, params)?;
+        self.execute(|d| d.enqueue_beside(call))
     }
     /// Submit queued work to this device without waiting for completion.
     pub fn flush(&mut self) -> Result<()> {

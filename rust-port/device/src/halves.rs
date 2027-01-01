@@ -347,6 +347,11 @@ mod trace {
 }
 
 #[cfg(feature = "qualification")]
+pub(super) fn traced() -> bool {
+    trace::active()
+}
+
+#[cfg(feature = "qualification")]
 impl Twin {
     // Each card copies what it sees of both halves into its own arena.
     fn halves_agree(
@@ -449,6 +454,17 @@ impl Engine {
     fn publish(&mut self, name: &str, groups: u32, shared: u32, p: &[u32]) -> Result<()> {
         let mut args = [0; 32];
         args[..p.len()].copy_from_slice(p);
+        if let Some(chain) = &mut self.chain {
+            chain.push(beside::Call {
+                name: name.into(),
+                groups,
+                threads: 256,
+                arena: shared,
+                weights: self.arena,
+                params: args,
+            });
+            return Ok(());
+        }
         self.gpu
             .launch(name, groups, 256, shared, self.arena, &args)?;
         self.dispatches += 1;
@@ -467,34 +483,46 @@ impl Engine {
         let s = self.s;
         let e = d.width as u32;
         let paired = self.read_mixer(l, e, rows)?;
-        if l.block.ffn == Ffn::Routed {
-            if !paired {
-                self.moe_read(l, e, rows)?;
-            }
-            self.route_experts(l, d, rows)?;
-            self.experts(
+        let routed = l.block.ffn == Ffn::Routed;
+        if routed && !paired {
+            self.moe_read(l, e, rows)?;
+        }
+        let experts = |x: &mut Self| {
+            x.route_experts(l, d, rows)?;
+            x.experts(
                 &l.matrices["ffn_up_exps.weight"],
                 &l.matrices["ffn_down_exps.weight"],
                 rows,
             )?;
-            self.publish(
+            x.publish(
                 "half_experts",
                 rows,
                 shared,
                 &[s.products, s.probs, to + rows * e, d.latent as u32],
-            )?;
+            )
+        };
+        let mixer = |x: &mut Self| {
+            match l.block.mixer {
+                MixerKind::Recurrent => x.recurrent(l, d, pos, rows, &mut [])?,
+                MixerKind::Attention => x.attention(l, d, pos, rows, &mut [])?,
+            }
+            let words = rows * e;
+            x.publish(
+                "half_copy",
+                words.div_ceil(256),
+                shared,
+                &[s.out, to, words],
+            )
+        };
+        match self.beside() {
+            Some(own) if routed => self.both_chains(own, experts, mixer)?,
+            _ => {
+                if routed {
+                    experts(self)?;
+                }
+                mixer(self)?;
+            }
         }
-        match l.block.mixer {
-            MixerKind::Recurrent => self.recurrent(l, d, pos, rows, &mut [])?,
-            MixerKind::Attention => self.attention(l, d, pos, rows, &mut [])?,
-        }
-        let words = rows * e;
-        self.publish(
-            "half_copy",
-            words.div_ceil(256),
-            shared,
-            &[s.out, to, words],
-        )?;
         self.gpu.flush()
     }
 
@@ -533,34 +561,35 @@ impl Engine {
         let e = d.width as u32;
         let v = &l.vectors;
         let names = ["hc_attn_mix.weight", "hc_attn_write.weight"];
-        self.half_residual(l, names, rows, e, shared, from)?;
         if l.block.ffn == Ffn::None {
+            self.half_residual(l, names, rows, e, shared, from)?;
             self.gpu.flush()?;
             return Ok(false);
         }
-        self.op(
-            "resid_read",
-            rows,
-            &[
+        let routed = l.block.ffn == Ffn::Routed;
+        let dense = |x: &mut Self| {
+            x.half_residual(l, names, rows, e, shared, from)?;
+            let read = [
                 s.residual,
                 v["hc_ffn_read.weight"],
                 v["ffn_norm.weight"],
                 s.f,
                 e,
-            ],
-        )?;
-        let routed = l.block.ffn == Ffn::Routed;
-        let (up, down) = if routed {
-            ("ffn_up_shexp.weight", "ffn_down_shexp.weight")
-        } else {
-            ("ffn_up.weight", "ffn_down.weight")
+            ];
+            x.op("resid_read", rows, &read)?;
+            let (up, down) = if routed {
+                ("ffn_up_shexp.weight", "ffn_down_shexp.weight")
+            } else {
+                ("ffn_up.weight", "ffn_down.weight")
+            };
+            let up = &l.matrices[up];
+            // Scratch differs between the chains, so take it here.
+            let hidden = x.s.hidden;
+            x.project(up, s.f, hidden, up.n, rows, 0, true)?;
+            x.linear(l, down, hidden, s.y, rows)
         };
-        let up = &l.matrices[up];
-        self.project(up, s.f, s.hidden, up.n, rows, 0, true)?;
-        self.linear(l, down, s.hidden, s.y, rows)?;
-        if routed {
-            let latent = d.latent as u32;
-            self.launch(
+        let latent = |x: &mut Self| {
+            x.launch(
                 "half_norm",
                 rows,
                 256,
@@ -570,10 +599,21 @@ impl Engine {
                     from[1] + rows * e,
                     v["ffn_routed_norm.weight"],
                     s.combined,
-                    latent,
+                    d.latent as u32,
                 ],
             )?;
-            self.linear(l, "ffn_latent_up.weight", s.combined, s.more, rows)?;
+            x.linear(l, "ffn_latent_up.weight", s.combined, s.more, rows)
+        };
+        match self.beside() {
+            Some(own) if routed => self.both_chains(own, latent, dense)?,
+            _ => {
+                dense(self)?;
+                if routed {
+                    latent(self)?;
+                }
+            }
+        }
+        if routed {
             let first = side as u32 * e / 2;
             self.publish(
                 "half_forward",

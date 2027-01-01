@@ -118,6 +118,7 @@ hip_api! {
     wait_event:hipStreamWaitEvent(Ptr,Ptr,u32)->i32,
     destroy_event:hipEventDestroy(Ptr)->i32,
     launch:hipModuleLaunchKernel(Ptr,u32,u32,u32,u32,u32,u32,u32,Ptr,*mut Ptr,*mut Ptr)->i32,
+    launch_beside:hipExtModuleLaunchKernel(Ptr,u32,u32,u32,u32,u32,u32,usize,Ptr,*mut Ptr,*mut Ptr,Ptr,Ptr,u32)->i32,
     create:hipStreamCreateWithFlags(*mut Ptr,u32)->i32,
     query:hipStreamQuery(Ptr)->i32,
     destroy:hipStreamDestroy(Ptr)->i32,
@@ -773,6 +774,24 @@ impl Driver for Host {
         })
     }
     fn enqueue(&mut self, call: Launch<'_>) -> Result<()> {
+        self.start(call, false)
+    }
+    fn enqueue_beside(&mut self, call: Launch<'_>) -> Result<()> {
+        self.start(call, true)
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.queue.ready()
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let _guard = self.watch.arm();
+        self.drain()?;
+        self.queue.ready()
+    }
+}
+
+impl Host {
+    fn start(&mut self, call: Launch<'_>, beside: bool) -> Result<()> {
         let _guard = self.watch.arm();
         self.select()?;
         if call.name == verify::ENTRY {
@@ -796,21 +815,17 @@ impl Driver for Host {
             params: *call.params,
         };
         args.params[WORDS - 1] = call.threads;
-        self.launch_native(f, args, call.groups, call.threads)
-    }
-    fn flush(&mut self) -> Result<()> {
-        self.queue.ready()
+        self.launch_native(f, args, call.groups, call.threads, beside)
     }
 
-    fn finish(&mut self) -> Result<()> {
-        let _guard = self.watch.arm();
-        self.drain()?;
-        self.queue.ready()
-    }
-}
-
-impl Host {
-    fn launch_native(&self, f: Ptr, mut args: Arguments, groups: u32, threads: u32) -> Result<()> {
+    fn launch_native(
+        &self,
+        f: Ptr,
+        mut args: Arguments,
+        groups: u32,
+        threads: u32,
+        beside: bool,
+    ) -> Result<()> {
         let mut bytes = size_of_val(&args);
         let mut extra = [
             1usize as Ptr,
@@ -823,6 +838,36 @@ impl Host {
         // Its two device pointers remain allocated through stream completion.
         // 1, 2, 3 are HIP's documented
         // BUFFER_POINTER, BUFFER_SIZE, END sentinels.
+        if beside {
+            // hipExtAnyOrderLaunch: this packet has no barrier bit, so it may
+            // start before earlier ones finish. Every other packet has one
+            // and waits for all. The extent is in threads, and the driver
+            // has checked that it fits 32 bits.
+            const ANY_ORDER: u32 = 1;
+            // SAFETY: as for the ordinary launch below. Both events are absent.
+            return unsafe {
+                self.api.check(
+                    "independent launch",
+                    (self.api.launch_beside)(
+                        f,
+                        groups * threads,
+                        1,
+                        1,
+                        threads,
+                        1,
+                        1,
+                        0,
+                        self.queue.stream,
+                        null_mut(),
+                        extra.as_mut_ptr(),
+                        null_mut(),
+                        null_mut(),
+                        ANY_ORDER,
+                    ),
+                )
+            };
+        }
+        // SAFETY: see above.
         unsafe {
             self.api.check(
                 "launch",
