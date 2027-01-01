@@ -949,7 +949,11 @@ mod tests {
         ]))
         .unwrap();
         place(&mut split, Family::Nano, &[peer(3, 12), peer(12, 17)]).unwrap();
-        assert_eq!(split.stages[1].helpers.len(), 1, "a card without work stays out");
+        assert_eq!(
+            split.stages[1].helpers.len(),
+            1,
+            "a card without work stays out"
+        );
         for cuts in [
             vec![peer(12, 22)],
             vec![peer(3, 17)],
