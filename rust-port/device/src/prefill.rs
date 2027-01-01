@@ -437,8 +437,10 @@ pub(super) fn serve(path: &Path) -> Result<()> {
             .and_then(|_| stdout.flush())
             .map_err(|_| "cannot write readout handshake")?;
     }
+    // A frame keeps its place until its reply is out. The coordinator of a
+    // pipeline fills the whole window.
     let depth = if width > settings.tile {
-        window.depth.min(2 * width / settings.tile)
+        window.depth
     } else {
         1
     };

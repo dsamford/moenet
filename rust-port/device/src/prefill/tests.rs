@@ -702,3 +702,89 @@ fn control_messages_need_an_offer_and_rising_numbers() {
         &[frames, Control::Save { slot: 0, pos: 16 }.bytes(4)]
     ));
 }
+
+/// A worker whose card only waits, for `prompts_fill_simulated_links`. The
+/// test program writes to standard output itself, so frames go to file 3.
+#[cfg(all(unix, feature = "qualification"))]
+#[test]
+#[ignore = "started by another test"]
+fn worker_with_a_waiting_card() {
+    use crate::stage::{generate::answer::remote::line::timed, remote_wire::Batch};
+    use std::io::Write;
+    let Some(first) = std::env::var_os("MOENET_TEST_FIRST") else {
+        return;
+    };
+    let contract = timed::contract(first.to_str().unwrap().parse().unwrap());
+    let offer = control::Offer {
+        tile: 1024,
+        slots: 4,
+        chunks: 0,
+    };
+    let s = Settings {
+        block: contract.first,
+        capacity: 1 << 17,
+        prompt: 0,
+        stride: 9216,
+        cap: 1024,
+        flags: crate::stage::remote_wire::FLAG,
+        remote: Some(contract),
+        offer: Some(offer),
+        ..settings()
+    };
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/fd/3")
+        .unwrap();
+    out.write_all(&s.ready(Family::Nano, contract.layers(), 1))
+        .unwrap();
+    out.write_all(&contract.hello(0, 128)).unwrap();
+    out.write_all(&offer.bytes()).unwrap();
+    queue::serve(
+        s,
+        128,
+        std::io::stdin(),
+        out,
+        queue::Links::default(),
+        |job| match job {
+            queue::Job::Rows(f, x) => {
+                let rows = x.len() / 9216;
+                let ms = timed::COST * 9. * rows as f64;
+                std::thread::sleep(std::time::Duration::from_secs_f64(ms / 1e3));
+                let none = Batch::capture(contract, f.pos, rows as u32, vec![])?;
+                Ok((x.to_vec(), Some(queue::Extra::Taps(none))))
+            }
+            queue::Job::State(_) => Ok((vec![], None)),
+        },
+    )
+    .unwrap();
+}
+#[cfg(all(unix, feature = "qualification"))]
+#[test]
+fn several_tiles_are_on_their_way_to_a_worker() {
+    crate::stage::generate::answer::remote::line::timed::tiles_on_the_way(
+        "prefill::tests::worker_with_a_waiting_card",
+    );
+}
+/// Real frames and pipes over links with a delay and a rate. It measures time,
+/// so it needs a quiet machine. MOENET_LINKSIM is the link simulator.
+#[cfg(all(unix, feature = "qualification"))]
+#[test]
+#[ignore = "needs the link simulator"]
+fn prompts_fill_simulated_links() {
+    use crate::stage::generate::answer::remote::line::timed;
+    let simulator = std::env::var("MOENET_LINKSIM").unwrap();
+    for mbit in [265., 187.] {
+        let net = timed::Net {
+            simulator: &simulator,
+            delay: 21.,
+            mbit,
+            worker: "prefill::tests::worker_with_a_waiting_card",
+        };
+        for machines in 1..=3 {
+            let rate = |serial| timed::speed(&net, machines, 512, 16384, serial);
+            let (one, all) = (rate(true), rate(false));
+            println!("{machines} machines, {mbit} Mbit/s: {one:.0} -> {all:.0} tokens/s");
+            assert!(all > 1.5 * one);
+        }
+    }
+}

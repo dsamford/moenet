@@ -12,8 +12,6 @@ mod arena_map;
 #[path = "../../device_bounds.rs"]
 mod device_bounds;
 mod driver;
-#[cfg(test)]
-mod flow;
 #[path = "../../native-worker/src/lifetime.rs"]
 mod lifetime;
 #[cfg(feature = "qualification")]

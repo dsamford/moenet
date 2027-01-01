@@ -333,10 +333,15 @@ impl Gpu {
     pub fn finish(&mut self) -> Result<()> {
         call!(self, finish())
     }
-    /// Whether everything launched is complete. See `Device::idle`.
-    #[allow(dead_code)] // until the pipeline uses it
+    /// Whether everything launched is complete, without waiting for it. CUDA
+    /// has no such question here yet and waits.
     pub(crate) fn idle(&mut self) -> Result<bool> {
-        call!(self, idle())
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(g) => g.finish().map(|()| true),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.idle(),
+        }
     }
 }
 

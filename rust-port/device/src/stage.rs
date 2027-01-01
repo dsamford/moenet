@@ -1522,18 +1522,24 @@ impl Engine {
     // `read_output` overwrites every byte or returns an error.
     fn read_floats_into(&mut self, base: u32, words: usize, mut out: Vec<f32>) -> Result<Vec<f32>> {
         out.resize(words, f32::NAN);
+        self.read_floats_to(base, &mut out)?;
+        Ok(out)
+    }
+
+    fn read_floats_to(&mut self, base: u32, out: &mut [f32]) -> Result<()> {
         // SAFETY: every f32 bit pattern is valid and padding-free. The
         // transfer borrows the vector exclusively until read finishes.
-        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), words * 4) };
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), size_of_val(out)) };
         self.gpu.read_output(self.arena, base as usize * 4, dst)?;
         #[cfg(target_endian = "big")]
-        for v in &mut out {
+        for v in &mut *out {
             *v = f32::from_bits(v.to_bits().swap_bytes());
         }
-        if !all_finite(&out) {
+        if !all_finite(out) {
             return Err("nonfinite GPU output".into());
         }
-        Ok(out)
+        Ok(())
     }
 }
 

@@ -181,6 +181,9 @@ pub(crate) struct Loaded {
     stride: usize,
     tile: usize,
     overlapped: bool,
+    /// Most frames on the way to a remote machine while it reads a prompt. 1:
+    /// one tile at a time.
+    window: u32,
     x: Vec<f32>,
     line: Line,
     chats: Chats,
@@ -505,7 +508,8 @@ impl Loaded {
             })
             .transpose()?;
         let known = (!many).then_some(p.tokens.len());
-        let links = remote::Links::open(&p, &mut stages, remote, policy.depth, known)?;
+        let window = pipeline.unwrap_or(moenet_reference::prefill::MAX_DEPTH);
+        let links = remote::Links::open(&p, &mut stages, remote, window, known)?;
         let stride = cfg.width * cfg.streams;
         Ok(Self {
             capacity,
@@ -525,6 +529,7 @@ impl Loaded {
             stride,
             tile: limits.max_rows,
             overlapped,
+            window,
             x: vec![0f32; stride * limits.max_rows],
             line: Line::new(state_bytes),
             chats: Chats::new(chat_bytes),
@@ -651,6 +656,7 @@ impl Loaded {
             stride,
             tile,
             overlapped,
+            window,
             x,
             ..
         } = self;
@@ -761,7 +767,8 @@ impl Loaded {
                 draft: draft.as_mut().map(|c| c.save(pos)).transpose()?,
             })
         };
-        if *overlapped {
+        let far = *window > 1 && !policy.framed() && remote::line::fits(stages);
+        if *overlapped || far {
             // Whole tiles keep the serial boundaries. The serial loop below takes
             // the last rows. For DFlash2 these fill its window and it captures
             // their features. MTP gets every earlier tile as it leaves the cards.
@@ -772,7 +779,10 @@ impl Loaded {
                 }
                 None => total,
             };
-            for stop in marks.iter().copied().filter(|&n| n < end).chain([end]) {
+            // Remote machines keep their states while the line stays filled.
+            let ahead = far && remote::Links::keeps_ahead(stages);
+            let stops = marks.iter().copied().filter(|&n| n < end && !ahead);
+            for stop in stops.chain([end]) {
                 if stop == pos {
                     continue;
                 }
@@ -799,7 +809,10 @@ impl Loaded {
                     }
                     Ok(Some((at, input)))
                 };
-                let done = |stage: &mut Segment, at: usize, rows: Vec<f32>| {
+                let done = |stage: &mut Segment,
+                            at: usize,
+                            rows: Vec<f32>,
+                            kept: Option<Vec<checkpoint::Saved>>| {
                     let n = rows.len() / stride;
                     if at != pos {
                         return Err("overlapped tiles left their order".into());
@@ -822,17 +835,30 @@ impl Loaded {
                     progress(pos, pos + n);
                     line.rows.extend_from_slice(chunk);
                     pos += n;
+                    if let Some(stages) = kept {
+                        line.add(Point {
+                            pos,
+                            stages,
+                            draft: draft.as_mut().map(|c| c.save(pos)).transpose()?,
+                        })?;
+                    }
                     Ok(std::mem::replace(&mut residual, rows))
                 };
-                if super::run_ahead() && Segment::has_boxes(stages) {
+                let mut done = done;
+                if far {
+                    let marks = if ahead { &marks[..] } else { &[] };
+                    remote::line::run(stages, *window, tile, marks, next, done)?;
+                } else if super::run_ahead() && Segment::has_boxes(stages) {
+                    let done = |s: &mut Segment, at, rows| done(s, at, rows, None);
                     Segment::overlap_ahead(stages, still, next, done)?;
                 } else {
+                    let done = |s: &mut Segment, at, rows| done(s, at, rows, None);
                     Segment::overlap(stages, next, done)?;
                 }
                 if pos < stop {
                     finish!(vec![], Stop::Cancelled, start.elapsed(), String::new());
                 }
-                if marks.contains(&pos) {
+                if marks.contains(&pos) && !line.holds(pos) {
                     save(&mut line, stages, draft, pos)?;
                 }
             }
