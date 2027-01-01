@@ -157,7 +157,7 @@ if (command === 'probe') {
   assert.ok(q.shards.every(isAbsolute) && q.rollback === 7);
   // The coordinator's card also holds the blocks around the routed layers.
   const room = q.stage.device.budget_mib - (q.whole ? 7024 : 1024);
-  assert.ok(!q.whole || room >= 0, 'insufficient device budget');
+  if (q.whole && room < 0) bad(Error('insufficient device budget'));
   const most = Math.max(Math.floor(room / 1700), 0);
   const ends = ROUTED.map((_, l) => q.whole && l ? l : Math.min(l + most, 28));
   console.log(JSON.stringify({reach: q.capacities.flatMap(capacity => q.rows.map(rows => ({capacity, rows, ends})))}));
