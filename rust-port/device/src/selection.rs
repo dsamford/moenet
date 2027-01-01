@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 /// ends at 16. `online` and `precise` write other last bits. `scan`, `short`
 /// and `pack` have no proven gain.
 #[allow(dead_code)]
-pub(crate) const GFX1201: &str = "all,joined,beside,wide,ahead,many";
+pub(crate) const GFX1201: &str = "all,joined,beside,wide,ahead,many,near";
 
 fn parse(value: Option<&str>) -> Result<bool, String> {
     match value {
