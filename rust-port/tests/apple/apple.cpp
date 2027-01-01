@@ -18,6 +18,8 @@
 //   APPLE_EMULATED_THREADS  CPU threads, default 4
 //   APPLE_EMULATED_CACHE    folder for compiled kernels
 //   APPLE_EMULATED_BATTERY  not on mains power
+//   APPLE_EMULATED_EDIT     OLD=>NEW, changes the first OLD in the kernels: for
+//                           planted errors, to see that the tests find them
 //   APPLE_EMULATED_TRACE    print every launch
 #define MN_RUNTIME
 #include "msl.hpp"
@@ -651,8 +653,15 @@ ON(Device, "newLibraryWithSource:options:error:", Id, String *source, Options *o
         if (options->fast) throw std::runtime_error("fast math isn't emulated");
         if (std::getenv("APPLE_EMULATED_TILE16") && has("#define MOENET_MPP_ROWS 8\n") && has("#define MOENET_APPLE_MATRIX 10\n"))
             throw std::runtime_error("8 rows refused by the test");
+        std::string text = source->text;
+        const std::string edit = setting("APPLE_EMULATED_EDIT", "");
+        if (const size_t arrow = edit.find("=>"); arrow != edit.npos && !has("moenet_count")) {
+            const size_t at = text.find(edit.substr(0, arrow));
+            if (at == text.npos) stop("APPLE_EMULATED_EDIT isn't in the kernels");
+            text.replace(at, arrow, edit.substr(arrow + 2));
+        }
         auto *l = new Library;
-        l->so = compile(source->text, *options);
+        l->so = compile(text, *options);
         return l;
     } catch (const std::exception &e) {
         *error = autorelease(new Error(e.what()));
