@@ -67,6 +67,7 @@ pub fn grid(p:&[u32]) -> (out:Option<(u32,u32)>)
 /// Each output has an exact inverse writer in one of two eight-row fragments.
 /// The warp maps its 32 lanes and eight result registers to 256 distinct
 /// output positions. Relative addresses are in FP32 words.
+#[verifier::rlimit(40)]
 pub proof fn writer(cta:int,tid:int,half:int,reg:int)
     requires 0<=cta<4096, 0<=tid<128, 0<=half<2, 0<=reg<4,
     ensures ({
