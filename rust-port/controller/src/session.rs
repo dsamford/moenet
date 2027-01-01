@@ -14,18 +14,19 @@ use moenet_transport::verify;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::{Child, ChildStdin, Command},
-    sync::{mpsc, watch},
+    sync::watch,
     time::{sleep, timeout},
 };
 
@@ -108,6 +109,12 @@ struct Candidate {
 struct Chosen {
     all: Vec<Candidate>,
     ranges: Vec<plan::Range>,
+}
+
+impl Chosen {
+    fn chain(&self) -> Vec<(&str, usize, usize)> {
+        self.ranges.iter().map(|r| (self.all[r.worker].id.as_str(), r.first, r.end)).collect()
+    }
 }
 
 /// Connected workers with a fitting offer. The others are named with a reason,
@@ -266,45 +273,71 @@ async fn once(folder: &Path, s: &Session, next: Option<Chosen>, stop: &mut watch
     // `wait` would close it, and that means stop.
     let stdin = child.stdin.take();
     let log = child.stderr.take().ok_or("no log from the engine")?;
-    let (lost, mut losses) = mpsc::channel(1);
+    let broken = Arc::new(Broken::default());
     let serving = Arc::new(AtomicBool::new(false));
-    let log = tokio::spawn(follow(log, lost, serving.clone()));
+    let log = tokio::spawn(follow(log, broken.clone(), serving.clone()));
     let next = tokio::select! {
         r = child.wait() => {
             let _ = timeout(Duration::from_secs(5), log).await;
             return Err(format!("the engine ended with {}", r?).into());
         }
         _ = stop.wait_for(|s| *s) => None,
-        c = replacement(folder, s, &chosen, &mut losses) => Some(c),
+        c = replacement(folder, s, &chosen, &broken) => Some(c),
     };
-    finish(&mut child, stdin, serving.load(Ordering::Relaxed)).await?;
+    let serving = serving.load(Ordering::Relaxed);
+    if !finish(&mut child, stdin, serving).await? {
+        // After a lost worker, and while it loads, an engine often can't end
+        // without an error. It has ended, and that is enough here.
+        if next.is_none() && serving {
+            return Err(Final("the engine didn't end in order".into()).into());
+        }
+        eprintln!("moenet_warning,the engine ended with an error");
+    }
     let _ = timeout(Duration::from_secs(5), log).await;
     eprintln!("moenet_session,{}", if next.is_some() { "changed" } else { "ok" });
     Ok(next)
 }
 
-/// Ends only with a better chain, after a worker was lost and stayed away.
-/// Until then the engine keeps its layers, and uses the old links again once
-/// the worker is back.
-async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, losses: &mut mpsc::Receiver<()>) -> Chosen {
+/// The ranges whose links are down, by their first block. The number counts
+/// the engine's messages about it since the link last worked.
+type Broken = Mutex<BTreeMap<u32, u32>>;
+
+/// Ends only with another chain, for a worker that was lost and stays away or
+/// refuses its part now. Until then the engine keeps its layers, and uses the
+/// old links again once it can.
+async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broken) -> Chosen {
+    let mut since = None;
     loop {
-        if losses.recv().await.is_none() {
-            return std::future::pending().await;
-        }
-        let mut since = Instant::now();
-        loop {
-            match all_here(folder, chosen).await {
-                Ok(true) => break,
-                Ok(false) if since.elapsed() > AWAY => {
-                    if let Ok(c) = prepare(folder, s, &chosen.all).await {
-                        return c;
-                    }
-                    since = Instant::now();
-                }
-                _ => (),
+        sleep(LOOK).await;
+        // The engine opens links only for a request. So the first message
+        // says that a link ended. Another one says that for 30 s it couldn't
+        // open it again, whether the worker is connected or not.
+        let refused = match broken.lock().unwrap().values().max() {
+            None => {
+                since = None;
+                continue;
             }
-            sleep(LOOK).await;
+            Some(n) => *n > 1,
+        };
+        let gone = match all_here(folder, chosen).await {
+            Ok(true) => {
+                since = None;
+                false
+            }
+            Ok(false) => since.get_or_insert_with(Instant::now).elapsed() > AWAY,
+            Err(_) => continue,
+        };
+        if !refused && !gone {
+            continue;
         }
+        match prepare(folder, s, &chosen.all).await {
+            // Loading everything again for the same chain helps nobody.
+            Ok(c) if c.chain() != chosen.chain() => return c,
+            Ok(_) => eprintln!("moenet_waiting,there is no better chain than the present one"),
+            Err(e) => eprintln!("moenet_waiting,{e}"),
+        }
+        since = None;
+        broken.lock().unwrap().values_mut().for_each(|n| *n = 1);
     }
 }
 
@@ -344,8 +377,8 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate]) -> Result<Chosen
 }
 
 /// The engine ends its links in order. It is never killed: a card may be
-/// working.
-async fn finish(child: &mut Child, stdin: Option<ChildStdin>, serving: bool) -> Result<()> {
+/// working. False if it reported an error.
+async fn finish(child: &mut Child, stdin: Option<ChildStdin>, serving: bool) -> Result<bool> {
     drop(stdin);
     if !serving {
         // While it loads, it doesn't look at its input yet.
@@ -353,16 +386,14 @@ async fn finish(child: &mut Child, stdin: Option<ChildStdin>, serving: bool) -> 
     }
     loop {
         match timeout(STABLE, child.wait()).await {
-            Ok(r) => {
-                return if r?.success() { Ok(()) } else { Err(Final("the engine didn't end in order".into()).into()) }
-            }
+            Ok(r) => return Ok(r?.success()),
             Err(_) => eprintln!("moenet_waiting,the engine still works"),
         }
     }
 }
 
 /// The engine's log goes to ours. Long lines are cut.
-async fn follow(log: impl tokio::io::AsyncRead + Unpin, lost: mpsc::Sender<()>, serving: Arc<AtomicBool>) {
+async fn follow(log: impl tokio::io::AsyncRead + Unpin, broken: Arc<Broken>, serving: Arc<AtomicBool>) {
     let mut log = BufReader::new(log);
     let mut line = vec![];
     while let Ok(1..) = (&mut log).take(4096).read_until(b'\n', &mut line).await {
@@ -372,9 +403,11 @@ async fn follow(log: impl tokio::io::AsyncRead + Unpin, lost: mpsc::Sender<()>, 
             serving.store(true, Ordering::Relaxed);
             eprintln!("moenet_serving,{}", address.trim_end());
         }
-        if text.starts_with("remote_lost,") {
-            // One waiting message is enough.
-            let _ = lost.try_send(());
+        let first = |s: &str| s.split(',').next().and_then(|n| n.trim_end().parse().ok());
+        if let Some(first) = text.strip_prefix("remote_lost,").and_then(first) {
+            *broken.lock().unwrap().entry(first).or_default() += 1;
+        } else if let Some(first) = text.strip_prefix("remote_back,").and_then(first) {
+            broken.lock().unwrap().remove(&first);
         }
         line.clear();
     }

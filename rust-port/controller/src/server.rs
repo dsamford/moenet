@@ -739,7 +739,7 @@ async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>)
     let mut check = Instant::now();
     loop {
         if job.is_none() && Instant::now() >= check {
-            check = Instant::now() + MINUTE;
+            check = Instant::now() + MINUTE.min(left(&shown)?);
             let new = online.hub.borrow().renewal(online.code, &shown);
             if let Some(new) = new.unwrap_or_else(|e| { eprintln!("moenet_warning,{e}"); None }) {
                 let certificate = new.certificate.clone();
@@ -751,7 +751,7 @@ async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>)
                     shown = crypto::cert_der(&certificate)?;
                     online.hub.borrow_mut().renewed(online.code, certificate)?;
                 } else {
-                    check = Instant::now() + HOUR;
+                    check = Instant::now() + HOUR.min(left(&shown)?);
                 }
             }
             // `tls::Late` let it in only for a new one.
@@ -781,7 +781,12 @@ async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>)
                 online.hub.borrow_mut().registry.free(online.code, online.session);
                 incoming = Box::pin(message(r));
             }
+            // No work for an expired worker, also if it expires while connected.
             Some(mut j) = queue.recv(), if job.is_none() => match &j.ask {
+                Some(_) if crypto::in_force(&shown).is_err() => {
+                    let _ = put(&mut j.local, &json!({"error": link::RENEWING})).await;
+                    return Err("the worker's certificate has expired".into());
+                }
                 Some(open) => {
                     put(&mut w, open).await?;
                     job = Some((j, Instant::now() + PREPARE));
@@ -798,6 +803,12 @@ async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>)
             _ = beat.tick(), if job.is_none() => wire::beat(&mut w).await?,
         }
     }
+}
+
+/// Until the certificate ends, and a second more.
+fn left(cert: &[u8]) -> Result<Duration> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    Ok(Duration::from_secs(crypto::end(cert)?.saturating_sub(now) + 1))
 }
 
 /// The local program and the worker check every byte themselves. This only
