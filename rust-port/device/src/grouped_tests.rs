@@ -101,6 +101,7 @@ fn engine(max_rows: usize) -> Result<Engine> {
         taps: None,
         ggml: false,
         dispatches: 0,
+        chain: None,
         fusion: super::graph::Fusion::All,
         matrix: native,
     })
@@ -109,12 +110,12 @@ fn engine(max_rows: usize) -> Result<Engine> {
 #[test]
 #[ignore = "requires idle native GPU"]
 fn native_grouped_products() -> Result<()> {
-    let mut e = engine(40)?;
+    let mut e = engine(300)?;
     let (arena, native) = (e.arena, e.matrix);
     let s = e.s;
     for kind in [DType::Int8Rotated, DType::Int8Group] {
         let rotated = kind == DType::Int8Rotated;
-        for (k, n) in [(128, 77), (768, 72), (1536, 80), (3072, 64), (3072, 144)] {
+        for (k, n) in [(128, 77), (768, 72), (768, 96), (1536, 80), (3072, 64), (3072, 144)] {
             let w = rows(kind, k, n);
             let shape = Shape {
                 name: "tail",
@@ -130,7 +131,7 @@ fn native_grouped_products() -> Result<()> {
                 }
                 e.matrix = matrix;
                 let m = e.upload(&shape, id, &data, None)?;
-                for count in [1, 2, 4, 5, 8, 9, 16, 17, 33, 40] {
+                for count in [1, 2, 4, 5, 8, 9, 16, 17, 33, 40, 64, 65, 128, 131, 300] {
                     let x = input(count * k);
                     let (codes, steps, sums) = expected(&w, &x, rotated);
                     let what = format!("kind {id} k {k} n {n} rows {count} matrix {matrix}");

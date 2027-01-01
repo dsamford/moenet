@@ -5,6 +5,22 @@ use super::*;
 use moenet_reference::prefill::{coordinator_rows, CoordinatorBatch, MAX_DEPTH};
 use std::ops::Range;
 
+/// Prompt rows for a plan without a tile. Every block of a local AMD target
+/// then runs at the widest tile that fits all device budgets. Remote stages,
+/// an explicit pipeline or coordinator width, Flash and other backends keep
+/// the 16-row frame. The caller checks that one itself, and its error reaches
+/// the user.
+pub(super) fn choose(candidate: bool, mut fits: impl FnMut(usize) -> bool) -> usize {
+    const FRAME: usize = 16;
+    if !candidate {
+        return FRAME;
+    }
+    [256, 128, 64]
+        .into_iter()
+        .find(|&rows| fits(rows))
+        .unwrap_or(FRAME)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Prompt {
     pub(super) frame: u32,
@@ -69,6 +85,13 @@ pub(super) fn checkpoints(
             .collect(),
         None => (pos + 1..=pos + rows).filter(wanted).collect(),
     }
+}
+
+/// Last position of an overlapped prefill that leaves at least `window`
+/// rows, in the tiles of a serial prompt, for a drafter.
+pub(super) fn overlap_end(total: usize, tile: usize, window: usize) -> usize {
+    let early = total.saturating_sub(window);
+    early - early % tile
 }
 
 // Return local layer indices, absolute positions and row counts. A stage
@@ -221,6 +244,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn automatic_rows_take_the_widest_tile_that_fits() {
+        for (largest, want) in [(4096, 256), (255, 128), (64, 64), (63, 16), (0, 16)] {
+            assert_eq!(choose(true, |rows| rows <= largest), want);
+        }
+        assert_eq!(choose(false, |_| unreachable!()), 16);
+    }
+
+    #[test]
+    fn a_helper_on_the_drafts_card_counts_against_its_room() {
+        let gib = |n: u64| n << 30;
+        let card = |index: u64, n: u64| json!({"backend":"hip","index":index,"product":"x","budget_mib":n*1024});
+        let stage: Stage = serde_json::from_value(json!({"first":0,"end":40,"device":card(0,28),
+        "helpers":[{"device":card(1,28),"blocks":{}}]}))
+        .unwrap();
+        let draft = |index| -> crate::stage::draft::speculate::Options {
+            serde_json::from_value(json!({"device":card(index,5),"depth":3,"checkpoint":"/mtp"}))
+                .unwrap()
+        };
+        let stages = [stage];
+        // The helper needs 20 GiB at 128 rows and 24 GiB at 256. 28 are free.
+        let target = |rows: usize| vec![vec![gib(1), gib(if rows == 256 { 24 } else { 20 })]];
+        let choose = |d: &crate::stage::draft::speculate::Options| {
+            choose(true, |rows| {
+                d.beside(&stages, &target(rows), gib(28)).is_ok()
+            })
+        };
+        assert_eq!(choose(&draft(1)), 128);
+        assert_eq!(choose(&draft(0)), 256);
+        assert_eq!(choose(&draft(2)), 256);
+        let d = draft(1);
+        assert!(d
+            .beside(&stages, &[vec![u64::MAX, gib(24)]], gib(28))
+            .is_err());
+        assert!(d.beside(&stages, &[vec![0, gib(23)]], gib(28)).is_ok());
+        assert!(d.beside(&stages, &[vec![0, gib(23) + 1]], gib(28)).is_err());
+    }
+
+    #[test]
+    fn a_plan_without_a_tile_is_only_for_generation() {
+        let plan: Plan = serde_json::from_str(
+            r#"{"family":"nano","shards":[{"file":"a","sha256":"b"}],"stages":[],"tokens":[1]}"#,
+        )
+        .unwrap();
+        assert_eq!(plan.tile, 0);
+        assert!(topology(&plan, Family::Nano).is_err());
+    }
+
+    #[test]
     fn require_an_explicit_nano_window_for_wider_prompts() -> Result<()> {
         for f in [Family::Nano, Family::Flash] {
             for tile in [8, 16, 64, 512] {
@@ -271,6 +342,18 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn overlap_leaves_the_complete_drafter_window_in_serial_tiles() {
+        for tile in [8, 16, 64, 128, 256, 4096] {
+            for total in [1, 2047, 2048, 2049, 2303, 2304, 2305, 32768, 131071] {
+                let end = overlap_end(total, tile, 2048);
+                assert!(end.is_multiple_of(tile) && end < total);
+                assert!(end == 0 || total - end >= 2048);
+                assert!(total - end < 2048 + tile || end == 0);
+            }
+        }
     }
 
     #[test]

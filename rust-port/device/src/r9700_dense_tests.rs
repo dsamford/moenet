@@ -110,7 +110,13 @@ fn pack_q8(gpu: &mut Gpu, raw: &[u8], blocks: u32) -> Result<u32> {
     // Include both a nonzero target offset and a multi-panel launch.
     let mut p = [0; 32];
     p[1] = blocks;
-    for input in [&raw[..chunk], &raw[chunk..]] {
+    // A group moves 16 blocks: two panels for an odd multiple of eight.
+    let split = if blocks.is_multiple_of(16) {
+        chunk
+    } else {
+        2 * chunk
+    };
+    for input in [&raw[..split], &raw[split..]] {
         if input.is_empty() {
             continue;
         }
@@ -128,7 +134,13 @@ fn pack_q8(gpu: &mut Gpu, raw: &[u8], blocks: u32) -> Result<u32> {
 #[ignore = "requires an idle gfx1201 GPU with the HIP test image"]
 fn gfx1201_packed_q8_dense() -> Result<()> {
     let mut gpu = device()?;
-    for (k, n, maximum) in [(512u32, 16u32, 4096u32), (3072, 80, 65), (5632, 112, 65)] {
+    for (k, n, maximum) in [
+        (512u32, 16u32, 4096u32),
+        (768, 64, 33),
+        (1536, 272, 257),
+        (3072, 80, 129),
+        (5632, 112, 65),
+    ] {
         let blocks = k / 32;
         let stride = n + 13;
         let mut raw = vec![0; (n * blocks * 34) as usize];
@@ -168,7 +180,8 @@ fn gfx1201_packed_q8_dense() -> Result<()> {
             &pack,
         )?;
         for rows in [
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 4095, 4096,
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 127, 128,
+            129, 255, 256, 257, 4095, 4096,
         ] {
             if rows > maximum {
                 continue;
@@ -206,6 +219,75 @@ fn gfx1201_packed_q8_dense() -> Result<()> {
                         &reference,
                         &actual,
                         &format!("{name} K={k} N={n} rows={rows} live={live} act={activate}"),
+                    );
+                }
+                if rows <= 16 {
+                    let actual = capture(
+                        &mut gpu,
+                        "amd_dense_ahead",
+                        (cols, 128),
+                        (arena, packed),
+                        &p,
+                        out,
+                    )?;
+                    exact(
+                        &reference,
+                        &actual,
+                        &format!("amd_dense_ahead K={k} N={n} rows={rows}"),
+                    );
+                }
+                // Two groups past the last row must not write.
+                let wide = crate::matrix_bounds::wide_grid(n, rows).unwrap() + 2;
+                let actual = capture(
+                    &mut gpu,
+                    "amd_dense_wide",
+                    (wide, 256),
+                    (arena, packed),
+                    &p,
+                    out,
+                )?;
+                exact(
+                    &reference,
+                    &actual,
+                    &format!("amd_dense_wide K={k} N={n} rows={rows} act={activate}"),
+                );
+                // The same product as up to four outputs, each dense.
+                if activate == 0 && stride > n {
+                    let ends = [16, 16.max(n / 32 * 16), n.max(32) - 16, n].map(|e| e.min(n));
+                    let mut q = p;
+                    q[20..24].copy_from_slice(&ends);
+                    let mut at = p[1];
+                    for i in 0..4 {
+                        q[24 + i] = at;
+                        at += rows * (ends[i] - if i == 0 { 0 } else { ends[i - 1] });
+                    }
+                    let mut pair = Vec::new();
+                    for (name, grid) in [
+                        ("amd_dense_joined", (cols * rows.div_ceil(32), 128)),
+                        ("amd_joined_wide", (wide, 256)),
+                    ] {
+                        q[19] = 32;
+                        pair.push(capture(&mut gpu, name, grid, (arena, packed), &q, out)?);
+                    }
+                    if rows <= 16 {
+                        let got = capture(
+                            &mut gpu,
+                            "amd_joined_ahead",
+                            (cols, 128),
+                            (arena, packed),
+                            &q,
+                            out,
+                        )?;
+                        exact(
+                            &pair[0],
+                            &got,
+                            &format!("amd_joined_ahead K={k} rows={rows}"),
+                        );
+                    }
+                    exact(
+                        &pair[0],
+                        &pair[1],
+                        &format!("amd_joined_wide K={k} N={n} rows={rows}"),
                     );
                 }
             }
@@ -323,7 +405,7 @@ fn gfx1201_short_vocabulary() -> Result<()> {
 #[ignore = "requires an idle gfx1201 GPU with the HIP test image"]
 fn gfx1201_gate_and_routing() -> Result<()> {
     let mut gpu = device()?;
-    let max = 33u32;
+    let max = 65u32;
     for k in [3072u32, 5632] {
         let weights = floats(512 * k, 17, 6.3e-12);
         let gate = gpu.alloc_weight(weights.len())?;
@@ -336,7 +418,7 @@ fn gfx1201_gate_and_routing() -> Result<()> {
         let out = (p[1], (max + 4) * 512);
         let arena = gpu.alloc((out.0 + out.1 + GUARD) as usize * 4)?;
         gpu.write(arena, p[0] as usize * 4, &floats(max * k, 123, 4.4e-10))?;
-        for rows in [1, 3, 4, 5, 15, 16, 17, 31, 32, 33] {
+        for rows in [1, 3, 4, 5, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
             p[13] = rows;
             let reference = capture(
                 &mut gpu,
@@ -356,6 +438,15 @@ fn gfx1201_gate_and_routing() -> Result<()> {
                 out,
             )?;
             exact(&reference, &actual, &format!("FP32 gate K={k} rows={rows}"));
+            let actual = capture(
+                &mut gpu,
+                "amd_router_wide",
+                (32 * rows.div_ceil(32) + 2, 256),
+                (arena, gate),
+                &p,
+                out,
+            )?;
+            exact(&reference, &actual, &format!("wide gate K={k} rows={rows}"));
         }
     }
 
@@ -520,5 +611,131 @@ fn gfx1201_mx_expert_layout() -> Result<()> {
             exact(&reference, &got, "MXFP4 expert projection");
         }
     }
+    Ok(())
+}
+
+// Times of the old and the wide products at Nano's shapes. Generated
+// weights and inputs; every launch is repeated without a wait between.
+#[test]
+#[ignore = "timing on an idle gfx1201 GPU with the HIP test image"]
+fn gfx1201_wide_products_timing() -> Result<()> {
+    let mut gpu = device()?;
+    for (k, n) in [
+        (3072u32, 18528u32),
+        (1536, 3072),
+        (4096, 3072),
+        (3072, 9216),
+        (3072, 4096),
+    ] {
+        let size = n * (k / 32) * 34;
+        let mut raw = floats(size / 4, 77, 1.);
+        // Scales of a normal size: the upper byte of each pair of bytes.
+        for b in raw.chunks_exact_mut(2) {
+            b[1] = 0x1c | b[1] & 3;
+        }
+        let w = gpu.alloc_weight(raw.len())?;
+        gpu.write(w, 0, &raw)?;
+        let arena = gpu.alloc((1024 * (k + n + k / 4 + k / 32)) as usize * 4)?;
+        let mut p = [0; 32];
+        p[2] = 1024 * (k + n);
+        p[3] = p[2] + 1024 * (k / 4);
+        p[1] = 1024 * k;
+        p[4..8].copy_from_slice(&[k, n, n, 8]);
+        p[11] = 1;
+        gpu.write(arena, 0, &floats(1024 * k, 42, 4.1e-10))?;
+        for rows in [1024u32, 512, 256, 128, 64, 33, 32, 16, 4] {
+            p[13] = rows;
+            p[19] = if rows > 16 { 32 } else { 16 };
+            let blocks = rows * (k / 32);
+            gpu.launch("pack_codes", blocks.div_ceil(8), 256, arena, w, &{
+                let mut q = [0; 32];
+                q[1] = p[2];
+                q[2] = p[3];
+                q[3] = blocks;
+                q
+            })?;
+            let old = crate::matrix_bounds::packed_grid(n, rows, rows > 16).unwrap();
+            let wide = super::r9700::unfilled(crate::matrix_bounds::wide_grid(n, rows).unwrap());
+            time(
+                &mut gpu,
+                &format!("dense {k}x{n}"),
+                rows,
+                arena,
+                w,
+                &p,
+                [
+                    ("amd_dense", old, 128),
+                    (
+                        if rows > 16 {
+                            "amd_dense"
+                        } else {
+                            "amd_dense_ahead"
+                        },
+                        old,
+                        128,
+                    ),
+                    ("amd_dense_wide", wide, 256),
+                ],
+            )?;
+        }
+    }
+    let k = 3072;
+    let gate = gpu.alloc_weight(512 * k as usize * 4)?;
+    gpu.write(gate, 0, &floats(512 * k, 17, 6.3e-12))?;
+    let arena = gpu.alloc(1024 * (k + 512) as usize * 4)?;
+    gpu.write(arena, 0, &floats(1024 * k, 42, 4.1e-10))?;
+    let mut p = [0; 32];
+    p[1] = 1024 * k;
+    p[4..7].copy_from_slice(&[k, 512, 512]);
+    p[11] = 1;
+    for rows in [1024u32, 512, 256, 128, 64, 33, 32, 16, 4] {
+        p[13] = rows;
+        let wide = super::r9700::unfilled(rows.div_ceil(32) * 32);
+        time(
+            &mut gpu,
+            "router",
+            rows,
+            arena,
+            gate,
+            &p,
+            [
+                ("amd_router_project", rows.div_ceil(4) * 128, 128),
+                ("amd_router_project", rows.div_ceil(4) * 128, 128),
+                ("amd_router_wide", wide, 256),
+            ],
+        )?;
+    }
+    gpu.finish()
+}
+
+fn time(
+    gpu: &mut Gpu,
+    label: &str,
+    rows: u32,
+    arena: u32,
+    weights: u32,
+    p: &[u32; 32],
+    kernels: [(&str, u32, u32); 3],
+) -> Result<()> {
+    let mut us = [[0f64; 7]; 3];
+    for trial in 0..8 {
+        for which in 0..3 {
+            let i = (trial + which) % 3;
+            let (name, groups, threads) = kernels[i];
+            let start = std::time::Instant::now();
+            for _ in 0..8 {
+                gpu.launch(name, groups, threads, arena, weights, p)?;
+            }
+            gpu.finish()?;
+            if trial > 0 {
+                us[i][trial - 1] = start.elapsed().as_secs_f64() * 125_000.;
+            }
+        }
+    }
+    us.iter_mut().for_each(|t| t.sort_by(f64::total_cmp));
+    eprintln!(
+        "{label} rows {rows} us now {:.1} again or ahead {:.1} wide {:.1}",
+        us[0][3], us[1][3], us[2][3]
+    );
     Ok(())
 }

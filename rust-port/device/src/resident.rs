@@ -50,7 +50,12 @@ impl Upload {
             && !paging
             && t.m == 1
             && t.k > 0
-            && t.k.is_multiple_of(512)
+            // The latent rows of 768 come with the wide kernels.
+            && t.k.is_multiple_of(if engine.gpu.gfx1201(crate::driver::r9700::WIDE) {
+                256
+            } else {
+                512
+            })
             && t.n > 0
             && t.n.is_multiple_of(16);
         let amd_mx = engine.matrix

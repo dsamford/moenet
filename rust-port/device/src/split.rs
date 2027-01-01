@@ -620,6 +620,7 @@ mod tests {
                 ggml: false,
                 dispatches: 0,
                 fusion: Default::default(),
+                chain: None,
                 matrix: false,
             })
         };

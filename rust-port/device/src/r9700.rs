@@ -16,38 +16,60 @@ pub(crate) const EXPERTS: u16 = 256;
 pub(crate) const SHORT: u16 = 512;
 // One packed matrix for the six products of a recurrent mixer. Same bits, opt-in until qualified.
 pub(crate) const JOINED: u16 = 1024;
+// Products in tiles of 128 or 32 rows for wide batches. Same bits, opt-in until qualified.
+pub(crate) const WIDE: u16 = 32768;
+// Attention in one launch per row with a running softmax. Other last bits, opt-in until qualified.
+pub(crate) const ONLINE: u16 = 8192;
+// The same with about 22 instead of 11 bits for the query and the shares.
+pub(crate) const PRECISE: u16 = 16384;
+// Mixer and routed experts of a block at the same time. Same bits, opt-in until qualified.
+pub(crate) const BESIDE: u16 = 2048;
 const ALL: u16 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
+
+#[cfg(any(feature = "hip", test))]
+fn items(value: &str) -> Option<u16> {
+    value.split(',').try_fold(0, |flags, item| {
+        let bit = match item {
+            "experts" => EXPERTS,
+            "matrix" => MATRIX,
+            "attention" => ATTENTION,
+            "index" => INDEX,
+            "recurrent" => RECURRENT,
+            "router" => ROUTER,
+            "dense" => DENSE,
+            "vocab" => VOCAB,
+            "reuse" => REUSE,
+            "short" => SHORT,
+            "joined" => JOINED,
+            "online" => ONLINE,
+            "precise" => PRECISE,
+            "wide" => WIDE,
+            "beside" => BESIDE,
+            _ => return None,
+        };
+        (flags & bit == 0).then_some(flags | bit)
+    })
+}
 
 #[cfg(any(feature = "hip", test))]
 fn parse(value: &str) -> Option<u16> {
     match value {
         "off" => Some(0),
         "all" => Some(ALL),
-        "all,short" => Some(ALL | SHORT),
-        "all,joined" => Some(ALL | JOINED),
-        "all,short,joined" => Some(ALL | SHORT | JOINED),
-        _ => value
-            .split(',')
-            .try_fold(0, |flags, item| {
-                let bit = match item {
-                    "experts" => EXPERTS,
-                    "matrix" => MATRIX,
-                    "attention" => ATTENTION,
-                    "index" => INDEX,
-                    "recurrent" => RECURRENT,
-                    "router" => ROUTER,
-                    "dense" => DENSE,
-                    "vocab" => VOCAB,
-                    "reuse" => REUSE,
-                    "short" => SHORT,
-                    "joined" => JOINED,
-                    _ => return None,
-                };
-                (flags & bit == 0).then_some(flags | bit)
-            })
+        // Everything qualified plus any of the opt-in items.
+        _ if value.starts_with("all,") => {
+            let extra = items(&value[4..])?;
+            (extra & !(SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE) == 0)
+                .then_some(ALL | extra)
+                .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0)
+        }
+        _ => items(value)
             .filter(|bits| bits & REUSE == 0 || bits & (DENSE | VOCAB) != 0)
             .filter(|bits| bits & SHORT == 0 || bits & VOCAB != 0)
-            .filter(|bits| bits & JOINED == 0 || bits & DENSE != 0),
+            .filter(|bits| bits & JOINED == 0 || bits & DENSE != 0)
+            .filter(|bits| bits & ONLINE == 0 || bits & ATTENTION != 0)
+            .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0)
+            .filter(|bits| bits & WIDE == 0 || bits & (DENSE | ROUTER) != 0),
     }
 }
 
@@ -70,6 +92,27 @@ pub(super) fn initialize() -> Result<(), String> {
         })
         .clone()
         .map(|_| ())
+}
+
+/// Above these row counts the wide kernels are faster: the dense products
+/// in tiles of 128 rows, the router projection in tiles of 32.
+pub(crate) const WIDE_ROWS: u32 = 64;
+pub(crate) const WIDE_ROUTER_ROWS: u32 = 32;
+
+/// A launch that just fills the card (256 groups of 256 threads) starts
+/// about 20 us late. One idle group avoids it.
+pub(crate) fn unfilled(groups: u32) -> u32 {
+    groups + u32::from((253..=256).contains(&groups))
+}
+
+/// Whether this process asked for a profile, before any device is open.
+pub(crate) fn requested(bit: u16) -> bool {
+    #[cfg(feature = "hip")]
+    if initialize().is_ok() {
+        return matches!(PROFILE.get(), Some(Ok(flags)) if flags & bit != 0);
+    }
+    let _ = bit;
+    false
 }
 
 impl super::Gpu {
@@ -103,10 +146,29 @@ mod tests {
         assert_eq!(parse("all,joined"), Some(ALL | JOINED));
         assert_eq!(parse("all,short,joined"), Some(ALL | SHORT | JOINED));
         assert_eq!(parse("dense,joined"), Some(DENSE | JOINED));
-        assert_eq!(ALL & (SHORT | JOINED), 0);
+        assert_eq!(parse("all,wide"), Some(ALL | WIDE));
+        assert_eq!(parse("all,joined,wide"), Some(ALL | JOINED | WIDE));
+        assert_eq!(parse("router,wide"), Some(ROUTER | WIDE));
+        assert_eq!(parse("all,joined,online"), Some(ALL | JOINED | ONLINE));
+        assert_eq!(parse("attention,online"), Some(ATTENTION | ONLINE));
+        assert_eq!(parse("all,beside"), Some(ALL | BESIDE));
+        assert_eq!(parse("all,joined,beside"), Some(ALL | JOINED | BESIDE));
+        assert_eq!(parse("beside"), Some(BESIDE));
+        assert_eq!(
+            parse("all,short,joined,online,precise,wide,beside"),
+            Some(ALL | SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE)
+        );
+        assert_eq!(ALL & (SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE), 0);
         for invalid in [
             "",
             "all,index",
+            "all,",
+            "all,all",
+            "online",
+            "dense,online",
+            "all,precise",
+            "all,online,online",
+            "all,beside,beside",
             "matrix,",
             "matrix,matrix",
             "indexer",
@@ -116,6 +178,8 @@ mod tests {
             "dense,short",
             "joined",
             "vocab,joined",
+            "wide",
+            "matrix,wide",
             "vocab,short,short",
         ] {
             assert_eq!(parse(invalid), None);

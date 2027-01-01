@@ -17,6 +17,8 @@ use moenet_reference::{
 use serde::Deserialize;
 #[path = "../../attention_bounds.rs"]
 mod attention_bounds;
+#[path = "beside.rs"]
+mod beside;
 #[path = "border.rs"]
 mod border;
 pub(crate) use border::Borders;
@@ -46,7 +48,10 @@ use split::Split;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Deserialize)]
+/// Free device bytes that no budget may claim.
+const HEADROOM: u64 = 2 << 30;
+
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Card {
     backend: String,
@@ -68,6 +73,35 @@ impl Card {
         self.check(&gpu, multi, seen)?;
         Ok(gpu)
     }
+    fn same(&self, other: &Self) -> bool {
+        self.backend == other.backend && self.index == other.index
+    }
+    /// A draft opens after the target has loaded, and its whole budget must
+    /// still be free then. `target` lists the bytes on every card of the
+    /// target, helpers included. `room` is what a budget may use before.
+    fn admit_beside<'a>(
+        &self,
+        target: impl IntoIterator<Item = (&'a Card, u64)>,
+        room: u64,
+    ) -> Result<()> {
+        let used = target
+            .into_iter()
+            .filter(|(card, _)| self.same(card))
+            .try_fold(0u64, |sum, (_, n)| sum.checked_add(n))
+            .ok_or("target size overflow")?;
+        let left = room.saturating_sub(self.budget()?);
+        if used > left {
+            return Err(format!(
+                "the target needs {used} bytes on the draft's card, {left} are left beside the draft budget"
+            ));
+        }
+        Ok(())
+    }
+    /// Free bytes that a budget may use now, when the driver reports them.
+    fn room(&self) -> Result<Option<u64>> {
+        let free = Gpu::open(&self.backend, self.index)?.free_bytes();
+        Ok(free.map(|n| n.saturating_sub(HEADROOM)))
+    }
     fn check(&self, gpu: &Gpu, multi: bool, seen: &mut BTreeSet<Pci>) -> Result<()> {
         if self.product.is_empty() || self.product != gpu.name() {
             return Err("physical GPU product mismatch".into());
@@ -81,7 +115,7 @@ impl Card {
             return Err("multi-device plans require explicit physical bindings".into());
         }
         if let Some(free) = gpu.free_bytes() {
-            if self.budget()? > free.saturating_sub(2 << 30) {
+            if self.budget()? > free.saturating_sub(HEADROOM) {
                 return Err("GPU budget leaves insufficient headroom".into());
             }
         }
@@ -113,6 +147,14 @@ pub(crate) struct Probe {
     gpu: Gpu,
 }
 impl Stage {
+    /// The owner first, then its helpers, as in `footprint`.
+    fn cards(&self) -> impl Iterator<Item = &Card> {
+        std::iter::once(&self.device).chain(self.helpers.iter().map(|h| &h.device))
+    }
+    pub(crate) fn is_hip(&self) -> bool {
+        self.cards().all(|card| card.backend == "hip")
+    }
+
     // An externally supplied remainder can only lower the local budget.
     // Without that measurement, require a fresh device reading. Engine::open
     // checks binding and headroom once more before committing any allocation.
@@ -185,6 +227,9 @@ struct Scratch {
     capacity: u32,
     slots: u32,
     columns: u32,
+    /// Hidden values, codes and scales of the mixer's chain while the
+    /// experts use the ordinary ones.
+    beside: Option<[u32; 3]>,
 }
 struct Bank {
     buffer: u32,
@@ -318,6 +363,11 @@ fn layout_except(
         // Preserve zero-initialized inactive expert slots. The CUDA repacker
         // borrows the prefix ending before partials during initialization.
         products: alloc(j * l)?,
+        beside: if crate::driver::r9700::requested(crate::driver::r9700::BESIDE) {
+            Some([alloc(r * 4 * e)?, alloc(r * e)?, alloc(r * e / 8)?])
+        } else {
+            None
+        },
         capacity,
         slots,
         columns,
@@ -382,7 +432,7 @@ fn plan_segment(
     files: &[Gguf],
     limits: Limits,
     edges: &Borders,
-) -> Result<(Layout, u64)> {
+) -> Result<(Layout, Vec<u64>)> {
     if stage.expert_slots.is_some_and(|n| !(1..=512).contains(&n)) {
         return Err("expert_slots must be between 1 and 512".into());
     }
@@ -442,15 +492,16 @@ fn plan_segment(
             bytes[0] = bytes[0].checked_add(size).ok_or("segment size overflow")?;
         }
     }
-    for (size, card) in bytes
-        .iter()
-        .zip(std::iter::once(&stage.device).chain(stage.helpers.iter().map(|h| &h.device)))
-    {
+    for (size, card) in bytes.iter().zip(stage.cards()) {
         if *size > card.budget()? {
             return Err("insufficient device budget".into());
         }
     }
-    Ok((owner, bytes[0]))
+    Ok((owner, bytes))
+}
+/// Bytes on every card of a stage, in the order of `Stage::cards`.
+fn footprint(stage: &Stage, f: Family, files: &[Gguf], limits: Limits) -> Result<Vec<u64>> {
+    Ok(plan_segment(stage, f, files, limits, &Borders::default())?.1)
 }
 pub fn preflight(stage: &Stage, f: Family, files: &[Gguf], limits: Limits) -> Result<u64> {
     border_preflight(stage, f, files, limits, &Borders::default())
@@ -462,7 +513,7 @@ pub(crate) fn border_preflight(
     limits: Limits,
     edges: &Borders,
 ) -> Result<u64> {
-    Ok(plan_segment(stage, f, files, limits, edges)?.1)
+    Ok(plan_segment(stage, f, files, limits, edges)?.1[0])
 }
 fn dtype(t: DType) -> Result<u32> {
     match t {
@@ -544,6 +595,8 @@ struct Engine {
     dispatches: u64,
     fusion: graph::Fusion,
     matrix: bool,
+    /// Launches go here instead of to the device while a block is planned.
+    chain: Option<Vec<beside::Call>>,
 }
 impl Engine {
     fn open(card: &Card, plan: &Layout, multi: bool, pci: &mut BTreeSet<Pci>) -> Result<Self> {
@@ -585,6 +638,7 @@ impl Engine {
             dispatches: 0,
             fusion,
             matrix,
+            chain: None,
         })
     }
     /// One packed matrix instead of the mixer products that share an input,
@@ -787,6 +841,7 @@ impl Segment {
     ) -> Result<Self> {
         let d = f.config();
         let (mut plan, bytes) = plan_segment(stage, f, files, limits, &borders)?;
+        let bytes = bytes[0];
         let open = std::time::Instant::now();
         let mut engines = vec![Engine::open_probed(
             &stage.device,
@@ -1129,7 +1184,13 @@ impl Segment {
 
 impl Engine {
     fn read_floats(&mut self, base: u32, words: usize) -> Result<Vec<f32>> {
-        let mut out = vec![f32::NAN; words];
+        self.read_floats_into(base, words, Vec::new())
+    }
+
+    // Reusing a large vector avoids thousands of page faults per transfer.
+    // `read_output` overwrites every byte or returns an error.
+    fn read_floats_into(&mut self, base: u32, words: usize, mut out: Vec<f32>) -> Result<Vec<f32>> {
+        out.resize(words, f32::NAN);
         // SAFETY: every f32 bit pattern is valid and padding-free. The
         // transfer borrows the vector exclusively until read finishes.
         let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), words * 4) };
@@ -1157,6 +1218,109 @@ impl Segment {
             return Err("border pipeline requires a framed exchange".into());
         }
         Ok(Self::border_pipeline(stages, pos, input, None)?.0)
+    }
+
+    /// Keep every stage busy during a long prompt. Stage i works on tile n
+    /// while stage i + 1 works on tile n - 1. One thread owns all queues. Each
+    /// residual buffer is rewritten only after its complete download, so the
+    /// launches, their order per device and all results equal `pipeline`.
+    #[cfg(feature = "qualification")]
+    pub(crate) fn overlap(
+        stages: &mut [Self],
+        mut next: impl FnMut(Vec<f32>) -> Result<Option<(usize, Vec<f32>)>>,
+        mut done: impl FnMut(&mut Self, usize, Vec<f32>) -> Result<Vec<f32>>,
+    ) -> Result<()> {
+        let family = stages.first().ok_or("missing stage")?.family;
+        let d = family.config();
+        let stride = d.width * d.streams;
+        let count = stages.len();
+        if stages.iter().enumerate().any(|(i, s)| {
+            s.family != family
+                || s.borders.active()
+                || !s.remote.is_empty()
+                || s.ctx.taps.is_some()
+                || i > 0 && s.incoming != split::Transfer::Staged
+        }) {
+            return Err("overlapped prefill requires plain staged local links".into());
+        }
+        let mut flight: Vec<Option<(usize, usize)>> = vec![None; count];
+        // Waiting for a card, and this thread's other work, in turn per stage.
+        let begin = std::time::Instant::now();
+        let mut waited = vec![std::time::Duration::ZERO; count];
+        let mut spare: Vec<Vec<f32>> = Vec::new();
+        let mut open = true;
+        while open || flight.iter().any(Option::is_some) {
+            // A stage restarts as soon as its own tile is out. The host copy
+            // in `carry` lets it run ahead while its successor still works.
+            let mut carry = if open {
+                next(spare.pop().unwrap_or_default())?
+            } else {
+                None
+            };
+            open = carry.is_some();
+            for (i, stage) in stages.iter_mut().enumerate() {
+                let out = match flight[i].take() {
+                    Some((pos, rows)) => {
+                        let wait = std::time::Instant::now();
+                        stage.ctx.gpu.finish()?;
+                        waited[i] += wait.elapsed();
+                        let base = stage.ctx.s.residual;
+                        let host = stage.ctx.read_floats_into(
+                            base,
+                            rows * stride,
+                            spare.pop().unwrap_or_default(),
+                        )?;
+                        if !stage.window.append(pos as u32, rows as u32) {
+                            return Err("inconsistent stage cursor".into());
+                        }
+                        Some((pos, host))
+                    }
+                    None => None,
+                };
+                // The last stage has to stand still here. `done` may use its
+                // scratch memory for logits.
+                let out = match out {
+                    Some((pos, host)) if i + 1 == count => {
+                        spare.push(done(stage, pos, host)?);
+                        None
+                    }
+                    out => out,
+                };
+                if let Some((pos, input)) = carry {
+                    stage.start(pos, &input, stride)?;
+                    if i > 0 {
+                        stage.relay_bytes += std::mem::size_of_val(&input[..]) as u64;
+                    }
+                    flight[i] = Some((pos, input.len() / stride));
+                    spare.push(input);
+                }
+                carry = out;
+            }
+        }
+        let waited: Vec<_> = waited.iter().map(|d| d.as_millis()).collect();
+        eprintln!(
+            "overlap_ms,total,{},waited_per_stage,{waited:?}",
+            begin.elapsed().as_millis()
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "qualification")]
+    fn start(&mut self, pos: usize, input: &[f32], stride: usize) -> Result<()> {
+        let rows = input.len() / stride;
+        if rows == 0
+            || !input.len().is_multiple_of(stride)
+            || rows > self.max_rows
+            || pos != self.window.end as usize
+            || rows > (self.window.capacity - self.window.end) as usize
+            || !all_finite(input)
+        {
+            return Err("invalid device input or cursor".into());
+        }
+        lifetime::boundary()?;
+        let (arena, offset) = self.residual();
+        self.ctx.gpu.write(arena, offset, raw(input))?;
+        self.run_layers(pos, rows, None)
     }
 
     pub(crate) fn border_pipeline(
@@ -1321,6 +1485,7 @@ mod tests {
             ggml: false,
             dispatches: 0,
             fusion: super::graph::Fusion::All,
+            chain: None,
             matrix: false,
         };
         let x: Vec<_> = (0..16 * 128)

@@ -247,6 +247,85 @@ pub(super) struct Session {
     digest: bool,
 }
 
+/// One 16-row frame of scratch for every prompt width and context, then the
+/// draft's own tensors. `bytes` includes all weights.
+struct Memory {
+    arena: Layout,
+    ring: u32,
+    freq: u32,
+    angles: u32,
+    scratch: u32,
+    features: u32,
+    logits: u32,
+    vectors: u32,
+    bytes: u64,
+}
+impl Memory {
+    /// `matrices` are the bytes of the two target matrices the draft copies.
+    fn plan(matrices: u64) -> Result<Self> {
+        let mut arena = layout(
+            0..0,
+            Family::Nano,
+            Limits {
+                capacity: 4096,
+                max_rows: 16,
+                max_rollback: 7,
+                max_bytes: u64::MAX,
+            },
+        )?;
+        let mut alloc = |words: u32| -> Result<u32> {
+            let (base, next) =
+                reserve(arena.words, words as u64).ok_or("DFlash2 arena overflow")?;
+            arena.words = next;
+            Ok(base)
+        };
+        let ring = alloc(10 * CACHE)?;
+        let freq = alloc(64)?;
+        let angles = alloc(16 * 128)?;
+        let scratch = alloc(16 * 16 * 16 * 130)?;
+        let features = alloc(16 * FEATURES as u32)?;
+        let logits = alloc(16 * VOCAB)?;
+        let vectors = alloc(2 * 3072 + 5 * (2 * (3072 + 4 * 3072) + 2 * 128))?;
+        let bytes = (SIZE as u64 + 4 + arena.words as u64 * 4)
+            .checked_add(matrices)
+            .ok_or("DFlash2 size overflow")?;
+        Ok(Self {
+            arena,
+            ring,
+            freq,
+            angles,
+            scratch,
+            features,
+            logits,
+            vectors,
+            bytes,
+        })
+    }
+    fn admit(self, card: &Card) -> Result<Self> {
+        if self.bytes > card.budget()? {
+            return Err(format!(
+                "DFlash2 requires {} device bytes including target matrices",
+                self.bytes
+            ));
+        }
+        Ok(self)
+    }
+}
+
+/// Check the budget for this target. Opens neither the draft file nor a device.
+pub(super) fn price(card: &Card, files: &[Gguf]) -> Result<()> {
+    Memory::plan(matrices(files)?)?.admit(card).map(|_| ())
+}
+fn matrices(files: &[Gguf]) -> Result<u64> {
+    let size = |name| load::global_bytes(files, name, [3072, VOCAB as usize, 1]);
+    device_bytes(
+        load::global_kind(files, "output.weight")?,
+        size("output.weight")?,
+    )
+    .checked_add(size("token_embd.weight")?)
+        .ok_or("DFlash2 size overflow".into())
+}
+
 impl Session {
     pub(super) fn open(p: &Plan, model: &Model) -> Result<Self> {
         if model.target.len() != 1 {
@@ -271,9 +350,8 @@ impl Session {
             m: 1,
             linear: true,
         };
-        let size = |name| load::global_bytes(files, name, [shape.k, shape.n, 1]);
         let head_kind = f.tensor_shape("output.weight")?.0;
-        let matrices = device_bytes(head_kind, size("output.weight")?) + size("token_embd.weight")?;
+        let matrices = matrices(files)?;
         let target_kind = f.tensor_shape("token_embd.weight")?.0;
         if !matches!(target_kind, DType::Q8_0 | DType::BF16)
             || !matches!(head_kind, DType::Q8_0 | DType::BF16 | DType::Int8Group)
@@ -283,35 +361,17 @@ impl Session {
 
         // Bound the scratch by a single frame even for 256-wide commits
         // and million-position histories. Reuse transient MTP buffers.
-        let mut arena = layout(
-            0..0,
-            Family::Nano,
-            Limits {
-                capacity: 4096,
-                max_rows: 16,
-                max_rollback: 7,
-                max_bytes: u64::MAX,
-            },
-        )?;
-        let mut alloc = |words: u32| -> Result<u32> {
-            let (base, next) =
-                reserve(arena.words, words as u64).ok_or("DFlash2 arena overflow")?;
-            arena.words = next;
-            Ok(base)
-        };
-        let ring = alloc(10 * CACHE)?;
-        let freq = alloc(64)?;
-        let angles = alloc(16 * 128)?;
-        let scratch = alloc(16 * 16 * 16 * 130)?;
-        let features = alloc(16 * FEATURES as u32)?;
-        let logits = alloc(16 * VOCAB)?;
-        let vectors = alloc(2 * 3072 + 5 * (2 * (3072 + 4 * 3072) + 2 * 128))?;
-        let bytes = matrices + SIZE as u64 + 4 + arena.words as u64 * 4;
-        if bytes > p.device.budget()? {
-            return Err(format!(
-                "DFlash2 requires {bytes} device bytes including target matrices"
-            ));
-        }
+        let Memory {
+            arena,
+            ring,
+            freq,
+            angles,
+            scratch,
+            features,
+            logits,
+            vectors,
+            bytes,
+        } = Memory::plan(matrices)?.admit(&p.device)?;
         let mut ctx = Engine::open(&p.device, &arena, false, &mut BTreeSet::new())?;
         let embedding = upload(
             &mut ctx,
@@ -539,4 +599,23 @@ impl BlockWeights {
             ],
         )
     }
+}
+
+#[test]
+fn a_budget_below_the_real_size_is_refused_before_loading() -> Result<()> {
+    let card = |mib: u64| -> Card {
+        serde_json::from_value(json!({"backend":"hip","index":0,"product":"x","budget_mib":mib}))
+            .unwrap()
+    };
+    // Q8_0 embedding and head of the target.
+    let matrices = 2 * 262_144 * 3072 / 32 * 34;
+    let bytes = Memory::plan(matrices)?.bytes;
+    assert!(bytes > matrices + SIZE as u64);
+    assert!(Memory::plan(matrices)?.admit(&card(1024)).is_err());
+    assert!(Memory::plan(matrices)?.admit(&card(bytes >> 20)).is_err());
+    assert!(Memory::plan(matrices)?
+        .admit(&card((bytes >> 20) + 1))
+        .is_ok());
+    assert!(Memory::plan(u64::MAX).is_err());
+    Ok(())
 }

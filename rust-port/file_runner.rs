@@ -216,6 +216,37 @@ fn run_loaded(p: &Plan, f: Family, files: &mut [Gguf], out: &Path, start: Instan
         }
         eprintln!("pass_sha256,{pass},{:x}", sha.finalize());
     }
+    #[cfg(feature = "qualification")]
+    if std::env::var("MOENET_LOCAL_OVERLAP").as_deref() == Ok("1") {
+        if stream.is_some() || head.is_some() {
+            return Err("overlap check needs residual output and at most 4096 rows".into());
+        }
+        for s in &mut segments {
+            s.reset()?
+        }
+        let mut tiles = inputs.chunks(p.tile * stride).enumerate();
+        let mut checked = 0;
+        let start = Instant::now();
+        Segment::overlap(
+            &mut segments,
+            |_| Ok(tiles.next().map(|(i, x)| (i * p.tile, x.to_vec()))),
+            |_, pos, rows| {
+                let mut sha = Sha256::new();
+                for v in &rows {
+                    sha.update(v.to_le_bytes());
+                }
+                if pos != checked * p.tile || sha.finalize() != expected[checked] {
+                    return Err(format!("overlap changed output at {pos}"));
+                }
+                checked += 1;
+                Ok(rows)
+            },
+        )?;
+        if checked != expected.len() {
+            return Err("overlap lost a tile".into());
+        }
+        eprintln!("verified_overlap,{checked},{}", start.elapsed().as_nanos());
+    }
     lifetime::boundary()?;
     for s in &segments {
         s.audit()?
