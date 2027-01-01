@@ -232,6 +232,10 @@ impl<S: System> Keeper<S> {
         self.look();
         while first.is_some() && second.is_some() {
             if self.battery || Instant::now() >= until || shared.lock().pause().is_none() {
+                // Nothing stays behind, and the next pause starts afresh.
+                for job in [first, second].into_iter().flatten() {
+                    self.works &= self.system.wait(job);
+                }
                 return;
             }
             let done = first.take().is_some_and(|job| self.system.wait(job));
@@ -348,8 +352,15 @@ mod tests {
         awake.end();
         within("counting again", || !still(&seen.jobs));
         within("stops after `hold`", || still(&seen.jobs));
+        for _ in 0..50 {
+            awake.begin();
+            awake.end();
+            thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(seen.said.lock().unwrap().len(), 0);
         drop(awake);
+        assert_eq!(seen.running.load(SeqCst), 0);
+        assert_eq!(seen.most.load(SeqCst), 2);
     }
 
     #[test]
@@ -432,7 +443,5 @@ mod tests {
         }
         // Two were sent before the first one failed.
         assert_eq!(seen.jobs.load(SeqCst), 2);
-        // Never more than two at once in any case.
-        assert!(seen.most.load(SeqCst) <= 2);
     }
 }
