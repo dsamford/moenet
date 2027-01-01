@@ -12,6 +12,22 @@ mod driver;
 pub mod lanes;
 pub mod memory;
 
+/// Without the numbers that the compiler counts through the whole module.
+fn plain(mut text: &str) -> String {
+    let mut out = String::new();
+    let names = ["$L__BB", "__local_depot", "anon_$_"];
+    while let Some((at, name)) = names.iter().filter_map(|n| Some((text.find(n)?, *n))).min() {
+        out += &text[..at + name.len()];
+        text = &text[at + name.len()..];
+        if name == "anon_$_" {
+            let digest = text.trim_start_matches(|c: char| c.is_ascii_hexdigit());
+            text = digest.strip_prefix("_$_").unwrap_or(text);
+        }
+        text = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    out + text
+}
+
 /// Every kernel of a PTX module and the first 16 hexadecimal digits of the
 /// SHA-256 of its `.entry`, which has all helpers inlined.
 pub fn texts(ptx: &str) -> Vec<(String, String)> {
@@ -22,7 +38,7 @@ pub fn texts(ptx: &str) -> Vec<(String, String)> {
         let body = &part[..part.find("\n}").map_or(part.len(), |i| i + 2)];
         let name = body.split('(').next().unwrap().trim();
         // Like tests/bounds.mjs, with the word before the entry.
-        let hash = Sha256::digest(format!(".visible .entry {body}"))
+        let hash = Sha256::digest(plain(&format!(".visible .entry {body}")))
             .iter()
             .take(8)
             .map(|b| format!("{b:02x}"))

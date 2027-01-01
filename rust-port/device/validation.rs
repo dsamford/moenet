@@ -14,14 +14,14 @@ mod oracle;
 #[path = "../native-worker/src/pool.rs"]
 mod pool;
 use oracle::TensorRef;
+#[path = "src/arena_map.rs"]
+mod arena_map;
 #[cfg(feature = "cuda")]
 #[path = "src/cuda.rs"]
 mod cuda;
 #[path = "../device_bounds.rs"]
 #[allow(clippy::manual_is_multiple_of)]
 mod device_bounds;
-#[path = "src/arena_map.rs"]
-mod arena_map;
 #[path = "src/driver.rs"]
 mod driver;
 #[path = "src/stage.rs"]

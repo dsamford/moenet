@@ -1,13 +1,13 @@
 //! Direct Rust GPU worker. No Moenet library or system compiler at runtime.
-#[cfg(feature = "cuda")]
-mod cuda;
 #[cfg(feature = "bounds")]
 mod bounds_check;
+#[cfg(feature = "cuda")]
+mod cuda;
 // The proof statement and executable use the same remainder expression.
+mod arena_map;
 #[allow(clippy::manual_is_multiple_of)]
 #[path = "../../device_bounds.rs"]
 mod device_bounds;
-mod arena_map;
 mod driver;
 #[path = "../../native-worker/src/lifetime.rs"]
 mod lifetime;
