@@ -140,7 +140,7 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
 }
 
 #[cfg(feature = "hip")]
-static PROFILE: std::sync::OnceLock<Result<(u32, bool), String>> = std::sync::OnceLock::new();
+static PROFILE: std::sync::OnceLock<Result<u32, String>> = std::sync::OnceLock::new();
 
 // Price the same optional buffers during admission and allocation, even
 // when a dry-run layout is constructed before the first device opens.
@@ -148,10 +148,45 @@ pub(crate) fn pack_requested() -> Result<bool, String> {
     #[cfg(feature = "hip")]
     {
         initialize()?;
-        Ok(matches!(PROFILE.get(),Some(Ok((flags, _))) if flags & (PACK | MANY | FOLD) != 0))
+        Ok(matches!(PROFILE.get(),Some(Ok(flags)) if flags & (PACK | MANY | FOLD) != 0))
     }
     #[cfg(not(feature = "hip"))]
     Ok(false)
+}
+
+/// Set before the first device opens, see `scored_session`.
+#[cfg(feature = "hip")]
+static SCORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The caller's session is of the kind in which `online,precise` passed the
+/// paired 840 questions: Nano with its Q8_0 weights, every card an AMD card in
+/// this machine. The automatic choice then includes them. An explicit profile
+/// and `MOENET_KERNELS=baseline` are not changed.
+pub(crate) fn scored_session() -> Result<(), String> {
+    #[cfg(feature = "hip")]
+    {
+        use crate::driver::selection;
+        use std::sync::atomic::Ordering;
+        let automatic = selection::explicit("MOENET_GFX1201")?.is_none() && !selection::baseline()?;
+        // A later session of the same kind in this process changes nothing.
+        if automatic && !SCORED.load(Ordering::Acquire) {
+            if PROFILE.get().is_some() {
+                return Err("the gfx1201 kernels were chosen before the session".into());
+            }
+            SCORED.store(true, Ordering::Release);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "hip", test))]
+fn automatic(scored: bool) -> &'static str {
+    use crate::driver::selection;
+    if scored {
+        selection::GFX1201_SCORED
+    } else {
+        selection::GFX1201
+    }
 }
 
 #[cfg(feature = "hip")]
@@ -160,17 +195,16 @@ pub(super) fn initialize() -> Result<(), String> {
         .get_or_init(|| {
             use crate::driver::selection;
             let explicit = selection::explicit("MOENET_GFX1201")?;
-            let tuned = explicit.is_none() && !selection::baseline()?;
             let value = match &explicit {
                 Some(value) => value,
-                None if tuned => selection::GFX1201,
-                None => "off",
+                None if selection::baseline()? => "off",
+                None => automatic(SCORED.load(std::sync::atomic::Ordering::Acquire)),
             };
             let flags = parse_profile(value).ok_or("invalid MOENET_GFX1201 profile")?;
             if flags != 0 {
                 eprintln!("rust_gfx1201,{value}");
             }
-            Ok((flags, tuned))
+            Ok(flags)
         })
         .clone()
         .map(|_| ())
@@ -191,7 +225,7 @@ pub(crate) fn unfilled(groups: u32) -> u32 {
 pub(crate) fn requested(bit: u32) -> bool {
     #[cfg(feature = "hip")]
     if initialize().is_ok() {
-        return matches!(PROFILE.get(), Some(Ok((flags, _))) if flags & bit != 0);
+        return matches!(PROFILE.get(), Some(Ok(flags)) if flags & bit != 0);
     }
     let _ = bit;
     false
@@ -201,20 +235,18 @@ impl super::Gpu {
     #[inline]
     pub(crate) fn gfx1201(&self, bit: u32) -> bool {
         #[cfg(feature = "hip")]
-        if let Some(Ok((flags, _))) = PROFILE.get() {
+        if let Some(Ok(flags)) = PROFILE.get() {
             return flags & bit != 0
                 && matches!(self, Self::Other(d) if d.architecture() == Some("gfx1201"));
         }
         let _ = (bit, ALL);
         false
     }
-    /// Whether this card runs the automatic gfx1201 choice.
+    /// Whether this card runs any gfx1201 kernels, chosen automatically or
+    /// with `MOENET_GFX1201`. Both keep fusion on, so that comparing two
+    /// lists compares only the kernels.
     pub(crate) fn tuned_gfx1201(&self) -> bool {
-        #[cfg(feature = "hip")]
-        if let Some(Ok((_, tuned))) = PROFILE.get() {
-            return *tuned && matches!(self, Self::Other(d) if d.architecture() == Some("gfx1201"));
-        }
-        false
+        self.gfx1201(u32::MAX)
     }
 }
 
@@ -231,6 +263,12 @@ mod tests {
         let flags = parse_profile(crate::driver::selection::GFX1201).unwrap();
         assert_eq!(flags & (ONLINE | PRECISE | SHORT | PACK | TURN), 0);
         assert_ne!(flags & BESIDE, 0);
+        assert_eq!(automatic(false), crate::driver::selection::GFX1201);
+        // A scored session adds these two and nothing else.
+        assert_eq!(
+            parse_profile(automatic(true)),
+            Some(flags | ONLINE | PRECISE)
+        );
     }
 
     #[test]
