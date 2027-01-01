@@ -618,7 +618,6 @@ mod tests {
                 arena,
                 dummy,
                 s: plan.s,
-                #[cfg(feature = "qualification")]
                 taps: None,
                 ggml: false,
                 dispatches: 0,

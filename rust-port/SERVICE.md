@@ -1,0 +1,55 @@
+# Local service
+
+`moenet-gpu serve CONFIG.json` loads the model once and answers requests until it gets SIGTERM or SIGINT. It is in normal builds and needs no other library. It uses the same loop as `generate`, so a greedy or seeded answer has the same tokens as one from a new `generate` process with the same plan.
+
+```json
+{
+  "plan": {"family":"nano","tile":0,"capacity":65536,"tokens":[],"logits":true,
+           "shards":[...],"stages":[...]},
+  "draft": {"strategy":"mtp","depth":3,"device":{...},"checkpoint":"/models/mtp.gguf"},
+  "listen": "127.0.0.1:8600"
+}
+```
+
+`plan` and `draft` are those of a [generation request](NATIVE-ROUND.md), with an empty `tokens` list. All stages must be local. The worker prints `serving,ADDRESS` when it is ready.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `listen` | required | `127.0.0.1:PORT`, `[::1]:PORT` or `unix:/absolute/path` (only its owner can open it) |
+| `name` | the family | Model name in answers and in `/v1/models` |
+| `origins` | none | Web origins that may use the service from a browser, such as `http://localhost:3000` |
+| `queue` | 8 | Requests that may wait behind the running one. Further ones get status 503 |
+| `max_output` | the context | Most tokens of one answer |
+| `body_mib` | 16 | Largest request |
+| `timeout_ms` | 30000 | To receive a request, and for a write to a slow client |
+| `state_mib` | 1024 | Host memory for conversation states. 0 reads every prompt in full |
+
+## Requests
+
+* `POST /v1/chat/completions` with `messages`. The worker applies the model's own template. Message text is never read as a control token. `reasoning_effort` is `low`, `high` (default) or `max`. Thinking comes back as `reasoning_content`.
+* `POST /v1/completions` with `prompt`, a text or a list of token IDs.
+* `GET /v1/models`, and `GET /health`, which has status 503 while the model loads.
+
+Both POST paths accept `max_tokens`, `stop`, `stream`, `stream_options.include_usage`, `temperature`, `top_p`, `top_k`, `min_p` and `seed`. `return_token_ids` adds the IDs of the answer. Without sampling fields the worker uses Mistral's recommendation, temperature 1 with min-p 0.005. Temperature 0 is greedy. `top_p` and `top_k` work on the 32 most likely tokens and cannot be combined with `min_p`. A field that would change the answer and is not supported, such as `tools` or a JSON `response_format`, is an error.
+
+One request runs at a time. If its client closes the connection, the answer ends after the running tile or round.
+
+## Who can reach it
+
+There is no login and no encryption. The worker therefore refuses to listen on other addresses. Loopback alone does not keep out web pages in the user's browser, so a request also needs
+
+* a `Host` header with `127.0.0.1`, `localhost` or `[::1]` and the port,
+* no `Origin` header, unless `origins` lists it,
+* `Content-Type: application/json` for POST.
+
+Every local user can still connect to a TCP port. Use a Unix socket on a shared machine. Logs contain counts and times, no text and no tokens.
+
+## Continued conversations
+
+The worker keeps the state of the newest conversation. A prompt that begins with the same tokens continues from the last saved tile boundary instead of row 0. `usage.prompt_tokens_details.cached_tokens` shows how many rows were not read again.
+
+* Attention rows stay on the cards. Recurrent states and the drafter's state are copied to host memory at two tile boundaries of each prompt: before its newest user message, and at its end. This is about 30 MiB per state for Nano (calculated), and 20 MiB more with DFlash2. Above `state_mib`, the least recently used state is dropped.
+* The model's previous answer is read again as part of the new prompt, in the same tiles as in a new process. An answer therefore does not depend on earlier requests.
+* **Only one conversation is kept.** Switching to another one overwrites its attention rows, and the first one is then read in full: about 5.5 s for 32,768 tokens at 6,000 tokens/s. A client that alternates between two conversations pays this each time.
+* After an error, the worker keeps nothing and reads the next prompt in full. After a cancel it keeps only finished tiles. Two failed answers in a row end the process.
+* With DFlash2, a state from an overlapped prompt has no drafter rows. It is used only if 2,048 or more prompt rows follow it.

@@ -9,10 +9,6 @@
 #define MANY_PITCH 18u // words per job, not a power of two: spreads jobs over banks
 // The integer sums start here: as a float this is 12582912 plus the sum,
 // exactly, and the subtraction is cheaper than a conversion.
-#ifndef MN_KEEP
-// The compiler can't look through this point.
-#define MN_KEEP(x) __asm__ volatile("" : "+v"(x))
-#endif
 #define MANY_BIAS 0x4b400000
 
 // List one entry per expert and 64 jobs after the counting sort. p[16] is the
@@ -94,22 +90,13 @@ MN_ENTRY void amd_expert_many(__global uint *a, __global const uint *w, mn_param
         v[b] = vload2(lane, own + ((s) * 2u + b) * 68u); \
         e[b] = own[((s) * 2u + b) * 68u + 64u + c / 4u]; \
     }
-// A scale for all lanes of a quad. Exchanges within a quad take one cycle,
-// those within sixteen lanes two.
-#define MANY_SCALE(k) as_float(__builtin_amdgcn_update_dpp( \
-    0, as_int(dx[i][(k) / 4]), ((k) & 3) * 0x55, 15, 15, true))
-// The weight scale d is a power of two, so the first line is exact and the sum
-// has the same bits as with d * MANY_SCALE(k) as one factor.
-#define MANY_ADD(k) { \
-    float value = fma(as_float(dot[k]), d, zero); \
-    acc[j][k] = fma(MANY_SCALE(k), value, acc[j][k]); \
-}
+#define MANY_SCALE(k) as_float(__builtin_amdgcn_update_dpp(0, as_int(dx), 0x150 + k, 15, 15, true))
+#define MANY_ADD(k) \
+    acc[j][k] = fma(as_float(dot[k]) - 12582912.0f, d * MANY_SCALE(k), acc[j][k])
 
     float8 acc[4];
 #pragma unroll
     for (uint j = 0u; j < 4u; ++j) acc[j] = (float8)(0.0f);
-    int8 bias = (int8)(MANY_BIAS);
-    MN_KEEP(bias);
     uint4 x;
     float dx0;
     uint2 now[2], next[2];
@@ -125,37 +112,25 @@ MN_ENTRY void amd_expert_many(__global uint *a, __global const uint *w, mn_param
         barrier(CLK_LOCAL_MEM_FENCE);
         MANY_PUT(t ^ 1u, x, dx0);
         MANY_FETCH(after, x, dx0);
-        // First every read of the step, then the arithmetic.
-        int2 x0[8], x1[8];
-        float2 dx[8];
-#pragma unroll
-        for (uint i = 0u; i < 8u; ++i) {
-            uint j = i / 2u, b = i & 1u;
-            if (j * 16u < count) {
-                // Lane c holds job c; the dots of job h*8+k return in dot[k].
-                __local const uint *row = codes[t] + (j * 16u + c) * MANY_PITCH + b * 8u + h * 2u;
-                __local const float *scale = scales[t] + b * 64u + j * 16u + h * 8u + (c & 3u);
-                x0[i] = as_int2(vload2(0, row));
-                x1[i] = as_int2(vload2(2, row));
-                dx[i] = (float2)(scale[0], scale[4]);
-            }
-        }
 #pragma unroll
         for (uint b = 0u; b < 2u; ++b) {
             int2 w0 = as_int2((uint2)(amd_many_mx(now[b].x), amd_many_mx(now[b].y)));
             int2 w1 = as_int2((uint2)(amd_many_mx(now[b].x >> 4), amd_many_mx(now[b].y >> 4)));
             uint e = (e_now[b] >> (8u * (c & 3u))) & 255u;
-            float d = as_float(e < 2u ? 2097152u << e : (e - 1u) << 23), zero = -12582912.0f * d;
+            float d = as_float(e < 2u ? 2097152u << e : (e - 1u) << 23);
 #pragma unroll
             for (uint j = 0u; j < 4u; ++j) {
                 if (j * 16u >= count) break;
-                uint i = j * 2u + b;
+                // Lane c holds job c; the dots of job h*8+k return in dot[k].
+                __local const uint *row = codes[t] + (j * 16u + c) * MANY_PITCH + b * 8u + h * 2u;
+                int2 x0 = as_int2(vload2(0, row)), x1 = as_int2(vload2(2, row));
+                float dx = scales[t][b * 64u + j * 16u + h * 8u + (c & 7u)];
                 int8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                    true, x0[i], true, w0, bias, false);
+                    true, x0, true, w0, (int8)(MANY_BIAS), false);
                 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                    true, x1[i], true, w1, dot, false);
-                MANY_ADD(0) MANY_ADD(1) MANY_ADD(2) MANY_ADD(3)
-                MANY_ADD(4) MANY_ADD(5) MANY_ADD(6) MANY_ADD(7)
+                    true, x1, true, w1, dot, false);
+                MANY_ADD(0); MANY_ADD(1); MANY_ADD(2); MANY_ADD(3);
+                MANY_ADD(4); MANY_ADD(5); MANY_ADD(6); MANY_ADD(7);
             }
         }
 #pragma unroll

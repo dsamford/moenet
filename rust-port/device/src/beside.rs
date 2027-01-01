@@ -39,6 +39,32 @@ fn cost(name: &str, groups: u32, k: u32) -> u64 {
     }
 }
 
+/// The same with the launches whose time grows with the rows, measured on one
+/// R9700 at 1,024 and 2,048 rows.
+fn wide_cost(c: &Call) -> u64 {
+    let (g, p) = (u64::from(c.groups), c.params.map(u64::from));
+    match &*c.name {
+        "amd_rnn_scan" => 30 + p[11] * p[10] * 2 / 5,
+        "amd_rnn_update" => 30 + p[11] * p[10] / 2,
+        "rnn_conv" => 30 + g / 14,
+        "rnn_prepare" => 30 + g / 6,
+        "rnn_norm" => 30 + g / 9,
+        "amd_attn_find" => 30 + g / 3,
+        "amd_attn_pick" => 30 + g * 5 / 2,
+        "amd_attn_score" => 30 + g / 6,
+        "amd_attn_value" => 30 + g * 12,
+        "amd_attn_online" => 30 + g * 45,
+        "attn_softmax" => 30 + g / 4,
+        "resid_read" => 90.max(g * 3 / 2),
+        "resid_write" => 90.max(g * 2),
+        "layernorm" => 30 + g * p[4] / 4600,
+        "combine" => 30 + g * 3 / 4,
+        "group_prefix" => 30 + p[13] / 20,
+        "group_histogram" => 30 + g / 2,
+        _ => cost(&c.name, c.groups, c.params[4]),
+    }
+}
+
 /// One step starts after everything before it has finished. It holds the
 /// index of a launch of the first chain, of the second, or of both.
 pub(crate) type Step = (Option<usize>, Option<usize>);
@@ -82,16 +108,45 @@ pub(crate) fn plan(a: &[u64], b: &[u64]) -> Vec<Step> {
     steps
 }
 
-pub(crate) fn costs(calls: &[Call]) -> Vec<u64> {
-    calls
-        .iter()
-        .map(|c| cost(&c.name, c.groups, c.params[4]))
-        .collect()
+pub(crate) fn costs(calls: &[Call], wide: bool) -> Vec<u64> {
+    let one = |c: &Call| match wide {
+        true => wide_cost(c),
+        false => cost(&c.name, c.groups, c.params[4]),
+    };
+    calls.iter().map(one).collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::plan;
+    use super::{costs, plan, Call};
+
+    #[test]
+    fn wide_batches_know_their_long_launches() {
+        let call = |name: &str, groups, k, rows, heads| {
+            let mut params = [0; 32];
+            (params[4], params[10], params[11]) = (k, heads, rows);
+            Call {
+                name: name.into(),
+                groups,
+                threads: 256,
+                arena: 0,
+                weights: 0,
+                params,
+            }
+        };
+        // A recurrent mixer and the two expert products of 2,048 rows.
+        let mixer = [
+            call("amd_dense_wide", 2320, 3072, 0, 0),
+            call("amd_rnn_scan", 24, 0, 2048, 24),
+        ];
+        let experts = [
+            call("amd_expert_many", 26624, 768, 0, 0),
+            call("amd_expert_many", 4992, 4096, 0, 0),
+        ];
+        let steps = |wide| plan(&costs(&mixer, wide), &costs(&experts, wide));
+        assert_eq!(steps(true), [(Some(0), Some(0)), (Some(1), Some(1))]);
+        assert_ne!(steps(false), steps(true));
+    }
 
     #[test]
     fn every_launch_runs_once_and_in_its_order() {
