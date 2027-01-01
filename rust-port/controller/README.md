@@ -2,7 +2,7 @@
 
 Joins computers for the Rust engine. The coordinator has one open port. Workers connect to it, so they need none. The owner of the coordinator approves every worker.
 
-**Fit for the internet on Linux, for a small group of machines that you know.** That is the result of a second AI agent, which reviewed the state of commit `f788679` in four rounds, with attacks. Its last round found no way in, but three faults: a worker whose certificate ended during a connection could still get work, and two ways in which a lost worker stopped a session for good. They are fixed since then, and it hasn't checked the fixes yet. It hasn't checked the [upgrade of older enrolments](#from-the-older-moenet-program) either. `serve --upgrade no` switches that off.
+**Fit for the internet on Linux, for a small group of machines that you know.** That is the result of a second AI agent, which reviewed the state of commit `f788679` in four rounds, with attacks. Its last round found no way in, but three faults: a worker whose certificate ended during a connection could still get work, and two ways in which a lost worker stopped a session for good. It has checked the fixes for these since then. It also attacked the [upgrade of older enrolments](#from-the-older-moenet-program): no stranger got in, but somebody who was revoked could come back with an old approval. That is fixed, and it hasn't checked this fix yet. `serve --upgrade no` switches that off.
 
 What nobody has done yet: a human cryptographer hasn't looked at it, it has never run on Windows, and no session has crossed the internet. It has carried real sessions of the whole Nano model between two Radeon AI PRO R9700 cards in one computer, over loopback, with the same tokens as a local run with 32-bit links. That worked with a simulated delay of 42 ms too.
 
@@ -62,12 +62,14 @@ The engine starts `moenet-net LINK.json` for a remote part, and uses its standar
 Workers that joined the Node program don't have to join again. Both sides use the folder that they used before:
 
 1. The coordinator's owner ends the older program, and starts `moenet-net serve` with the same `--state`, address and port. It says how many workers can move.
-2. Each worker's owner starts `moenet-net work` with the same `--state` as before. Nobody has to approve anything, and there is no pin to copy.
+2. Each worker's owner starts `moenet-net work` with the same `--state` as before. Usually nobody has to approve anything, and there is no pin to copy.
 
 Each worker gets new keys and a new code. `list` shows where it came from, with its old code and the day. The older files are only read, so the older program still works with them. Both can't run on one port at the same time.
 
 - This works until the old certificates end, 30 days after the older enrolment. Later, use `join`.
 - **It works once per worker.** If another computer already used the old key, the worker stops and says so, and so does the coordinator's log. If you didn't reinstall that worker, somebody has a copy of its old key. Revoke the new code, and let the worker join again in a new folder.
+- **Who was revoked here doesn't come back with an old approval.** A worker that moved and was revoked is out for good. If somebody joined here with `join` and you revoke them, the program can't know whether they also have an old approval. So from then on no older worker moves without your yes: `list` shows them under `older`, and `approve --worker OLD-CODE` lets one in. The same holds for an older worker with the name of one that joined here. `approve` counts until you revoke somebody or restart the program.
+- `revoke --worker OLD-CODE` shuts out an older worker that hasn't moved yet, for good. This is saved in the new folder. `revoke` and `deny` list who could still come that way.
 - A worker that was revoked in the older program can't move. If you revoke it there later, that counts here too, at its next login, before its next session and within a minute while it is connected. Revoking it here doesn't change the older files.
 - If you have no older workers left, start with `--upgrade no`.
 
@@ -103,7 +105,8 @@ Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is th
 2. It looks for the chain with the best mix of prompt and answer speed. Memory needs are estimates here. Each engine checks its own exactly, before it loads anything.
 3. It writes the engine's configuration and one link file per worker, and starts `moenet-gpu serve`. `moenet_serving,ADDRESS` means that all machines are ready.
 4. Each worker checks its part against the offer: same model, whole layers, a context that it allows, enough free memory now. Only then does it write the engine's start file.
-5. If a worker is lost, the running answer fails, and the engine keeps its own layers. For the next request it starts all links again. The program makes a new plan if the worker stays away for 30 s, or if it is back but the engine couldn't open its link for 30 s. That happens if its owner allows less now, or its card is full. If the new plan is a different one, the program ends the engine and starts it again. Otherwise it waits. An error of the old engine at that point is only a warning. Five failed starts in a row end it. No batch is sent twice.
+5. If a worker is lost, the running answer fails, and the engine keeps its own layers. For the next request it starts all links again. The program makes a new plan if the worker stays away for 30 s, or if it is back but the engine couldn't open its link for 30 s. That happens if its owner allows less now, or its card is full. If the new plan is a different one, the program ends the engine and starts it again. Otherwise it waits. An error of the old engine at that point is only a warning. Five failed starts in a row end it, and the message names the worker whose part failed. No batch is sent twice.
+6. A worker whose part failed twice within 10 minutes, for example because of a damaged file, is left out if the others can hold all layers. `moenet_doubt` in the log names it.
 
 Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because a card may be working.
 
@@ -203,7 +206,7 @@ The program also turns off crash files, and keeps secrets in memory that is wipe
 
 ## Checks
 
-The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, move here from an older enrolment (valid, not revoked, with its exact certificate, once), connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. Memory estimates, TLS, files, JSON and timing are outside the proofs.
+The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, move here from an older enrolment (valid, not revoked, with its exact certificate, once, and only with the owner's yes after a worker that joined here was revoked), connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. Memory estimates, TLS, files, JSON and timing are outside the proofs.
 
 ```
 cargo +1.97.1 test --locked --manifest-path rust-port/controller/Cargo.toml

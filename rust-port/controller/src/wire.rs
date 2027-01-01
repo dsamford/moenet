@@ -198,6 +198,8 @@ pub enum NoMove {
     Revoked,
     /// Another key has this member's place already.
     Taken,
+    /// The owner has to say yes first.
+    Approval,
     Failed,
 }
 

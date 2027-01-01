@@ -11,8 +11,8 @@ use crate::{
     offer::Offer,
     plan::Link,
     platform,
-    rules::{Digest, Gate, Registry},
-    state::{self, Control, Identity, Lock, Member, Record, Upgraded},
+    rules::{Digest, Gate, Registry, Word},
+    state::{self, Control, Identity, Lock, Member, Record, ShutOut, Upgraded},
     tls,
     wire::{self, *},
     Result,
@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     net::IpAddr,
     path::PathBuf,
@@ -95,6 +95,9 @@ struct Hub {
     registry: Registry,
     /// The older enrolment, while somebody may still come from there.
     former: Option<former::Coordinator>,
+    shut_out: ShutOut,
+    /// The owner said yes to these old keys. Forgotten with each revocation.
+    may_come: HashSet<[u128; 2]>,
     records: HashMap<u128, Record>,
     pending: HashMap<u128, Pending>,
     live: HashMap<u128, Live>,
@@ -171,28 +174,44 @@ impl Hub {
         Ok(())
     }
 
-    /// Who from the older enrolment may move to this new key now.
-    fn mover(&self, shown: Digest, request: &Request, code: u128) -> std::result::Result<former::Member, NoMove> {
-        let failed = |e: &str| {
-            eprintln!("moenet_not_upgraded,{e}");
-            NoMove::Failed
-        };
-        let old = self.former.as_ref().ok_or_else(|| failed("upgrades have ended"))?;
+    fn word(&self, key: Digest) -> Word {
+        match key {
+            k if self.shut_out.has(k) => Word::No,
+            k if self.may_come.contains(&[k.hi, k.lo]) => Word::Yes,
+            _ => Word::Nothing,
+        }
+    }
+
+    /// A worker of that name joined here with a new approval, or was revoked.
+    /// It could be the same one.
+    fn namesake(&self, name: &str) -> bool {
+        self.records.values().any(|r| r.request.name == name && (r.upgraded.is_none() || r.member.is_none()))
+    }
+
+    /// Who from the older enrolment may move to this new key now. Otherwise
+    /// the reason, and a line for the log.
+    fn mover(&self, shown: Digest, request: &Request, code: u128, now: u64) -> std::result::Result<former::Member, (NoMove, String)> {
+        let failed = |e: &str| (NoMove::Failed, format!("moenet_not_upgraded,{e}"));
+        let old = self.former.as_ref().ok_or_else(|| failed("upgrades are switched off"))?;
         let old = old.holder(shown).map_err(|e| failed(&e.to_string()))?;
         let m = old.ok_or_else(|| failed("this worker's older record is gone"))?;
-        if m.rules.revoked {
-            return Err(NoMove::Revoked);
+        let word = self.word(m.rules.key);
+        if m.rules.revoked || word == Word::No {
+            return Err((NoMove::Revoked, format!("moenet_not_upgraded,{},revoked", m.code)));
         }
         if let Some(new) = self.registry.successor(m.rules.key) {
             let (old, new) = (&m.code, crypto::code_text(new));
-            eprintln!("moenet_not_upgraded,{old},another key already took its place as {new}. If its owner didn't reinstall this worker, somebody has a copy of its old key: revoke {new}");
-            return Err(NoMove::Taken);
+            return Err((NoMove::Taken, format!("moenet_not_upgraded,{old},another key already took its place as {new}. If its owner didn't reinstall this worker, somebody has a copy of its old key: revoke {new}")));
         }
         if m.name != request.name || m.devices != request.devices {
             return Err(failed("the name or the cards differ from the older record"));
         }
-        if !self.registry.may_move(m.rules, shown, crypto::today().1, code) {
+        if !self.registry.may_move(m.rules, shown, now, code) {
             return Err(failed("its old certificate has ended, this key is known already, or there are too many workers"));
+        }
+        if !self.registry.is_free(word, self.namesake(&m.name)) {
+            let (old, name) = (&m.code, &m.name);
+            return Err((NoMove::Approval, format!("moenet_older,{old},{name},waits for your yes, because a worker that joined here was revoked or has the same name. If this is another machine, approve {old}. To shut it out, revoke {old}")));
         }
         Ok(m)
     }
@@ -200,16 +219,17 @@ impl Hub {
     /// The worker has saved its side and proved it. Save ours, then admit, in
     /// one step. All checks are made again, with the older record as it is now.
     fn take_over(&mut self, shown: Digest, request: Request, certificate: String, cert: Digest, ip: IpAddr, secret: &Secret) -> Result<()> {
-        let code = cert.hi;
-        let m = self.mover(shown, &request, code).map_err(|_| "the older enrolment changed meanwhile")?;
+        let (code, (on, now)) = (cert.hi, crypto::today());
+        let m = self.mover(shown, &request, code, now).map_err(|_| "the older enrolment changed meanwhile")?;
+        let (word, namesake) = (self.word(m.rules.key), self.namesake(&m.name));
         let member = Member { certificate, secret: secret.text(), address: Some(ip) };
-        let (on, now) = crypto::today();
         let upgraded = Upgraded { from: "P-256".into(), code: m.code.clone(), key: crypto::text(m.rules.key), on };
         let record = Record { request, member: Some(member), farewell: None, upgraded: Some(upgraded) };
         state::save(&state::record_path(&self.state, code), &record)?;
-        if !self.registry.upgrade(m.rules, shown, now, code, cert) {
-            return Err("its old certificate has just ended".into());
+        if !self.registry.upgrade(m.rules, shown, now, code, cert, word, namesake) {
+            return Err("the older enrolment changed meanwhile".into());
         }
+        self.may_come.remove(&[m.rules.key.hi, m.rules.key.lo]);
         self.records.insert(code, record);
         self.door.orders().members.insert(code, ip);
         eprintln!("moenet_upgraded,{},{}", m.code, crypto::code_text(code));
@@ -217,25 +237,69 @@ impl Hub {
         Ok(())
     }
 
-    /// Closes the way for members of the older enrolment once nobody can use
-    /// it any more.
-    fn offer_upgrade(&mut self, first: bool) {
-        let Some(old) = &self.former else { return };
+    /// Members of the older enrolment that could still move here. An error
+    /// stands for a record that can't be read right now.
+    fn older(&self) -> Vec<Result<former::Member>> {
         let now = crypto::today().1;
-        let may = |m: &former::Member| !m.rules.revoked && now < m.rules.ends && self.registry.successor(m.rules.key).is_none();
-        let n = if now < old.ends { old.members().filter(may).count() } else { 0 };
-        let way = if n > 0 { old.tls().map(|cfg| Some((cfg, old.pin))) } else { Ok(None) };
+        let Some(old) = self.former.as_ref().filter(|old| now < old.ends) else { return vec![] };
+        let may = |m: &former::Member| {
+            let r = m.rules;
+            !r.revoked && now < r.ends && self.word(r.key) != Word::No && self.registry.successor(r.key).is_none()
+        };
+        old.members().filter(|m| m.as_ref().map_or(true, may)).collect()
+    }
+
+    /// Opens the way for members of the older enrolment only while somebody
+    /// can use it.
+    fn offer_upgrade(&mut self, first: bool) {
+        let all = self.older();
+        let n = all.iter().flatten().count();
+        let way = match &self.former {
+            Some(old) if !all.is_empty() => old.tls().map(|cfg| Some((cfg, old.pin))),
+            _ => Ok(None),
+        };
         let way = way.unwrap_or_else(|e| {
             eprintln!("moenet_warning,no upgrades,{e}");
             None
         });
         if first && way.is_some() {
-            eprintln!("moenet_upgrades,{n} workers of the older enrolment can move here without a new approval. `--upgrade no` switches this off");
-        }
-        if way.is_none() {
-            self.former = None;
+            eprintln!("moenet_upgrades,{n} workers of the older enrolment can move here without joining again. `--upgrade no` switches this off");
         }
         self.door.orders().former = way;
+    }
+
+    /// The owner's word about a worker that hasn't moved yet, by its older code.
+    fn tell_older(&mut self, code: &str, yes: bool) -> Result<String> {
+        let m = former::member(&self.state, code)?.ok_or("no worker with that code in the older enrolment")?;
+        if let Some(new) = self.registry.successor(m.rules.key) {
+            return Err(format!("this worker has moved already, as {}", crypto::code_text(new)).into());
+        }
+        if !yes {
+            self.may_come.remove(&[m.rules.key.hi, m.rules.key.lo]);
+            self.shut_out.add(&self.state, m.rules.key).map_err(|e| format!("shut out until the next restart only, try again. {e}"))?;
+            self.offer_upgrade(false);
+            eprintln!("moenet_older,{code},shut out");
+            return Ok(format!("{code} can't move here any more. The older program's own files are unchanged"));
+        }
+        if m.rules.revoked || self.shut_out.has(m.rules.key) {
+            return Err("this worker was revoked. Only a new enrolment helps".into());
+        }
+        if self.former.is_none() {
+            return Err("upgrades are switched off".into());
+        }
+        self.may_come.insert([m.rules.key.hi, m.rules.key.lo]);
+        eprintln!("moenet_older,{code},approved");
+        Ok(format!("Approved {code}. It can move until you revoke a worker or end this program"))
+    }
+
+    /// After somebody was shut out: how the same person could still come.
+    fn back_doors(&self) -> String {
+        let all = self.older();
+        if all.is_empty() {
+            return String::new();
+        }
+        let names = all.iter().flatten().map(|m| format!("\n  {} {}", m.code, m.name)).collect::<String>();
+        format!("\nThe same person may have an approval of the older program too. These older workers haven't moved here yet:{names}\nTo shut one out: moenet-net revoke --state DIR --worker CODE, with the code from this list")
     }
 
     /// A worker that came from the older enrolment is also revoked there. If
@@ -262,7 +326,9 @@ impl Hub {
     fn revoke(&mut self, code: u128) -> Result<String> {
         let text = crypto::code_text(code);
         self.registry.revoke(code);
+        self.may_come.clear();
         let r = self.records.get_mut(&code).ok_or("unknown worker")?;
+        let moved = r.upgraded.is_some();
         // With it goes the secret, here and in the file.
         if let Some(m) = r.member.take() {
             r.farewell = Secret::from_text(&m.secret).and_then(|s| s.farewell()).map(|s| s.text()).ok();
@@ -274,7 +340,8 @@ impl Hub {
         eprintln!("moenet_revoked,{text}");
         state::save(&state::record_path(&self.state, code), r)
             .map_err(|e| format!("revoked {text} until the next restart only, try again. {e}"))?;
-        Ok(format!("Revoked {text}"))
+        let asks = if moved || self.older().is_empty() { "" } else { "\nFrom now on, none of them moves without your yes." };
+        Ok(format!("Revoked {text}{}{asks}", self.back_doors()))
     }
 
     /// How long strangers may still ask to join.
@@ -373,6 +440,14 @@ impl Hub {
         for list in [&mut pending, &mut workers] {
             list.sort_by_key(|v| v["id"].as_str().map(String::from));
         }
+        let older: Vec<_> = self.older().iter().flatten().map(|m| {
+            let status = match self.word(m.rules.key) {
+                Word::Yes => "approved",
+                w if self.registry.is_free(w, self.namesake(&m.name)) => "can move",
+                _ => "needs approval",
+            };
+            json!({"id": m.code, "name": m.name, "devices": m.devices, "status": status})
+        }).collect();
         json!({
             "controller": "rust",
             "bind": self.listen,
@@ -381,7 +456,8 @@ impl Hub {
             "daysLeft": days(&self.id.cert).unwrap_or(0),
             "refusedConnections": self.door.refused.load(Ordering::Relaxed),
             "enrolmentSeconds": self.enrolment(),
-            "upgrades": self.former.is_some(),
+            "upgrades": self.door.orders().former.is_some(),
+            "older": older,
             "pending": pending,
             "workers": workers,
         })
@@ -409,6 +485,7 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
         eprintln!("moenet_warning,workers of the older enrolment can't move here: {e}");
         None
     });
+    let shut_out = ShutOut::load(&options.state)?;
     let port = listener.local_addr()?.port();
     let token = crypto::hex(&crypto::random::<32>()?);
     let name = format!("moenet-admin-{}", crypto::hex(&crypto::random::<16>()?));
@@ -424,6 +501,8 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
         start: Instant::now(),
         registry: Registry::new(),
         former,
+        shut_out,
+        may_come: HashSet::new(),
         records: HashMap::new(),
         pending: HashMap::new(),
         live: HashMap::new(),
@@ -625,8 +704,8 @@ async fn move_in(hub: &Shared, mut tls: TlsStream, shown: Digest, request: Reque
     tls.get_mut().0.move_here()?;
     let cert = crypto::sha(&spki);
     let (answer, pin) = {
-        let h = hub.borrow();
-        let answer = match h.mover(shown, &request, cert.hi) {
+        let mut h = hub.borrow_mut();
+        let answer = match h.mover(shown, &request, cert.hi, crypto::today().1) {
             Ok(_) => Move {
                 granted: Some(Granted {
                     ca: h.id.authority.ca.clone(),
@@ -635,7 +714,10 @@ async fn move_in(hub: &Shared, mut tls: TlsStream, shown: Digest, request: Reque
                 pin: Some(crypto::text(h.pin)),
                 reason: None,
             },
-            Err(why) => Move { reason: Some(why), ..Move::default() },
+            Err((why, line)) => {
+                h.noise.note(ip, format_args!("{line}"));
+                Move { reason: Some(why), ..Move::default() }
+            }
         };
         (answer, h.pin)
     };
@@ -1005,7 +1087,11 @@ async fn control(hub: Shared, mut s: platform::Stream) {
 
 /// Answers when the worker has confirmed, or failed to.
 async fn approve(hub: &Shared, c: Command) -> Result<Value> {
-    let code = crypto::parse_code(c.id.as_deref().unwrap_or_default())?;
+    let id = c.id.as_deref().unwrap_or_default();
+    if former::is_code(id) {
+        return Ok(hub.borrow_mut().tell_older(id, true)?.into());
+    }
+    let code = crypto::parse_code(id)?;
     let result = hub.borrow_mut().approve(code)?;
     result.await.map_err(|_| "the worker's connection ended")?
 }
@@ -1018,9 +1104,13 @@ fn command(hub: &Shared, c: Command) -> Result<Value> {
         "stop" => return Ok("Stopping the coordinator".into()),
         _ => (),
     }
-    let code = crypto::parse_code(c.id.as_deref().unwrap_or_default())?;
+    let id = c.id.as_deref().unwrap_or_default();
+    if c.command == "revoke" && former::is_code(id) {
+        return Ok(h.tell_older(id, false)?.into());
+    }
+    let code = crypto::parse_code(id)?;
     Ok(Value::String(match c.command.as_str() {
-        "deny" => h.deny(code)?,
+        "deny" => h.deny(code)? + &h.back_doors(),
         "revoke" => h.revoke(code)?,
         _ => return Err("unknown command for this coordinator".into()),
     }))

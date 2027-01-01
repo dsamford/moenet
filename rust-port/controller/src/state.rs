@@ -202,6 +202,41 @@ impl Record {
     }
 }
 
+/// older.json: whom the owner shut out before they moved here. The older
+/// program's own files are never changed.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShutOut {
+    /// Digests of old public keys.
+    keys: Vec<String>,
+}
+
+impl ShutOut {
+    fn path(state: &Path) -> PathBuf {
+        folder(state).join("older.json")
+    }
+
+    pub fn load(state: &Path) -> Result<Self> {
+        let path = Self::path(state);
+        let all: Self = if path.try_exists()? { load(&path)? } else { Self::default() };
+        for k in &all.keys {
+            crypto::digest(k)?;
+        }
+        Ok(all)
+    }
+
+    pub fn has(&self, key: Digest) -> bool {
+        self.keys.contains(&crypto::text(key))
+    }
+
+    pub fn add(&mut self, state: &Path, key: Digest) -> Result<()> {
+        if !self.has(key) {
+            self.keys.push(crypto::text(key));
+        }
+        save(&Self::path(state), self)
+    }
+}
+
 /// The certificate, and what both sides took from the approved connection.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

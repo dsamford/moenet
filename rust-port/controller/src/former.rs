@@ -116,6 +116,11 @@ pub struct Member {
     pub devices: Vec<String>,
 }
 
+/// 16 digits, unlike a code of this program.
+pub fn is_code(code: &str) -> bool {
+    code.len() == 16 && code.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// None if there is no such record (any more).
 pub fn member(state: &Path, code: &str) -> Result<Option<Member>> {
     let path = state.join("workers").join(format!("{code}.json"));
@@ -168,7 +173,7 @@ impl Coordinator {
             for entry in std::fs::read_dir(&workers)? {
                 let name = entry?.file_name();
                 let Some(code) = name.to_str().and_then(|n| n.strip_suffix(".json")) else { continue };
-                if code.len() != 16 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if !is_code(code) {
                     continue;
                 }
                 match member(state, code) {
@@ -190,8 +195,9 @@ impl Coordinator {
         }
     }
 
-    pub fn members(&self) -> impl Iterator<Item = Member> + '_ {
-        self.codes.values().filter_map(|code| member(&self.state, code).ok().flatten())
+    /// With an error for each record that can't be read right now.
+    pub fn members(&self) -> impl Iterator<Item = Result<Member>> + '_ {
+        self.codes.values().filter_map(|code| member(&self.state, code).transpose())
     }
 
     pub fn tls(&self) -> Result<Arc<ServerConfig>> {
@@ -364,6 +370,13 @@ impl Worker {
             Move { granted: Some(g), pin: Some(pin), reason: None } => (g, pin),
             Move { reason: Some(NoMove::Revoked), .. } => {
                 return Err(Final("the coordinator's owner revoked this worker".into()).into())
+            }
+            Move { reason: Some(NoMove::Approval), .. } => {
+                return Err(format!(
+                    "the coordinator's owner has to approve this worker first, under its older code {}",
+                    self.code
+                )
+                .into())
             }
             Move { reason: Some(NoMove::Taken), .. } => {
                 let why = format!(

@@ -94,7 +94,7 @@ async function oldServer() {
 }
 const syncing = {...quiet, async receiveFiles() { return {transferredBytes: 0, reusedBytes: 0}; }};
 const sync = dir => joinServer({state: dir, 'sync-only': true}, syncing);
-const names = ['a', 'b', 'c', 'cut', 'mute', 'revoked', 'later', 'expired'], ids = {};
+const names = ['a', 'b', 'c', 'cut', 'mute', 'revoked', 'later', 'expired', 'twin', 'shut'], ids = {};
 let old = await oldServer();
 for (const name of names) {
   const job = joinServer({state: folder(name), join: host, port, pin: old.pin, hostname: 'gpu-' + name, 'linux-devices': 'Vulkan0,Vulkan1',
@@ -141,7 +141,7 @@ const tests = {
 
   async 'a worker moves once, keeps its name and logs in with its new key only'() {
     const s = await serve();
-    await s.line('moenet_upgrades,6 workers');
+    await s.line('moenet_upgrades,8 workers');
     const w = work(folder('a'));
     await w.line('moenet_upgraded,' + ids.a);
     await online(s, 'gpu-a');
@@ -324,6 +324,68 @@ const tests = {
     await w.end();
     await c.end();
     await s.stop();
+  },
+
+  async 'somebody who was revoked here does not come back with an old key'() {
+    const s = await serve();
+    const status = async name => (await s.list()).older.find(w => w.name === 'gpu-' + name)?.status;
+    assert.deepEqual([await status('twin'), await status('shut')], ['can move', 'can move']);
+    // Joins again in a new folder, although its old approval is still valid.
+    await run('enrol', '--state', state, '--minutes', '5');
+    const enrol = async (dir, name) => {
+      const j = start('join', '--state', folder(dir), '--server', host + ':' + port, '--pin', (await s.line('moenet_pin,')).split(',')[1], '--name', name);
+      const id = (await j.line('moenet_code,')).split(',')[1].slice(0, 32);
+      await s.line('moenet_pending,' + id);
+      return {id, done: j.done};
+    };
+    const tell = (command, id) => run(command, '--state', state, '--worker', id);
+    const j = await enrol('new-twin', 'gpu-twin');
+    await tell('approve', j.id);
+    assert.equal((await j.done).code, 0);
+    assert.deepEqual([await status('twin'), await status('shut')], ['needs approval', 'can move']);
+    // Whoever gets a no could have an older approval. The owner learns that.
+    const d = await enrol('other', 'somebody');
+    assert.match(await tell('deny', d.id), new RegExp(`${ids.twin} gpu-twin`));
+    await d.done;
+    // From now on nobody moves by themselves, whatever name they use.
+    await tell('approve', ids.shut);
+    assert.equal(await status('shut'), 'approved');
+    const said = await tell('revoke', j.id);
+    for (const text of [ids.twin, ids.shut, 'without your yes']) assert.ok(said.includes(text), said);
+    assert.deepEqual([await status('twin'), await status('shut')], ['needs approval', 'needs approval']);
+    const refused = async (s, name) => {
+      const w = work(folder(name));
+      await w.line("owner has to approve this worker first, under its older code " + ids[name]);
+      await s.line(`moenet_older,${ids[name]},gpu-${name},waits for your yes`);
+      await w.end();
+      assert.equal(await member(s, 'gpu-' + name), undefined);
+    };
+    await refused(s, 'twin');
+    await refused(s, 'shut');
+    // Shut out for good. The last other record can't be read just then.
+    const record = join(state, 'workers', ids.twin + '.json'), was = readFileSync(record), files = older(state);
+    writeFileSync(record, '{');
+    assert.match(await tell('revoke', ids.shut), /can't move here any more/);
+    assert.equal((await s.list()).upgrades, true);
+    writeFileSync(record, was);
+    const w = await work(folder('shut')).done;
+    assert.equal(w.code, 1);
+    assert.match(w.log, /revoked this worker/);
+    await assert.rejects(tell('approve', ids.shut), /was revoked/);
+    await s.stop();
+    const t = await serve();
+    await refused(t, 'twin');
+    assert.deepEqual((await t.list()).older.map(w => w.name), ['gpu-twin']);
+    assert.equal((await work(folder('shut')).done).code, 1);
+    // It is another machine, says the owner.
+    await run('approve', '--state', state, '--worker', ids.twin);
+    const v = work(folder('twin'));
+    await v.line('moenet_upgraded,' + ids.twin);
+    await online(t, 'gpu-twin');
+    await v.end();
+    await assert.rejects(run('revoke', '--state', state, '--worker', ids.twin), /has moved already/);
+    assert.deepEqual(Object.keys(older(state)), Object.keys(files));
+    await t.stop();
   },
 
   async 'the way closes when everybody has moved'() {
