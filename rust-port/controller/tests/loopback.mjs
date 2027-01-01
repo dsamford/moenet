@@ -665,7 +665,7 @@ const cases = {
       assert.deepEqual(a.shards, [{file: model, sha256: target}]);
     }
     // Nothing that one owner set reaches another: no paths, no addresses.
-    assert.match(run.log.join('\n'), /moenet_format,int8,not yet proven/);
+    assert.match(run.log.join('\n'), /moenet_format,int8$/m);
     const list = JSON.stringify(await s.list());
     for (const secret of [model, cards.cards[0].pci]) assert.ok(!list.includes(secret) && !run.log.join().includes(secret));
     run.kill('SIGTERM');
@@ -753,7 +753,7 @@ const cases = {
     const written = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json')));
     assert.deepEqual([written.draft.strategy, written.plan.tile], ['dflash2', 512]);
     assert.ok(written.remote.every(r => r.residual_only === false && r.network === 'wan'));
-    assert.match(run.log.join('\n'), /moenet_format,int8,not yet proven/);
+    assert.match(run.log.join('\n'), /moenet_format,int8$/m);
     await run.line('answered,3');
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
