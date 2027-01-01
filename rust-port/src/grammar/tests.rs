@@ -275,7 +275,7 @@ fn a_batch_is_checked_in_order() {
         c.accept(t).unwrap();
     }
     assert_eq!(c.keep(&[A, END]), Ok(0));
-    assert_eq!(c.keep(&[END, END, A]), Ok(1));
+    assert_eq!(c.keep(&[END, END, A]), Ok(0));
     assert_eq!(choose(&mut c, 44, &[X]), Ok(END));
     // Choosing alone changes nothing that was accepted.
     let mut c = rules(r#"{"grammar":"root ::= \"ab\""}"#)
@@ -1668,4 +1668,19 @@ fn several_conditions_on_a_text() {
     )
     .unwrap();
     assert_eq!(ignored, ["format int32"]);
+}
+#[test]
+fn an_end_is_chosen_but_never_guessed() {
+    let r = rules(r#"{"grammar":"root ::= \"ab\""}"#).unwrap();
+    let mut c = r.answer(&[]);
+    let n = c.keep(&[A, B, END, A]).unwrap();
+    assert_eq!((n, c.counts().cut), (2, 0));
+    // The round that follows: every row gets a token that fits.
+    let mut scores = || -> Result<Vec<u8>, Error> { panic!("all fit") };
+    for (at, t) in [A, B, END].into_iter().enumerate() {
+        assert_eq!(c.choose(t, at, &mut scores), Ok(t));
+    }
+    // Also in free text before a trigger.
+    let lazy = rules(r#"{"grammar":"root ::= \"ab\"","grammar_triggers":["ab"]}"#).unwrap();
+    assert_eq!(lazy.answer(&[]).keep(&[X, END, X]).unwrap(), 1);
 }

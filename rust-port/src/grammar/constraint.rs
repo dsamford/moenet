@@ -347,6 +347,11 @@ impl Constraint {
         let mut state = self.now.clone();
         let mut n = 0;
         for &t in guesses {
+            // The row before an end already decides it, and nothing can
+            // follow it: a guess would ask for a token there.
+            if self.rules.v.ends(t) {
+                return Ok(n);
+            }
             // The model decides, so running into a limit here is no error.
             match self.after(&state, t) {
                 Ok(Some(next)) => state = next,
