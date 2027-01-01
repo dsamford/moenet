@@ -112,16 +112,20 @@ If several people use one session, set `"share_beginnings":false` in `serve` and
 
 Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because a card may be working.
 
-**What has run with the real engine.** This needs a `moenet-gpu` whose `serve` accepts `remote`. On 1 January 2027 it ran the whole Nano model on two R9700 cards in one computer, one of them as the worker:
+**What has run with the real engine.** On 1 January 2027 it ran the whole Nano model on two R9700 cards in one computer, over encrypted loopback with 32-bit links and a context of 16,384:
 
-- Over loopback with 32-bit links, a first answer and a continued chat had the same tokens as a local run.
-- The worker stopped between two answers and came back. The engine on the coordinator kept its layers, and the next answer had the same tokens again.
-- With a simulated delay of 42 ms, the tokens were the same with 32-bit links. 8-bit links worked too, where small differences are normal.
-- The first runs ended the engine with a signal and got an error at the end of each session. Since then the engine ends through its input. Two more sessions ended in order, one of them during an answer.
+- The program's own split, once with one worker and once with two. Every answer had the same tokens as one machine with the same kernels.
+- Without a drafter, with MTP and with DFlash2.
+- Chats went on without reading everything again. They did so after other chats in between, too.
+- A worker stopped between two answers and came back. The coordinator and the other worker kept their layers. The next answer took 72-86 s to its first token, because the returned worker checks its files and loads them again.
+- A member of the older program moved over without a new approval.
+- An earlier version also ran with a simulated delay of 42 ms. The tokens were the same with 32-bit links. 8-bit links worked too, where small differences are normal.
 
-Two limits showed up. Answers over loopback took 22-24 ms per token instead of 16 ms. And with a worker, each request reads its whole prompt again: a continued chat of 6,000 tokens took 28 s to its first new token instead of 4 s.
+One machine with only AMD cards uses a faster kind of attention for Nano with Q8_0 weights. A session with a worker doesn't use it yet, on either side. Its sums are rounded in another order, so a close choice can fall the other way: the same question can get another wording over a link than on one machine. To compare the two, give both the same list of kernels in `MOENET_GFX1201`.
 
-Not tried yet: a real internet connection, a limited bandwidth, more than one real worker, a worker or a coordinator with several real cards, other cards than the R9700, and a card that fails in the middle of an answer. Two workers, lost connections and refusals are tested with [a stand-in](tests/engine.cjs) without model and card.
+Answers over loopback took 17-24 ms per token, against 16 ms on one machine without a link.
+
+Not tried yet: a real internet connection, a limited bandwidth, a worker or a coordinator with several real cards, other cards than the R9700, and a card that fails in the middle of an answer. Refusals and such failures are tested with [a stand-in](tests/engine.cjs) without model and card.
 
 ## Local network or internet
 
