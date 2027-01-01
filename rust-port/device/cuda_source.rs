@@ -68,6 +68,7 @@ pub fn assemble(files: &[syn::File], matrix: bool, mx: bool) -> String {
     if matrix {
         src.push_str(include_str!("matrix.rs"));
         src.push_str(include_str!("attention_cuda.rs"));
+        src.push_str(include_str!("recurrent_cuda.rs"));
         src.push_str(include_str!("ggml_attention.rs"));
         src.push_str(include_str!("ggml_gate.rs"));
         if mx {

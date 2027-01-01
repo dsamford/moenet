@@ -167,6 +167,10 @@ pub(crate) struct Probe {
     gpu: Gpu,
 }
 impl Stage {
+    #[cfg(all(feature = "qualification", feature = "cuda"))]
+    pub(crate) fn resident_cuda(&self) -> bool {
+        self.device.backend == "cuda" && self.helpers.is_empty() && self.expert_slots.is_none()
+    }
     /// The owner first, then its helpers, as in `footprint`.
     fn cards(&self) -> impl Iterator<Item = &Card> {
         std::iter::once(&self.device).chain(self.helpers.iter().map(|h| &h.device))
@@ -771,14 +775,14 @@ fn device_rows(w: &Weight) -> Result<(u32, Cow<'_, [u8]>)> {
     }
     Ok((kind, Cow::Owned(out)))
 }
-fn raw(x: &[f32]) -> &[u8] {
+pub(crate) fn raw(x: &[f32]) -> &[u8] {
     // SAFETY: binary32 has no padding. The borrowed bytes never escape x.
     unsafe { std::slice::from_raw_parts(x.as_ptr().cast(), std::mem::size_of_val(x)) }
 }
 // A signless binary32 with all exponent bits set sorts above every
 // finite number. Integer max is associative, so LLVM may vectorize this
 // check without changing the treatment of NaN, infinity or signed zero.
-fn all_finite(x: &[f32]) -> bool {
+pub(crate) fn all_finite(x: &[f32]) -> bool {
     x.iter()
         .map(|v| v.to_bits() & 0x7fff_ffff)
         .max()
@@ -1245,6 +1249,29 @@ impl Segment {
             graph::Fusion::Off
         };
         Ok(())
+    }
+
+    #[cfg(all(feature = "qualification", feature = "cuda"))]
+    pub(crate) fn audit_cuda_profile(&mut self, profile: crate::cuda::Experiments) -> Result<u64> {
+        if self.multi
+            || self.ctx.ggml
+            || !self.ctx.matrix
+            || !self.remote.is_empty()
+            || !self.helpers.is_empty()
+            || self.borders.active()
+            || self.layers.iter().any(|l| l.resident.is_some())
+        {
+            return Err("expected one resident CUDA matrix segment".into());
+        }
+        self.reset()?;
+        let gpu = self
+            .ctx
+            .gpu
+            .cuda_mut()
+            .filter(|g| g.capability().0 >= 8)
+            .ok_or("expected SM80+ CUDA")?;
+        gpu.experiments = profile;
+        Ok(self.bytes)
     }
 
     pub(crate) fn dispatch_count(&self) -> u64 {

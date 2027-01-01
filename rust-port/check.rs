@@ -2,6 +2,8 @@
 //! Only the verus! regions carry machine-checked specifications.
 mod admission;
 mod attention_bounds;
+mod attention_reuse_bounds;
+mod recurrence_bounds;
 mod border_bounds;
 mod vocab_bounds;
 mod amd_vocab_bounds;
@@ -1026,6 +1028,16 @@ fn check_rnn_prepare() {
 
 fn check_attention() {
     use attention_bounds::attention_window;
+    for heads in [24u32,40] {
+        for rows in 1..=4096 {
+            let prep=recurrence_bounds::prepare_grid(rows,heads).unwrap();
+            let scan=recurrence_bounds::recurrence_grid(rows,heads).unwrap();
+            assert_eq!(prep*512,rows*heads*704);
+            assert_eq!(scan*2,heads*64);
+        }
+        assert_eq!(recurrence_bounds::prepare_grid(4097,heads),None);
+        assert_eq!(recurrence_bounds::recurrence_grid(0,heads),None);
+    }
     let mut windows=0;
     let mut scores=0;
     let mut values=0;
@@ -1040,6 +1052,16 @@ fn check_attention() {
                     covered+=count;
                     assert_eq!(end,pos+covered);
                     assert_eq!(parts,end.min(2048).div_ceil(64));
+                    let reuse=attention_reuse_bounds::attention_reuse_grid(count,heads,end.min(2048));
+                    // The generic window supports eight heads, the CUDA reuse
+                    // dispatch deliberately leaves that shape on the original path.
+                    if heads==8 {
+                        assert_eq!(reuse,None);
+                    } else {
+                        let (score,value)=reuse.unwrap();
+                        assert_eq!(value*4,count*heads);
+                        assert_eq!(score,value*parts);
+                    }
                     windows+=1;
                 }
                 assert_eq!(covered,rows);

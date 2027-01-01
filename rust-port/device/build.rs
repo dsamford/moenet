@@ -190,6 +190,7 @@ fn main() {
         "float_cuda.rs",
         "matrix.rs",
         "attention_cuda.rs",
+        "recurrent_cuda.rs",
         "ggml_attention.rs",
         "ggml_gate.rs",
         "ggml_mx120.rs",
