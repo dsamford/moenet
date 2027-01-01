@@ -786,6 +786,8 @@ fn all_finite(x: &[f32]) -> bool {
         < 0x7f80_0000
 }
 
+/// Position and rows.
+type Batch = (u32, u32);
 struct Engine {
     taps: Option<Vec<draft::speculate::Tap>>,
     gpu: Gpu,
@@ -799,8 +801,8 @@ struct Engine {
     /// Launches go here instead of to the device while a block is planned.
     chain: Option<Vec<beside::Call>>,
     carry: graph::Carry,
-    /// The batch whose input residual this card holds: position and rows.
-    fed: Option<(u32, u32)>,
+    /// The batch whose input residual this card holds.
+    fed: Option<Batch>,
 }
 impl Engine {
     fn open(card: &Card, plan: &Layout, multi: bool, pci: &mut BTreeSet<Pci>) -> Result<Self> {
