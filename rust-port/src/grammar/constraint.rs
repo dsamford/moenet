@@ -28,6 +28,8 @@ pub struct Spec {
     pub lenient: bool,
     /// Keys only in the order of the schema.
     pub ordered_keys: bool,
+    /// Keys and items that a schema neither names nor forbids may appear.
+    pub standard_defaults: bool,
 }
 
 /// A checked constraint for any number of answers.
@@ -64,10 +66,12 @@ impl Spec {
             Some(f) => match get(f, "type") {
                 Some(Json::Text(t)) if t == "text" => None,
                 Some(Json::Text(t)) if t == "json_object" => Some(&object),
-                Some(Json::Text(t)) if t == "json_schema" => match get(f, "json_schema").and_then(|s| get(s, "schema")) {
-                    Some(s) => Some(s),
-                    None => return bad("response_format has no json_schema.schema"),
-                },
+                Some(Json::Text(t)) if t == "json_schema" => {
+                    match get(f, "json_schema").and_then(|s| get(s, "schema")) {
+                        Some(s) => Some(s),
+                        None => return bad("response_format has no json_schema.schema"),
+                    }
+                }
                 _ => return bad("response_format has an unknown type"),
             },
         };
@@ -76,22 +80,32 @@ impl Spec {
             Some("all") => true,
             _ => return bad("constrain is either answer or all"),
         };
-        let options = Schema { lenient: self.lenient, ordered: self.ordered_keys };
+        let of_schema = self.lenient || self.ordered_keys || self.standard_defaults;
+        let options = Schema {
+            lenient: self.lenient,
+            ordered: self.ordered_keys,
+            standard: self.standard_defaults,
+        };
         let ((grammar, ignored), json) = match (&self.grammar, &self.json_schema, format) {
             (None, None, None) => {
-                if whole || self.lenient || self.ordered_keys || !self.grammar_triggers.is_empty() {
+                if whole || of_schema || !self.grammar_triggers.is_empty() {
                     return bad("options of a grammar without a grammar");
                 }
                 return Ok(None);
             }
             (Some(g), None, None) => ((Grammar::gbnf(g, &*v)?, vec![]), false),
-            (None, Some(s), None) | (None, None, Some(s)) => (Grammar::json(s, options, &*v)?, true),
+            (None, Some(s), None) | (None, None, Some(s)) => {
+                (Grammar::json(s, options, &*v)?, true)
+            }
             _ => return bad("only one of grammar, json_schema and response_format is possible"),
         };
-        if !json && (self.lenient || self.ordered_keys) {
-            return bad("lenient and ordered_keys belong to a schema");
+        if !json && of_schema {
+            return bad("lenient, ordered_keys and standard_defaults belong to a schema");
         }
-        let think = v.named("[THINK]").zip(v.named("[/THINK]")).filter(|_| !whole);
+        let think = v
+            .named("[THINK]")
+            .zip(v.named("[/THINK]"))
+            .filter(|_| !whole);
         let mut r = Rules {
             grammar,
             v,
@@ -134,12 +148,19 @@ impl Rules {
                 }
                 t => match get(t, "pattern") {
                     Some(Json::Text(p)) => find.push(pattern::search(p)?),
-                    _ => return bad("a trigger is a text of up to 256 bytes, a token ID or a pattern"),
+                    _ => {
+                        return bad(
+                            "a trigger is a text of up to 256 bytes, a token ID or a pattern",
+                        )
+                    }
                 },
             }
         }
         if !find.is_empty() {
-            let source = Source { rules: vec![Expr::Alt(find)], objects: vec![] };
+            let source = Source {
+                rules: vec![Expr::Alt(find)],
+                objects: vec![],
+            };
             self.search = Some(Matcher::new(Arc::new(compile(&source, 0)?))?);
         }
         Ok(())
@@ -188,7 +209,10 @@ enum State {
     Thinking,
     /// Free text before a trigger: its last bytes, and for every place where
     /// a trigger may have begun the distance from the end and the state.
-    Waiting { tail: Vec<u8>, runs: Vec<(usize, u32)> },
+    Waiting {
+        tail: Vec<u8>,
+        runs: Vec<(usize, u32)>,
+    },
     Grammar(u32),
     Over,
 }
@@ -205,7 +229,10 @@ pub struct Constraint {
 impl Constraint {
     fn open(&self) -> State {
         match self.rules.lazy {
-            true => State::Waiting { tail: vec![], runs: vec![] },
+            true => State::Waiting {
+                tail: vec![],
+                runs: vec![],
+            },
             false => State::Grammar(self.rules.grammar.start),
         }
     }
@@ -239,7 +266,12 @@ impl Constraint {
             }
         })
     }
-    fn wait(&mut self, mut tail: Vec<u8>, mut runs: Vec<(usize, u32)>, token: u32) -> Result<Option<State>, Error> {
+    fn wait(
+        &mut self,
+        mut tail: Vec<u8>,
+        mut runs: Vec<(usize, u32)>,
+        token: u32,
+    ) -> Result<Option<State>, Error> {
         let r = &mut self.rules;
         let g = &mut r.grammar;
         let text = r.v.text(token);
@@ -249,7 +281,10 @@ impl Constraint {
         }
         let (Some(text), Some((search, start))) = (text, &mut r.search) else {
             // A control token interrupts every text.
-            return Ok(Some(State::Waiting { tail: vec![], runs: vec![] }));
+            return Ok(Some(State::Waiting {
+                tail: vec![],
+                runs: vec![],
+            }));
         };
         for (i, &b) in text.iter().enumerate() {
             tail.push(b);
@@ -262,7 +297,9 @@ impl Constraint {
                     // The first one that ends, and of these the longest.
                     let from = tail.len() - n - 1;
                     let bytes = tail[from..].iter().chain(&text[i + 1..]);
-                    let to = bytes.copied().try_fold(g.start, |at, b| g.matcher.step(at, b))?;
+                    let to = bytes
+                        .copied()
+                        .try_fold(g.start, |at, b| g.matcher.step(at, b))?;
                     return Ok((to != DEAD).then_some(State::Grammar(to)));
                 }
                 if to != DEAD {
@@ -312,10 +349,16 @@ impl Constraint {
         if let Some(t) = self.take(picked, position)? {
             return Ok(t);
         }
-        let row = values(&scores()?)?;
-        let best = self.ranked(position, &row, 1, 0.)?;
-        self.replace(best[0], position)?;
-        Ok(best[0])
+        let best = self.best(position, &values(&scores()?)?)?;
+        self.replace(best, position)?;
+        Ok(best)
+    }
+    /// The best token that fits.
+    pub fn best(&mut self, position: usize, scores: &[f32]) -> Result<u32, Error> {
+        match self.ranked(position, scores, 1, f32::NEG_INFINITY)?.first() {
+            Some(&t) => Ok(t),
+            None => bad("no token fits here"),
+        }
     }
     /// The choice itself if it fits. Otherwise draw one of `ranked` and call
     /// `replace`.
@@ -333,16 +376,26 @@ impl Constraint {
         self.counts.replaced += 1;
         let from = self.at(position);
         let to = self.after(&from, token)?;
-        self.ahead = Some((position + 1, to.ok_or(Error::Grammar("the token does not fit".into()))?));
+        self.ahead = Some((
+            position + 1,
+            to.ok_or(Error::Grammar("the token does not fit".into()))?,
+        ));
         Ok(())
     }
-    /// Up to `most` tokens that fit, best first, none of them more than
-    /// `below` under the first. Equal scores: the lower ID first.
-    pub fn ranked(&mut self, position: usize, scores: &[f32], most: usize, below: f32) -> Result<Vec<u32>, Error> {
+    /// Up to `most` tokens that fit, best first, with at least this score.
+    /// Equal scores: the lower ID first.
+    pub fn ranked(
+        &mut self,
+        position: usize,
+        scores: &[f32],
+        most: usize,
+        least: f32,
+    ) -> Result<Vec<u32>, Error> {
         let from = self.at(position);
         let order = |a: &u32, b: &u32| better(scores, *a, *b);
-        let mut ids: Vec<u32> = (0..scores.len() as u32).collect();
-        let mut out: Vec<u32> = vec![];
+        let all = 0..scores.len() as u32;
+        let mut ids: Vec<u32> = all.filter(|&t| scores[t as usize] >= least).collect();
+        let mut out = vec![];
         let (mut start, mut size) = (0, 64);
         while start < ids.len() {
             let rest = &mut ids[start..];
@@ -352,21 +405,15 @@ impl Constraint {
             }
             rest[..n].sort_unstable_by(order);
             for &t in &rest[..n] {
-                if out.first().is_some_and(|&b| scores[t as usize] < scores[b as usize] - below) {
+                if out.len() == most {
                     return Ok(out);
                 }
                 if self.after(&from, t)?.is_some() {
                     out.push(t);
-                    if out.len() == most {
-                        return Ok(out);
-                    }
                 }
             }
             start += n;
             size *= 32;
-        }
-        if out.is_empty() {
-            return bad("no token fits here");
         }
         Ok(out)
     }
@@ -385,7 +432,9 @@ impl Constraint {
         self.counts.work += POSITION_WORK - m.left;
         m.left = POSITION_WORK;
         if self.counts.work > ANSWER_WORK {
-            return Err(Error::Limit("the grammar needs too much work for this answer"));
+            return Err(Error::Limit(
+                "the grammar needs too much work for this answer",
+            ));
         }
         Ok(())
     }
@@ -411,7 +460,10 @@ fn better(scores: &[f32], a: u32, b: u32) -> Ordering {
 }
 /// A row of scores as it comes from the card.
 pub fn values(row: &[u8]) -> Result<Vec<f32>, Error> {
-    let all: Vec<f32> = row.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let all: Vec<f32> = row
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
     if all.is_empty() || !all.iter().all(|v| v.is_finite()) {
         return Err(Error::Limit("incomplete or nonfinite scores"));
     }

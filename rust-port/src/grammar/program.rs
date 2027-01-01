@@ -17,7 +17,10 @@ pub(super) enum Expr {
     Chars(Class),
     Text(String),
     /// Ranges of token IDs.
-    Token { ids: Class, not: bool },
+    Token {
+        ids: Class,
+        not: bool,
+    },
     Seq(Vec<Expr>),
     Alt(Vec<Expr>),
     /// At least, at most.
@@ -47,11 +50,23 @@ pub(super) enum Node {
     Accept,
     /// Byte ranges, sorted, each with the node after it.
     Bytes(Vec<(u8, u8, u32)>),
-    Token { ids: Class, not: bool, next: u32 },
+    Token {
+        ids: Class,
+        not: bool,
+        next: u32,
+    },
     Split(Vec<u32>),
-    Call { start: u32, next: u32 },
+    Call {
+        start: u32,
+        next: u32,
+    },
     Return,
-    Loop { body: u32, min: u32, max: u32, next: u32 },
+    Loop {
+        body: u32,
+        min: u32,
+        max: u32,
+        next: u32,
+    },
     /// Choose the first key.
     Keys(u32),
     /// Choose another one. The object's frame is on top.
@@ -176,7 +191,10 @@ impl Compiler<'_> {
     }
     fn chars(&mut self, class: &Class, next: u32) -> Result<u32, Error> {
         // No zero byte and no halves of a UTF-16 pair.
-        let class = intersect(&normal(class.clone()), &vec![(1, 0xd7ff), (0xe000, 0x10ffff)]);
+        let class = intersect(
+            &normal(class.clone()),
+            &vec![(1, 0xd7ff), (0xe000, 0x10ffff)],
+        );
         let mut edges = vec![];
         for b in 1..0x80u8 {
             if class.iter().any(|r| r.0 <= b as u32 && r.1 >= b as u32) {
@@ -214,7 +232,11 @@ impl Compiler<'_> {
             }
             Expr::Token { ids, not } => {
                 let ids = ids.clone();
-                self.add(Node::Token { ids, not: *not, next })?
+                self.add(Node::Token {
+                    ids,
+                    not: *not,
+                    next,
+                })?
             }
             Expr::Seq(all) => {
                 let mut at = next;
@@ -251,8 +273,17 @@ impl Compiler<'_> {
                 let end = self.add(Node::Return)?;
                 let body = self.expr(e, end)?;
                 // A round that reads nothing changes nothing.
-                let min = if nullable(e, self.source, &self.empty) { 0 } else { *min };
-                self.add(Node::Loop { body, min, max: *max, next })?
+                let min = if nullable(e, self.source, &self.empty) {
+                    0
+                } else {
+                    *min
+                };
+                self.add(Node::Loop {
+                    body,
+                    min,
+                    max: *max,
+                    next,
+                })?
             }
             &Expr::Rule(r) => {
                 let start = self.rules[r];
@@ -278,7 +309,10 @@ impl Compiler<'_> {
                         required.push(*must);
                     }
                 }
-                let other = object.other.as_ref().filter(|e| finite(e, self.source, &self.ends));
+                let other = object
+                    .other
+                    .as_ref()
+                    .filter(|e| finite(e, self.source, &self.ends));
                 let other = other.map(|e| self.expr(e, end)).transpose()?;
                 let space = object.space.clone().unwrap_or(Expr::Empty);
                 let comma = Expr::Seq(vec![space.clone(), Expr::Text(",".into()), space]);
@@ -314,7 +348,10 @@ fn nullable(e: &Expr, source: &Source, empty: &[bool]) -> bool {
         Expr::Alt(all) => all.iter().any(|e| nullable(e, source, empty)),
         Expr::Repeat(e, min, max) => *min == 0 || *max == 0 || nullable(e, source, empty),
         Expr::Rule(r) => empty[*r],
-        Expr::Members(o) => source.objects[*o].count.is_none_or(|c| c.0 == 0) && source.objects[*o].members.iter().all(|m| !m.1),
+        Expr::Members(o) => {
+            source.objects[*o].count.is_none_or(|c| c.0 == 0)
+                && source.objects[*o].members.iter().all(|m| !m.1)
+        }
     }
 }
 /// Whether some text completes this.
@@ -328,9 +365,15 @@ fn finite(e: &Expr, source: &Source, ends: &[bool]) -> bool {
         Expr::Members(o) => {
             let o = &source.objects[*o];
             let (min, max) = o.count.unwrap_or((0, UNLIMITED));
-            let can = o.members.iter().filter(|m| finite(&m.0, source, ends)).count() as u64;
+            let can = o
+                .members
+                .iter()
+                .filter(|m| finite(&m.0, source, ends))
+                .count() as u64;
             let must = o.members.iter().filter(|m| m.1).count() as u64;
-            can >= min as u64 && must <= max as u64 && o.members.iter().all(|m| !m.1 || finite(&m.0, source, ends))
+            can >= min as u64
+                && must <= max as u64
+                && o.members.iter().all(|m| !m.1 || finite(&m.0, source, ends))
         }
         _ => true,
     }
@@ -377,7 +420,12 @@ fn refers(e: &Expr, source: &Source, out: &mut Vec<usize>) {
         Expr::Rule(r) => out.push(*r),
         Expr::Members(o) => {
             let o = &source.objects[*o];
-            let all = o.members.iter().map(|m| &m.0).chain(&o.other).chain(&o.space);
+            let all = o
+                .members
+                .iter()
+                .map(|m| &m.0)
+                .chain(&o.other)
+                .chain(&o.space);
             all.for_each(|e| refers(e, source, out));
         }
         _ => {}

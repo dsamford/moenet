@@ -1,0 +1,189 @@
+//! A grammar as the rule of one answer. Greedy answers take the best token
+//! that fits. Sampled ones draw as without a grammar. If that token does not
+//! fit, a second draw decides among those that do and that the first one could
+//! have returned. Together this is exactly the free distribution under the
+//! condition that the token fits.
+use super::sampling::Options;
+use super::Rule;
+use crate::Result;
+use moenet_reference::grammar::{values, Constraint, Rules};
+
+pub(crate) struct Limited {
+    constraint: Constraint,
+    sampling: Option<Options>,
+}
+impl Limited {
+    pub(crate) fn new(rules: &Rules, prompt: &[u32], sampling: Option<Options>) -> Self {
+        Self {
+            constraint: rules.answer(prompt),
+            sampling,
+        }
+    }
+    pub(crate) fn constraint(&self) -> &Constraint {
+        &self.constraint
+    }
+}
+impl Rule for Limited {
+    fn keep(&mut self, guesses: &[u32]) -> Result<usize> {
+        Ok(self.constraint.keep(guesses)?)
+    }
+    fn choose(
+        &mut self,
+        picked: u32,
+        position: usize,
+        scores: &mut dyn FnMut() -> Result<Vec<u8>>,
+    ) -> Result<u32> {
+        let Some(o) = self.sampling else {
+            return self.constraint.choose(picked, position, scores);
+        };
+        if let Some(t) = self.constraint.take(picked, position)? {
+            return Ok(t);
+        }
+        let row = values(&scores()?)?;
+        let keys = o.keys(&o.kept(&row), position);
+        let c = &mut self.constraint;
+        let mut token = c.ranked(position, &keys, 1, f32::MIN)?.pop();
+        if token.is_none() {
+            // Nothing that fits is likely enough. Apply the limits again to
+            // the best ones that do.
+            let best = row[c.best(position, &row)? as usize];
+            let (most, least) = o.reach(best);
+            let ids = c.ranked(position, &row, most, least)?;
+            let all = ids.into_iter().map(|t| (t, row[t as usize])).collect();
+            let keys = o.keys(&o.nucleus(all), position);
+            token = c.ranked(position, &keys, 1, f32::MIN)?.pop();
+        }
+        let token = token.ok_or("no token fits here")?;
+        c.replace(token, position)?;
+        Ok(token)
+    }
+    fn accept(&mut self, token: u32) -> Result<()> {
+        Ok(self.constraint.accept(token)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VOCAB;
+    use moenet_reference::grammar::{Spec, Vocabulary};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    /// Single letters from 1000, the rest without text. Token 2 ends.
+    struct Letters;
+    impl Vocabulary for Letters {
+        fn size(&self) -> usize {
+            VOCAB
+        }
+        fn text(&self, id: u32) -> Option<&[u8]> {
+            b"abcdefgh"
+                .get((id as usize).checked_sub(1000)?..)?
+                .get(..1)
+        }
+        fn ends(&self, id: u32) -> bool {
+            id == 2
+        }
+        fn named(&self, _: &str) -> Option<u32> {
+            None
+        }
+    }
+    fn rules() -> Rules {
+        let spec = Spec {
+            grammar: Some("root ::= [bcd]{2}".into()),
+            ..Spec::default()
+        };
+        spec.rules(Arc::new(Letters)).ok().flatten().unwrap()
+    }
+    fn row(all: &[(usize, f32)]) -> Vec<u8> {
+        let mut row = vec![-50f32; VOCAB];
+        for &(id, p) in all {
+            row[id] = p.ln();
+        }
+        row.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+    /// The same draw as the engine's for a first choice, then the rule.
+    fn drawn(o: Options, row: &[u8], n: usize) -> BTreeMap<u32, f64> {
+        let free = o.kept(&values(row).unwrap());
+        let r = rules();
+        let mut out = BTreeMap::new();
+        for at in 0..n {
+            let first = o.free(&free, at);
+            let mut l = Limited::new(&r, &[], Some(o));
+            let t = l.choose(first, at, &mut || Ok(row.to_vec())).unwrap();
+            *out.entry(t).or_insert(0.) += 1.;
+        }
+        out
+    }
+    #[test]
+    fn sampling_follows_the_condition_exactly() {
+        // b, c, d fit. 1003 (d) is too unlikely for a free draw.
+        let p = [
+            (1000, 0.5f32),
+            (1001, 0.2),
+            (1002, 0.1),
+            (1003, 0.0001),
+            (7, 0.15),
+        ];
+        let row = row(&p);
+        let n = 5000;
+        for o in [
+            Options::new(1., 0, 1., Some(0.005), 5).unwrap(),
+            Options::new(1., 4, 1., None, 5).unwrap(),
+        ] {
+            let got = drawn(o, &row, n);
+            assert_eq!(got.keys().copied().collect::<Vec<_>>(), [1001, 1002]);
+            // Chi-squared with one degree of freedom, limit for one in 10,000.
+            let (x, y) = (n as f64 * 2. / 3., n as f64 / 3.);
+            let chi = (got[&1001] - x).powi(2) / x + (got[&1002] - y).powi(2) / y;
+            assert!(chi < 15.2, "{chi} {got:?}");
+        }
+        // Only the two best are candidates: one of them fits.
+        let two = Options::new(1., 2, 1., None, 5).unwrap();
+        assert_eq!(
+            drawn(two, &row, 100).keys().copied().collect::<Vec<_>>(),
+            [1001]
+        );
+    }
+    #[test]
+    fn nothing_likely_fits() {
+        let row = row(&[(1000, 1.), (1001, 2e-5), (1002, 1e-5), (1003, 1e-9)]);
+        for o in [
+            Options::new(1., 0, 1., Some(0.005), 9).unwrap(),
+            Options::new(1., 1, 1., None, 9).unwrap(),
+        ] {
+            let got = drawn(o, &row, 600);
+            assert!(!got.contains_key(&1003) && got[&1001] > 340., "{got:?}");
+        }
+    }
+    #[test]
+    fn a_replaced_token_does_not_depend_on_the_batch() {
+        let row = row(&[(1000, 0.9), (1001, 0.05), (1002, 0.05)]);
+        let o = Options::new(1., 0, 1., Some(0.005), 3).unwrap();
+        let mut seen = BTreeMap::new();
+        for at in 0..100 {
+            let mut one = Limited::new(&rules(), &[], Some(o));
+            let mut all = Limited::new(&rules(), &[], Some(o));
+            let choose = |l: &mut Limited, at| l.choose(1000, at, &mut || Ok(row.clone()));
+            let (a, b) = (choose(&mut all, at), choose(&mut all, at + 1));
+            assert_eq!(choose(&mut one, at), a);
+            one.accept(a.clone().unwrap()).unwrap();
+            // Asked twice, as after a dropped round.
+            assert_eq!(choose(&mut one, at + 1), b);
+            assert_eq!(choose(&mut one, at + 1), b);
+            *seen.entry((a, b)).or_insert(0) += 1;
+        }
+        assert_eq!(seen.len(), 4, "{seen:?}");
+    }
+    #[test]
+    fn greedy_takes_the_best_that_fits() {
+        let row = row(&[(1000, 0.9), (1001, 0.06), (1002, 0.03)]);
+        let l = &mut Limited::new(&rules(), &[], None);
+        assert_eq!(l.choose(1000, 1, &mut || Ok(row.clone())), Ok(1001));
+        // Only an end token fits after two letters.
+        l.accept(1001).unwrap();
+        l.accept(1003).unwrap();
+        assert_eq!(l.choose(1000, 3, &mut || Ok(row.clone())), Ok(2));
+        assert!(l.accept(1000).is_err());
+    }
+}

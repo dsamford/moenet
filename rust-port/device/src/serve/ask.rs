@@ -5,9 +5,13 @@ use super::super::generate::answer::sampling;
 use super::chat::{self, Message};
 use super::http::{refuse, Refusal};
 use super::text::Marks;
-use moenet_reference::tokenizer::Tokenizer;
+use moenet_reference::{
+    grammar::{Rules, Spec},
+    tokenizer::Tokenizer,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use std::sync::Arc;
 type Checked<T> = std::result::Result<T, Refusal>;
 
 /// Mistral's recommended values for this model family.
@@ -62,6 +66,9 @@ struct Body {
     /// Also return the token IDs of the answer.
     #[serde(default)]
     return_token_ids: Option<bool>,
+    /// grammar, json_schema, response_format and their options.
+    #[serde(flatten)]
+    spec: Spec,
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -72,6 +79,7 @@ pub(super) struct Ask {
     pub(super) newest: usize,
     pub(super) cap: usize,
     pub(super) sampling: Option<sampling::Options>,
+    pub(super) rules: Option<Rules>,
     pub(super) stops: Vec<String>,
     pub(super) marks: Option<Marks>,
     /// The prompt ends inside an open thinking part.
@@ -96,7 +104,6 @@ fn harmless(name: &str, value: &Value) -> bool {
         "logprobs" | "echo" => value == &Value::Bool(false),
         "presence_penalty" | "frequency_penalty" | "top_logprobs" => value.as_f64() == Some(0.),
         "repetition_penalty" => value.as_f64() == Some(1.),
-        "response_format" => value.get("type").and_then(Value::as_str) == Some("text"),
         "tool_choice" => value == "none",
         "tools" | "functions" => value.as_array().is_some_and(Vec::is_empty),
         "logit_bias" => value.as_object().is_some_and(Map::is_empty),
@@ -137,7 +144,7 @@ fn sample(b: &Body, seed: u64) -> Checked<Option<sampling::Options>> {
 pub(super) fn parse(
     body: &[u8],
     chat: bool,
-    tok: &Tokenizer,
+    tok: &Arc<Tokenizer>,
     model: &str,
     limits: &Limits,
     random: u64,
@@ -182,6 +189,9 @@ pub(super) fn parse(
         return refuse(400, "use up to 16 stop texts of 1 to 1024 bytes");
     }
     let sampling = sample(&b, b.seed.map_or(random, |s| s as u64))?;
+    // The messages name keywords and places, never the contents.
+    let rules = b.spec.rules(tok.clone());
+    let rules = rules.map_err(|e| Refusal(400, String::from(e)))?;
     let last = prompt.iter().rev();
     let mut last = last.filter(|&&id| marks.is_some_and(|m| id == m.open || id == m.close));
     let thinking = last
@@ -191,6 +201,7 @@ pub(super) fn parse(
         newest,
         cap,
         sampling,
+        rules,
         stops,
         marks,
         thinking,
@@ -285,7 +296,7 @@ mod tests {
         for bad in [
             json!({"n":2}),
             json!({"tools":[{"secret":1}]}),
-            json!({"response_format":{"type":"json_object"}}),
+            json!({"response_formats":{"type":"json_object"}}),
             json!({"frequency_penalty":0.5}),
             json!({"secret text":1}),
             json!({"temperature":"secret"}),

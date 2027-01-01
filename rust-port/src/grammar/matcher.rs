@@ -69,7 +69,11 @@ impl Matcher {
         self.set_ids.clear();
         self.steps.clear();
         self.tokens.clear();
-        self.frame(Frame { back: ACCEPT, parent: 0, record: 0 });
+        self.frame(Frame {
+            back: ACCEPT,
+            parent: 0,
+            record: 0,
+        });
         self.set(Box::new([]));
     }
     fn frame(&mut self, f: Frame) -> u32 {
@@ -119,7 +123,10 @@ impl Matcher {
             }
             for at in path.into_iter().rev() {
                 let f = old[at as usize];
-                let id = self.frame(Frame { parent: moved[&f.parent], ..f });
+                let id = self.frame(Frame {
+                    parent: moved[&f.parent],
+                    ..f
+                });
                 moved.insert(at, id);
             }
             fresh.push((node, moved[&frame]));
@@ -128,7 +135,10 @@ impl Matcher {
         self.set(fresh.into())
     }
     fn spend(&mut self, n: u64) -> Result<(), Error> {
-        self.left = self.left.checked_sub(n).ok_or(Error::Limit("the grammar needs too much work"))?;
+        self.left = self
+            .left
+            .checked_sub(n)
+            .ok_or(Error::Limit("the grammar needs too much work"))?;
         Ok(())
     }
 
@@ -151,12 +161,22 @@ impl Matcher {
                 Node::Accept | Node::Bytes(_) | Node::Token { .. } => live.push((node, frame)),
                 Node::Split(to) => todo.extend(to.iter().rev().map(|&t| (t, frame, new))),
                 &Node::Call { start, next } => {
-                    let f = self.frame(Frame { back: next, parent: frame, record: CALL });
+                    let f = self.frame(Frame {
+                        back: next,
+                        parent: frame,
+                        record: CALL,
+                    });
                     todo.push((start, f, new + 1));
                 }
-                &Node::Loop { body, min, next, .. } => {
+                &Node::Loop {
+                    body, min, next, ..
+                } => {
                     // Entered from outside. Later rounds come from Return.
-                    let f = self.frame(Frame { back: node, parent: frame, record: 0 });
+                    let f = self.frame(Frame {
+                        back: node,
+                        parent: frame,
+                        record: 0,
+                    });
                     if min == 0 {
                         todo.push((next, frame, new));
                     }
@@ -169,8 +189,15 @@ impl Matcher {
                         continue;
                     }
                     match program.nodes[f.back as usize] {
-                        _ if f.record == CALL => todo.push((f.back, f.parent, new.saturating_sub(1))),
-                        Node::Loop { body, min, max, next } => {
+                        _ if f.record == CALL => {
+                            todo.push((f.back, f.parent, new.saturating_sub(1)))
+                        }
+                        Node::Loop {
+                            body,
+                            min,
+                            max,
+                            next,
+                        } => {
                             if new > 0 {
                                 continue;
                             }
@@ -196,7 +223,11 @@ impl Matcher {
                         (vec![0; object.starts.len().div_ceil(64)].into(), frame, new)
                     } else {
                         let top = self.frames[frame as usize];
-                        (self.seen[top.record as usize].clone(), top.parent, new.saturating_sub(1))
+                        (
+                            self.seen[top.record as usize].clone(),
+                            top.parent,
+                            new.saturating_sub(1),
+                        )
                     };
                     self.spend(1 + object.starts.len() as u64 / 8)?;
                     if first && object.count.0 == 0 && !object.required.contains(&true) {
@@ -215,7 +246,11 @@ impl Matcher {
                         starts.push((other, self.keys(seen)));
                     }
                     for (start, record) in starts {
-                        let f = self.frame(Frame { back: object.after, parent, record });
+                        let f = self.frame(Frame {
+                            back: object.after,
+                            parent,
+                            record,
+                        });
                         todo.push((start, f, new + 1));
                     }
                 }
@@ -224,10 +259,18 @@ impl Matcher {
                     let f = self.frames[frame as usize];
                     let seen = self.seen[f.record as usize].clone();
                     let n = seen.iter().map(|w| w.count_ones()).sum::<u32>();
-                    if n >= object.count.0 && object.required.iter().enumerate().all(|(i, r)| !r || has(&seen, i)) {
+                    if n >= object.count.0
+                        && object
+                            .required
+                            .iter()
+                            .enumerate()
+                            .all(|(i, r)| !r || has(&seen, i))
+                    {
                         todo.push((object.next, f.parent, new.saturating_sub(1)));
                     }
-                    if n < object.count.1 && (object.other.is_some() || allowed(object, &seen).next().is_some()) {
+                    if n < object.count.1
+                        && (object.other.is_some() || allowed(object, &seen).next().is_some())
+                    {
                         todo.push((object.comma, frame, new));
                     }
                 }
@@ -281,7 +324,12 @@ impl Matcher {
     }
     /// The states after one token, DEAD if it does not fit. `text` is None for
     /// a control token.
-    pub(super) fn token(&mut self, set: u32, token: u32, text: Option<&[u8]>) -> Result<u32, Error> {
+    pub(super) fn token(
+        &mut self,
+        set: u32,
+        token: u32,
+        text: Option<&[u8]>,
+    ) -> Result<u32, Error> {
         if let Some(&to) = self.tokens.get(&(set, token)) {
             self.spend(1)?;
             return Ok(to);
@@ -329,7 +377,9 @@ fn allowed<'a>(object: &'a Keys, seen: &[u64]) -> impl Iterator<Item = usize> + 
     let seen: Box<[u64]> = seen.into();
     let n = object.starts.len();
     let taken = seen.iter().map(|w| w.count_ones()).sum::<u32>();
-    let missing = (0..n).filter(|&i| object.required[i] && !has(&seen, i)).count() as u32;
+    let missing = (0..n)
+        .filter(|&i| object.required[i] && !has(&seen, i))
+        .count() as u32;
     let full = object.count.1.saturating_sub(taken) <= missing;
     // In a fixed order: after the last one, up to the next required one.
     let (mut from, mut to) = (0, n);

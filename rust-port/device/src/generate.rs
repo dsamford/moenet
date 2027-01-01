@@ -3,14 +3,15 @@
 //! device. Stop at EOG, never silently wrap the position or reset a window.
 use super::*;
 use crate::{open_shards, Plan};
-use answer::{Loaded, Quiet, Setup, Stop, Turn};
-use moenet_reference::tokenizer::Tokenizer;
+use answer::{limited::Limited, Checked, Loaded, Quiet, Setup, Stop, Turn};
+use moenet_reference::{grammar::Spec, tokenizer::Tokenizer};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Write},
     path::Path,
+    sync::Arc,
     time::Instant,
 };
 #[path = "answer.rs"]
@@ -34,6 +35,8 @@ struct Request {
     /// Exact token IDs in place of a text, for comparisons between engines.
     #[serde(default)]
     prompt_ids: Vec<u32>,
+    /// A grammar or JSON schema for the answer.
+    constraint: Option<Spec>,
 }
 use crate::device_bounds::generation_fits as valid;
 
@@ -56,6 +59,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         cap,
         prompt,
         prompt_ids,
+        constraint,
     } = serde_json::from_reader(input.take(16 << 20)).map_err(|e| e.to_string())?;
     if let Some(options) = sampling {
         options.validate()?;
@@ -66,7 +70,11 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     }
     let start = Instant::now();
     let files = open_shards(&p.shards)?;
-    let tok = Tokenizer::open(&p.shards[0].file)?;
+    let tok = Arc::new(Tokenizer::open(&p.shards[0].file)?);
+    let rules = match constraint {
+        Some(c) => c.rules(tok.clone())?,
+        None => None,
+    };
     let tokens = if prompt_ids.is_empty() {
         tok.prompt(&prompt)?
     } else {
@@ -96,12 +104,13 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     )?;
     let mut out = File::create_new(output).map_err(|e| e.to_string())?;
     let opened = start.elapsed().as_millis();
+    let mut limited = rules.as_ref().map(|r| Limited::new(r, &tokens, sampling));
     let a = loaded.answer(
         Turn {
             prompt: &tokens,
             cap,
             sampling,
-            rule: None,
+            rule: limited.as_mut().map(|l| Checked::new(l)),
             audit,
             newest: None,
             clock: start,
@@ -130,6 +139,14 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     }
     if let Some(o) = sampling {
         report["sampling"] = json!(o);
+    }
+    if let (Some(l), Some(r)) = (&limited, &rules) {
+        let c = l.constraint();
+        report["constraint"] =
+            json!({"counts":c.counts(),"complete":c.complete(),"ignored":r.ignored});
+        if let Stop::Rule(why) = &a.stop {
+            report["constraint"]["stopped"] = json!(why);
+        }
     }
     if audit {
         report["prefixes"] = json!(a.prefixes);

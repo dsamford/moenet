@@ -22,7 +22,9 @@ impl<'a> Parser<'a> {
         let before = &self.text[..self.at];
         let line = before.matches('\n').count() + 1;
         let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
-        Err(Error::Grammar(format!("{what} at line {line}, column {column}")))
+        Err(Error::Grammar(format!(
+            "{what} at line {line}, column {column}"
+        )))
     }
     fn rest(&self) -> &'a str {
         &self.text[self.at..]
@@ -60,7 +62,11 @@ impl<'a> Parser<'a> {
         let s = self.word(|c| c.is_ascii_digit());
         match s.parse() {
             Ok(n) => Ok(n),
-            Err(_) => self.fail(if s.is_empty() { "expecting a number" } else { "too large a number" }),
+            Err(_) => self.fail(if s.is_empty() {
+                "expecting a number"
+            } else {
+                "too large a number"
+            }),
         }
     }
     fn rule(&mut self, name: &'a str) -> usize {
@@ -95,7 +101,10 @@ impl<'a> Parser<'a> {
             }
             _ => return self.fail("unknown escape"),
         };
-        let hex = self.rest().get(2..2 + digits).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+        let hex = self
+            .rest()
+            .get(2..2 + digits)
+            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
         match hex.and_then(|h| u32::from_str_radix(h, 16).ok()) {
             Some(v) if v <= 0x10ffff => {
                 self.at += 2 + digits;
@@ -136,7 +145,10 @@ impl<'a> Parser<'a> {
             self.at += n + 1;
             ids.push((id, id));
         }
-        Ok(Expr::Token { ids: normal(ids), not })
+        Ok(Expr::Token {
+            ids: normal(ids),
+            not,
+        })
     }
     fn alternatives(&mut self, nested: bool, depth: usize) -> Parsed<Expr> {
         if depth > DEPTH {
@@ -147,7 +159,11 @@ impl<'a> Parser<'a> {
             self.space(true);
             all.push(self.sequence(nested, depth)?);
         }
-        Ok(if all.len() == 1 { all.remove(0) } else { Expr::Alt(all) })
+        Ok(if all.len() == 1 {
+            all.remove(0)
+        } else {
+            Expr::Alt(all)
+        })
     }
     fn sequence(&mut self, nested: bool, depth: usize) -> Parsed<Expr> {
         let mut all: Vec<Expr> = vec![];
@@ -185,7 +201,11 @@ impl<'a> Parser<'a> {
                     self.at += 1;
                     item = !class.is_empty();
                     if item {
-                        all.push(Expr::Chars(if not { complement(class) } else { normal(class) }));
+                        all.push(Expr::Chars(if not {
+                            complement(class)
+                        } else {
+                            normal(class)
+                        }));
                     }
                 }
                 '<' | '!' => {
@@ -232,7 +252,11 @@ impl<'a> Parser<'a> {
             }
             self.space(nested);
         }
-        Ok(if all.len() == 1 { all.remove(0) } else { Expr::Seq(all) })
+        Ok(if all.len() == 1 {
+            all.remove(0)
+        } else {
+            Expr::Seq(all)
+        })
     }
     fn rounds(&mut self, nested: bool) -> Parsed<(u32, u32)> {
         self.space(nested);
@@ -298,5 +322,11 @@ pub(super) fn parse(text: &str, token: &dyn Fn(&str) -> Option<u32>) -> Parsed<(
             None => return Err(Error::Grammar("a rule is used but not defined".into())),
         }
     }
-    Ok((Source { rules, objects: vec![] }, root))
+    Ok((
+        Source {
+            rules,
+            objects: vec![],
+        },
+        root,
+    ))
 }

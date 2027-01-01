@@ -2,7 +2,9 @@
 //! another, with an HTTP interface like OpenAI's. Threads read and write the
 //! connections. The thread that loaded the model is the only one that uses the
 //! cards. Logs hold counts and times, never text or tokens.
-use super::generate::answer::{self, Answer, Loaded, Setup, Sink, Stop, Turn};
+use super::generate::answer::{
+    self, limited::Limited, Answer, Checked, Loaded, Setup, Sink, Stop, Turn,
+};
 use super::{draft, lifetime};
 use crate::{open_shards, Plan};
 use ask::{Ask, Limits};
@@ -104,7 +106,7 @@ struct Job {
 
 /// What the connection threads share.
 struct Shared {
-    tok: Tokenizer,
+    tok: Arc<Tokenizer>,
     gate: Gate,
     limits: Limits,
     model: String,
@@ -164,11 +166,13 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         fault: None,
     };
     let clock = Instant::now();
+    let rules = ask.rules.as_ref();
+    let mut limited = rules.map(|r| Limited::new(r, &ask.prompt, ask.sampling));
     let turn = Turn {
         prompt: &ask.prompt,
         cap: ask.cap,
         sampling: ask.sampling,
-        rule: None,
+        rule: limited.as_mut().map(|l| Checked::new(l)),
         audit: false,
         newest: Some(ask.newest),
         clock,
@@ -199,6 +203,10 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         a.prefilled.as_millis(),
         (a.decoded - a.prefilled).as_millis()
     );
+    if let Some(l) = &limited {
+        let c = l.constraint().counts();
+        eprintln!("constraint,{},{},{}", c.checked, c.replaced, c.cut);
+    }
     let _ = job.events.send(match event {
         Some(message) => Event::Failed(message),
         None => Event::Done { finish, usage },
@@ -233,7 +241,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
     let listener = Listener::open(&config.listen)?;
     let _name = listener.cleanup();
     let files = open_shards(&plan.shards)?;
-    let tok = Tokenizer::open(&plan.shards[0].file)?;
+    let tok = Arc::new(Tokenizer::open(&plan.shards[0].file)?);
     let (jobs, work_list) = mpsc::sync_channel(config.queue);
     let shared = Arc::new(Shared {
         gate: Gate {

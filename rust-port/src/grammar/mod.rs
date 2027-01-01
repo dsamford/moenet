@@ -10,7 +10,7 @@ mod pattern;
 mod program;
 mod schema;
 
-pub use constraint::{Constraint, Counts, Rules, Spec};
+pub use constraint::{values, Constraint, Counts, Rules, Spec};
 use matcher::{Matcher, DEAD, POSITION_WORK};
 use std::sync::Arc;
 
@@ -64,15 +64,28 @@ impl Grammar {
         Self::new(&source, root, v)
     }
     /// A JSON schema. Also returns the keywords that `lenient` ignored.
-    pub fn schema(text: &str, options: Schema, v: &dyn Vocabulary) -> Result<(Self, Vec<&'static str>), Error> {
+    pub fn schema(
+        text: &str,
+        options: Schema,
+        v: &dyn Vocabulary,
+    ) -> Result<(Self, Vec<&'static str>), Error> {
         if text.len() > MAX_TEXT {
             return Err(Error::Grammar("a schema has at most 256 KiB".into()));
         }
-        let root = serde_json::from_str(text)
-            .map_err(|e| Error::Grammar(format!("schema: not valid JSON at line {}, column {}", e.line(), e.column())))?;
+        let root = serde_json::from_str(text).map_err(|e| {
+            Error::Grammar(format!(
+                "schema: not valid JSON at line {}, column {}",
+                e.line(),
+                e.column()
+            ))
+        })?;
         Self::json(&root, options, v)
     }
-    fn json(root: &json::Json, options: Schema, v: &dyn Vocabulary) -> Result<(Self, Vec<&'static str>), Error> {
+    fn json(
+        root: &json::Json,
+        options: Schema,
+        v: &dyn Vocabulary,
+    ) -> Result<(Self, Vec<&'static str>), Error> {
         let (source, root, ignored) = schema::parse(root, options)?;
         Ok((Self::new(&source, root, v)?, ignored))
     }
@@ -82,7 +95,10 @@ impl Grammar {
         // Everything up to here is checked, but some grammars have no answer.
         let some = (0..v.size() as u32).any(|t| {
             g.matcher.left = POSITION_WORK;
-            !v.ends(t) && g.matcher.token(start, t, v.text(t)).is_ok_and(|s| s != DEAD)
+            !v.ends(t)
+                && g.matcher
+                    .token(start, t, v.text(t))
+                    .is_ok_and(|s| s != DEAD)
         });
         if !some {
             return Err(Error::Grammar("the grammar allows no first token".into()));
@@ -98,6 +114,10 @@ pub struct Schema {
     pub lenient: bool,
     /// Keys only in the order of the schema.
     pub ordered: bool,
+    /// Defaults of the JSON Schema standard: keys beside `properties` and
+    /// items beside `prefixItems` may appear unless the schema forbids them.
+    /// Otherwise they are as in llama.cpp, where both lists are complete.
+    pub standard: bool,
 }
 
 #[cfg(test)]

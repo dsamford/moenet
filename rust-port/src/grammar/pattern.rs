@@ -41,7 +41,11 @@ fn shorthand(c: char) -> Option<Class> {
         ]),
         _ => return None,
     };
-    Some(if c.is_ascii_uppercase() { complement(found) } else { found })
+    Some(if c.is_ascii_uppercase() {
+        complement(found)
+    } else {
+        found
+    })
 }
 
 impl Parser<'_> {
@@ -74,12 +78,21 @@ impl Parser<'_> {
                     out.push(Part::End);
                     continue;
                 }
-                '.' => Part::Chars(complement(class(&[('\n', '\n'), ('\r', '\r'), ('\u{2028}', '\u{2029}')]))),
+                '.' => Part::Chars(complement(class(&[
+                    ('\n', '\n'),
+                    ('\r', '\r'),
+                    ('\u{2028}', '\u{2029}'),
+                ]))),
                 '(' => {
                     if self.eat('?') {
                         match self.text.next() {
                             Some(':') => {}
-                            Some('<') if self.text.peek().is_some_and(|c| c.is_alphabetic() || *c == '_') => {
+                            Some('<')
+                                if self
+                                    .text
+                                    .peek()
+                                    .is_some_and(|c| c.is_alphabetic() || *c == '_') =>
+                            {
                                 while self.text.next().is_some_and(|c| c != '>') {}
                             }
                             _ => return fail("lookahead, lookbehind and flags are not supported"),
@@ -133,7 +146,11 @@ impl Parser<'_> {
             return Ok(None);
         }
         let min = a.parse().unwrap_or(UNLIMITED);
-        let max = if b.is_empty() { UNLIMITED } else { b.parse().unwrap_or(UNLIMITED - 1) };
+        let max = if b.is_empty() {
+            UNLIMITED
+        } else {
+            b.parse().unwrap_or(UNLIMITED - 1)
+        };
         if min > max || min > ROUNDS || (max > ROUNDS && max != UNLIMITED) {
             return fail("invalid number of repetitions");
         }
@@ -216,7 +233,10 @@ fn size(p: &Part) -> (u64, u64) {
     const MANY: u64 = UNLIMITED as u64;
     match p {
         Part::Chars(_) => (1, 1),
-        Part::Group(all) => all.iter().map(|s| length(s)).fold((MANY, 0), |a, b| (a.0.min(b.0), a.1.max(b.1))),
+        Part::Group(all) => all
+            .iter()
+            .map(|s| length(s))
+            .fold((MANY, 0), |a, b| (a.0.min(b.0), a.1.max(b.1))),
         Part::Repeat(p, min, max) => {
             let (a, b) = size(p);
             ((a * *min as u64).min(MANY), (b * *max as u64).min(MANY))
@@ -225,7 +245,10 @@ fn size(p: &Part) -> (u64, u64) {
     }
 }
 fn length(seq: &[Part]) -> (u64, u64) {
-    let sum = seq.iter().map(size).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let sum = seq
+        .iter()
+        .map(size)
+        .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     (sum.0.min(UNLIMITED as u64), sum.1.min(UNLIMITED as u64))
 }
 /// Keep only texts of `min` to `max` characters. Possible if one part at most
@@ -239,8 +262,13 @@ fn limit(all: &mut Vec<Vec<Part>>, min: u64, max: u64) -> Result<(), Error> {
             out.push(seq);
             continue;
         }
-        let closed = matches!(seq.first(), Some(Part::Start)) && matches!(seq.last(), Some(Part::End));
-        let (low, high) = if closed { length(&seq) } else { (length(&seq).0, MANY) };
+        let closed =
+            matches!(seq.first(), Some(Part::Start)) && matches!(seq.last(), Some(Part::End));
+        let (low, high) = if closed {
+            length(&seq)
+        } else {
+            (length(&seq).0, MANY)
+        };
         if high < min || low > max {
             continue;
         }
@@ -271,7 +299,12 @@ fn limit(all: &mut Vec<Vec<Part>>, min: u64, max: u64) -> Result<(), Error> {
 
 /// `chars` turns a class of characters into a grammar, `any` is what may
 /// stand around a pattern without ^ or $, `count` the allowed length.
-pub(super) fn parse(text: &str, count: (u32, u32), chars: &dyn Fn(&Class) -> Expr, any: &Expr) -> Result<Expr, Error> {
+pub(super) fn parse(
+    text: &str,
+    count: (u32, u32),
+    chars: &dyn Fn(&Class) -> Expr,
+    any: &Expr,
+) -> Result<Expr, Error> {
     let mut p = Parser {
         text: text.chars().peekable(),
     };
@@ -328,12 +361,18 @@ fn inside(seq: &[Part], chars: &dyn Fn(&Class) -> Expr) -> Result<Expr, Error> {
     let one = |p: &Part| -> Result<Expr, Error> {
         Ok(match p {
             Part::Chars(c) => chars(c),
-            Part::Group(all) => Expr::Alt(all.iter().map(|s| inside(s, chars)).collect::<Result<_, _>>()?),
+            Part::Group(all) => Expr::Alt(
+                all.iter()
+                    .map(|s| inside(s, chars))
+                    .collect::<Result<_, _>>()?,
+            ),
             Part::Repeat(p, min, max) => {
                 let e = inside(std::slice::from_ref(p), chars)?;
                 Expr::Repeat(Box::new(e), *min, *max)
             }
-            Part::Start | Part::End => return fail("^ and $ are supported only around the whole pattern"),
+            Part::Start | Part::End => {
+                return fail("^ and $ are supported only around the whole pattern")
+            }
         })
     };
     Ok(Expr::Seq(seq.iter().map(one).collect::<Result<_, _>>()?))

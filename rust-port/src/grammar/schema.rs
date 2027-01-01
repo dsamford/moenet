@@ -3,8 +3,11 @@
 use super::json::{quote, Json};
 use super::matcher::{Matcher, POSITION_WORK};
 use super::number::{between, stricter, Bound, DIGITS};
-use super::program::{compile, complement, intersect, normal, Class, Expr, Object, Source, UNLIMITED};
+use super::program::{
+    compile, complement, intersect, normal, Class, Expr, Object, Source, UNLIMITED,
+};
 use super::{pattern, Error, Schema};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -27,20 +30,76 @@ const ANY: u8 = 127;
 
 /// What only describes a value.
 const NOTES: &[&str] = &[
-    "title", "description", "default", "examples", "example", "deprecated", "readOnly", "writeOnly", "$schema", "$id",
-    "id", "$comment", "$defs", "definitions", "$anchor", "$vocabulary", "contentEncoding", "contentMediaType",
-    "contentSchema", "discriminator", "strict",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "example",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "$schema",
+    "$id",
+    "id",
+    "$comment",
+    "$defs",
+    "definitions",
+    "$anchor",
+    "$vocabulary",
+    "contentEncoding",
+    "contentMediaType",
+    "contentSchema",
+    "discriminator",
+    "strict",
 ];
 const RULE: &[&str] = &[
-    "type", "enum", "const", "$ref", "allOf", "anyOf", "oneOf", "not", "properties", "required",
-    "additionalProperties", "patternProperties", "propertyNames", "minProperties", "maxProperties", "items",
-    "prefixItems", "additionalItems", "minItems", "maxItems", "uniqueItems", "minLength", "maxLength", "pattern",
-    "format", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+    "type",
+    "enum",
+    "const",
+    "$ref",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "properties",
+    "required",
+    "additionalProperties",
+    "patternProperties",
+    "propertyNames",
+    "minProperties",
+    "maxProperties",
+    "items",
+    "prefixItems",
+    "additionalItems",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "format",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
 ];
 /// Known, but not enforced here.
 const OTHER: &[&str] = &[
-    "if", "then", "else", "contains", "minContains", "maxContains", "dependentRequired", "dependentSchemas",
-    "dependencies", "unevaluatedProperties", "unevaluatedItems", "$dynamicRef", "$recursiveRef", "nullable",
+    "if",
+    "then",
+    "else",
+    "contains",
+    "minContains",
+    "maxContains",
+    "dependentRequired",
+    "dependentSchemas",
+    "dependencies",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "$dynamicRef",
+    "$recursiveRef",
+    "nullable",
 ];
 const HOST: &str = "[A-Za-z0-9](?:[A-Za-z0-9-]{0,28}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,28}[A-Za-z0-9])?){0,7}";
 const BYTE: &str = "(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])";
@@ -69,7 +128,11 @@ fn format(name: &str) -> Option<String> {
                 // At least one group goes into the double colon.
                 for right in 0..8 - left {
                     let a = if left == 0 { ":".into() } else { six(left) };
-                    let b = if right == 0 { String::new() } else { format!("{}{word}", six(right - 1)) };
+                    let b = if right == 0 {
+                        String::new()
+                    } else {
+                        format!("{}{word}", six(right - 1))
+                    };
                     all.push(format!("{a}:{b}"));
                 }
             }
@@ -175,11 +238,17 @@ fn kinds(s: &Json) -> Result<Option<u8>, Error> {
 /// Equal as JSON values: 1 and 1.0 are the same, the order of keys is free.
 fn equal(a: &Json, b: &Json) -> bool {
     match (a, b) {
-        (Json::Number(x), Json::Number(y)) => x == y || x.trim_end_matches(".0") == y.trim_end_matches(".0"),
-        (Json::List(x), Json::List(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| equal(x, y)),
+        (Json::Number(x), Json::Number(y)) => {
+            x == y || x.trim_end_matches(".0") == y.trim_end_matches(".0")
+        }
+        (Json::List(x), Json::List(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| equal(x, y))
+        }
         (Json::Object(x), Json::Object(_)) => {
             let Json::Object(y) = b else { return false };
-            x.len() == y.len() && x.iter().all(|(k, v)| get(b, k).is_some_and(|w| equal(v, w)))
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| get(b, k).is_some_and(|w| equal(v, w)))
         }
         _ => a == b,
     }
@@ -192,7 +261,10 @@ fn text(v: &Json) -> String {
         Json::Text(s) => quote(s),
         Json::List(l) => format!("[{}]", l.iter().map(text).collect::<Vec<_>>().join(",")),
         Json::Object(o) => {
-            let all: Vec<_> = o.iter().map(|(k, v)| format!("{}:{}", quote(k), text(v))).collect();
+            let all: Vec<_> = o
+                .iter()
+                .map(|(k, v)| format!("{}:{}", quote(k), text(v)))
+                .collect();
             format!("{{{}}}", all.join(","))
         }
     }
@@ -332,9 +404,9 @@ impl<'a> Builder<'a> {
         pattern::parse(text, count, &note, &any)?;
         let mut made = HashMap::new();
         for c in wanted.into_inner() {
-            if !made.contains_key(&c) {
-                let e = self.char(&c)?;
-                made.insert(c, e);
+            if let Entry::Vacant(place) = made.entry(c) {
+                let e = self.char(place.key())?;
+                place.insert(e);
             }
         }
         let inside = pattern::parse(text, count, &|c| made[c].clone(), &any)?;
@@ -388,7 +460,10 @@ impl<'a> Builder<'a> {
                 for (k, v) in o {
                     members.push((self.member(word(&quote(k)), None, |b| b.literal(v))?, true));
                 }
-                self.braces(Object { members, ..Object::default() })?
+                self.braces(Object {
+                    members,
+                    ..Object::default()
+                })?
             }
             v => word(&text(v)),
         };
@@ -457,7 +532,10 @@ impl<'a> Builder<'a> {
             return Ok(at);
         }
         for part in path.strip_prefix('/').ok_or_else(missing)?.split('/') {
-            let part = percent(part).ok_or_else(missing)?.replace("~1", "/").replace("~0", "~");
+            let part = percent(part)
+                .ok_or_else(missing)?
+                .replace("~1", "/")
+                .replace("~0", "~");
             at = match at {
                 Json::List(l) => part.parse().ok().and_then(|i: usize| l.get(i)),
                 at => get(at, &part),
@@ -520,7 +598,10 @@ impl<'a> Builder<'a> {
                     if ways.len() * choice.len() > WAYS {
                         return Err(Error::Limit("the schema has too many combinations"));
                     }
-                    ways = ways.iter().flat_map(|w| choice.iter().map(|c| [&w[..], &[c]].concat())).collect();
+                    ways = ways
+                        .iter()
+                        .flat_map(|w| choice.iter().map(|c| [&w[..], &[c]].concat()))
+                        .collect();
                 }
                 if any.is_some() || one.is_some() {
                     for way in ways.into_iter().rev() {
@@ -545,7 +626,8 @@ impl<'a> Builder<'a> {
                 // Without an effect.
                 Some(&"nullable") if *value == Json::Bool(false) => {}
                 Some(&("unevaluatedProperties" | "unevaluatedItems")) if is_true(value) => {}
-                Some(&("then" | "else" | "minContains" | "maxContains")) if get(s, "if").or(get(s, "contains")).is_none() => {}
+                Some(&("then" | "else" | "minContains" | "maxContains"))
+                    if get(s, "if").or(get(s, "contains")).is_none() => {}
                 Some(key) => self.without(key)?,
                 None if self.options.lenient => {
                     self.ignored.insert("an unknown keyword");
@@ -575,7 +657,8 @@ impl<'a> Builder<'a> {
         let Ok(ways) = self.ways(all, false) else {
             return true;
         };
-        ways.iter().any(|way| self.possible_way(way, depth).unwrap_or(true))
+        ways.iter()
+            .any(|way| self.possible_way(way, depth).unwrap_or(true))
     }
     fn possible_way(&mut self, way: &[&'a Json], depth: u32) -> Result<bool, Error> {
         let mut types = self.types(way)?;
@@ -606,7 +689,9 @@ impl<'a> Builder<'a> {
                     all = 0;
                 } else if let (Json::Object(o), Some(k)) = (not, kinds(not)?) {
                     // "not an integer" would need the other numbers only.
-                    if o.iter().all(|m| m.0 == "type" || NOTES.contains(&&m.0[..])) && k & (INTEGER | REAL) != INTEGER {
+                    if o.iter().all(|m| m.0 == "type" || NOTES.contains(&&m.0[..]))
+                        && k & (INTEGER | REAL) != INTEGER
+                    {
                         all &= !k;
                     } else {
                         self.without("not")?;
@@ -621,14 +706,46 @@ impl<'a> Builder<'a> {
         }
         // Without a type the other keywords say what is meant.
         let hints: &[(u8, &[&str])] = &[
-            (OBJECT, &["properties", "required", "additionalProperties", "patternProperties", "propertyNames", "minProperties", "maxProperties"]),
-            (ARRAY, &["items", "prefixItems", "minItems", "maxItems", "uniqueItems"]),
+            (
+                OBJECT,
+                &[
+                    "properties",
+                    "required",
+                    "additionalProperties",
+                    "patternProperties",
+                    "propertyNames",
+                    "minProperties",
+                    "maxProperties",
+                ],
+            ),
+            (
+                ARRAY,
+                &[
+                    "items",
+                    "prefixItems",
+                    "minItems",
+                    "maxItems",
+                    "uniqueItems",
+                ],
+            ),
             (STRING, &["minLength", "maxLength", "pattern", "format"]),
-            (INTEGER | REAL, &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"]),
+            (
+                INTEGER | REAL,
+                &[
+                    "minimum",
+                    "maximum",
+                    "exclusiveMinimum",
+                    "exclusiveMaximum",
+                    "multipleOf",
+                ],
+            ),
         ];
         let mut meant = 0;
         for (k, keys) in hints {
-            if way.iter().any(|s| keys.iter().any(|key| get(s, key).is_some())) {
+            if way
+                .iter()
+                .any(|s| keys.iter().any(|key| get(s, key).is_some()))
+            {
                 meant |= k;
             }
         }
@@ -662,8 +779,18 @@ impl<'a> Builder<'a> {
     }
     fn choose(&mut self, way: &[&'a Json], types: u8, mut values: All<'a>) -> Result<Expr, Error> {
         values.retain(|v| kind(v) & types != 0);
-        let more = |m: &(String, Json)| RULE.contains(&&m.0[..]) && !matches!(&m.0[..], "type" | "enum" | "const" | "$ref" | "allOf" | "anyOf" | "oneOf" | "not");
-        if !values.is_empty() && way.iter().any(|s| matches!(s, Json::Object(o) if o.iter().any(more))) {
+        let more = |m: &(String, Json)| {
+            RULE.contains(&&m.0[..])
+                && !matches!(
+                    &m.0[..],
+                    "type" | "enum" | "const" | "$ref" | "allOf" | "anyOf" | "oneOf" | "not"
+                )
+        };
+        if !values.is_empty()
+            && way
+                .iter()
+                .any(|s| matches!(s, Json::Object(o) if o.iter().any(more)))
+        {
             // Keep the values that fit the rest.
             self.check()?;
             let (min, max) = counts(way, "minLength", "maxLength")?;
@@ -697,7 +824,10 @@ impl<'a> Builder<'a> {
             }
             values = kept;
         }
-        let all = values.into_iter().map(|v| self.literal(v)).collect::<Result<_, _>>()?;
+        let all = values
+            .into_iter()
+            .map(|v| self.literal(v))
+            .collect::<Result<_, _>>()?;
         Ok(Expr::Alt(all))
     }
     fn number(&mut self, way: &[&'a Json], whole: bool) -> Result<Expr, Error> {
@@ -711,7 +841,14 @@ impl<'a> Builder<'a> {
                 ("exclusiveMaximum", false, true),
             ] {
                 // Draft 4 has true or false here, about the other keyword.
-                let old = get(s, if lower { "exclusiveMinimum" } else { "exclusiveMaximum" }) == Some(&Json::Bool(true));
+                let old = get(
+                    s,
+                    if lower {
+                        "exclusiveMinimum"
+                    } else {
+                        "exclusiveMaximum"
+                    },
+                ) == Some(&Json::Bool(true));
                 let bound = match get(s, key) {
                     None | Some(Json::Bool(_)) => continue,
                     Some(Json::Number(n)) => Bound::new(n, open || old),
@@ -752,11 +889,21 @@ impl<'a> Builder<'a> {
             if low.is_none() && high.is_none() {
                 return Ok(free_number(places));
             }
-            return Ok(between(&mut self.source, low.as_ref(), high.as_ref(), places));
+            return Ok(between(
+                &mut self.source,
+                low.as_ref(),
+                high.as_ref(),
+                places,
+            ));
         }
         self.multiples(step, low, high)
     }
-    fn multiples(&mut self, step: u64, low: Option<Bound>, high: Option<Bound>) -> Result<Expr, Error> {
+    fn multiples(
+        &mut self,
+        step: u64,
+        low: Option<Bound>,
+        high: Option<Bound>,
+    ) -> Result<Expr, Error> {
         if low.is_none() && high.is_none() {
             return self.steps(step);
         }
@@ -764,9 +911,14 @@ impl<'a> Builder<'a> {
         let to = high.as_ref().and_then(|h| h.integer(false));
         if let (Some(from), Some(to)) = (from, to) {
             let step = step as i128;
-            let (from, to) = (from.div_euclid(step) + (from.rem_euclid(step) > 0) as i128, to.div_euclid(step));
+            let (from, to) = (
+                from.div_euclid(step) + (from.rem_euclid(step) > 0) as i128,
+                to.div_euclid(step),
+            );
             if to - from < 4096 {
-                return Ok(Expr::Alt((from..=to).map(|n| word(&(n * step).to_string())).collect()));
+                return Ok(Expr::Alt(
+                    (from..=to).map(|n| word(&(n * step).to_string())).collect(),
+                ));
             }
         }
         self.without("multipleOf together with minimum or maximum")?;
@@ -789,8 +941,12 @@ impl<'a> Builder<'a> {
                 }
                 if left > 0 {
                     for d in 0..10 {
-                        let to = first + (left - 1) * step as usize + ((r * 10 + d) % step) as usize;
-                        all.push(seq(vec![Expr::Chars(vec![(48 + d as u32, 48 + d as u32)]), Expr::Rule(to)]));
+                        let to =
+                            first + (left - 1) * step as usize + ((r * 10 + d) % step) as usize;
+                        all.push(seq(vec![
+                            Expr::Chars(vec![(48 + d as u32, 48 + d as u32)]),
+                            Expr::Rule(to),
+                        ]));
                     }
                 }
                 self.rule(Expr::Alt(all))?;
@@ -799,7 +955,10 @@ impl<'a> Builder<'a> {
         let mut all = vec![one('0')];
         for d in 1..10 {
             let to = first + (LONG - 1) * step as usize + (d % step) as usize;
-            all.push(seq(vec![Expr::Chars(vec![(48 + d as u32, 48 + d as u32)]), Expr::Rule(to)]));
+            all.push(seq(vec![
+                Expr::Chars(vec![(48 + d as u32, 48 + d as u32)]),
+                Expr::Rule(to),
+            ]));
         }
         Ok(seq(vec![some(one('-'), 0, 1), Expr::Alt(all)]))
     }
@@ -849,7 +1008,7 @@ impl<'a> Builder<'a> {
         }
     }
     fn array(&mut self, way: &[&'a Json]) -> Result<Expr, Error> {
-        let (min, max) = counts(way, "minItems", "maxItems")?;
+        let (mut min, mut max) = counts(way, "minItems", "maxItems")?;
         let space = self.space()?;
         let close = |e: Expr| seq(vec![one('['), space.clone(), e, space.clone(), one(']')]);
         if min > max {
@@ -873,6 +1032,13 @@ impl<'a> Builder<'a> {
         for s in way {
             head = head.max(first(s)?.len());
         }
+        if head > 0 && !self.options.standard && !way.iter().any(|s| rest(s).is_some()) {
+            // As in llama.cpp: exactly these entries.
+            max = max.min(head as u32);
+            if !way.iter().any(|s| get(s, "minItems").is_some()) {
+                min = max;
+            }
+        }
         let mut items = vec![];
         for i in 0..=head {
             let mut all = vec![];
@@ -884,7 +1050,11 @@ impl<'a> Builder<'a> {
             }
             items.push(all);
         }
-        if way.iter().any(|s| get(s, "uniqueItems") == Some(&Json::Bool(true))) && max > 1 {
+        if way
+            .iter()
+            .any(|s| get(s, "uniqueItems") == Some(&Json::Bool(true)))
+            && max > 1
+        {
             if let (0, [all]) = (head, &items[..]) {
                 let ways = self.ways(all.clone(), true)?;
                 if let [way] = &ways[..] {
@@ -924,7 +1094,11 @@ impl<'a> Builder<'a> {
             return Ok(close(listed(last, &comma, min, max)));
         }
         let more = seq(vec![comma.clone(), last]);
-        let mut tail = if max > len { some(more, min.saturating_sub(len), max.saturating_sub(len)) } else { Expr::Empty };
+        let mut tail = if max > len {
+            some(more, min.saturating_sub(len), max.saturating_sub(len))
+        } else {
+            Expr::Empty
+        };
         for (i, e) in made.into_iter().enumerate().rev() {
             let i = i as u32;
             if i >= max {
@@ -942,7 +1116,12 @@ impl<'a> Builder<'a> {
         let mut seen = HashSet::new();
         let mut required = HashSet::new();
         for s in way {
-            names.extend(object(s, "properties")?.iter().map(|m| &m.0[..]).filter(|n| seen.insert(*n)));
+            names.extend(
+                object(s, "properties")?
+                    .iter()
+                    .map(|m| &m.0[..])
+                    .filter(|n| seen.insert(*n)),
+            );
         }
         for s in way {
             // Draft 3 has true or false here, about the value itself.
@@ -957,15 +1136,33 @@ impl<'a> Builder<'a> {
             }
         }
         // propertyNames with a list of names names the members.
-        let mut keys: All<'a> = way.iter().filter_map(|s| get(s, "propertyNames")).filter(|s| !is_true(s)).collect();
+        let mut keys: All<'a> = way
+            .iter()
+            .filter_map(|s| get(s, "propertyNames"))
+            .filter(|s| !is_true(s))
+            .collect();
         let mut closed = false;
         if let [only] = keys[..] {
             if let Some(allowed) = values(&[only])? {
-                let allowed: Vec<&'a str> = allowed.iter().filter_map(|v| if let Json::Text(t) = v { Some(&t[..]) } else { None }).collect();
+                let allowed: Vec<&'a str> = allowed
+                    .iter()
+                    .filter_map(|v| {
+                        if let Json::Text(t) = v {
+                            Some(&t[..])
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
                 names.retain(|n| allowed.contains(n) || required.contains(n));
                 if required.iter().any(|n| !allowed.contains(n)) {
                     names.clear();
-                    return Ok(Members { named: vec![("", vec![&Json::Bool(false)], true)], other: None, names: vec![], pattern: None });
+                    return Ok(Members {
+                        named: vec![("", vec![&Json::Bool(false)], true)],
+                        other: None,
+                        names: vec![],
+                        pattern: None,
+                    });
                 }
                 names.extend(allowed.into_iter().filter(|n| seen.insert(n)));
                 closed = true;
@@ -980,7 +1177,11 @@ impl<'a> Builder<'a> {
             other.extend(more);
             match patterns {
                 [] => {}
-                [(p, value)] if names.is_empty() && pattern.is_none() && more == Some(&Json::Bool(false)) => {
+                [(p, value)]
+                    if names.is_empty()
+                        && pattern.is_none()
+                        && more == Some(&Json::Bool(false)) =>
+                {
                     other.pop();
                     other.push(value);
                     pattern = Some(&p[..]);
@@ -996,13 +1197,29 @@ impl<'a> Builder<'a> {
         for n in names {
             let mut all = vec![];
             for s in way {
-                let own = object(s, "properties")?.iter().find(|m| m.0 == n).map(|m| &m.1);
+                let own = object(s, "properties")?
+                    .iter()
+                    .find(|m| m.0 == n)
+                    .map(|m| &m.1);
                 all.extend(own.or(get(s, "additionalProperties")));
             }
             named.push((n, all, required.contains(n)));
         }
+        // As in llama.cpp: a list of properties is complete.
+        let listed = way
+            .iter()
+            .any(|s| matches!(get(s, "properties"), Some(Json::Object(o)) if !o.is_empty()));
+        let open = |s: &&Json| {
+            get(s, "additionalProperties").is_some() || get(s, "patternProperties").is_some()
+        };
+        closed |= listed && !self.options.standard && !way.iter().any(open);
         let none = closed || other.iter().any(|s| **s == Json::Bool(false));
-        Ok(Members { named, other: (!none).then_some(other), names: keys, pattern })
+        Ok(Members {
+            named,
+            other: (!none).then_some(other),
+            names: keys,
+            pattern,
+        })
     }
     fn object(&mut self, way: &[&'a Json]) -> Result<Expr, Error> {
         let (min, max) = counts(way, "minProperties", "maxProperties")?;
@@ -1043,7 +1260,10 @@ impl<'a> Builder<'a> {
                 return Err(Error::Limit("a name in the schema is too long"));
             }
             names.push(name.chars().collect());
-            members.push((self.member(word(&quote(name)), Some(all), |_| Ok(Expr::Empty))?, must));
+            members.push((
+                self.member(word(&quote(name)), Some(all), |_| Ok(Expr::Empty))?,
+                must,
+            ));
         }
         // Other keys are not counted, so an upper limit leaves them out.
         let other = match m.other {
@@ -1053,7 +1273,12 @@ impl<'a> Builder<'a> {
             }
             _ => None,
         };
-        self.braces(Object { members, other, count: Some((min, max)), ..Object::default() })
+        self.braces(Object {
+            members,
+            other,
+            count: Some((min, max)),
+            ..Object::default()
+        })
     }
 }
 
@@ -1077,35 +1302,73 @@ fn listed(item: Expr, comma: &Expr, min: u32, max: u32) -> Expr {
         return Expr::Empty;
     }
     let most = if max == UNLIMITED { max } else { max - 1 };
-    let more = some(seq(vec![comma.clone(), item.clone()]), min.saturating_sub(1), most);
+    let more = some(
+        seq(vec![comma.clone(), item.clone()]),
+        min.saturating_sub(1),
+        most,
+    );
     some(seq(vec![item, more]), (min > 0) as u32, 1)
 }
 fn free_number(places: usize) -> Expr {
     let digit = || Expr::Chars(vec![(48, 57)]);
     let long = DIGITS as u32;
-    let whole = Expr::Alt(vec![one('0'), seq(vec![Expr::Chars(vec![(49, 57)]), some(digit(), 0, long - 1)])]);
+    let whole = Expr::Alt(vec![
+        one('0'),
+        seq(vec![
+            Expr::Chars(vec![(49, 57)]),
+            some(digit(), 0, long - 1),
+        ]),
+    ]);
     let mut all = vec![some(one('-'), 0, 1), whole];
     if places > 0 {
-        all.push(some(seq(vec![one('.'), some(digit(), 1, places as u32)]), 0, 1));
+        all.push(some(
+            seq(vec![one('.'), some(digit(), 1, places as u32)]),
+            0,
+            1,
+        ));
     }
     if places == DIGITS {
         let sign = Expr::Chars(vec![(43, 43), (45, 45)]);
         let e = Expr::Chars(vec![(69, 69), (101, 101)]);
-        all.push(some(seq(vec![e, some(sign, 0, 1), some(digit(), 1, 3)]), 0, 1));
+        all.push(some(
+            seq(vec![e, some(sign, 0, 1), some(digit(), 1, 3)]),
+            0,
+            1,
+        ));
     }
     seq(all)
 }
 /// A character as itself or after a backslash, without \u. With `slash` also
 /// the needless form of a slash.
 fn plain(class: &Class, slash: bool) -> Expr {
-    let raw = intersect(class, &vec![(0x20, 0x21), (0x23, 0x5b), (0x5d, 0xd7ff), (0xe000, 0x10ffff)]);
+    let raw = intersect(
+        class,
+        &vec![
+            (0x20, 0x21),
+            (0x23, 0x5b),
+            (0x5d, 0xd7ff),
+            (0xe000, 0x10ffff),
+        ],
+    );
     let mut short = vec![];
-    for (c, e) in [(34, '"'), (92, '\\'), (8, 'b'), (12, 'f'), (10, 'n'), (13, 'r'), (9, 't'), (47, '/')] {
+    for (c, e) in [
+        (34, '"'),
+        (92, '\\'),
+        (8, 'b'),
+        (12, 'f'),
+        (10, 'n'),
+        (13, 'r'),
+        (9, 't'),
+        (47, '/'),
+    ] {
         if class.iter().any(|r| r.0 <= c && c <= r.1) && (c != 47 || slash) {
             short.push((e as u32, e as u32));
         }
     }
-    Expr::Alt(vec![Expr::Chars(raw), seq(vec![one('\\'), Expr::Chars(normal(short))])])
+    Expr::Alt(vec![
+        Expr::Chars(raw),
+        seq(vec![one('\\'), Expr::Chars(normal(short))]),
+    ])
 }
 /// The numbers from `a` to `b` in hexadecimal.
 fn hex(a: u32, b: u32, digits: u32) -> Expr {
@@ -1115,7 +1378,13 @@ fn hex(a: u32, b: u32, digits: u32) -> Expr {
     let digit = |from: u32, to: u32| {
         let mut all = vec![];
         for d in from..=to {
-            for c in [char::from_digit(d, 16), char::from_digit(d, 16).map(|c| c.to_ascii_uppercase())].into_iter().flatten() {
+            for c in [
+                char::from_digit(d, 16),
+                char::from_digit(d, 16).map(|c| c.to_ascii_uppercase()),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 all.push((c as u32, c as u32));
             }
         }
@@ -1161,7 +1430,10 @@ fn percent(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-pub(super) fn parse(root: &Json, options: Schema) -> Result<(Source, usize, Vec<&'static str>), Error> {
+pub(super) fn parse(
+    root: &Json,
+    options: Schema,
+) -> Result<(Source, usize, Vec<&'static str>), Error> {
     let mut b = Builder::new(root, options);
     let space = b.space()?;
     let value = b.value(vec![root])?;
