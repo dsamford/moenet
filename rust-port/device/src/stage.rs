@@ -572,8 +572,11 @@ fn plan_segment(
                 .find(|file| file.tensor_bytes(&name).is_ok())
                 .ok_or("missing planned tensor")?;
             let kind = file.tensor_shape(&name)?.0;
-            let size = device_bytes(kind, file.tensor_bytes(&name)?);
-            dtype(kind)?;
+            let mut size = device_bytes(kind, file.tensor_bytes(&name)?);
+            let id = dtype(kind)?;
+            if t.name == "ffn_gate_inp.weight" {
+                size += gate::norm_bytes(id, t.n);
+            }
             if !size.is_multiple_of(t.m as u64) || !(size / t.m as u64).is_multiple_of(4) {
                 return Err("invalid native weight alignment".into());
             }
