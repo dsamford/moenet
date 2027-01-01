@@ -365,3 +365,58 @@ fn native_grouped_step_cost() -> Result<()> {
     }
     Ok(())
 }
+
+/// Time of a small product by encoding: the write strengths of a recurrent
+/// block are BF16 in one file and Q8_0 in the other.
+#[test]
+#[ignore = "requires idle native GPU"]
+fn native_small_product_cost() -> Result<()> {
+    let mut e = engine(512)?;
+    let s = e.s;
+    let (k, n) = (3072, 16);
+    let launches: u32 = match std::env::var("MOENET_STEP_LAUNCHES") {
+        Ok(n) => n.parse().map_err(|_| "invalid MOENET_STEP_LAUNCHES")?,
+        Err(_) => 200,
+    };
+    let shape = Shape {
+        name: "small",
+        k,
+        n,
+        m: 1,
+        linear: true,
+    };
+    let q8: Vec<u8> = (0..k * n / 32)
+        .flat_map(|i| {
+            let codes = (0..32).map(move |j| (i * 37 + j * 11) as u8);
+            [0x00, 0x1c].into_iter().chain(codes)
+        })
+        .collect();
+    let bf16: Vec<u8> = input(k * n)
+        .iter()
+        .flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes())
+        .collect();
+    let cases = [("Q8_0", 8, q8), ("BF16", 30, bf16)];
+    for count in [1, 4, 16] {
+        let x = input(count * k);
+        e.gpu.write(e.arena, s.x as usize * 4, raw(&x))?;
+        for (name, kind, data) in &cases {
+            let m = e.upload(&shape, *kind, data, None)?;
+            let mut times = Vec::new();
+            for _ in 0..9 {
+                e.gpu.finish()?;
+                let start = std::time::Instant::now();
+                for _ in 0..launches {
+                    e.project(&m, s.x, s.mix, n as u32, count as u32, 0, false)?;
+                }
+                e.gpu.finish()?;
+                times.push(start.elapsed().as_secs_f64() * 1e6 / f64::from(launches));
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{name} {k} x {n}, {count} rows: {:.2} us (fastest {:.2}, slowest {:.2})",
+                times[4], times[0], times[8]
+            );
+        }
+    }
+    Ok(())
+}
