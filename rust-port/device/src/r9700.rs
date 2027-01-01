@@ -40,6 +40,12 @@ pub(crate) const MANY_ROWS: u32 = 64;
 pub(crate) const TURN: u32 = 1 << 20;
 // Index scores from binary16 queries, exact ones only near the cutoff. Same picks, opt-in until qualified.
 pub(crate) const NEAR: u32 = 1 << 19;
+// Products with BF16 weights in tiles, and the choice of the experts from
+// rounded sums with an error bound. Same bits, opt-in until qualified.
+pub(crate) const GATE: u32 = 1 << 21;
+/// The router takes that choice from this many rows. Two launches need
+/// longer than the earlier kernels below about 128 rows.
+pub(crate) const GATE_ROWS: u32 = 256;
 const ALL: u32 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
 #[cfg(any(feature = "hip", test))]
@@ -67,6 +73,7 @@ fn items(value: &str) -> Option<u32> {
             "many" => MANY,
             "turn" => TURN,
             "near" => NEAR,
+            "gate" => GATE,
             _ => return None,
         };
         (flags & bit == 0).then_some(flags | bit)
@@ -93,7 +100,8 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
                     | PACK
                     | MANY
                     | TURN
-                    | NEAR)
+                    | NEAR
+                    | GATE)
                 == 0)
                 .then_some(ALL | extra)
                 .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0)
@@ -108,7 +116,8 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
             .filter(|bits| bits & AHEAD == 0 || bits & (DENSE | EXPERTS) != 0)
             .filter(|bits| bits & (PACK | MANY) == 0 || bits & EXPERTS != 0)
             .filter(|bits| bits & NEAR == 0 || bits & INDEX != 0)
-            .filter(|bits| bits & SCAN == 0 || bits & RECURRENT != 0),
+            .filter(|bits| bits & SCAN == 0 || bits & RECURRENT != 0)
+            .filter(|bits| bits & GATE == 0 || bits & ROUTER != 0),
     }
 }
 
@@ -260,6 +269,8 @@ mod tests {
         assert_eq!(parse_profile("all,turn"), Some(ALL | TURN));
         assert_eq!(parse_profile("all,pack,many"), Some(ALL | PACK | MANY));
         assert_eq!(parse_profile("many"), None);
+        assert_eq!(parse_profile("all,gate"), Some(ALL | GATE));
+        assert_eq!(parse_profile("gate"), None);
         assert_eq!(parse_profile("dense,pack"), None);
         assert_eq!(
             ALL & (SHORT
@@ -272,7 +283,9 @@ mod tests {
                 | SCAN
                 | PACK
                 | MANY
-                | NEAR),
+                | NEAR
+                | TURN
+                | GATE),
             0
         );
         for invalid in [

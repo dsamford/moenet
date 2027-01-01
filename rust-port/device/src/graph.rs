@@ -565,6 +565,12 @@ impl Engine {
                     continue;
                 }
             }
+            if m.kind == 30 && mode == 0 && !activate && (bank.first, bank.end) == (0, 1) {
+                if let Some((name, groups, threads)) = self.float_tile(m, rows) {
+                    self.launch(name, groups, threads, bank.buffer, &p)?;
+                    continue;
+                }
+            }
             if self.matrix && coded {
                 #[cfg(feature = "cuda")]
                 if rows == 16 && mode == 0 && m.n == 262144 && matches!(&self.gpu, Gpu::Cuda(_)) {
@@ -828,6 +834,10 @@ impl Engine {
         if let Some((m, count)) = &l.joined {
             (off, joined) = (m.n, *count);
         }
+        let rest = l.joined_rest.as_ref().map(|m| (m, s.mix + off));
+        if let Some((m, _)) = rest {
+            (off, joined) = (off + m.n, RECURRENT_MIXER.len());
+        }
         let pieces: Vec<_> = RECURRENT_MIXER[joined..]
             .iter()
             .map(|name| {
@@ -846,6 +856,9 @@ impl Engine {
                 x.packed = Some((rows, m.k, 0));
             }
             self.project_input(m, &mut x, s.mix, stride, 0, false)?;
+        }
+        if let Some((m, output)) = rest {
+            self.project(m, s.x, output, stride, rows, 0, false)?;
         }
         if !pieces.is_empty() {
             self.mixer(&pieces, rows, stride)?;
@@ -1313,8 +1326,28 @@ impl Engine {
         if std::mem::take(&mut self.carry.q) {
             q.packed = Some((rows, d.width as u32, 0));
         }
-        self.project_input(gate, &mut q, s.logits, gate.n, 0, false)?;
+        if let (true, [bank]) = (l.gate && rows >= r9700::GATE_ROWS, &gate.banks[..]) {
+            let mut p = [0; 16];
+            p[..3].copy_from_slice(&[s.q, s.logits, s.ids]);
+            (p[4], p[13]) = (gate.k, rows);
+            let groups = r9700::unfilled(rows.div_ceil(64) * 8);
+            self.launch("amd_gate_near", groups, 256, bank.buffer, &p)?;
+            let bias = v["exp_probs_b.bias"];
+            let flash = u32::from(d.decay_min < 0.);
+            let p = [s.q, s.logits, s.ids, s.probs, gate.k, bias, flash];
+            self.launch("amd_gate_pick", rows, 128, bank.buffer, &p)?;
+        } else {
+            self.project_input(gate, &mut q, s.logits, gate.n, 0, false)?;
+            self.route(l, d, rows)?;
+        }
         // Routing writes only ids/probs and does not invalidate q or its pack.
+        let latent = &l.matrices["ffn_latent_down.weight"];
+        self.project_input(latent, &mut q, s.latent, latent.n, 0, false)?;
+        Ok(())
+    }
+    /// The ten best experts of every row from all 512 sums.
+    fn route(&mut self, l: &Layer, d: &Config, rows: u32) -> Result<()> {
+        let s = self.s;
         let fast = self.gpu.gfx1201(r9700::ROUTER);
         self.launch(
             if fast { "amd_route" } else { "route" },
@@ -1323,15 +1356,36 @@ impl Engine {
             self.dummy,
             &[
                 s.logits,
-                v["exp_probs_b.bias"],
+                l.vectors["exp_probs_b.bias"],
                 s.ids,
                 s.probs,
                 u32::from(d.decay_min < 0.),
             ],
-        )?;
-        let latent = &l.matrices["ffn_latent_down.weight"];
-        self.project_input(latent, &mut q, s.latent, latent.n, 0, false)?;
-        Ok(())
+        )
+    }
+    /// Kernel and grid for a product with BF16 weights on an R9700.
+    fn float_tile(&self, m: &Matrix, rows: u32) -> Option<(&'static str, u32, u32)> {
+        if !self.matrix || self.ggml || !self.gpu.gfx1201(r9700::GATE) {
+            return None;
+        }
+        if rows == 0 || m.k == 0 || !m.k.is_multiple_of(128) {
+            return None;
+        }
+        if rows > r9700::WIDE_ROUTER_ROWS && rows * m.n > 96 * 128 && m.n.is_multiple_of(16) {
+            let groups = rows.div_ceil(32).checked_mul(m.n / 16)?;
+            return Some(("amd_float_wide", r9700::unfilled(groups), 256));
+        }
+        let groups = rows.div_ceil(4).checked_mul(m.n / 4)?;
+        m.n.is_multiple_of(4)
+            .then_some(("amd_float_rows", groups, 128))
+    }
+    /// Whether a router runs as amd_gate_near and amd_gate_pick.
+    pub(super) fn selects(&self, t: &Shape) -> bool {
+        self.matrix
+            && !self.ggml
+            && self.gpu.gfx1201(r9700::GATE)
+            && (t.n, t.m) == (512, 1)
+            && t.k.is_multiple_of(128)
     }
     pub(super) fn moe_read(&mut self, l: &Layer, width: u32, rows: u32) -> Result<()> {
         self.op(

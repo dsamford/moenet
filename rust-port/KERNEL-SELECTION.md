@@ -18,4 +18,5 @@ These choices stay off:
 
 - `online` and `precise` attention and the half-width split change the order of rounded additions. They need the paired 840-question run first.
 - `short` and `pack` keep the bits, but no gain is proven. `turn` merges the end of a block with the reads of the next one. It keeps the bits, but it was not faster on an R9700.
+- `gate` chooses the experts from rounded sums with an error bound, from 256 rows. Same choice by design. It has not run on whole blocks on a card.
 - The 2-bit draft matrix is a file in the plan, not a kernel setting.
