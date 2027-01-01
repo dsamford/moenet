@@ -69,6 +69,8 @@ struct Body {
     /// grammar, json_schema, response_format and their options.
     #[serde(flatten)]
     spec: Spec,
+    /// Show the schema to the model, in the place its template has for it.
+    schema_in_prompt: Option<bool>,
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -157,11 +159,18 @@ pub(super) fn parse(
     let (prompt, newest) = match (chat, b.messages.take(), b.prompt.take()) {
         (true, Some(messages), None) => {
             let effort = b.reasoning_effort.as_deref().unwrap_or("high");
-            chat::prompt(tok, &messages, effort)?
+            let schema = match b.schema_in_prompt {
+                Some(true) => match b.spec.shown() {
+                    None => return refuse(400, "schema_in_prompt without a schema"),
+                    s => s,
+                },
+                _ => None,
+            };
+            chat::prompt(tok, &messages, effort, schema.as_deref())?
         }
         (false, None, Some(prompt)) => {
-            if b.reasoning_effort.is_some() {
-                return refuse(400, "reasoning_effort needs messages");
+            if b.reasoning_effort.is_some() || b.schema_in_prompt == Some(true) {
+                return refuse(400, "reasoning_effort and schema_in_prompt need messages");
             }
             let ids = match prompt {
                 Prompt::Ids(ids) => ids,

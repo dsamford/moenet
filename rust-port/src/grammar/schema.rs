@@ -15,6 +15,8 @@ const RULES: usize = 1 << 16;
 /// Ways through the anyOf, oneOf and $ref of one place.
 const WAYS: usize = 1024;
 const SPACE: u32 = 256;
+/// Ignored keywords that are returned by name.
+const NAMES: usize = 32;
 /// Values of multipleOf that are tracked digit by digit.
 const STEPS: u64 = 64;
 
@@ -283,7 +285,7 @@ type All<'a> = Vec<&'a Json>;
 struct Builder<'a> {
     root: &'a Json,
     options: Schema,
-    ignored: BTreeSet<&'static str>,
+    ignored: BTreeSet<String>,
     source: Source,
     known: HashMap<Vec<usize>, usize>,
     /// Places that have a rule but no content yet.
@@ -344,7 +346,7 @@ impl<'a> Builder<'a> {
         if !self.options.lenient {
             return bad(format!("{key} is not supported here"));
         }
-        self.ignored.insert(key);
+        self.ignored.insert(key.into());
         Ok(())
     }
     fn check(&mut self) -> Result<(), Error> {
@@ -630,10 +632,12 @@ impl<'a> Builder<'a> {
                 Some(&("then" | "else" | "minContains" | "maxContains"))
                     if get(s, "if").or(get(s, "contains")).is_none() => {}
                 Some(key) => self.without(key)?,
-                None if self.options.lenient => {
-                    self.ignored.insert("an unknown keyword");
+                // To the standard, a note. The caller gets the name back,
+                // since it can be a typing error.
+                None if self.ignored.len() < NAMES => {
+                    self.ignored.insert(key.chars().take(40).collect());
                 }
-                None => return bad("unknown keyword"),
+                None => {}
             }
         }
         Ok(())
@@ -1431,10 +1435,7 @@ fn percent(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-pub(super) fn parse(
-    root: &Json,
-    options: Schema,
-) -> Result<(Source, usize, Vec<&'static str>), Error> {
+pub(super) fn parse(root: &Json, options: Schema) -> Result<(Source, usize, Vec<String>), Error> {
     let mut b = Builder::new(root, options);
     let space = b.space()?;
     let value = b.value(vec![root])?;

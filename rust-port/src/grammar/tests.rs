@@ -774,7 +774,6 @@ fn schemas_are_refused_by_name() {
     for (text, why) in [
         ("{", "not valid JSON at line 1, column 1"),
         (r#"{"type":"text"}"#, "unknown type"),
-        (r#"{"a":1}"#, "unknown keyword"),
         (r#"{"if":{}}"#, "if is not supported here"),
         (r#"{"contains":{}}"#, "contains is not supported here"),
         (
@@ -825,7 +824,13 @@ fn schemas_are_refused_by_name() {
         &v,
     )
     .unwrap();
-    assert_eq!(ignored, ["an unknown keyword", "if", "this format"]);
+    assert_eq!(ignored, ["if", "this format", "zz"]);
+    // Unknown ones are notes, and only so many come back.
+    let many: Vec<_> = (0..99).map(|i| format!("\"k{i:050}\":1")).collect();
+    let text = format!("{{\"requierd\":[\"a\"],\"x-note\":1,{}}}", many.join(","));
+    let (_, ignored) = Grammar::schema(&text, Schema::default(), &v).unwrap();
+    assert!(ignored.contains(&"requierd".to_string()) && ignored.len() <= 32);
+    assert!(ignored.iter().all(|k| k.len() <= 40));
 }
 #[test]
 fn lists_are_complete_by_default() {

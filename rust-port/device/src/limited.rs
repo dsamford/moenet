@@ -115,9 +115,23 @@ mod tests {
         }
         out
     }
+    /// Fewer draws without optimization. The limit does not depend on it.
+    const DRAWS: usize = if cfg!(debug_assertions) { 2000 } else { 20_000 };
+    /// 1001 is twice as likely as 1002 and nothing else appears. Chi-squared
+    /// with one degree of freedom, limit for one wrong alarm in 10,000. Fixed
+    /// before the first run with these inputs.
+    #[track_caller]
+    fn two_to_one(got: &BTreeMap<u32, f64>, n: usize) {
+        assert_eq!(got.keys().copied().collect::<Vec<_>>(), [1001, 1002]);
+        let (x, y) = (n as f64 * 2. / 3., n as f64 / 3.);
+        let chi = (got[&1001] - x).powi(2) / x + (got[&1002] - y).powi(2) / y;
+        eprintln!("chi-squared {chi:.2}, {got:?}");
+        assert!(chi < 15.14, "{chi} {got:?}");
+    }
     #[test]
     fn sampling_follows_the_condition_exactly() {
-        // b, c, d fit. 1003 (d) is too unlikely for a free draw.
+        // b, c, d fit. 1003 (d) is too unlikely for a free draw. No two are
+        // equally likely: with a tie, the two best would depend on the IDs.
         let p = [
             (1000, 0.5f32),
             (1001, 0.2),
@@ -126,35 +140,28 @@ mod tests {
             (7, 0.15),
         ];
         let row = row(&p);
-        let n = 5000;
         for o in [
             Options::new(1., 0, 1., Some(0.005), 5).unwrap(),
             Options::new(1., 4, 1., None, 5).unwrap(),
         ] {
-            let got = drawn(o, &row, n);
-            assert_eq!(got.keys().copied().collect::<Vec<_>>(), [1001, 1002]);
-            // Chi-squared with one degree of freedom, limit for one in 10,000.
-            let (x, y) = (n as f64 * 2. / 3., n as f64 / 3.);
-            let chi = (got[&1001] - x).powi(2) / x + (got[&1002] - y).powi(2) / y;
-            assert!(chi < 15.2, "{chi} {got:?}");
+            two_to_one(&drawn(o, &row, DRAWS), DRAWS);
         }
         // Only the two best are candidates: one of them fits.
         let two = Options::new(1., 2, 1., None, 5).unwrap();
         assert_eq!(
-            drawn(two, &row, 100).keys().copied().collect::<Vec<_>>(),
+            drawn(two, &row, 500).keys().copied().collect::<Vec<_>>(),
             [1001]
         );
     }
     #[test]
     fn nothing_likely_fits() {
         let row = row(&[(1000, 1.), (1001, 2e-5), (1002, 1e-5), (1003, 1e-9)]);
-        for o in [
-            Options::new(1., 0, 1., Some(0.005), 9).unwrap(),
-            Options::new(1., 1, 1., None, 9).unwrap(),
-        ] {
-            let got = drawn(o, &row, 600);
-            assert!(!got.contains_key(&1003) && got[&1001] > 340., "{got:?}");
-        }
+        // The limits apply again to what fits.
+        let min_p = Options::new(1., 0, 1., Some(0.005), 9).unwrap();
+        two_to_one(&drawn(min_p, &row, DRAWS / 4), DRAWS / 4);
+        let best = Options::new(1., 1, 1., None, 9).unwrap();
+        let got = drawn(best, &row, 100);
+        assert_eq!(got.keys().copied().collect::<Vec<_>>(), [1001]);
     }
     #[test]
     fn a_replaced_token_does_not_depend_on_the_batch() {

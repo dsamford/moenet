@@ -2,7 +2,7 @@
 
 `generate` and `serve` can restrict an answer to a [GBNF grammar](https://github.com/ggml-org/llama.cpp/blob/b13735/grammars/README.md) or a JSON schema. The implementation is in `src/grammar/`, in Rust, without a library.
 
-> **Put the schema into the prompt as well.** The worker does not do that for you. The grammar only forbids tokens. A model that was not told what to write produces valid JSON with poor content.
+> **The model has to know the format.** The grammar only forbids tokens. A model that was not told what to write produces valid JSON with poor content. By default the worker does not add anything to your prompt, as in llama.cpp. Describe the format in your message, or set `"schema_in_prompt": true` in a chat request. The schema then goes into the place that Mistral's own chat template has for it.
 
 ```json
 {"messages":[{"role":"user","content":"Invoice 7: two lamps, 49 euros. Answer with JSON: {\"item\":text,\"count\":integer}"}],
@@ -19,9 +19,10 @@ In the service these are fields of the request. In a `generate` request they are
 | `response_format` | `{"type":"text"}`, `{"type":"json_object"}` or `{"type":"json_schema","json_schema":{"schema":...}}` |
 | `constrain` | `answer` (default) leaves the part between `[THINK]` and `[/THINK]` free. `all` begins with the first token, so the model cannot think unless the grammar names these tokens |
 | `grammar_triggers` | Free text until one of these appears, then the grammar, which begins with the trigger itself. A text, a token ID, or `{"pattern":"..."}` that matches 1 to 256 characters |
-| `lenient` | Accept a schema with unsupported keywords. `generate` lists the ignored ones |
+| `lenient` | Accept a schema with keywords that cannot be enforced, and ignore them |
 | `ordered_keys` | Keys only in the order of the schema. Otherwise any order fits |
 | `standard_defaults` | See [below](#json-schema) |
+| `schema_in_prompt` | Only in chat requests: show the schema to the model |
 
 Only one of `grammar`, `json_schema` and `response_format` can be used.
 
@@ -46,7 +47,7 @@ Scores are read from the card only for a token that does not fit, one row of 1 M
 | String | `minLength`, `maxLength`, `pattern`, `format` `date`, `time`, `date-time`, `duration`, `uuid`, `ipv4`, `ipv6`, `hostname`, `email`, `uri`, each a little stricter than its standard |
 | Number | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` |
 
-A keyword that is not in this table and would change what is valid is refused by name, and so are combinations that cannot be enforced together. `title`, `description`, `default` and similar notes and everything that begins with `x-` are skipped. Other unknown keywords are refused, because they are often typing errors. Use `lenient` for schemas with private notes.
+A keyword that is not in this table and would change what is valid is refused by name, and so are combinations that cannot be enforced together. Unknown keywords have no effect, as in the standard. **Look at `ignored_schema_keywords` in the answer** (`constraint.ignored` in the output of `generate`): it names up to 32 of them, so a typing error such as `requierd` is visible. Names that begin with `x-` are not listed.
 
 The result can be a little narrower than the schema. Without `type`, `properties` means an object and `items` a list. With `maxProperties`, only keys that the schema names appear.
 
@@ -56,10 +57,11 @@ Between the parts of JSON up to 256 spaces, tabs or line breaks can stand. Numbe
 
 ## Differences from llama.cpp
 
-* Control tokens appear only where the grammar names them by ID or `<name>`. They are not text, and `!<[ID]>` does not include them.
+* Control tokens appear only where the grammar names them by ID or `<name>`. They are not text, and `!<[ID]>` does not include them. It does include tokens with only a part of a character.
 * A repeated part that may be empty, such as `(a?)*`, is allowed. llama.cpp refuses it as left recursion.
 * Left recursion is always refused. llama.cpp misses it behind some parts that may be empty.
 * A grammar that no text, or only the empty one, can satisfy is refused.
+* Repetitions can be larger than 2,000.
 * A branch that can never be completed is not started.
 * Bytes that UTF-8 does not have (F5 to FF) never fit.
 * Keys may come in any order.

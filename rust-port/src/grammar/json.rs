@@ -62,6 +62,27 @@ impl<'de> Deserialize<'de> for Json {
 }
 
 /// A string as JSON text, other scripts unescaped.
+impl Json {
+    /// As chat templates write it: a space after every comma and colon.
+    pub(super) fn spaced(&self) -> String {
+        match self {
+            Json::Null => "null".into(),
+            Json::Bool(b) => b.to_string(),
+            Json::Number(n) => n.clone(),
+            Json::Text(s) => quote(s),
+            Json::List(all) => {
+                let all: Vec<_> = all.iter().map(Json::spaced).collect();
+                format!("[{}]", all.join(", "))
+            }
+            Json::Object(all) => {
+                let all = all
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", quote(k), v.spaced()));
+                format!("{{{}}}", all.collect::<Vec<_>>().join(", "))
+            }
+        }
+    }
+}
 pub(super) fn quote(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_default()
 }

@@ -451,6 +451,7 @@ fn submit(
         stream: ask.stream,
         usage: ask.usage,
         ids: ask.ids,
+        ignored: ask.rules.as_ref().map_or(vec![], |r| r.ignored.clone()),
         id: format!(
             "{}-{}-{n}",
             if chat { "chatcmpl" } else { "cmpl" },
@@ -484,6 +485,8 @@ struct Out<'a> {
     stream: bool,
     usage: bool,
     ids: bool,
+    /// Keywords of the request's schema without an effect.
+    ignored: Vec<String>,
     id: String,
     model: &'a str,
     created: u64,
@@ -535,7 +538,9 @@ impl Out<'_> {
                 Event::Done { finish, usage } if self.stream => {
                     let mut last = self.part(&Delta::default(), &[]);
                     last["finish_reason"] = json!(finish);
-                    self.data(c, &self.chunk(last))?;
+                    let mut last = self.chunk(last);
+                    self.note(&mut last);
+                    self.data(c, &last)?;
                     if self.usage {
                         let mut chunk = self.chunk(Value::Null);
                         chunk["choices"] = json!([]);
@@ -609,6 +614,12 @@ impl Out<'_> {
         });
         out["choices"] = json!([choice]);
         out["usage"] = usage.json();
+        self.note(&mut out);
         out
+    }
+    fn note(&self, out: &mut Value) {
+        if !self.ignored.is_empty() {
+            out["ignored_schema_keywords"] = json!(self.ignored);
+        }
     }
 }

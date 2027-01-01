@@ -63,12 +63,13 @@ impl Grammar {
         let (source, root) = gbnf::parse(text, &|s| v.named(s))?;
         Self::new(&source, root, v)
     }
-    /// A JSON schema. Also returns the keywords that `lenient` ignored.
+    /// A JSON schema. Also returns the keywords that it ignores:
+    /// unknown ones, and with `lenient` those that can't be enforced.
     pub fn schema(
         text: &str,
         options: Schema,
         v: &dyn Vocabulary,
-    ) -> Result<(Self, Vec<&'static str>), Error> {
+    ) -> Result<(Self, Vec<String>), Error> {
         if text.len() > MAX_TEXT {
             return Err(Error::Grammar("a schema has at most 256 KiB".into()));
         }
@@ -85,7 +86,7 @@ impl Grammar {
         root: &json::Json,
         options: Schema,
         v: &dyn Vocabulary,
-    ) -> Result<(Self, Vec<&'static str>), Error> {
+    ) -> Result<(Self, Vec<String>), Error> {
         let (source, root, ignored) = schema::parse(root, options)?;
         Ok((Self::new(&source, root, v)?, ignored))
     }

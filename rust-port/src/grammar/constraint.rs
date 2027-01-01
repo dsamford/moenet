@@ -43,8 +43,9 @@ pub struct Rules {
     /// Finds texts and patterns.
     search: Option<(Matcher, u32)>,
     lazy: bool,
-    /// Keywords of the schema that `lenient` ignored.
-    pub ignored: Vec<&'static str>,
+    /// Keywords of the schema without an effect. Part of the request: for
+    /// its sender, not for a log.
+    pub ignored: Vec<String>,
 }
 
 fn bad<T>(what: &str) -> Result<T, Error> {
@@ -58,6 +59,16 @@ fn get<'a>(o: &'a Json, key: &str) -> Option<&'a Json> {
 }
 
 impl Spec {
+    /// The schema as text for a prompt.
+    pub fn shown(&self) -> Option<String> {
+        let inside = || {
+            get(
+                get(self.response_format.as_ref()?, "json_schema")?,
+                "schema",
+            )
+        };
+        Some(self.json_schema.as_ref().or_else(inside)?.spaced())
+    }
     /// None if the request has no constraint.
     pub fn rules(&self, v: Arc<dyn Vocabulary>) -> Result<Option<Rules>, Error> {
         let object = Json::Object(vec![("type".into(), Json::Text("object".into()))]);
