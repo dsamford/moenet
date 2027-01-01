@@ -98,6 +98,17 @@ static inline void ap_products(device uint *a, device const uint *w, constant co
     else ap_product<FORM, 8>(a, w, p, rows, live, base, at, col, lane);
 }
 
+// Where a row's outputs start, so that adding the column gives the place. In
+// a joined product, p[20..24] are the ends of up to four matrices and p[24..28]
+// their outputs, each without gaps between its rows. Every end is a whole tile.
+static inline uint ap_out(constant const uint *p, uint row, uint tile) {
+    if (p[20] == 0u) return p[1] + row * p[6];
+    uint i = 0;
+    while (i < 3u && tile * 64u >= p[20u + i]) ++i;
+    uint start = i == 0u ? 0u : p[19u + i];
+    return p[24u + i] + row * (p[20u + i] - start) - start;
+}
+
 // Up to eight rows by 64 outputs.
 template <bool PACKED>
 static inline void ap_dense(device uint *a, device const uint *w, constant const uint *p, uint gid, uint tid, uint lane) {
@@ -110,7 +121,7 @@ static inline void ap_dense(device uint *a, device const uint *w, constant const
         uint row = first + (r < live ? r : 0u);
         rows.codes[r] = p[2] + row * blocks * 8u;
         rows.steps[r] = p[3] + row * blocks;
-        rows.out[r] = p[1] + row * p[6];
+        rows.out[r] = ap_out(p, row, tile);
     }
     if (PACKED) ap_products<0>(a, w, p, rows, live, tile * blocks * AP_Q8, tid, col, lane);
     else ap_products<2>(a, w, p, rows, live, min(col, n - 1u) * blocks * (p[7] == 39u ? 17u : 34u), 0u, col, lane);
@@ -215,7 +226,7 @@ AP_KERNEL(apple_dense_wide) {
     uint3 place[32];
     for (uint r = 0; r < live; ++r) {
         uint row = first + r;
-        place[r] = uint3(p[2] + row * blocks * 8u, p[3] + row * blocks, p[1] + row * p[6]);
+        place[r] = uint3(p[2] + row * blocks * 8u, p[3] + row * blocks, ap_out(p, row, tile));
     }
     ap_wide<0>(a, w, p, place, live, tile * blocks * AP_Q8, tid, tile * 64u + tid, lane);
 }

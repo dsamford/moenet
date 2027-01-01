@@ -25,8 +25,23 @@ pub(crate) const ATTENTION: u16 = 256;
 pub(crate) const INDEX: u16 = 512;
 /// The recurrence of a prompt in one launch.
 pub(crate) const RECURRENCE: u16 = 1024;
-const ALL: u16 =
-    DENSE | THIN | EXPERTS | TENSOR | WIDE | FLOAT | HEAD | ROUTE | ATTENTION | INDEX | RECURRENCE;
+/// The products of a mixer's input in one launch instead of one each. Off
+/// until a Mac has shown what a launch costs.
+pub(crate) const JOINED: u16 = 2048;
+/// What `auto` chooses.
+const AUTO: u16 = ALL & !JOINED;
+const ALL: u16 = DENSE
+    | THIN
+    | EXPERTS
+    | TENSOR
+    | WIDE
+    | FLOAT
+    | HEAD
+    | ROUTE
+    | ATTENTION
+    | INDEX
+    | RECURRENCE
+    | JOINED;
 
 /// Outputs of one tile and one group.
 pub(crate) const COLUMNS: u32 = 64;
@@ -37,12 +52,13 @@ pub(crate) const TENSOR_THREADS: u32 = 32;
 /// Rows of one tensor group, and the widest batch without `WIDE` kernels.
 const NARROW: u32 = 16;
 
-/// The kernels of `MOENET_APPLE`. `simd` is everything without tensor
-/// operations.
+/// The kernels of `MOENET_APPLE`. `all` has those that wait for a measurement
+/// too, and `simd` is `auto` without tensor operations.
 pub(crate) fn parse(value: &str) -> Option<u16> {
     match value {
-        "auto" | "all" => return Some(ALL),
-        "simd" => return Some(ALL & !TENSOR),
+        "auto" => return Some(AUTO),
+        "all" => return Some(ALL),
+        "simd" => return Some(AUTO & !TENSOR),
         "off" => return Some(0),
         _ => {}
     }
@@ -59,6 +75,7 @@ pub(crate) fn parse(value: &str) -> Option<u16> {
             "attention" => ATTENTION,
             "index" => INDEX,
             "recurrence" => RECURRENCE,
+            "joined" => JOINED,
             _ => return None,
         };
         (bits & bit == 0).then_some(bits | bit)
@@ -77,7 +94,7 @@ pub(super) fn initialize() -> std::result::Result<(), String> {
                 None => "auto".into(),
             };
             let bits = parse(&value).ok_or(
-                "MOENET_APPLE must be auto, off, simd, all or a list of dense, thin, experts, tensor, wide, float, head, route, attention, index and recurrence",
+                "MOENET_APPLE must be auto, off, simd, all or a list of dense, thin, experts, tensor, wide, float, head, route, attention, index, recurrence and joined",
             )?;
             eprintln!("rust_apple,{value}");
             Ok(bits)
@@ -613,8 +630,10 @@ mod tests {
 
     #[test]
     fn profiles_are_explicit() {
-        assert_eq!(parse("auto"), Some(ALL));
-        assert_eq!(parse("simd"), Some(ALL & !TENSOR));
+        assert_eq!(parse("auto"), Some(AUTO));
+        assert_eq!(parse("all"), Some(AUTO | JOINED));
+        assert_eq!(parse("simd"), Some(AUTO & !TENSOR));
+        assert_eq!(parse("dense,joined"), Some(DENSE | JOINED));
         assert_eq!(parse("off"), Some(0));
         assert_eq!(
             parse("index,attention,recurrence"),

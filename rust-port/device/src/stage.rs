@@ -1005,17 +1005,32 @@ impl Engine {
         files: &mut [Gguf],
         limits: Limits,
     ) -> Result<Option<(Matrix, usize)>> {
-        if !self.matrix || self.ggml || !self.gpu.gfx1201(crate::driver::r9700::JOINED) {
+        use crate::driver::metal;
+        let apple = self.gpu.apple();
+        let apple = apple & metal::JOINED != 0 && apple & metal::DENSE != 0;
+        if !self.matrix || self.ggml || !(apple || self.gpu.gfx1201(crate::driver::r9700::JOINED)) {
             return Ok(None);
         }
-        let gathered = gather(block, names, shapes, files, limits, is_int8)?;
+        // An Apple kernel needs whole tiles. Narrow matrices come last, and
+        // those without whole tiles stay out.
+        let whole = |name: &&str| {
+            let n = shapes.iter().find(|t| t.name == *name).map_or(0, |t| t.n);
+            n > 0 && n.is_multiple_of(metal::COLUMNS as usize)
+        };
+        let count = if apple {
+            names.iter().take_while(|n| whole(n)).count()
+        } else {
+            names.len()
+        };
+        let gathered = gather(block, &names[..count], shapes, files, limits, is_int8)?;
         let Some((t, kind, count, data)) = gathered else {
             return Ok(None);
         };
         Ok(Some((self.join_columns(t.k, t.n, kind, &data)?, count)))
     }
-    /// The same for BF16 products after the joined ones. Their kernel treats
-    /// every column alone, so the values stay the same.
+    /// The same for all products after the joined ones: BF16, or int8 rows that
+    /// fill no whole tile on an Apple device. Their kernels treat every column
+    /// alone, so the values stay the same.
     fn join_floats(
         &mut self,
         block: usize,
@@ -1024,7 +1039,12 @@ impl Engine {
         files: &mut [Gguf],
         limits: Limits,
     ) -> Result<Option<Matrix>> {
-        match gather(block, names, shapes, files, limits, |kind| kind == 30)? {
+        let wanted: fn(u32) -> bool = if self.gpu.apple() & crate::driver::metal::THIN != 0 {
+            |kind| kind == 30 || is_int8(kind)
+        } else {
+            |kind| kind == 30
+        };
+        match gather(block, names, shapes, files, limits, wanted)? {
             Some((t, kind, count, data)) if count == names.len() => {
                 Ok(Some(self.upload(&t, kind, &data, None)?))
             }
@@ -1041,7 +1061,7 @@ impl Engine {
             linear: true,
         };
         let m = self.upload(&t, kind, data, None)?;
-        if !m.amd_packed || m.banks.len() != 1 {
+        if !(m.amd_packed || m.apple_packed) || m.banks.len() != 1 {
             return Err("joined mixer needs one packed bank".into());
         }
         Ok(m)

@@ -52,7 +52,7 @@ static inline void ap_dense_tensor(device uint *a, device uint *w, constant cons
         auto at = s.get_multidimensional_index(i);
         uint row = uint(at[1]);
         if (row < live)
-            a[p[1] + (first + row) * p[6] + tile * 64u + uint(at[0])] = as_type<uint>(p[12] != 0u ? mn_act(sum[i]) : sum[i]);
+            a[ap_out(p, first + row, tile) + tile * 64u + uint(at[0])] = as_type<uint>(p[12] != 0u ? mn_act(sum[i]) : sum[i]);
     }
 }
 

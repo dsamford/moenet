@@ -849,6 +849,21 @@ impl Engine {
         if ends[3] != m.n || ends.iter().any(|n| !n.is_multiple_of(16)) || !ends.is_sorted() {
             return Err("joined projection layout mismatch".into());
         }
+        if m.apple_packed {
+            if !ends.iter().all(|n| n.is_multiple_of(metal::COLUMNS)) {
+                return Err("joined projection layout mismatch".into());
+            }
+            self.pack_input(m, s.x, rows)?;
+            let mut p = [0; 28];
+            p[..8].copy_from_slice(&[s.x, 0, s.codes, s.scales, m.k, m.n, 0, m.kind]);
+            (p[11], p[13]) = (1, rows);
+            p[20..24].copy_from_slice(&ends);
+            p[24..].copy_from_slice(&dst);
+            let (name, groups, threads) = self
+                .apple(m, &p, rows)
+                .ok_or("invalid packed Apple projection")?;
+            return self.launch(name, groups, threads, m.banks[0].buffer, &p);
+        }
         let reuse = rows > 16 && self.gpu.gfx1201(r9700::REUSE);
         let groups = crate::matrix_bounds::packed_grid(m.n, rows, reuse)
             .ok_or("invalid packed Q8 extent")?;
