@@ -10,7 +10,7 @@ Give the stage exactly one helper:
 "helpers": [{"half_width": true, "blocks": {}, "device": {"backend": "hip", "path": "matrix", "index": 1, "...": "..."}}]
 ```
 
-The plan is refused for Flash, for other backends or paths, with a `transfer` setting, and together with column parallelism, expert shards, paged experts or border layers. Joined prefill, remote peers and DFlash2 taps are refused when the stage runs.
+The plan is refused for Flash, for other backends or paths, with a `transfer` setting, and together with column parallelism, expert shards, paged experts or border layers. `generate` and `serve` refuse a DFlash2 drafter, and remote blocks inside the stage, before they read any weights. Joined prefill is refused when the stage runs.
 
 `MOENET_FUSION` works in this layout for the routed reads, the expert input and, where the head count allows it, the recurrent output. The mixer update and the feed-forward read stay separate, because the update adds both cards' results first.
 

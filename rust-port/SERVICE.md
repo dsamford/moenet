@@ -66,7 +66,7 @@ A worker computes the same tiles as the cards here. The coordinator names each o
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `tile_rows` | the largest power of two up to 512 that fits | Most rows at once, 16 to 1024. The service uses smaller tiles if a worker asks for them |
+| `tile_rows` | the largest power of two up to 512 that fits | Most rows at once, a power of two from 16 to 1024. The service uses smaller tiles if a worker asks for them |
 | `states_mib` | 1024 | Host memory for conversation states, at most 64 of them. With less than two states, every prompt is read in full |
 | `chats_mib` | a quarter of the free memory, at most 4096 | Host memory for the attention rows of waiting conversations. 0 turns them off for the whole service |
 
