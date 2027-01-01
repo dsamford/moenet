@@ -28,7 +28,7 @@ pub const NAME: &str = "class";
 const PINGS: u32 = 3;
 /// Entries in one list of the owner.
 const PEERS: usize = 256;
-const MBPS: std::ops::RangeInclusive<u32> = 1..=100_000;
+pub const MBPS: std::ops::RangeInclusive<u32> = 1..=100_000;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "kebab-case")]
@@ -86,8 +86,8 @@ pub enum Format {
     Int8,
 }
 
-/// Over the internet. Local links send 32-bit values. 8-bit values haven't had
-/// their own paired 840 questions in this engine yet, and the log says so.
+/// Over the internet, with exact attention: that passed the paired 840
+/// questions in this engine. Local links send 32-bit values.
 pub const DEFAULT: Format = Format::Int8;
 
 /// Of the values between two machines.

@@ -447,6 +447,11 @@ impl Engine {
                 if !self.matrix || self.ggml || mode != 0 || (bank.first, bank.end) != (0, 1) {
                     return Err("invalid packed Intel projection".into());
                 }
+                if let Some(groups) = crate::driver::intel::few_grid(m.k, m.n, rows) {
+                    let threads = crate::driver::intel::FEW_THREADS;
+                    self.launch("intel_dense_few", groups, threads, bank.buffer, &p)?;
+                    continue;
+                }
                 let groups = crate::driver::intel::dense_grid(m.n, rows)
                     .ok_or("invalid packed Intel extent")?;
                 let threads = crate::driver::intel::THREADS;
@@ -461,6 +466,11 @@ impl Engine {
                 && (bank.first, bank.end) == (0, 1)
                 && self.gpu.intel(crate::driver::intel::DENSE)
             {
+                if let Some(groups) = crate::driver::intel::few_grid(m.k, m.n, rows) {
+                    let threads = crate::driver::intel::FEW_THREADS;
+                    self.launch("intel_narrow_few", groups, threads, bank.buffer, &p)?;
+                    continue;
+                }
                 if let Some(groups) = crate::driver::intel::narrow_grid(m.k, m.n, rows) {
                     let threads = crate::driver::intel::THREADS;
                     self.launch("intel_narrow", groups, threads, bank.buffer, &p)?;
@@ -1246,6 +1256,13 @@ impl Engine {
                 )?;
                 continue;
             }
+            // One card of a half-width pair: 8 heads, one group per row. Its
+            // accesses have been checked in batches of up to 1,024 rows.
+            if h == 8 && rows <= 1024 && self.gpu.gfx1201(r9700::PRECISE) {
+                let groups = count + u32::from((253..=256).contains(&count));
+                self.op("amd_attn_half", groups, &tile)?;
+                continue;
+            }
             #[cfg(feature = "cuda")]
             if reuse {
                 let (score, value) = crate::cuda::attention_reuse_bounds::attention_reuse_grid(
@@ -1745,7 +1762,60 @@ impl Engine {
             ];
             return self.end_block(next, rows, write, helpers.is_empty());
         }
+        #[cfg(feature = "cuda")]
+        let cuda = if routed
+            && self.matrix
+            && helpers.is_empty()
+            && incoming.is_none()
+            && l.split.is_none()
+            && l.parallel.is_none()
+            && !self.ggml
+            && s.beside.is_some()
+            && crate::cuda::step::overlap_requested()?
+        {
+            #[cfg(feature = "qualification")]
+            let tracing = super::halves::traced();
+            #[cfg(not(feature = "qualification"))]
+            let tracing = false;
+            self.gpu
+                .cuda_mut()
+                .and_then(|g| g.branch_cursor())
+                .filter(|_| !tracing)
+        } else {
+            None
+        };
         match self.beside() {
+            #[cfg(feature = "cuda")]
+            _ if cuda.is_some() => {
+                // A paged route read and each mapped-ID write flush the
+                // current tape. This leaves only the last expert wave and
+                // combine on the new tape. In particular, matrix_pack has
+                // finished borrowing the attention partials before the fork.
+                self.routed_part(l, d, rows, &mut [], None)?;
+                let mixer = self
+                    .gpu
+                    .cuda_mut()
+                    .and_then(|g| g.branch_cursor())
+                    .ok_or("missing CUDA expert tape")?;
+                let [hidden, codes, scales] = s.beside.ok_or("missing CUDA mixer scratch")?;
+                self.s = Scratch {
+                    hidden,
+                    codes,
+                    scales,
+                    ..s
+                };
+                let result = self
+                    .mix_and_read(l, d, pos, rows, &mut [])
+                    .and_then(|packed| self.dense_part(l, rows, &mut [], packed));
+                self.s = s;
+                result?;
+                // The next node reads s.y and s.more. It must follow both
+                // tails, including when this block ends a graph or a tile.
+                self.gpu
+                    .cuda_mut()
+                    .ok_or("missing CUDA mixer tape")?
+                    .join_branches(cuda.ok_or("missing CUDA fork")?, mixer)?;
+            }
             Some(own) if routed && alone => {
                 self.both_chains(
                     own,

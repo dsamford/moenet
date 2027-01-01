@@ -88,7 +88,16 @@ Instead of one fixed plan, a worker's owner can set limits, and the coordinator 
  "capacity":65536,"available_mib":8192,"layer_ms":{"prompt":0.8,"answer":0.6}}
 ```
 
-Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is the largest context that this worker accepts. `layer_ms` is optional: the time of one layer per 16 prompt rows, measured with large batches, and for a short batch of an answer. `paths` in `device` is optional too and lists the kernels that a coordinator may ask for, `["auto"]` if it is missing. Three more limits are optional and go to the engine, see [SERVICE.md](../SERVICE.md): `tile_rows` (512 here), `states_mib` and `chats_mib`. **Host memory:** these limits add up. A coordinator can make this worker use `available_mib` for waiting batches, plus `states_mib` for the states of its conversations (1,024 if it isn't set), plus `chats_mib` for the waiting ones (a quarter of the free memory if it isn't set, at most 4,096). In this example that is up to 8 + 1 + 4 GiB, and `work` prints it as `moenet_host_memory`. With `"chats_mib":0`, this worker keeps no waiting chats, and then no machine of the session does. The coordinator learns the product name, the usable memory, the context, these times, which layers fit, and the SHA-256 values. It never learns paths or the PCI address.
+Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `device` can also be a list of up to 8 cards in this computer, each with its own limit. Then every session uses all of them, one after the other in the order of the list. `capacity` is the largest context that this worker accepts. `layer_ms` is optional: the time of one layer per 16 prompt rows, measured with large batches, and for a short batch of an answer. A device can have its own `layer_ms`. `paths` in `device` is optional too and lists the kernels that a coordinator may ask for, `["auto"]` if it is missing. Only what all cards of the list allow counts. Three more limits are optional and go to the engine, see [SERVICE.md](../SERVICE.md): `tile_rows` (512 here), `states_mib` and `chats_mib`. **Host memory:** these limits add up. A coordinator can make this worker use `available_mib` for waiting batches, plus `states_mib` for the states of its conversations (1,024 if it isn't set), plus `chats_mib` for the waiting ones (a quarter of the free memory if it isn't set, at most 4,096). In this example that is up to 8 + 1 + 4 GiB, and `work` prints it as `moenet_host_memory`. With `"chats_mib":0`, this worker keeps no waiting chats, and then no machine of the session does. The coordinator learns the product names, the usable memory of each card, the context, these times, which layers fit, and the SHA-256 values. It never learns paths or the PCI address.
+
+**Helper cards (optional, off unless the owner names them).** A card that is too small for whole layers can hold some experts of another card's layers. It frees memory there and doesn't make answers faster. In the offer, such a card stands in `helpers` of the card that it helps, with the experts for each model block:
+
+```json
+"helpers":[{"backend":"hip","index":1,"product":"...","pci":"0000:04:00.0","budget_mib":12000,
+            "blocks":{"13":[40,41,42],"14":[7,9]}}]
+```
+
+Every expert has one place, and the card itself keeps at least one of each block. Which ones are used least often is for the owner to measure. All cards together are at most 8. Helpers use the kernels of the card that they help, and are tested like it before their first use. If a session gives one of these blocks to another machine, its experts aren't loaded here, and a helper without any stays unused. The coordinator learns how many helpers each card has, and nothing else about them. `session` takes the engine's own `helpers` in the stages of `serve.plan` in the same way. It has only run on stand-ins for the cards so far.
 
 **A Mac** has one GPU, without a PCI address: write `"backend":"metal","index":0,"pci":"metal:0"`. Its GPU shares the memory with macOS, so `available_mib`, `states_mib` and `chats_mib` come off what the GPU may use, and macOS keeps 1/16 of the memory, at least 4 GiB. More in [the guide for Macs](../package/macos.md).
 
@@ -101,15 +110,15 @@ Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is th
  "required":["CODE"]}
 ```
 
-`serve` is the engine's own configuration, with one stage for all 40 blocks and without `remote`. The `budget_mib` of its device limits everything on this card except a drafter, which has its own. Older session files also have `layers_mib`, the memory for the routed layers alone. Remove it, and check that `budget_mib` covers everything. Without `tile` in the plan, prompts are read 512 rows at a time. Each link uses the number format for its kind of network, see [below](#local-network-or-internet). `"network":"wan"` (internet) or `"lan"` sets the kind for all links, and `"link_format":"float32"` or `"int8"` the format, in both directions. Workers in `required` have to take part. Others are used if that helps. If `serve.draft` names no `strategy`, a DFlash2 file is used before an MTP checkpoint, on both sides of each link. Each owner also decides which kernels may calculate: the `path` of the stage's device (`auto`, if it isn't set) has to be one of the worker's `paths`.
+`serve` is the engine's own configuration, with one stage for each card of this computer, in order, and without `remote`. `first` and `end` aren't needed, because the program decides which blocks a card gets. It uses all cards of the list, and the last one also gets the blocks after the routed layers and the output matrix. The `budget_mib` of a device limits everything on that card except a drafter, which has its own. Older session files also have `layers_mib`, the memory for the routed layers alone. Remove it, and check that `budget_mib` covers everything. Without `tile` in the plan, prompts are read 512 rows at a time. Each link uses the number format for its kind of network, see [below](#local-network-or-internet). `"network":"wan"` (internet) or `"lan"` sets the kind for all links, and `"link_format":"float32"` or `"int8"` the format, in both directions. Workers in `required` have to take part. Others are used if that helps. If `serve.draft` names no `strategy`, a DFlash2 file is used before an MTP checkpoint, on both sides of each link. Each owner also decides which kernels may calculate: the `path` of the stages' devices (`auto`, if it isn't set, and the same for all) has to be one of the worker's `paths`.
 
 **Attention kernels.** R9700s have two kinds: `exact` gives the same bits as the portable kernels, `precise` is faster and differs a little. All machines of a chain use the same kind, and each engine checks that. The session takes `precise` only if every card of the chain has it, its owner allows it, the model file is Q8_0 and all links carry 32-bit values. Together with 8-bit links it missed the limit of -2 points at the lower end of the 95% interval (int8 with precise attention: 90.36 against 91.43% of 840 questions x 2, difference -1.07 points [-2.02, -0.12], not allowed). So these links always use `exact`. `"attention":"exact"` in an offer or in the session file keeps `precise` out, and so does a `MOENET_GFX1201` or `MOENET_KERNELS` variable. The log says which kind is used, and why it isn't the faster one: `moenet_attention,exact,REASON`. An engine older than this field always uses `exact`. Update the coordinator before the workers: an older `moenet-net` there refuses the offer of a worker that has `precise`.
 
 1. The program asks each waiting worker for its offer, and measures round trip and speed with about 4 MB in each direction.
-2. It looks for the chain with the best mix of prompt and answer speed. Which layers fit is calculated, not estimated: each engine says so for its own card, for every context and every first layer. The coordinator's engine counts the blocks around the routed layers and the output matrix too. `moenet-gpu reach` reads only the header of the model file for that. If not all layers fit, the message says how many each machine can hold. For the calibrated Nano file with tiles of 512 rows, two cards with 29,700 MiB each have room for three layers more than needed. One with 25,200 MiB beside a drafter and one with 29,700 MiB fit exactly. A 24 GB and a 32 GB card need 23,300 and 31,400 MiB, or 23,300 and 30,700 MiB with the smaller card as the worker.
+2. It looks for the chain with the best mix of prompt and answer speed. For prompts it counts several tiles on their way at once, like the engine: up to 128 messages of 16 rows to each worker, or `pipeline` in `serve`. Then the slowest card or link sets the speed, and not the sum of all. Which layers fit is calculated, not estimated: each engine says so for its own card, for every context and every first layer. On the coordinator it counts the blocks around the routed layers and the output matrix too. `moenet-gpu reach` reads only the header of the model file for that. If not all layers fit, the message says how many each machine can hold. For the calibrated Nano file with tiles of 512 rows, two cards with 29,700 MiB each have room for three layers more than needed. One with 25,200 MiB beside a drafter and one with 29,700 MiB fit exactly. A 24 GB and a 32 GB card need 23,300 and 31,400 MiB, or 23,300 and 30,700 MiB with the smaller card as the worker.
 3. It writes the engine's configuration and one link file per worker, and starts `moenet-gpu serve`. `moenet_serving,ADDRESS` means that all machines are ready.
 4. Each worker checks its part against the offer: same model, whole layers, a context that it allows, and layers that fit into the free memory now. Only then does it write the engine's start file.
-5. If a worker is lost, the running answer fails, and the engine keeps its own layers. For the next request it starts all links again. The program makes a new plan if the worker stays away for 30 s, or if it is back but the engine couldn't open its link for 30 s. That happens if its owner allows less now, or its card is full. If the new plan is a different one, the program ends the engine and starts it again. Otherwise it waits. An error of the old engine at that point is only a warning. If the same part fails twice in a row while it loads, and no other chain is possible within 30 s, the program ends and names the worker. Five failed starts in a row end it too. No batch is sent twice.
+5. If a worker is lost, the running answer fails, and the engine keeps its own layers. For the next request it starts all links again. The program makes a new plan if the worker stays away for 30 s, or if it is back but the engine couldn't open its link for 30 s. That happens if its owner allows less now, or its card is full. If the new plan is a different one, the program ends the engine and starts it again. Otherwise it waits. An error of the old engine at that point is only a warning. If the same part fails twice in a row while it loads, and no other chain is possible within 30 s, the program ends and names the worker. Five failed starts in a row end it too. Waiting for a worker that isn't connected, for example because it still tests its card, doesn't count as a failed start: the session waits until the worker is there or you stop it. No batch is sent twice.
 6. A worker whose part failed twice within 10 minutes, for example because of a damaged file, is left out if the others can hold all layers. The same happens to a worker that was lost three times within 10 minutes, even if it came back each time. For such a worker, the engine only starts again if there is a chain without it. `moenet_doubt` in the log names it.
 
 If several people use one session, set `"share_beginnings":false` in `serve` and give each an `Authorization` header of its own. Otherwise the speed of an answer can show that somebody has sent the same text before.
@@ -125,11 +134,13 @@ Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because
 - A member of the older program moved over without a new approval.
 - An earlier version also ran with a simulated delay of 42 ms. The tokens were the same with 32-bit links. 8-bit links worked too, where small differences are normal.
 
-One machine with only AMD cards uses a faster kind of attention for Nano with Q8_0 weights. A session with a worker doesn't use it yet, on either side. Its sums are rounded in another order, so a close choice can fall the other way: the same question can get another wording over a link than on one machine. To compare the two, give both the same list of kernels in `MOENET_GFX1201`.
+One machine with only R9700s uses a faster kind of attention for Nano with Q8_0 weights. A session uses it only with 32-bit links, see [attention kernels](#live-plans). Its sums are rounded in another order, so a close choice can fall the other way: the same question can get another wording over an 8-bit link than on one machine. To compare the two, set `"attention":"exact"` on both sides.
 
 Answers over loopback took 17-24 ms per token, against 16 ms on one machine without a link.
 
-Not tried yet: a real internet connection, a limited bandwidth, other cards than the R9700, and a card that fails in the middle of an answer. Refusals and such failures are tested with [a stand-in](tests/engine.cjs) without model and card.
+Two machines with two R9700s each, both in one computer, passed as well, with a simulated delay of 42 ms and 265 Mbit/s: with 32-bit links and the faster attention, all four answers had the tokens of a local run. After the worker's program ended in the middle of an answer, the next one came after 122 s with the right tokens.
+
+Not tried yet: a real internet connection, other cards than the R9700 in a session, and a card that fails in the middle of an answer. Refusals and such failures are tested with [a stand-in](tests/engine.cjs) without model and card.
 
 ## Local network or internet
 
@@ -149,9 +160,9 @@ For each worker both sides decide whether the way between them is a local networ
 
 They tell each other only the result and one of five reasons, never an address. The code of the coordinator is the first half of its pin.
 
-**Limits.** `--internet-mbps` and `--local-mbps` are for everything that the program sends over its session connections, headers included. All connections share them. In the test, 50 Mbit/s came out as 50.0. Signs of life, short messages and the end of a session don't wait. If only the other owner calls a link local, your limit for the internet still applies.
+**Limits.** `--internet-mbps` and `--local-mbps` are for everything that the program sends over its session connections and for model files, headers included. All connections share them. In the test, 50 Mbit/s came out as 50.0. Signs of life, short messages and the end of a session don't wait. If only the other owner calls a link local, your limit for the internet still applies.
 
-**Formats.** `--local-format` and `--internet-format` are for the coordinator's owner: `float32` or `int8`, or two of them for prompt and answer. The default is `int8` over the internet and `float32` on local links. `int8` needs about 28% of the bytes. Nobody has proven yet that answers stay as good with it in this engine: the paired test with 840 questions hasn't run with 8-bit links and `exact` attention, which is what these sessions use. In moenet's C++ engine, `int8` passed that test. To use 32-bit values everywhere, set `--internet-format float32`, or `"link_format":"float32"` in one session file. The log names the format (`moenet_format`), and the estimate counts with it. The engine can't use two different ones on a link yet.
+**Formats.** `--local-format` and `--internet-format` are for the coordinator's owner: `float32` or `int8`, or two of them for prompt and answer. The default is `int8` over the internet and `float32` on local links. `int8` needs about 28% of the bytes. With `exact` attention, which is what these sessions use, it passed the paired test with 840 questions in this engine (two answers each: 90.83% right, 90.71% with 32-bit values, difference +0.12 points [-0.89, +1.13], limit -2). That run had one worker with the blocks from 18 on, MTP and prompts of at most 789 tokens. Other cuts, longer prompts, several workers and DFlash2 weren't part of it. The link rounds the values where the model is cut, so another cut can give another text for the same question. To use 32-bit values everywhere, set `--internet-format float32`, or `"link_format":"float32"` in one session file. The log names the format (`moenet_format`), and the estimate counts with it. The engine can't use two different ones on a link yet.
 
 None of this changes encryption, approval or what a worker's owner allows.
 
@@ -228,21 +239,79 @@ The program also turns off crash files, and keeps secrets in memory that is wipe
 
 ## Notes between the sides
 
-Each worker keeps a second connection for small messages, also during a session. It needs the same certificate and the same proof. A note names its module and has at most 64 KiB. A new feature is a file of its own and one line in `src/modules.rs`. The first module: the worker says whether its session ended in order, was stopped by its owner, or failed.
+Each worker keeps a second connection for small messages, also during a session. It needs the same certificate and the same proof. A note names its module and has at most 64 KiB. A new feature is a file of its own and one line in `src/modules.rs`. The modules tell whether a worker's session ended in order, was stopped by its owner, or failed, agree on the kind of each link, prepare direct links, share the report, and ask a worker for model files.
+
+## Direct links
+
+Two workers that follow each other in a chain can send their data directly to each other, so it doesn't make the detour through the coordinator's home. Both owners have to allow it:
+
+```
+moenet-net work ... --direct internet
+```
+
+`home` also allows addresses in the own network, for two workers in one home. Without `--direct`, a worker never opens a socket for this. **With it, the owner of a neighbouring worker can learn this computer's public address.** No program writes a neighbour's address into its log.
+
+The coordinator only introduces the two and never sees the data of a direct link:
+
+1. Each worker makes a key and a certificate for this session. Its lasting enrolment key signs them together with the session's number.
+2. Each one asks the coordinator, from a new port, how that port looks from outside. This is a separate connection with the full login.
+3. Both dial each other from these ports at the same moment. That opens most home routers, without any setting in them. IPv6 comes first, then IPv4.
+4. Both check the exact certificate of the other side, and then that both mean the same session, workers and connection. Only then the link counts, and only after both reported it may it be used.
+
+A missed meeting gets a second try from new ports. A wrong certificate or session is final. Everything else ends at the relay through the coordinator, which always works. A link that is lost during a session ends the session: nothing is sent twice or moved to another way.
+
+Some routers use a new port for each destination. Two workers behind such routers, or one behind such a router and one behind an ordinary one, need an open port on one side. That owner forwards it in the router and names it: `--direct-address HOST:PORT`, and `--direct-listen PORT` if the port in the home is another one.
+
+The coordinator's owner can try it out, outside a session:
+
+```
+moenet-net direct --state DIR --workers CODE,CODE
+```
+
+Each worker prints its own lasting fingerprint, and that of each neighbour. A dishonest coordinator could introduce itself as a neighbour. **Only comparing these fingerprints once with the other owner, over another channel, rules that out.** The program doesn't remember yet that you compared them.
+
+Links are not used by sessions yet. [`src/peers.rs`](src/peers.rs) offers them to the engine's pipeline: `introduce_chain` and `release` beside the coordinator, `take` on a worker.
+
+## Model files
+
+Two owners can pass model files to each other, in both directions. Nobody shares anything by default, and nobody receives anything that its own owner didn't ask for.
+
+**From the coordinator to a worker.** The coordinator's owner allows it, until its program stops or `unshare`:
+
+```
+moenet-net share --state DIR --dir MODELS --model mxfp4-q8 --workers all
+```
+
+The worker's owner gets the files. This needs no running `work`:
+
+```
+moenet-net fetch --state DIR --model mxfp4-q8 --parts 15-28,tail --to MODELS
+```
+
+**From a worker to the coordinator.** The worker's owner allows it with `work ... --share MODELS --share-model mxfp4-q8`. The coordinator's owner runs the same `fetch` with `--worker CODE`.
+
+- A model is a list of files with their lengths and SHA-256. `mxfp4`, `mxfp4-q8` and `flash` are the published splits. For other files, `moenet-net layout` writes such a list and prints its SHA-256, which then is the model's name on both sides. **Get that value from the other owner over a channel that you trust.**
+- The side that asks names a file's SHA-256 and the number of a block of 4 MiB, never a path. The side that gives reads only files in its list, and hashes each one completely before its first block leaves. Symbolic links are not followed.
+- A file arrives as `NAME.partial`. It gets its name only if its whole content has the right SHA-256, and never replaces another file. `fetch` connects again by itself. If it was stopped or killed, the same command goes on after the last good block.
+- Files wait while a session runs: on the coordinator during any session, on a worker during its own. `--during-sessions yes` turns that off for one side, so **both sides need it**. A block that is on its way still arrives.
+- `--max-mbps` (on a worker `--share-max-mbps`) limits what one side sends for model files, for all its transfers together. The [limits for the line](#local-network-or-internet) count as well. Set it if files may move during a session. Otherwise they compete with the session for the line.
+- One transfer per worker at a time. `revoke`, and the end of the worker's certificate, end it.
+- `fetch` checks that there is enough space, with 1 GB to spare. It trusts files that already have their name and size. `--verify yes` reads all of them again.
 
 ## Report of a session
 
 Each start of the coordinator's engine with one plan is a session, and each session gets one report with the same bytes at every site, also after a fault. `moenet-net report --state DIR` shows the newest one, on the coordinator and on a worker. The files are in `enrolment-2/reports`, the newest 100 stay.
 
-- **Contents.** The coordinator's part has the answers, tokens, times and drafts, one line for each of the newest answers (200 or more), and per worker the measured round trip and speed of the link and how often it was lost. A worker's part has its blocks, its card's product name, start, end and reason for the end, the number of connections, the bytes in both directions, and the memory, loading time, batches, rows and card time that its engine printed. The bytes include frame headers and signs of life, but not TLS. A field is `null` if the engine didn't print it.
-- **Not in it.** Codes, names of computers, addresses, paths, PCI addresses, model names, prompts and error texts. Sites only have a number, in the order of the chain. Everything is a whole number or a word from a fixed list, except the product names, which have at most 128 printable ASCII characters.
+- **Contents.** The coordinator's part has the answers, tokens, times and drafts, one line for each of the newest answers (200 or more), and per worker the number format, the measured round trip and speed of the link, and how often it was lost. A worker's part has its blocks, its card's product name, start, end and reason for the end, the number of connections, the bytes in both directions, and the memory, loading time, batches, rows and card time that its engine printed. The bytes include frame headers and signs of life, but not TLS. A field is `null` if the engine didn't print it.
+- **Matching an HTTP result.** Keep the response's `moenet_session` and the final numeric part of its `id` together. Match the former to `coordinator.moenet_session` and the number to exactly one `coordinator.answers[].seq`. A new engine process gets a fresh 32-digit hexadecimal nonce. The outer `session` identifies the network report itself. Older reports and answers without valid identifiers omit the new fields. A missing or evicted answer has no confirmed match. Keep captures for every turn and use separate short sessions for controls and timing repeats. At eight workers a report retains the newest 218 answers.
+- **Privacy.** The report excludes worker codes, computer names, addresses, paths, PCI addresses, model names, prompts, full HTTP IDs and error texts. Sites only have a number, in the order of the chain. Values are whole numbers, words from fixed lists, random session numbers or product names of at most 128 printable ASCII characters.
 - **How it gets everywhere.** `session` gives its program's part to `serve` every 10 seconds and at the end. A worker sends its part as a note, and again until the report comes, also after a restart. `serve` joins them once all have ended, or 8 seconds after the coordinator's end. A worker without a part is then listed as `no-answer`. If the `session` program disappears, `serve` closes the report after 60 seconds. The next session doesn't wait for any of this.
 - **Without `serve`.** If `serve` itself stops before the end, there is no common report. Each worker keeps its own part, marked `incomplete`, for at most seven days and eight sessions. A fixed plan (`work --plan`) never has more than this part.
 - **Trust.** Only the workers of a session can add to its report, each only its own blocks. They can write wrong numbers about themselves. A worker refuses a report that changes its own part, and reports of sessions in which it had no part. Sums stop at 2^53 - 1. Verus proves that, and that a full report fits into one note as long as its parts keep the sizes that a test measures (`report_bounds.rs`).
 
 ## Test before the first use
 
-`work --offer` and `session` test their card before they connect, once for each combination of engine file, model file, card and driver. The engine computes a block of each kind of the owner's own model from made-up inputs, and the reference in Rust does the same on the CPU. If the results differ too much, the card isn't used. `moenet-net selftest --state DIR --offer OFFER.json` runs the same test alone.
+`work --offer` and `session` test each of their cards before they connect, one after the other, once for each combination of engine file, model file, card and driver. The engine computes a block of each kind of the owner's own model from made-up inputs, and the reference in Rust does the same on the CPU. If the results differ too much, the card isn't used. `moenet-net selftest --state DIR --offer OFFER.json` runs the same test alone.
 
 - **What it computes.** The file's first routed block with attention and its first with a recurrent mixer, each alone, in batches of 16, 1, 128 and 4 rows. A worker with a single layer file tests only that kind of mixer. If the card has more than one kind of attention kernels (`exact` and `precise` on an R9700), the block with attention is tested with each of them. It leaves out a kind that the owner or a variable keeps out of sessions, see [attention kernels](#live-plans). The engine also repeats every batch, and its last rows once more after taking them back, which must give the same bits.
 - **Which kernels.** The same as in a session: every kind that a worker's owner allows in `paths`, each with its own test, and the coordinator's `path`. The report shows for each site which ones ran in the test and in the session (`matrix` for the card's matrix units, `direct` for the portable, slow ones), and which attention kernels the session used. It warns if they differ or if the engine didn't say.
@@ -254,6 +323,10 @@ Each start of the coordinator's engine with one plan is a session, and each sess
 
 ## Limits
 
+- The coordinator names the addresses that a worker dials for a direct link, and a member names its own IPv6 address. So a dishonest one can make a worker with `--direct` try connections to other public addresses, and learns whether they answer. With `--direct home` this includes **every address in the worker's own network**. Only addresses of the computer itself are always refused. A worker takes part in 20 sessions per hour, 4 of them at once, with at most 7 attempts of a few seconds per neighbour.
+- Model files: a dishonest member that may fetch can ask for the same blocks over and over. Your upload limit holds, and `revoke` ends it. A dishonest one that gives can waste the time of one file, which is then deleted.
+- Direct links were tested with simulated routers only, never between real homes. Two workers behind one router need `--direct home` on both sides. If the coordinator's program is killed, unused links close after 30 minutes at most.
+
 - 16 requests may wait, 2 per address or IPv6 /48, and 256 workers may be members, revoked ones included. While enrolment is open, 8 strange addresses can take all places for requests. Close it, or open it for a short time only.
 - About 16 or more attacking addresses can keep out a member **whose address has just changed**. Members at their last address have places of their own. An attacker in the same home or behind the same provider's shared address also gets them.
 - All limits need the real addresses. Behind a proxy or a router that replaces them, everybody shares one address.
@@ -261,14 +334,15 @@ Each start of the coordinator's engine with one plan is a session, and each sess
 - Windows: built with MinGW and tested with Wine. **Nobody has run it on a real Windows yet.** Wine can't show the rights of the state folder on NTFS, Ctrl-C and Ctrl-Break, or what a display driver does. [`moenet-check`](tests/check.rs) tests the first two on the owner's computer, and the third with the real engine. [The steps for that test](WINDOWS.md) start from the source.
 - Windows: an engine is never killed. If it still works 5 s after its input has closed, it gets a request to stop between two batches. If that takes too long too, `moenet-net` reports an error and leaves it alone. It starts no other engine for the same state folder while that one lives, also after a restart. Two state folders don't know of each other. The Task Manager, a logoff or a shutdown can still end an engine while the card works.
 - macOS: type-checked, and tested with an emulated GPU on Linux. **Nobody has run it on a Mac yet.** During a session and the first test, the program asks macOS not to fall asleep by itself. A closed lid or a low battery still ends the session.
-- Live plans: Nano with the MXFP4 file, one card per worker and at most 8 workers in a chain. A computer with several cards runs one `work` per card, each with its own enrolment.
+- Live plans: Nano with the MXFP4 file, at most 8 cards per worker and 8 workers in a chain. All cards of a worker need the same kernels, and batches go through the computer's memory from one to the next.
 - The coordinator and the workers need engines with the same message version (`moenet-gpu version`). Engines without this command have to be the same file.
+- The session's common report needs `moenet-net` of the same version at every site. A program from before `moenet_session` and `seq` were added refuses a report that has them, and keeps only its own part. Newer programs read older parts and reports.
 - If `moenet-net session` is killed, its engine ends by itself. If it is still loading, it finishes that first. Wait for its end before the next start.
 - If a worker is lost while nobody asks anything, two requests can fail before a refusing worker is replaced.
 
 ## Checks
 
-The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, move here from an older enrolment (valid, not revoked, with its exact certificate, once, and only with the owner's yes after any worker was revoked), connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. The rules in [`class_bounds.rs`](../class_bounds.rs) are proven as well: both sides call a link local or internet alike, and nobody overrules an owner who says internet. What fits on a card comes from the engine's own memory plan. That plan, TLS, files, JSON and timing are outside the proofs.
+The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, move here from an older enrolment (valid, not revoked, with its exact certificate, once, and only with the owner's yes after any worker was revoked), connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. The rules in [`class_bounds.rs`](../class_bounds.rs) are proven as well: both sides call a link local or internet alike, and nobody overrules an owner who says internet. So are those in [`peer_bounds.rs`](../peer_bounds.rs): at most two neighbours and a few attempts each, a refusal is final, a link can be used once and only after both sides confirmed the same values, and which addresses a worker may dial. Those in [`share_bounds.rs`](../share_bounds.rs) too: which bytes a block is, at most 4 blocks on their way, and a file is complete only with all its blocks and the right digest. What fits on a card comes from the engine's own memory plan. That plan, TLS, files, JSON and timing are outside the proofs.
 
 ```
 cargo +1.97.1 test --locked --manifest-path rust-port/controller/Cargo.toml
@@ -278,6 +352,8 @@ node rust-port/controller/tests/upgrade.mjs PATH/moenet-net      # also OpenSSL 
 ```
 
 The first script contains a second worker, written with OpenSSL, that follows the description above. It also tries wrong secrets, reflected and recorded proofs, older algorithms, and a flood of handshakes during a session. The second one lets the older program make its own state, moves its workers, and then runs the older program again on the same files.
+
+[`tests/peers.py`](tests/peers.py) runs the program in homes behind simulated routers, in a container without a network. Its first lines say how.
 
 `cargo test` also runs `moenet-check`. It needs no Node, model or card: joining, sessions, a killed coordinator, stops, and rights of files, with real processes. [`package/build.sh`](../package/build.sh) builds one folder per system with the programs, the licences and their SHA-256 values. The same commit gives the same files.
 

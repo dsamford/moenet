@@ -87,9 +87,87 @@ pub(crate) fn sixteen(tiles: u32, rows: u32) -> Option<u32> {
     (groups >= 256).then_some(groups)
 }
 
+/// Same parameter layout as the validated sixteen-row paths. A large
+/// block has two warps and processes twice the rows, still 64 columns.
+pub(super) fn large(
+    name: &str,
+    groups: [u32; 3],
+    threads: u32,
+    p: &[u32; 32],
+) -> Option<(&'static str, [u32; 3], u32)> {
+    if groups[1..] != [1, 1] || threads != 128 || p[7] != 8 {
+        return None;
+    }
+    let (kernel, rows, tiles) = match name {
+        "matrix_project_sixteen"
+            if p[8] == 0 && p[10] == 0 && p[11] == 1 && p[5].is_multiple_of(8) =>
+        {
+            ("matrix_project_large", p[13], p[5].div_ceil(64))
+        }
+        "matrix_bundle_sixteen" => ("matrix_bundle_large", p[5], p[0]),
+        _ => return None,
+    };
+    let grid = super::large_product_bounds::grid(rows, p[4], groups[0])?;
+    (tiles.checked_mul(rows / 32)? == grid).then_some((kernel, [grid, 1, 1], 64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_grids_keep_all_tiles_and_decline_other_layouts() {
+        let mut p = [0; 32];
+        let k = "matrix_project_sixteen";
+        p[4..8].copy_from_slice(&[3072, 3072, 3072, 8]);
+        p[11] = 1;
+        p[13] = 512;
+        let proj = |p: &[u32; 32]| large(k, [1536, 1, 1], 128, p);
+        assert_eq!(proj(&p), Some(("matrix_project_large", [768, 1, 1], 64)));
+        for (i, value) in [
+            (4, 3072 + 32),
+            (5, 3071),
+            (7, 39),
+            (7, 40),
+            (8, 1),
+            (10, 1),
+            (11, 2),
+            (13, 511),
+            (13, 513),
+            (13, 0),
+        ] {
+            let mut bad = p;
+            bad[i] = value;
+            assert!(proj(&bad).is_none());
+        }
+        assert!(large(k, [1535, 1, 1], 128, &p).is_none());
+        assert!(large(k, [1536, 1, 1], 64, &p).is_none());
+        assert!(large("matrix_project", [1536, 1, 1], 128, &p).is_none());
+        p[0] = 80;
+        p[4] = 5632;
+        p[5] = 128;
+        let bundle = |p: &[u32; 32]| large("matrix_bundle_sixteen", [640, 1, 1], 128, p);
+        assert_eq!(bundle(&p), Some(("matrix_bundle_large", [320, 1, 1], 64)));
+        p[0] = 79;
+        assert!(bundle(&p).is_none());
+        assert!(large("matrix_bundle_sixteen", [632, 1, 1], 128, &p).is_none());
+    }
+
+    #[test]
+    fn large_owners_cover_each_channel_and_row_once() {
+        let mut seen = [false; 64 * 32];
+        for tid in 0..64 {
+            for right in [0, 16] {
+                for first in [0, 8, 16, 24] {
+                    for reg in 0..4 {
+                        let col = tid / 32 * 32 + right + tid % 32 / 4 + reg / 2 * 8;
+                        let row = first + tid % 4 * 2 + reg % 2;
+                        assert!(!std::mem::replace(&mut seen[row * 64 + col], true));
+                    }
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|x| x));
+    }
     #[test]
     fn automatic_choice_is_the_measured_one() {
         for (_, bit) in NAMES {

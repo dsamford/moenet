@@ -180,3 +180,181 @@ pub unsafe extern "ptx-kernel" fn matrix_bundle_sixteen(
         t.matrix_tile_sixteen(batch, t.param(5), n, start, dst, stride, false);
     }
 }
+
+// Large Q8_0 prompt products. A warp computes 32 rows by 32 columns.
+// Each K block loads two A fragments and four B fragments, then issues
+// their Cartesian product of eight IMMA instructions. Nothing crosses
+// warps. The prior sixteen-row kernel would load twice as many fragments.
+impl Thread {
+    #[inline(always)]
+    unsafe fn matrix_tile_large(
+        &self,
+        batch: u32,
+        rows: u32,
+        n: u32,
+        tile: u32,
+        dst: u32,
+        stride: u32,
+        activate: bool,
+    ) {
+        let start = tile * 64 + (self.id() >> 5) * 32;
+        if start >= n {
+            return;
+        }
+        // A bundle can contain a narrow recurrent piece, including 24 or
+        // 40 channels packed eight at a time. Use the existing tail logic
+        // for those pieces, always picking a single path for the whole warp.
+        if n % 16 != 0 || start + 32 > n {
+            for side in 0..2 {
+                let col = start + side * 16;
+                if col < n {
+                    for half in 0..2 {
+                        self.matrix_tile_sixteen(
+                            2 * batch + half,
+                            rows,
+                            n,
+                            col,
+                            dst,
+                            stride,
+                            activate,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        let g = (self.id() & 31) / 4;
+        let part = self.id() & 3;
+        let first = batch * 32;
+        let blocks = self.param(4) as usize / 32;
+        let tile0 = start as usize / 16 * blocks;
+        let code = self.param(2) as usize + (first + g) as usize * blocks * 8 + part as usize;
+        let scale = self.param(3) as usize + (first + part * 2) as usize * blocks;
+        let load = |j: usize| {
+            let c = code + j * 8;
+            let s = scale + j;
+            let left = self.matrix_read::<8, false>(tile0 + j, 0, c, s, s + blocks);
+            let right = self.matrix_read::<8, false>(tile0 + blocks + j, 0, c, s, s + blocks);
+            let input = |row: usize| {
+                let c = c + row * blocks * 8;
+                let s = s + row * blocks;
+                (
+                    [*self.arena.add(c), *self.arena.add(c + 4)],
+                    [
+                        f32::from_bits(*self.arena.add(s)),
+                        f32::from_bits(*self.arena.add(s + blocks)),
+                    ],
+                )
+            };
+            (left, right, input(8), input(16), input(24))
+        };
+        // Literal fragment indices avoid a dynamically addressed local
+        // array on NVPTX. Each output retains the original per-block FMA.
+        let mut acc = [[0.0; 4]; 8];
+        let mut consume = |(left, right, x1, x2, x3): (Operands, Operands, _, _, _)| {
+            macro_rules! panel {
+                ($a:literal, $b:literal, $pair:expr) => {{
+                    let (b, x) = $pair;
+                    self.matrix_dot::<8>(
+                        Operands {
+                            a: left.a,
+                            d: left.d,
+                            b,
+                            x,
+                        },
+                        &mut acc[$a],
+                    );
+                    self.matrix_dot::<8>(
+                        Operands {
+                            a: right.a,
+                            d: right.d,
+                            b,
+                            x,
+                        },
+                        &mut acc[$b],
+                    );
+                }};
+            }
+            panel!(0, 1, (left.b, left.x));
+            panel!(2, 3, x1);
+            panel!(4, 5, x2);
+            panel!(6, 7, x3);
+        };
+        let mut b = 0;
+        while b < blocks {
+            let p = load(b);
+            let q = load(b + 1);
+            consume(p);
+            consume(q);
+            b += 2;
+        }
+        let out = dst + (first + 2 * part) * stride + start + g;
+        let store = |row: u32, side: u32, v: [f32; 4]| {
+            let base = out + row * stride + side;
+            let act = |x| if activate { self.act(x) } else { x };
+            self.put(base, act(v[0]));
+            self.put(base + stride, act(v[1]));
+            self.put(base + 8, act(v[2]));
+            self.put(base + stride + 8, act(v[3]));
+        };
+        store(0, 0, acc[0]);
+        store(0, 16, acc[1]);
+        store(8, 0, acc[2]);
+        store(8, 16, acc[3]);
+        store(16, 0, acc[4]);
+        store(16, 16, acc[5]);
+        store(24, 0, acc[6]);
+        store(24, 16, acc[7]);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn matrix_project_large(
+    arena: *mut u32,
+    weights: *const u32,
+    args: Args,
+) {
+    let t = Thread {
+        arena,
+        weights,
+        args,
+    };
+    let n = t.param(5);
+    let tiles = (n + 63) / 64;
+    t.matrix_tile_large(
+        t.group() / tiles,
+        t.param(13),
+        n,
+        t.group() % tiles,
+        t.param(1),
+        t.param(6),
+        t.param(12) != 0,
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn matrix_bundle_large(
+    arena: *mut u32,
+    weights: *const u32,
+    args: Args,
+) {
+    let mut t = Thread {
+        arena,
+        weights,
+        args,
+    };
+    let Some((n, dst, ptr, tile)) = t.bundle_piece(t.group() % t.param(0)) else {
+        return;
+    };
+    t.weights = ptr as *const u32;
+    let stride = if t.param(1) == 0 { n } else { t.param(1) };
+    t.matrix_tile_large(
+        t.group() / t.param(0),
+        t.param(5),
+        n,
+        tile,
+        dst,
+        stride,
+        false,
+    );
+}

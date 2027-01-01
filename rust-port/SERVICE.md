@@ -40,6 +40,7 @@ Send SIGTERM or SIGINT to the worker itself. It finishes the step the cards are 
 ## Requests
 
 * `POST /v1/chat/completions` with `messages`. The worker applies the model's own template. Message text is never read as a control token. `reasoning_effort` is `low`, `high` (default) or `max`. Thinking comes back as `reasoning_content`.
+* `POST /v1/chat/count` with the same body. It checks the complete request using the same chat template, tokenizer and limits. It never enters the GPU queue or warms the conversation cache.
 * `POST /v1/completions` with `prompt`, a text or a list of token IDs.
 * `GET /v1/models`, and `GET /health`, which has status 503 while the model loads.
 
@@ -48,6 +49,18 @@ Both POST paths accept `max_tokens`, `stop`, `stream`, `stream_options.include_u
 An answer can be limited to a [grammar or a JSON schema](GRAMMAR.md) with `grammar`, `json_schema` or `response_format`.
 
 One request runs at a time. If its client closes the connection, the answer ends after the running tile or round.
+
+## Long requests and benchmark telemetry
+
+In `GET /v1/models`, the entry in `data[0]` advertises `moenet_pilot: 1`, `family`, `remote_count`, `context_length`, `max_output`, `body_bytes` and `moenet_session`. The session is a public, random 32-digit hexadecimal label for this service process. It conveys no permission. Pin both `model` and `moenet_session` in each count and completion request to detect a changed service before submitting work. After a restart, a stale session returns HTTP 400.
+
+The count response gives `model`, `moenet_session`, `prompt_tokens`, `max_tokens`, `context_length` and `max_output`. Always supply the desired limit explicitly. Above the service limit or the remaining context, a requested cap is refused with HTTP 400. The entire UTF-8 JSON request must fit `body_bytes`. Count each new turn with its actual history.
+
+For the calibration pilot, an approved full-window plan can use `capacity: 1048576` and `max_output: 256000`. The plan must fit the participating cards, including the requested draft and attention history. With the Nano chat template, a 990,932-token input with a 2,048-token cap and a separate 247,904-token input with a 256,000-token cap both fit that window. Check the actual counts for the deployed template. `timeout_ms` applies to receipt of the request and individual writes. Allow enough client time for the entire prompt and answer. For example, 256,000 tokens at 10 generated tokens per second take over seven hours before adding prefill and queue time.
+
+* Completion responses include `id` and `moenet_session`. The same pair follows the finish reason in the coordinator's `answer` line. If an accepted job fails in the engine, its `answer_failed` line begins with the pair. A rejected request has no answer record.
+* `usage.prompt_tokens_details.cached_tokens` reports rows reused. The three fields of `usage.completion_tokens_details` sum to `completion_tokens`. `reasoning_tokens` counts thinking delimiters and thinking text, even at a cutoff. `visible_tokens` counts generated text-bearing IDs outside thinking before stop-text filtering, including tool text. `control_tokens` accounts for the remainder, including EOG and any unused suffix after a stop. These are emitted IDs, so a split UTF-8 character can count more than once.
+* `timings.prompt_ms` measures time in the engine through the first token, including any state restoration. `timings.predicted_ms` covers the remaining decode. Neither includes HTTP parsing or queue wait. `moenet.batch_rows`, `moenet.coordinator_rows` and `moenet.pipeline` are the loaded engine's prefill policy, as in `generate`. Use worker reports for actual batches and link traffic. For streams, timings appear on the finish chunk and counts on the optional usage chunk.
 
 ## Who can reach it
 
@@ -83,7 +96,9 @@ The worker's owner sets three limits in its admission file:
 | `states_mib` | 1024 | Host memory for conversation states, at most 64 of them. With less than two states, every prompt is read in full |
 | `chats_mib` | a quarter of the free memory, at most 4096 | Host memory for the attention rows of waiting conversations. 0 turns them off for the whole service |
 
-`"attention": "exact"` or `"precise"`, at the top level of the service's configuration, of a `generate` request and of a worker's admission file, names the attention kernels of R9700s. `moenet-gpu probe` lists in `attention` what a card can run. Without the field, a service with all layers on its own R9700s chooses for itself ([KERNEL-SELECTION.md](KERNEL-SELECTION.md)), and one with remote layers runs `exact`. Every worker tells the coordinator at the start which kind it runs, and the coordinator refuses another kind than its own. `precise` needs Nano in Q8_0, whole layers on R9700s at both ends, and links with `"link_format": "float32"`. A program that can't run the kind in its file doesn't start, and `MOENET_GFX1201` can't contradict the file.
+A worker can use several cards of its computer. `stage` is the first one, and `more` lists those that follow, without a gap. Each has its own `device` with its own limit, and every batch passes them in this order, through the computer's memory. They share the connection and the three limits above, and `tile_rows` has to fit on all of them. The `GPU_US` of such a worker is the sum of its cards.
+
+`"attention": "exact"` or `"precise"`, at the top level of the service's configuration, of a `generate` request and of a worker's admission file, names the attention kernels of R9700s. `moenet-gpu probe` lists in `attention` what a card can run. Without the field, a service with all layers on its own R9700s chooses for itself ([KERNEL-SELECTION.md](KERNEL-SELECTION.md)), and one with remote layers runs `exact`. Every worker tells the coordinator at the start which kind it runs, and the coordinator refuses another kind than its own. `precise` needs Nano in Q8_0, whole layers on R9700s at both ends, and links with `"link_format": "float32"`. Setting `online,precise` in `MOENET_GFX1201` on every machine instead is for tests: it also runs over int8 links, which has not been scored. A program that can't run the kind in its file doesn't start, and `MOENET_GFX1201` can't contradict the file.
 
 The worker checks every message against these limits before it computes or allocates anything. A wrong one ends the session. After a lost connection all states are gone, and the next prompt is read in full.
 
@@ -96,7 +111,7 @@ Both programs need the same session version, which `moenet-gpu version` prints. 
  "capacities":[32768,65536],"rows":[512],"rollback":7}
 ```
 
-For each context, `ends` has one number per routed layer: where the longest range that begins there ends. It is the layer's own number if not even this layer fits.
+For each context, `ends` has one number per routed layer: where the longest range that begins there ends. It is the layer's own number if not even this layer fits. With `"front":true`, the card also holds the blocks before the routed layers, as the coordinator's first card does. With `"tail":true`, it also holds the blocks after them and the output matrix, and the layers in between are on other machines.
 
 ## Continued conversations
 

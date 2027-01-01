@@ -23,7 +23,7 @@ jobs:
       - name: Rust
         run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
       - name: Driver tests
-        run: cargo test --locked --manifest-path rust-port/accelerator/Cargo.toml
+        run: cargo test --locked --features driver-tests --manifest-path rust-port/accelerator/Cargo.toml
       - name: Engine
         run: cargo build --locked --release --features metal --manifest-path rust-port/device/Cargo.toml
       - name: Shaders, general and both matrix forms

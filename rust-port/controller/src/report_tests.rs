@@ -52,7 +52,7 @@ fn the_largest_report_fits_into_a_note() {
     };
     let a = Answer {
         prompt: MOST, reused: MOST, output: MOST, prompt_ms: MOST, output_ms: MOST, finish: Finish::ToolCalls,
-        draft: Some([MOST; 3]),
+        draft: Some([MOST; 3]), seq: None,
     };
     let site = Site::Part(p);
     let site_size = size(&|| json!(site).to_string()) + size(&|| json!(r).to_string()) + 2;
@@ -65,6 +65,7 @@ fn the_largest_report_fits_into_a_note() {
         let coordinator = Own {
             product: text.clone(), tested: LONG, kernels: Some(Kernels::Matrix), attention: Some(Attention::Precise), context: u32::MAX, started_s: MOST, ended_s: MOST,
             reason: Reason::Running, totals, ranges: vec![r.clone(); n], answers: vec![a.clone(); lines(n)],
+            moenet_session: Some(ID.into()),
         };
         let whole = Report { version: VERSION, session: ID.into(), coordinator, workers: vec![site.clone(); n] };
         whole.check().unwrap();
@@ -79,8 +80,70 @@ fn the_largest_report_fits_into_a_note() {
     }
     let answer = size(&|| json!(a).to_string()) + 1;
     assert!(answer <= LINE, "{answer}");
-    let empty = Report { version: VERSION, session: ID.into(), coordinator: own(&text, Tested::UNKNOWN, u32::MAX, vec![]), workers: vec![] };
+    // Upper bound even if the three token counts could each fill the context.
+    let linked = Answer { prompt: 1 << 20, reused: 1 << 20, output: 1 << 20, seq: Some(u32::MAX), ..a };
+    assert!(size(&|| json!(linked).to_string()) + 1 <= LINE);
+    let mut empty = Report { version: VERSION, session: ID.into(), coordinator: own(&text, Tested::UNKNOWN, u32::MAX, vec![]), workers: vec![] };
+    empty.coordinator.moenet_session = Some(ID.into());
     assert!(size(&|| json!(empty).to_string()) + 10 * 16 + 2 * 16 <= HEAD);
+}
+
+#[test]
+fn engine_session_and_sequence_link_only_well_formed_answers() {
+    let mut o = example();
+    o.line("answer,16,0,2,30,100,stop");
+    let old = serde_json::to_string(&o).unwrap();
+    assert!(!old.contains("moenet_session") && !old.contains("seq"));
+    assert_eq!(serde_json::from_str::<Own>(&old).unwrap(), o);
+    o.line(&format!("answer,247914,0,256000,800,5700000,length,chatcmpl-1800000000-42,{ID}"));
+    o.line("draft,200000,400000,56000");
+    o.line(&format!("answer,990942,120,2048,9000,15000,stop,cmpl-1800000000-0,{ID}"));
+    assert_eq!(o.moenet_session.as_deref(), Some(ID));
+    assert_eq!(o.answers.iter().map(|a| a.seq).collect::<Vec<_>>(), [None, Some(42), Some(0)]);
+    assert_eq!(o.answers[1].draft, Some([200000, 400000, 56000]));
+    assert_eq!(o.totals.output, 258050);
+    o.check().unwrap();
+    let mut b = Book::default();
+    b.update(ID.replace('0', "f"), &workers(), Own { reason: Reason::Done, ..o.clone() }).unwrap();
+    for (id, first, end) in [(5, 3, 17), (7, 17, 38)] {
+        b.part(id, &ID.replace('0', "f"), ended(first, end)).unwrap();
+    }
+    let r = finished(&mut b);
+    assert_eq!(r.coordinator.moenet_session.as_deref(), Some(ID));
+    assert_ne!(r.session, ID);
+    assert_eq!(r.coordinator.answers[1].seq, Some(42));
+    for nonce in [None, Some("../x".to_owned()), Some(ID.to_ascii_uppercase())] {
+        assert!(Own { moenet_session: nonce, ..o.clone() }.check().is_err());
+    }
+    let mut bad = o.clone();
+    bad.answers[2].seq = Some(42);
+    assert!(bad.check().is_err());
+    bad.answers[2].seq = Some(0);
+    bad.answers[2].output = 1 << 20;
+    assert!(bad.check().is_err());
+}
+
+#[test]
+fn malformed_or_mixed_identifiers_do_not_escape_the_engine_log() {
+    let mut o = example();
+    for suffix in ["cmpl-12-42,/secret", "cmpl-12-0,abc", "cmpl-12-1,", "", "internal"] {
+        o.line(&format!("answer,1,0,1,1,1,stop,{suffix}"));
+    }
+    for id in ["private-12-1", "cmpl-1-1/x", "cmpl-1-4294967296", "cmpl-1-+42", "chatcmpl-01-1", "cmpl-1-0-1"] {
+        o.line(&format!("answer,1,0,1,1,1,stop,{id},{ID}"));
+    }
+    o.line(&format!("answer,1048576,0,1,1,1,length,cmpl-1-1,{ID}"));
+    o.line(&format!("answer,1,0,1,1,1,stop,cmpl-1-1,{ID},extra"));
+    assert!(o.moenet_session.is_none() && o.answers.iter().all(|a| a.seq.is_none()));
+    o.line(&format!("answer_failed,chatcmpl-1-6,{ID},secret error"));
+    assert_eq!(o.moenet_session.as_deref(), Some(ID));
+    o.line(&format!("answer,1000000,0,48576,2,3,length,cmpl-1-4294967295,{ID}"));
+    o.line(&format!("answer,1,0,1,1,1,stop,cmpl-1-5,{}", "a".repeat(32)));
+    assert_eq!(o.answers[o.answers.len() - 2].seq, Some(u32::MAX));
+    assert_eq!(o.answers.last().unwrap().seq, None);
+    assert_eq!(o.totals.failed, 1);
+    assert!(!json!(o).to_string().contains("secret"));
+    o.check().unwrap();
 }
 
 #[test]
@@ -255,4 +318,14 @@ fn a_session_shows_which_kernels_were_tested() {
     }
     assert_eq!(Kernels::named(&json!({"path": "direct"})), Some(Kernels::Direct));
     assert_eq!(Kernels::named(&json!({"path": "auto"})), None);
+}
+
+#[test]
+fn several_cards_give_one_verdict() {
+    let direct = Tested { kernels: Some(Kernels::Direct), ..PASSED };
+    assert_eq!(PASSED.and(PASSED), PASSED);
+    assert_eq!(PASSED.and(direct), Tested { kernels: None, ..PASSED });
+    for (a, b) in [(PASSED, Tested::SKIPPED), (Tested::UNKNOWN, PASSED)] {
+        assert_eq!(a.and(b).verdict, Verdict::Unknown);
+    }
 }

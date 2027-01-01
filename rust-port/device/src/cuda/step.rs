@@ -1,16 +1,102 @@
 //! One recorded graph per step, opt-in with `MOENET_CUDA_GRAPH`.
 //!
 //! `graph` collects the launches between two host accesses and submits them
-//! as one straight-line CUDA graph on the default stream. A later step with
+//! as one CUDA graph on the default stream. A later step with
 //! the same kernels reuses it: only nodes whose grid or arguments changed are
 //! updated. `tape` collects the same way but launches one by one, which
 //! separates the two effects in a comparison. Unset or `off` is today's path.
-use super::{sys::Driver, Handle, Library, Result};
+use super::{overlap, sys::Driver, Handle, Library, Result};
 use std::{
     ffi::c_void,
-    ptr::{from_mut, null, null_mut},
+    ptr::{from_mut, null_mut},
+    sync::OnceLock,
     time::Instant,
 };
+
+pub(crate) fn overlap_requested() -> Result<bool> {
+    static VALUE: OnceLock<Result<bool>> = OnceLock::new();
+    VALUE
+        .get_or_init(|| {
+            match super::kernels::selection::explicit("MOENET_CUDA_OVERLAP")?.as_deref() {
+                None | Some("0") => Ok(false),
+                Some("1") if std::env::var("MOENET_CUDA_GRAPH").as_deref() == Ok("graph") => {
+                    Ok(true)
+                }
+                Some("1") => Err("MOENET_CUDA_OVERLAP=1 needs MOENET_CUDA_GRAPH=graph".into()),
+                _ => Err("MOENET_CUDA_OVERLAP must be 0 or 1".into()),
+            }
+        })
+        .clone()
+}
+
+/// A cursor is scoped to a tape. Uploads and route reads consume the tape.
+#[derive(Clone, Copy)]
+pub(crate) struct Cursor {
+    submitted: u64,
+    len: usize,
+}
+
+/// The two ranges are [begin,mixer) and [mixer,join). Graph cache identity
+/// includes these cuts because node updates cannot change dependencies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fork {
+    begin: usize,
+    mixer: usize,
+    join: usize,
+}
+
+impl super::Device {
+    pub(crate) fn branch_cursor(&self) -> Option<Cursor> {
+        let steps = self.steps.as_ref().filter(|s| s.mode == Mode::Graph)?;
+        Some(Cursor {
+            submitted: steps.submitted,
+            len: steps.tape.len(),
+        })
+    }
+
+    pub(crate) fn join_branches(&mut self, from: Cursor, mixer: Cursor) -> Result<()> {
+        let steps = self.steps.as_mut().ok_or("missing CUDA graph")?;
+        if mixer.submitted != steps.submitted || mixer.len >= steps.tape.len() {
+            return Err("unexpected host access inside the CUDA mixer".into());
+        }
+        let begin = overlap::branch_start(from.submitted, mixer.submitted, from.len, mixer.len)
+            .ok_or("empty CUDA expert branch")?;
+        // The following launch is the block's final residual write.
+        steps.forks.push(Fork {
+            begin,
+            mixer: mixer.len,
+            join: steps.tape.len(),
+        });
+        Ok(())
+    }
+}
+
+/// Two special edges per fork. Every other launch follows its predecessor.
+/// One-based indices encode the common root as zero. Validate before any
+/// driver calls, including before reusing a cached graph.
+fn validate(forks: &[Fork], count: usize) -> Result<()> {
+    let mut first = 0;
+    for &Fork { begin, mixer, join } in forks {
+        if begin < first || overlap::branch_edges(begin, mixer, join, count).is_none() {
+            return Err("invalid or unjoined CUDA graph branches".into());
+        }
+        first = join + 1;
+    }
+    Ok(())
+}
+
+fn predecessors(i: usize, forks: &mut &[Fork]) -> [usize; 2] {
+    if let Some(f) = forks.first() {
+        if i == f.mixer {
+            return [f.begin, 0];
+        }
+        if i == f.join {
+            *forks = &forks[1..];
+            return [f.mixer, f.join];
+        }
+    }
+    [i, 0]
+}
 
 /// CUDA_KERNEL_NODE_PARAMS_v2 of the 13.2 cuda.h, used by every `_v2` call.
 #[repr(C)]
@@ -126,6 +212,7 @@ struct Graph {
     nodes: Vec<Handle>,
     /// What the executable graph currently holds.
     calls: Vec<Call>,
+    forks: Vec<Fork>,
     used: u64,
 }
 
@@ -154,6 +241,9 @@ pub(super) struct Steps {
     pub(super) mode: Mode,
     symbols: Symbols,
     tape: Vec<Call>,
+    forks: Vec<Fork>,
+    submitted: u64,
+    overlapped: u64,
     graphs: Vec<Graph>,
     counts: Counts,
     clock: u64,
@@ -161,6 +251,7 @@ pub(super) struct Steps {
 
 impl Steps {
     pub(super) fn from_env(lib: &Library) -> Result<Option<Self>> {
+        overlap_requested()?;
         let mode = match std::env::var_os("MOENET_CUDA_GRAPH") {
             None => return Ok(None),
             Some(v) if v == "off" => return Ok(None),
@@ -176,6 +267,9 @@ impl Steps {
             mode,
             symbols: Symbols::load(lib)?,
             tape: vec![],
+            forks: vec![],
+            submitted: 0,
+            overlapped: 0,
             graphs: vec![],
             counts: Counts::default(),
             clock: 0,
@@ -205,6 +299,12 @@ impl Steps {
     pub(super) fn submit(&mut self, api: &Driver) -> Result<()> {
         // A failed submission aborts the run. Never replay a partial tape.
         let tape = std::mem::take(&mut self.tape);
+        let forks = std::mem::take(&mut self.forks);
+        self.submitted = self
+            .submitted
+            .checked_add(1)
+            .ok_or("CUDA tape epoch overflow")?;
+        validate(&forks, tape.len())?;
         self.counts.steps += 1;
         self.counts.calls += tape.len() as u64;
         let f = self.symbols;
@@ -217,7 +317,9 @@ impl Steps {
             return Ok(());
         };
         let found = self.graphs.iter().position(|g| {
-            g.calls.len() == tape.len() && g.calls.iter().zip(&tape).all(|(a, b)| a.same_kernel(b))
+            g.forks == forks
+                && g.calls.len() == tape.len()
+                && g.calls.iter().zip(&tape).all(|(a, b)| a.same_kernel(b))
         });
         let index = match found {
             Some(i) => {
@@ -250,7 +352,7 @@ impl Steps {
                         api.check("drop graph", (f.drop_graph)(g.raw))?;
                     }
                 }
-                self.graphs.push(build(api, f, tape)?);
+                self.graphs.push(build(api, f, tape, forks)?);
                 self.counts.built += 1;
                 self.counts.build_ns += start.elapsed().as_nanos();
                 self.graphs.len() - 1
@@ -263,6 +365,7 @@ impl Steps {
         // SAFETY: default stream of the current context. CUDA orders repeated
         // launches of one executable graph and everything else on the stream.
         api.check("launch graph", unsafe { (f.launch)(g.exec, null_mut()) })?;
+        self.overlapped += g.forks.len() as u64;
         self.counts.launch_ns += start.elapsed().as_nanos();
         Ok(())
     }
@@ -276,6 +379,9 @@ impl Steps {
     }
 
     pub(super) fn report(&self) {
+        if self.overlapped > 0 {
+            eprintln!("cuda_overlap,blocks,{}", self.overlapped);
+        }
         let c = &self.counts;
         eprintln!(
             "cuda_steps,{:?},steps,{},calls,{},updates,{},built,{},update_ns,{},launch_ns,{},build_ns,{}",
@@ -285,8 +391,7 @@ impl Steps {
     }
 }
 
-/// Every kernel waits for the one before it, like on the default stream.
-fn build(api: &Driver, f: Symbols, calls: Vec<Call>) -> Result<Graph> {
+fn build(api: &Driver, f: Symbols, calls: Vec<Call>, forks: Vec<Fork>) -> Result<Graph> {
     let mut raw = null_mut();
     // SAFETY: writable handles and a live context. A failure aborts the run,
     // and the private context then releases what was created so far.
@@ -294,11 +399,19 @@ fn build(api: &Driver, f: Symbols, calls: Vec<Call>) -> Result<Graph> {
         api.check("create graph", (f.create)(&mut raw, 0))?;
     }
     let mut nodes: Vec<Handle> = Vec::with_capacity(calls.len());
-    for call in &calls {
+    let mut remaining = forks.as_slice();
+    for (i, call) in calls.iter().enumerate() {
         let mut node = null_mut();
-        let before = nodes.last().map_or(null(), |n| n as *const Handle);
-        let count = usize::from(!nodes.is_empty());
-        // SAFETY: as above, and the dependency is a node of this graph.
+        let ids = predecessors(i, &mut remaining);
+        let count = usize::from(ids[0] != 0) + usize::from(ids[1] != 0);
+        let deps = ids.map(|id| if id == 0 { null_mut() } else { nodes[id - 1] });
+        let before = if count == 0 {
+            std::ptr::null()
+        } else {
+            deps.as_ptr()
+        };
+        // SAFETY: the dependency array lives through add. Each handle is
+        // from this graph and was created before this node.
         api.check(
             "add graph node",
             call.with_node(|p| unsafe { (f.add)(&mut node, raw, before, count, p) }),
@@ -315,6 +428,7 @@ fn build(api: &Driver, f: Symbols, calls: Vec<Call>) -> Result<Graph> {
         exec,
         nodes,
         calls,
+        forks,
         used: 0,
     })
 }
@@ -322,6 +436,56 @@ fn build(api: &Driver, f: Symbols, calls: Vec<Call>) -> Result<Graph> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branches_preserve_order_and_wait_for_both_tails() {
+        for count in 3..=20 {
+            for begin in 0..count - 2 {
+                for mixer in begin + 1..count - 1 {
+                    for join in mixer + 1..count {
+                        let plan = [Fork { begin, mixer, join }];
+                        validate(&plan, count).unwrap();
+                        let mut rest = &plan[..];
+                        let mut ancestors = vec![0u32];
+                        for i in 0..count {
+                            let [a, b] = predecessors(i, &mut rest);
+                            assert!(a <= i && b <= i);
+                            let actual = ancestors[a] | ancestors[b];
+                            let mut expected = (1u32 << i) - 1;
+                            if (mixer..join).contains(&i) {
+                                expected ^= (1u32 << mixer) - (1u32 << begin);
+                            }
+                            assert_eq!(actual, expected);
+                            ancestors.push(actual | (1u32 << i));
+                        }
+                        assert!(rest.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paging_and_disjoint_forks() {
+        assert_eq!(overlap::branch_start(0, 0, 4, 6), Some(4));
+        assert_eq!(overlap::branch_start(0, 7, 4, 2), Some(0));
+        assert_eq!(overlap::branch_start(1, 1, 4, 4), None);
+        let a = Fork {
+            begin: 0,
+            mixer: 2,
+            join: 5,
+        };
+        let b = Fork {
+            begin: 6,
+            mixer: 7,
+            join: 8,
+        };
+        assert!(validate(&[a, b], 9).is_ok());
+        for (bad, n) in [(&[a, a], 9), (&[a, b], 8)] {
+            assert!(validate(bad, n).is_err());
+        }
+        assert!(validate(&[Fork { mixer: 0, ..a }], 6).is_err());
+    }
 
     #[test]
     fn node_parameters_match_the_driver_record() {

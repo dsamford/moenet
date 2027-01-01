@@ -76,6 +76,10 @@ struct Plan {
     /// Use the target's output matrix. Only for a drafter inside `generate`.
     #[serde(skip)]
     target_head: bool,
+    /// Optional cache for the two CUDA MTP expert banks. Independent of
+    /// target residency. Absence keeps the whole draft layer resident.
+    #[serde(default)]
+    expert_slots: Option<usize>,
     device: Card,
     #[serde(default)]
     helpers: Vec<Helper>,
@@ -169,6 +173,21 @@ impl Plan {
             return Err("supply an MTP checkpoint for this target".into());
         }
         let native = !enabled && !self.ggml;
+        if let Some(slots) = self.expert_slots {
+            if !(1..=512).contains(&slots) {
+                return Err("draft expert_slots must be between 1 and 512".into());
+            }
+            if !native
+                || self.inside
+                || self.fork_native_q8
+                || self.device.backend != "cuda"
+                || !self.helpers.is_empty()
+            {
+                return Err(
+                    "draft expert_slots needs a GGUF MTP drafter on one native CUDA device".into(),
+                );
+            }
+        }
         if (self.host_embeddings || self.target_head)
             && !(native && matches!(self.device.backend.as_str(), "hip" | "cuda"))
         {
@@ -195,6 +214,15 @@ impl Plan {
             dflash::FEATURES
         } else {
             f.config().width
+        }
+    }
+    /// A pinned GGUF draft has one up and one down bank. Both use the
+    /// same slot count, with all encoded scales retained.
+    fn expert_bank_bytes(&self, full: u64) -> Result<u64> {
+        match self.expert_slots {
+            Some(slots) => super::upload_bounds::pool_bytes(full, slots)
+                .ok_or_else(|| "invalid paged draft bank size".into()),
+            None => Ok(full),
         }
     }
 }
@@ -330,6 +358,9 @@ struct Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(resident) = &self.layer.resident {
+            resident.audit_draft(self.layer.block.id);
+        }
         if !self.helpers.is_empty() {
             let _ = self.ctx.gpu.finish();
             for h in &mut self.helpers {
@@ -384,6 +415,11 @@ impl Session {
         if !(4096..=1048576).contains(&p.capacity) {
             return Err("invalid draft context".into());
         }
+        // An explicit checkpoint can itself be a RAD file. Check its
+        // authenticated container before pricing or opening either device.
+        if p.expert_slots.is_some() && (file.has_mtp() || file.has_drafters()) {
+            return Err("draft expert_slots needs a GGUF MTP checkpoint".into());
+        }
         let split = Split::draft(&p.helpers, f.blocks())?;
         let config = f.config();
         let width = config.width as u32;
@@ -419,7 +455,7 @@ impl Session {
             block: draft_weights::block(f),
             split,
             parallel: split::Parallel::plan(&p.helpers)?,
-            resident: None,
+            resident: p.expert_slots.map(resident::Resident::new).transpose()?,
             persistent: [
                 alloc(p.capacity * 128)?,
                 alloc(p.capacity * 128)?,
@@ -462,6 +498,10 @@ impl Session {
                         }
                         continue;
                     }
+                    sizes[0] = sizes[0]
+                        .checked_add(p.expert_bank_bytes(size)?)
+                        .ok_or("draft size overflow")?;
+                    continue;
                 }
                 sizes[0] += size;
             }
@@ -516,7 +556,16 @@ impl Session {
                 layer.matrices.insert(t.name, m);
                 continue;
             }
-            let w = file.load_tensor(&draft_weights::name(f, t.name), max_tensor)?;
+            let name = draft_weights::name(f, t.name);
+            if t.linear && t.m == 512 {
+                if let Some(resident) = &mut layer.resident {
+                    // Keep a view of the authenticated file. The target's
+                    // pager and ordered combine also serve MTP proposals.
+                    resident.add(&mut engines[0], file, &name, t)?;
+                    continue;
+                }
+            }
+            let w = file.load_tensor(&name, max_tensor)?;
             let (kind, rows) = device_rows(&w)?;
             if t.m == 512 {
                 if let Some(split) = &mut layer.split {
@@ -1131,6 +1180,36 @@ mod tests {
         (p.dflash2, p.strategy) = (None, Strategy::Mtp);
         p.select(Family::Nano).unwrap();
         assert_eq!(p.device.path(), "direct");
+    }
+
+    #[test]
+    fn paged_draft_rejects_helpers_and_diagnostic_or_embedded_profiles() {
+        let profile = json!({
+            "family":"nano","checkpoint":"mtp","expert_slots":1,
+            "device":{"backend":"cuda","product":"test","index":0,"budget_mib":4096}
+        });
+        let plan = || serde_json::from_value::<Plan>(profile.clone()).unwrap();
+        let mut p = plan();
+        p.select(Family::Nano).unwrap();
+        assert_eq!(p.strategy, Strategy::Mtp);
+        for option in ["ggml", "fork_native_q8"] {
+            let mut v = profile.clone();
+            v[option] = json!(true);
+            let mut p: Plan = serde_json::from_value(v).unwrap();
+            assert!(p.select(Family::Nano).is_err());
+        }
+        let mut p = plan();
+        p.inside = true;
+        assert!(p.select(Family::Nano).is_err());
+        let mut p = plan();
+        p.helpers.push(
+            serde_json::from_value(json!({
+                "device":{"backend":"cuda","product":"test","index":1,"budget_mib":4096},
+                "blocks":{"40":[19]}
+            }))
+            .unwrap(),
+        );
+        assert!(p.select(Family::Nano).is_err());
     }
 
     #[test]

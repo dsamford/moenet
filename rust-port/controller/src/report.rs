@@ -1,7 +1,7 @@
 //! One report per session, the same bytes at every site. Each worker sends its
 //! part as a note, `serve` joins them with the coordinator's part and sends
 //! the result back. All values are whole numbers or words from fixed lists,
-//! apart from the cards' product names. Nothing else may get in: no codes,
+//! apart from the cards' product names and random session numbers. No codes,
 //! addresses, paths, prompts or error texts.
 use crate::{
     offer::Attention,
@@ -87,7 +87,7 @@ impl Kernels {
     }
 }
 
-/// This site's card before the session.
+/// This site's cards before the session.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Tested {
@@ -99,6 +99,12 @@ pub struct Tested {
 impl Tested {
     pub const UNKNOWN: Self = Self { verdict: Verdict::Unknown, kernels: None };
     pub const SKIPPED: Self = Self { verdict: Verdict::Skipped, kernels: None };
+
+    /// For several cards. Different kernels can't be compared with a session's.
+    pub fn and(self, o: Self) -> Self {
+        let verdict = if self.verdict == o.verdict { self.verdict } else { Verdict::Unknown };
+        Self { verdict, kernels: self.kernels.filter(|k| o.kernels == Some(*k)) }
+    }
 
     /// The owner sees it at once, the others in the report.
     fn compare(self, now: Option<Kernels>) {
@@ -177,6 +183,10 @@ pub struct Answer {
     pub finish: Finish,
     /// Rounds, guesses and accepted guesses.
     pub draft: Option<[u64; 3]>,
+    /// Last number of the engine's HTTP response ID. Only meaningful
+    /// together with the engine instance in Own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
@@ -238,6 +248,10 @@ pub struct Own {
     pub ranges: Vec<Range>,
     /// The newest ones. `totals` counts all.
     pub answers: Vec<Answer>,
+    /// Random 128-bit nonce from the running engine. The network session
+    /// has a separate number, assigned before the engine starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moenet_session: Option<String>,
 }
 
 /// 32-bit or 8-bit values.
@@ -314,6 +328,30 @@ impl Part {
     }
 }
 
+// A linked answer has at most seven digits per token count. This saves
+// enough room for the sequence number within the original LINE bound, even
+// when the times and draft counters are at MOST. Older reports keep the
+// original bounds on all their counters.
+fn fits_context(prompt: u64, reused: u64, output: u64) -> bool {
+    const LIMIT: u64 = 1 << 20;
+    reused <= prompt && prompt <= LIMIT && output <= LIMIT - prompt
+}
+
+/// Recognize only the engine's own ID grammar. Never pass through an
+/// arbitrary log field, even if it ends in a plausible number.
+fn response(current: &mut Option<String>, id: &str, session: &str) -> Option<u32> {
+    let rest = id.strip_prefix("chatcmpl-").or_else(|| id.strip_prefix("cmpl-"))?;
+    let (started, seq) = rest.split_once('-')?;
+    let decimal = |s: &str| s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'));
+    if !decimal(started) || !decimal(seq) || check_session(session).is_err() {
+        return None;
+    }
+    started.parse::<u64>().ok()?;
+    let seq = seq.parse().ok()?;
+    let nonce = current.get_or_insert_with(|| session.to_owned());
+    (nonce == session).then_some(seq)
+}
+
 impl Own {
     fn check(&self) -> Result<()> {
         let t = &self.totals;
@@ -326,7 +364,16 @@ impl Own {
             let all = [r.rtt_us, r.there_kbit, r.back_kbit, r.links, r.lost, s.frames, s.rows, s.taken_back, s.sent_bytes, s.received_bytes];
             r.first < r.end && all.into_iter().all(fine)
         };
+        if let Some(nonce) = self.moenet_session.as_deref() {
+            check_session(nonce)?;
+        }
+        let mut seen = std::collections::HashSet::new();
         let answer = |a: &Answer| {
+            if let Some(seq) = a.seq {
+                if self.moenet_session.is_none() || !fits_context(a.prompt, a.reused, a.output) || !seen.insert(seq) {
+                    return false;
+                }
+            }
             let all = [a.prompt, a.reused, a.output, a.prompt_ms, a.output_ms];
             all.into_iter().chain(a.draft.into_iter().flatten()).all(fine)
         };
@@ -348,8 +395,12 @@ impl Own {
         } else if let Some(k) = Kernels::chosen(line) {
             self.kernels = Some(k);
         } else if let Some([prompt, reused, output, prompt_ms, output_ms]) = numbers(line, "answer,") {
-            let word = line.split(',').nth(6).unwrap_or_default();
+            let mut fields = line.split(',');
+            let word = fields.nth(6).unwrap_or_default();
             let Ok(finish) = serde_json::from_value(json!(word)) else { return };
+            let seq = fields.next().zip(fields.next())
+                .filter(|_| fields.next().is_none() && fits_context(prompt, reused, output))
+                .and_then(|(id, nonce)| response(&mut self.moenet_session, id, nonce));
             for (sum, x) in [
                 (&mut t.answers, 1), (&mut t.prompt, prompt), (&mut t.reused, reused), (&mut t.output, output),
                 (&mut t.prompt_ms, prompt_ms), (&mut t.output_ms, output_ms),
@@ -359,7 +410,7 @@ impl Own {
             if self.answers.len() >= lines(self.ranges.len().min(SITES)) {
                 self.answers.remove(0);
             }
-            self.answers.push(Answer { prompt, reused, output, prompt_ms, output_ms, finish, draft: None });
+            self.answers.push(Answer { prompt, reused, output, prompt_ms, output_ms, finish, draft: None, seq });
         } else if let Some(d @ [rounds, guesses, accepted]) = numbers(line, "draft,") {
             // It follows its answer.
             let Some(a @ Answer { draft: None, .. }) = self.answers.last_mut() else { return };
@@ -367,7 +418,13 @@ impl Own {
             for (sum, x) in [(&mut t.rounds, rounds), (&mut t.guesses, guesses), (&mut t.accepted, accepted)] {
                 *sum = add(*sum, x);
             }
-        } else if line.starts_with("answer_failed,") {
+        } else if let Some(failure) = line.strip_prefix("answer_failed,") {
+            // Even the first request can fail. Remember which engine ran
+            // it, without copying any diagnostic text or inventing a row.
+            let mut fields = failure.splitn(3, ',');
+            if let (Some(id), Some(nonce), Some(_)) = (fields.next(), fields.next(), fields.next()) {
+                response(&mut self.moenet_session, id, nonce);
+            }
             t.failed = add(t.failed, 1);
         } else if let Some([first, end]) = numbers(line, "remote_lost,") {
             self.range(first, end).into_iter().for_each(|r| r.lost = add(r.lost, 1));
@@ -628,7 +685,7 @@ pub async fn collect(desk: Rc<Desk>, state: PathBuf) {
 pub fn own(product: &str, tested: Tested, context: u32, ranges: Vec<Range>) -> Own {
     Own {
         product: product.into(), tested, kernels: None, attention: None, context, started_s: now(), ended_s: now(), reason: Reason::Running,
-        totals: Totals::default(), ranges, answers: vec![],
+        totals: Totals::default(), ranges, answers: vec![], moenet_session: None,
     }
 }
 

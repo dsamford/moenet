@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "base64ct"
+version = "1.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -190,6 +196,7 @@ dependencies = [
  "libloading",
  "moenet-accelerator",
  "moenet-macos",
+ "moenet-pilot",
  "moenet-reference",
  "quote",
  "rayon",
@@ -203,6 +210,16 @@ dependencies = [
 [[package]]
 name = "moenet-macos"
 version = "0.1.0"
+
+[[package]]
+name = "moenet-pilot"
+version = "0.1.0"
+dependencies = [
+ "base64ct",
+ "serde",
+ "serde_json",
+ "sha2",
+]
 
 [[package]]
 name = "moenet-private-file"

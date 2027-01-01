@@ -24,6 +24,10 @@ use zeroize::Zeroizing;
 pub const COORDINATOR: &str = "coordinator.moenet.test";
 pub const WORKER: &str = "worker.moenet.test";
 
+/// In a certificate for one session of two workers. Its exact bytes count,
+/// not this name.
+pub const PEER: &str = "peer.moenet.test";
+
 /// Names the algorithms below in every saved identity. Another set gets
 /// another name, and its members enrol again.
 pub const SUITE: &str = "X25519MLKEM768 ML-DSA-65 AES-256-GCM-SHA384";
@@ -186,6 +190,7 @@ fn raw(spki: &[u8]) -> Result<&[u8]> {
 const REQUEST: &[u8] = b"EXPORTER-moenet-enrol-request/2";
 const SECRET: &[u8] = b"EXPORTER-moenet-enrol-secret/2";
 const LOGIN: &[u8] = b"EXPORTER-moenet-login/2";
+const NEIGHBOURS: &[u8] = b"EXPORTER-moenet-peer/1";
 
 /// Either end of a connection.
 pub trait Channel {
@@ -216,6 +221,59 @@ fn request_text(c: &impl Channel, coordinator: Digest, request: Digest) -> Resul
     let nobody = Digest { hi: 0, lo: 0 };
     let exporter = c.export(REQUEST, &pair(coordinator, nobody))?;
     Ok([&exporter[..], &pair(request, nobody)[..32]].concat())
+}
+
+/// One of two workers that speak to each other directly.
+#[derive(Clone, Copy)]
+pub struct Side {
+    pub code: u128,
+    pub cert: Digest,
+}
+
+/// The same at both ends only if they mean the same session, workers and
+/// certificates on the same connection. `what` separates its uses.
+pub fn agreement(
+    tls: &tokio_rustls::TlsStream<tokio::net::TcpStream>,
+    session: u128,
+    own: Side,
+    other: Side,
+    client: bool,
+    what: u8,
+) -> Result<Digest> {
+    let (c, s) = if client { (own, other) } else { (other, own) };
+    let mut text = [0; 113];
+    for (to, x) in text.chunks_mut(16).zip([session, c.code, s.code, c.cert.hi, c.cert.lo, s.cert.hi, s.cert.lo]) {
+        to.copy_from_slice(&x.to_be_bytes());
+    }
+    text[112] = what;
+    let b = match tls {
+        tokio_rustls::TlsStream::Client(t) => t.get_ref().1.export(NEIGHBOURS, &text)?,
+        tokio_rustls::TlsStream::Server(t) => t.get_ref().1.export(NEIGHBOURS, &text)?,
+    };
+    Ok(bytes(*b))
+}
+
+const VOUCH: &[u8] = b"moenet-peer/1";
+
+fn vouch_text(session: u128, cert: &[u8]) -> [u8; 48] {
+    let d = sha(cert);
+    pair(Digest { hi: session, lo: d.hi }, Digest { hi: d.lo, lo: 0 })[..48].try_into().unwrap()
+}
+
+/// A worker's lasting key says that this certificate is its own in this
+/// session. So a neighbour knows who it is, whoever passed it on.
+pub fn vouch(key: &Key, session: u128, cert: &[u8]) -> Result<String> {
+    Ok(to_base64(&key.sign(VOUCH, &vouch_text(session, cert))?))
+}
+
+/// Returns the digest of the lasting key, which both owners can compare.
+pub fn check_vouch(spki: &str, signature: &str, session: u128, cert: &[u8]) -> Result<Digest> {
+    let spki = from_base64(spki, 1974)?;
+    if verify(raw(&spki)?, VOUCH, &vouch_text(session, cert), &from_base64(signature, SIGNATURE)?) {
+        Ok(sha(&spki))
+    } else {
+        Err("invalid signature".into())
+    }
 }
 
 const ENROL: &[u8] = b"moenet-enrol/2";
@@ -422,6 +480,17 @@ fn certificate(
     );
     let signature = signer.sign(&[], &body)?;
     Ok(tlv(SEQ, &[&body, &algorithm, &tlv(3, &[&[0], &signature])]))
+}
+
+/// Signed by itself, for one session. Nobody checks anything but its bytes
+/// and that the other side holds the key.
+pub fn for_session(key: &Key) -> Result<Vec<u8>> {
+    let spki = key.spki();
+    let extensions = [
+        extension(15, true, &[3, 2, 7, 0x80]), // digital signature
+        extension(17, false, &tlv(SEQ, &[&tlv(0x82, &[PEER.as_bytes()])])),
+    ];
+    certificate(key, &name(PEER), PEER, &spki, Duration::days(2), &extensions)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
