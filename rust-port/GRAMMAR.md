@@ -44,10 +44,10 @@ Scores are read from the card only for a token that does not fit, one row of 1 M
 
 | | Supported |
 | --- | --- |
-| Any | `type` (also a list), `enum`, `const`, `anyOf`, `allOf`, `$ref` to `#/...` (also recursive). `oneOf`, `not` and `if` with `then` and `else`, if the parts to turn around are made of `type`, `enum`, `const`, `required`, `properties`, `pattern`, limits, `anyOf`, `allOf`, `not` and `$ref` |
-| Object | `properties`, `required`, `additionalProperties`, `minProperties`, `maxProperties`, `patternProperties`, `dependentRequired`, `dependentSchemas`, `dependencies`. `propertyNames` without other keys |
-| Array | `items`, `prefixItems`, `additionalItems`, `minItems`, `maxItems`. `uniqueItems` for items from a list of values |
-| String | `minLength`, `maxLength`, `pattern` (several of them together as well), `format` `date`, `time`, `date-time`, `duration`, `uuid`, `ipv4`, `ipv6`, `hostname`, `email`, `uri`, each a little stricter than its standard |
+| Any | `type` (also a list), `enum`, `const`, `anyOf`, `allOf`, `$ref` to `#/...` (also recursive). `oneOf`, `not` and `if` with `then` and `else`, if the parts to turn around are made of `type`, `enum`, `const`, `required`, `properties`, `additionalProperties`, `items`, `contains`, `pattern`, limits, common formats, `anyOf`, `allOf`, `not` and `$ref` |
+| Object | `properties`, `required`, `additionalProperties`, `minProperties`, `maxProperties`, `patternProperties`, `dependentRequired`, `dependentSchemas`, `dependencies`. `propertyNames`; beside other keys only with `pattern`, `format`, `minLength` and `maxLength` |
+| Array | `items`, `prefixItems`, `additionalItems`, `minItems`, `maxItems`. `contains`, once per array, with `minContains` 0 or 1 and without `maxContains`, `prefixItems` or `uniqueItems`. `uniqueItems` for items from a list of values |
+| String | `minLength`, `maxLength`, `pattern` (several of them together as well), `format` `date`, `time`, `date-time`, `duration`, `uuid`, `ipv4`, `ipv6`, `hostname`, `email`, `idn-email`, `idn-hostname`, `uri`, `uri-reference`, `iri`, `iri-reference`, `uri-template`, `json-pointer`, `relative-json-pointer`, `regex`, each a little stricter than its standard. Patterns can have `^` and `$` anywhere, and lookahead directly after a `^` at the beginning |
 | Number | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` |
 
 A keyword that is not in this table and would change what is valid is refused by name, and so are combinations that cannot be enforced together. Unknown keywords and unknown names in `format` have no effect, as in the standard. **Look at `ignored_schema_keywords` in the answer** (`constraint.ignored` in the output of `generate`): it names up to 32 of them, so a typing error such as `requierd` is visible. Names that begin with `x-` are not listed.

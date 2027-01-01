@@ -28,6 +28,8 @@ pub(super) enum Expr {
     Rule(usize),
     /// The members of a JSON object, without its braces.
     Members(usize),
+    /// The beginning or the end of the text. Only for `language`.
+    Edge(bool),
 }
 
 /// Members of a JSON object. Every key at most once, in any order.
@@ -285,6 +287,7 @@ impl Compiler<'_> {
                     next,
                 })?
             }
+            Expr::Edge(_) => return Err(Error::Grammar("pattern: unsupported here".into())),
             &Expr::Rule(r) => {
                 let start = self.rules[r];
                 if self.nodes[next as usize] == Node::Return {
@@ -343,7 +346,7 @@ fn nullable(e: &Expr, source: &Source, empty: &[bool]) -> bool {
     match e {
         Expr::Empty => true,
         Expr::Text(t) => t.is_empty(),
-        Expr::Chars(_) | Expr::Token { .. } => false,
+        Expr::Chars(_) | Expr::Token { .. } | Expr::Edge(_) => false,
         Expr::Seq(all) => all.iter().all(|e| nullable(e, source, empty)),
         Expr::Alt(all) => all.iter().any(|e| nullable(e, source, empty)),
         Expr::Repeat(e, min, max) => *min == 0 || *max == 0 || nullable(e, source, empty),

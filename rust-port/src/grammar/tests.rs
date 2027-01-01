@@ -1,3 +1,4 @@
+use super::json::quote;
 use super::*;
 use std::collections::HashMap;
 
@@ -367,8 +368,9 @@ fn requests() {
     }
     let none: Spec = serde_json::from_str(r#"{"response_format":{"type":"text"}}"#).unwrap();
     assert!(none.rules(Arc::new(Small::new())).unwrap().is_none());
-    let r = rules(r#"{"json_schema":{"contains":{},"type":"null"},"lenient":true}"#).unwrap();
-    assert_eq!(r.ignored, ["contains"]);
+    let r = rules(r#"{"json_schema":{"unevaluatedItems":false,"type":"null"},"lenient":true}"#)
+        .unwrap();
+    assert_eq!(r.ignored, ["unevaluatedItems"]);
 }
 #[test]
 fn hostile_grammars_hit_a_limit() {
@@ -784,7 +786,10 @@ fn schemas_are_refused_by_name() {
             r#"{"if":{"uniqueItems":true},"then":{"minItems":1}}"#,
             "if is not supported here",
         ),
-        (r#"{"contains":{}}"#, "contains is not supported here"),
+        (
+            r#"{"contains":{},"maxContains":2}"#,
+            "maxContains is not supported here",
+        ),
         (
             r#"{"oneOf":[{"type":"integer"},{"type":"number","multipleOf":1}]}"#,
             "oneOf with parts that can both hold is not supported here",
@@ -793,10 +798,6 @@ fn schemas_are_refused_by_name() {
         (
             r#"{"$ref":"http://x"}"#,
             "$ref can only name a part of the same schema",
-        ),
-        (
-            r#"{"format":"idn-email"}"#,
-            "this format is not supported here",
         ),
         (
             r#"{"items":{},"uniqueItems":true}"#,
@@ -828,12 +829,12 @@ fn schemas_are_refused_by_name() {
         ..Schema::default()
     };
     let (_, ignored) = Grammar::schema(
-        r#"{"contains":{},"zz":1,"type":"string","format":"regex"}"#,
+        r#"{"unevaluatedItems":false,"zz":1,"type":"string","format":"rege"}"#,
         lenient,
         &v,
     )
     .unwrap();
-    assert_eq!(ignored, ["contains", "this format", "zz"]);
+    assert_eq!(ignored, ["format rege", "unevaluatedItems", "zz"]);
     // Unknown ones are notes, and only so many come back.
     let many: Vec<_> = (0..99).map(|i| format!("\"k{i:050}\":1")).collect();
     let text = format!("{{\"requierd\":[\"a\"],\"x-note\":1,{}}}", many.join(","));
@@ -1517,13 +1518,13 @@ fn tool_calls() {
             strict,
             ..tool(
                 "f",
-                r#"{"properties":{"a":{"type":"array","contains":{}}}}"#,
+                r#"{"properties":{"a":{"type":"array","unevaluatedItems":false}}}"#,
             )
         };
         Rules::tools(&[t], Choice::Auto, true, Arc::new(Small::new()))
     };
     assert!(odd(true).is_err());
-    assert_eq!(odd(false).unwrap().ignored, ["contains"]);
+    assert_eq!(odd(false).unwrap().ignored, ["unevaluatedItems"]);
 }
 
 #[test]
@@ -1701,4 +1702,198 @@ fn spaces_between_parts_have_a_limit() {
     assert!(fits(Some(256), 256) && !fits(Some(256), 257));
     assert!(rules(r#"{"json_schema":{},"json_spaces":257}"#).is_err());
     assert!(rules(r#"{"grammar":"root ::= \"a\"","json_spaces":1}"#).is_err());
+}
+
+#[test]
+fn anchors_and_lookahead_in_patterns() {
+    let text = |pattern: &str, yes: &[&str], no: &[&str]| {
+        let schema = format!("{{\"type\":\"string\",\"pattern\":{}}}", quote(pattern));
+        let all = |t: &[&str]| t.iter().map(|t| quote(t)).collect::<Vec<_>>();
+        let (yes, no) = (all(yes), all(no));
+        let yes: Vec<&str> = yes.iter().map(|t| &t[..]).collect();
+        let no: Vec<&str> = no.iter().map(|t| &t[..]).collect();
+        checked(&schema, Schema::default(), &yes, &no);
+    };
+    text("^(a$|b)", &["a", "b", "bc"], &["ab", "c", ""]);
+    text("^(|a$|bc$)", &["", "x", "ab"], &[]);
+    text("(^a|b)c", &["ac", "xbc", "acx"], &["xac", "c"]);
+    text(
+        "(^|-)a(-|$)",
+        &["a", "a-b", "b-a", "x-a-y"],
+        &["ab", "ba", "b-ab"],
+    );
+    text("(a$)*b", &["b", "cb"], &["a", ""]);
+    text("^(?!a)", &["", "b", "ba"], &["a", "ab"]);
+    text("^(?!ab$)[a-c]*$", &["", "a", "abc", "cab"], &["ab", "d"]);
+    text(
+        "^(?=.*[0-9])(?=.*[a-z])[a-z0-9]{3,5}$",
+        &["ab1", "1a111"],
+        &["abc", "123", "a1"],
+    );
+    text("^(?!.*--)[a-c-]+$", &["a-b", "-"], &["a--b", "--"]);
+    let v = Small::new();
+    for bad in [
+        "a(?=b)c",
+        "(?<=a)b",
+        "(?<!a)b",
+        "(?i)a",
+        "^(a(?!b))",
+        "^(?=a)*b",
+    ] {
+        let schema = format!("{{\"pattern\":{}}}", quote(bad));
+        assert!(
+            Grammar::schema(&schema, Schema::default(), &v).is_err(),
+            "{bad}"
+        );
+    }
+}
+#[test]
+fn an_item_must_be_contained() {
+    let schema = |text: &str, yes: &[&str], no: &[&str]| checked(text, Schema::default(), yes, no);
+    schema(
+        r#"{"type":"array","items":{"type":"integer"},"contains":{"minimum":5}}"#,
+        &["[5]", "[1,7]", "[7,1]", "[1,1,9,1]"],
+        &["[]", "[1]", "[1,2]", "[5,null]"],
+    );
+    schema(
+        r#"{"type":"array","items":{"enum":[1,2]},"contains":{"const":2},"minItems":2,"maxItems":3,"minContains":1}"#,
+        &["[2,1]", "[1,2]", "[1,1,2]", "[2,2,2]"],
+        &["[2]", "[1,1]", "[1,1,1]", "[1,1,1,2]"],
+    );
+    schema(
+        r#"{"type":"array","items":{"enum":[1,2]},"contains":{"const":2},"minItems":3}"#,
+        &["[1,1,2]", "[2,1,1]", "[1,1,1,2]", "[1,2,1,1,1]"],
+        &["[1,2]", "[1,1,1]", "[1,1,1,1]"],
+    );
+    schema(
+        r#"{"type":"array","contains":{"type":"null"},"minContains":0}"#,
+        &["[]", "[1]"],
+        &["null"],
+    );
+    // Not an array of texts only.
+    schema(
+        r#"{"type":"array","items":{"enum":[1,"a"]},"not":{"items":{"type":"string"}}}"#,
+        &["[1]", r#"["a",1,"a"]"#],
+        &["[]", r#"["a"]"#, r#"["a","a"]"#],
+    );
+    schema(
+        r#"{"type":"array","items":{"enum":[1,2]},"not":{"contains":{"const":2}}}"#,
+        &["[]", "[1,1]"],
+        &["[2]", "[1,2]"],
+    );
+}
+#[test]
+fn names_of_keys_follow_rules() {
+    let schema = |text: &str, yes: &[&str], no: &[&str]| checked(text, Schema::default(), yes, no);
+    schema(
+        r#"{"type":"object","properties":{"ab":{"type":"null"},"C":{}},"propertyNames":{"pattern":"^[a-c]+$","maxLength":3},"additionalProperties":{"enum":[1]}}"#,
+        &["{}", r#"{"ab":null}"#, r#"{"abc":1,"ab":null,"a":1}"#],
+        &[
+            r#"{"C":1}"#,
+            r#"{"d":1}"#,
+            r#"{"abca":1}"#,
+            r#"{"abc":null}"#,
+        ],
+    );
+    schema(
+        r#"{"type":"object","patternProperties":{"^a":{"enum":[2]}},"propertyNames":{"maxLength":2},"additionalProperties":{"enum":[1]}}"#,
+        &[r#"{"ab":2,"b":1}"#],
+        &[r#"{"ab":1}"#, r#"{"abc":2}"#, r#"{"bcd":1}"#],
+    );
+}
+#[test]
+fn all_formats() {
+    let format = |name: &str, yes: &[&str], no: &[&str]| {
+        let schema = format!("{{\"type\":\"string\",\"format\":\"{name}\"}}");
+        for (all, want) in [(yes, true), (no, false)] {
+            for t in all {
+                let (g, ignored) =
+                    Grammar::schema(&schema, Schema::default(), &Small::new()).unwrap();
+                assert!(ignored.is_empty(), "{name}");
+                assert_eq!(fits(&g, &quote(t)), want, "{name}: {t}");
+            }
+        }
+    };
+    format(
+        "uri-reference",
+        &[
+            "",
+            "a/b",
+            "/a",
+            "/",
+            "../x?y#z",
+            "#a",
+            "//h.de/x",
+            "https://a.de/b",
+            "a:b",
+        ],
+        &["a b", "%zz", "\\a", "1:b"],
+    );
+    format("iri-reference", &["a/b"], &["a b"]);
+    format("iri", &["https://a.de/b"], &["a/b"]);
+    format("idn-email", &["a@b.de"], &["a"]);
+    format("idn-hostname", &["a-b.de"], &["a--b", "-a", "a."]);
+    format("json-pointer", &["", "/", "/a~0b/~1"], &["a", "/~", "/~2"]);
+    format(
+        "relative-json-pointer",
+        &["0", "1/a", "12#"],
+        &["", "01", "/a", "-1", "0##"],
+    );
+    format(
+        "uri-template",
+        &["a/{b}", "{?x,y*}", "{a:3}"],
+        &["{", "{}", "{a", "a}", "{a:0}"],
+    );
+    format(
+        "regex",
+        &[
+            "",
+            "^a+b?$",
+            "[a-z_]*|(?:a|b){2,3}",
+            "\\d+\\.(x(y)*)+?",
+            "^(?=a)[^\\]]",
+        ],
+        &["(", ")", "a**", "[", "[z-a]", "\\", "+a", "a{3,2}", "(a"],
+    );
+}
+
+#[test]
+fn closed_objects_are_told_apart() {
+    let options = || Schema {
+        standard: true,
+        ..Schema::default()
+    };
+    let schema = |text: &str, yes: &[&str], no: &[&str]| checked(text, options(), yes, no);
+    // Only the empty object fits both parts.
+    schema(
+        r#"{"oneOf":[{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":false},{"type":"object","properties":{"b":{"type":"integer"}},"additionalProperties":false}]}"#,
+        &[r#"{"a":1}"#, r#"{"b":1}"#],
+        &["{}", r#"{"a":1,"b":1}"#, r#"{"c":1}"#],
+    );
+    schema(
+        r#"{"oneOf":[{"type":"object","properties":{"a":{},"b":{}},"additionalProperties":false},{"type":"object","properties":{"b":{"type":"null"}},"additionalProperties":{"type":"null"}}]}"#,
+        &[
+            r#"{"a":1}"#,
+            r#"{"b":1}"#,
+            r#"{"c":null}"#,
+            r#"{"a":1,"b":null}"#,
+        ],
+        &[
+            "{}",
+            r#"{"a":null}"#,
+            r#"{"b":null}"#,
+            r#"{"c":1}"#,
+            r#"{"a":1,"c":null}"#,
+        ],
+    );
+    schema(
+        r#"{"type":"object","not":{"properties":{"a":{}},"additionalProperties":{"type":"null"}}}"#,
+        &[r#"{"b":1}"#, r#"{"a":1,"b":null,"c":2}"#],
+        &["{}", r#"{"a":1}"#, r#"{"b":null}"#],
+    );
+    schema(
+        r#"{"oneOf":[{"type":"string","format":"ipv4"},{"type":"string","format":"ipv6"},{"type":"string","format":"hostname"}]}"#,
+        &["\"::1\"", "\"a-b.de\""],
+        &["\"1.2.3.4\"", "\"a b\""],
+    );
 }
