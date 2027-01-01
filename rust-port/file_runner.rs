@@ -213,6 +213,9 @@ fn run_loaded(p: &Plan, f: Family, files: &mut [Gguf], out: &Path, start: Instan
                 return Err(format!("reset changed output at {pos}"));
             }
             eprintln!("segment_ns,{pass},{pos},{}", elapsed.as_nanos());
+            if let Some(last) = segments.last_mut() {
+                last.recycle(x);
+            }
         }
         eprintln!("pass_sha256,{pass},{:x}", sha.finalize());
     }
@@ -241,7 +244,7 @@ fn run_loaded(p: &Plan, f: Family, files: &mut [Gguf], out: &Path, start: Instan
                 checked += 1;
                 Ok(rows)
         };
-        if overlap == "2" {
+        if overlap == "2" && Segment::has_boxes(&segments) {
             let still = std::env::var_os("MOENET_TEST_STILL").is_some();
             Segment::overlap_ahead(&mut segments, still, next, done)?;
         } else {

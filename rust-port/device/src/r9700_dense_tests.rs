@@ -303,8 +303,10 @@ fn short_head(k: u32) -> Result<()> {
     let n = 262144;
     let blocks = k / 32;
     let bytes = (n * blocks * 34) as usize;
-    let original = gpu.alloc_weight(bytes)?;
-    let packed = gpu.alloc_weight(bytes)?;
+    // Both heads and the staging area are filled in turns, which a weight
+    // bank doesn't allow.
+    let original = gpu.alloc(bytes)?;
+    let packed = gpu.alloc(bytes)?;
     let mut chunk = vec![0u8; (4096 * blocks * 34) as usize];
     let stage = gpu.alloc(chunk.len())?;
     let mut pack = [0; 32];
@@ -350,7 +352,14 @@ fn short_head(k: u32) -> Result<()> {
     pack.fill(0);
     pack[..4].copy_from_slice(&[p[0], p[2], p[3], 8 * blocks]);
     gpu.launch("pack_codes", blocks, 256, arena, original, &pack)?;
-    for rows in 1..=8 {
+    // The CPU stand-in checks the addresses of a few widths, without times.
+    let quick = std::env::var_os("MOENET_TEST_QUICK").is_some();
+    let sizes: &[u32] = if quick {
+        &[1, 3, 8]
+    } else {
+        &[1, 2, 3, 4, 5, 6, 7, 8]
+    };
+    for &rows in sizes {
         p[13] = rows;
         let grid = super::r9700::vocab_bounds::grid(&p[..16]).unwrap();
         let reference = capture(
@@ -373,7 +382,7 @@ fn short_head(k: u32) -> Result<()> {
         }
         // Warm, synchronized A/B then B/A. Exclude upload, readback and
         // validation. These are full head timings, not generation rates.
-        for trial in 0..6 {
+        for trial in 0..if quick { 0 } else { 6 } {
             for which in 0..2 {
                 let (name, live) = if (trial + which) % 2 == 0 {
                     ("amd_dense", 16)
@@ -1183,14 +1192,20 @@ fn expert_pack_case(gpu: &mut Gpu, weights: u32, k: u32, n: u32, rows: u32) -> R
         many[18] = tiles;
         gpu.launch("amd_expert_list", 1, 256, arena, weights, &many)?;
         let all = (p[1], end - p[1]);
+
         let wide = capture(gpu, "amd_expert_many", (groups, 256), buffers, &many, all)?;
         assert!(wide[..offset].iter().all(|&b| b == 0xff));
-        exact(&expected, &wide[offset..], &format!("expert many {label}"));
-        many[8] = 2;
-        many[12] = 0;
-        many[20..23].fill(0);
-        let wide = capture(gpu, "amd_expert_many", (groups, 256), buffers, &many, out)?;
-        exact(&reference, &wide, &format!("down expert many {label}"));
+        exact(
+            &expected,
+            &wide[offset..],
+            &format!("amd_expert_many {label}"),
+        );
+        let mut down = many;
+        down[8] = 2;
+        down[12] = 0;
+        down[20..23].fill(0);
+        let wide = capture(gpu, "amd_expert_many", (groups, 256), buffers, &down, out)?;
+        exact(&reference, &wide, &format!("down amd_expert_many {label}"));
     }
     let codes0 = &fused[offset + guard..offset + guard + 10 * n as usize];
     let scales0 = &fused[offset + scales..offset + scales + 10 * n as usize / 8];
@@ -1347,6 +1362,7 @@ fn gfx1201_expert_many_timing() -> Result<()> {
                 q[18] = tiles;
                 gpu.launch("amd_expert_list", 1, 256, arena, weights, &q)?;
                 gpu.finish()?;
+
                 let mut us = [0f64; 7];
                 for trial in 0..8usize {
                     let start = std::time::Instant::now();
@@ -1367,7 +1383,7 @@ fn gfx1201_expert_many_timing() -> Result<()> {
                 }
                 us.sort_by(f64::total_cmp);
                 eprintln!(
-                    "expert {k}x{n} rows {rows} experts {experts} us {:.0}",
+                    "amd_expert_many {k}x{n} rows {rows} experts {experts} us {:.0}",
                     us[3]
                 );
             }
@@ -1375,4 +1391,101 @@ fn gfx1201_expert_many_timing() -> Result<()> {
         gpu.finish()?;
     }
     Ok(())
+}
+
+// Three small kernels that the block and session tests don't reach. Every
+// arena ends with the last word the kernel may touch.
+#[test]
+#[ignore = "requires an idle gfx1201 HIP GPU"]
+fn gfx1201_sampling_and_residual_copies() -> Result<()> {
+    let mut gpu = device()?;
+    let dummy = gpu.alloc(4)?;
+    let words = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+
+    // Eight rows of 32 IDs and 32 scores, then one picked ID per row. Row 3
+    // has no valid candidate, row 5 an infinite best score.
+    for (top_k, top_p, draw) in [(32u32, 1f32, 0.999f32), (32, 0.5, 0.), (1, 1., 0.5)] {
+        let mut rows = Vec::new();
+        for row in 0..8u32 {
+            rows.extend((0..32).map(|i| if row == 3 { 262144 } else { 1000 * row + i }));
+            rows.extend((0..32).map(|i| {
+                let best = if row == 5 { f32::INFINITY } else { 9. };
+                (if i == 0 { best } else { 9. - 0.25 * i as f32 }).to_bits()
+            }));
+        }
+        rows.extend([7; 8]);
+        let arena = gpu.alloc(rows.len() * 4)?;
+        gpu.write(arena, 0, &words(&rows))?;
+        let mut p = [0; 32];
+        p[1] = 512;
+        p[2..5].copy_from_slice(&[top_k, 1f32.to_bits(), top_p.to_bits()]);
+        p[5..13].fill(draw.to_bits());
+        gpu.launch("df_sample", 8, 256, arena, dummy, &p)?;
+        let mut got = [0; 8 * 4];
+        gpu.read(arena, 512 * 4, &mut got)?;
+        let weight = |i: u32| (-0.25 * i as f64).exp();
+        let kept = (1..=top_k)
+            .find(|&n| {
+                let sum = |n| (0..n).map(weight).sum::<f64>();
+                n == top_k || sum(n) >= sum(top_k) * top_p as f64
+            })
+            .unwrap();
+        let mut left = draw as f64 * (0..kept).map(weight).sum::<f64>();
+        let pick = (0..kept - 1)
+            .find(|&i| {
+                left -= weight(i);
+                left < 0.
+            })
+            .unwrap_or(kept - 1);
+        let want: Vec<u32> = (0..8)
+            .map(|row| {
+                if matches!(row, 3 | 5) {
+                    262144
+                } else {
+                    1000 * row + pick
+                }
+            })
+            .collect();
+        exact(
+            &words(&want),
+            &got,
+            &format!("df_sample k={top_k} p={top_p}"),
+        );
+    }
+
+    for count in [1u32, 255, 4096, 4097, 9000] {
+        let (from, to) = (GUARD, 2 * GUARD + count);
+        let mut all = vec![0x7fc00001; (to + count) as usize];
+        for i in 0..count {
+            all[(from + i) as usize] = i.wrapping_mul(2654435761);
+        }
+        let arena = gpu.alloc(all.len() * 4)?;
+        gpu.write(arena, 0, &words(&all))?;
+        let mut p = [0; 32];
+        p[..3].copy_from_slice(&[from, to, count]);
+        gpu.launch("resid_move", count.div_ceil(4096), 256, arena, dummy, &p)?;
+        all.copy_within(from as usize..(from + count) as usize, to as usize);
+        let mut got = vec![0; all.len() * 4];
+        gpu.read(arena, 0, &mut got)?;
+        exact(&words(&all), &got, &format!("resid_move {count}"));
+    }
+
+    // One flag per row: how many lanes saw a value that isn't finite.
+    for (stride, rows) in [(4u32, 2u32), (4096 * 3, 5), (1000, 3)] {
+        let flags = stride * rows;
+        let mut all = vec![1f32.to_bits(); (flags + rows) as usize];
+        let bad = (flags - 1) as usize;
+        all[bad] = f32::NAN.to_bits();
+        let arena = gpu.alloc(all.len() * 4)?;
+        gpu.write(arena, 0, &words(&all))?;
+        let mut p = [0; 32];
+        p[1..3].copy_from_slice(&[flags, stride]);
+        gpu.launch("resid_check", rows, 256, arena, dummy, &p)?;
+        let mut got = vec![0; rows as usize * 4];
+        gpu.read(arena, flags as usize * 4, &mut got)?;
+        let mut want = vec![0; rows as usize];
+        want[rows as usize - 1] = 1;
+        exact(&words(&want), &got, &format!("resid_check {rows}x{stride}"));
+    }
+    gpu.finish()
 }

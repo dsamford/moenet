@@ -5,18 +5,28 @@
 // descriptors. Only the CUDA host driver can supply device addresses.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn matrix_bundle(arena: *mut u32, weights: *const u32, args: Args) {
-    bundle_run::<false>(arena, weights, args);
+    bundle_run::<8, false>(arena, weights, args);
+}
+
+// For weights with BF16 scales, see matrix_project_bf16.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn matrix_bundle_bf16(
+    arena: *mut u32,
+    weights: *const u32,
+    args: Args,
+) {
+    bundle_run::<40, false>(arena, weights, args);
 }
 
 // Separate entry so the ordinary kernel pays no register cost for a
 // second accumulator. The host admits only complete 16-row batches.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn matrix_bundle16(arena: *mut u32, weights: *const u32, args: Args) {
-    bundle_run::<true>(arena, weights, args);
+    bundle_run::<8, true>(arena, weights, args);
 }
 
 #[inline(always)]
-unsafe fn bundle_run<const PAIRED: bool>(arena: *mut u32, weights: *const u32, args: Args) {
+unsafe fn bundle_run<const KIND: u32, const PAIRED: bool>(arena: *mut u32, weights: *const u32, args: Args) {
     let mut t = Thread {
         arena,
         weights,
@@ -87,19 +97,11 @@ unsafe fn bundle_run<const PAIRED: bool>(arena: *mut u32, weights: *const u32, a
     let s1 = t.param(3) + (row + 1).min(last) * blocks;
     let [y00, y01, y10, y11] = if n % 16 == 0 {
         let tile = start / 16 * blocks;
-        if t.param(7) == 8 {
-            t.matrix_run::<8, false>(blocks, tile, 0, codes, s0, s1)
-        } else {
-            t.matrix_run::<40, false>(blocks, tile, 0, codes, s0, s1)
-        }
+        t.matrix_run::<KIND, false>(blocks, tile, 0, codes, s0, s1)
     } else {
         let tile = start / 8 * blocks;
         let other = (start + 8).min(n - 8) / 8 * blocks;
-        if t.param(7) == 8 {
-            t.matrix_run::<8, true>(blocks, tile, other, codes, s0, s1)
-        } else {
-            t.matrix_run::<40, true>(blocks, tile, other, codes, s0, s1)
-        }
+        t.matrix_run::<KIND, true>(blocks, tile, other, codes, s0, s1)
     };
     let out = dst + row * stride + col;
     if row <= last {

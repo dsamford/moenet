@@ -9,7 +9,8 @@
 
 // A group waits for one load after another, because each block's sum needs
 // the previous one. Fetching some blocks ahead hides that latency. Only
-// addresses inside the operands are fetched.
+// addresses inside the operands are fetched: a fetch outside a buffer
+// stops the engine. LINE takes 16 words and Q8 takes 128.
 #ifdef cl_intel_subgroup_buffer_prefetch
 #pragma OPENCL EXTENSION cl_intel_subgroup_buffer_prefetch : enable
 #define MN_FETCH_LINE(x) intel_sub_group_block_prefetch_ui((__global const uint *)(x))
@@ -168,7 +169,7 @@ void mn_expert(__global uint *a, __global const uint *w, __private const uint *p
         __global const uint *panel = w + (size_t)(first * blocks + j) * MN_PANEL_MX;
         if (j + MN_AHEAD < blocks) {
             #pragma unroll
-            for (uint t = 0; t < 5u; ++t) MN_FETCH_LINE(panel + MN_AHEAD * MN_PANEL_MX + min(t * 16u, 67u));
+            for (uint t = 0; t < 5u; ++t) MN_FETCH_LINE(panel + MN_AHEAD * MN_PANEL_MX + min(t * 16u, MN_PANEL_MX - 16u));
             if (j % 2u == 0u) {
                 #pragma unroll
                 for (uint i = 0; i < sets; ++i)

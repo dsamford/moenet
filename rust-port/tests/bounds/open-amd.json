@@ -1,0 +1,4 @@
+{
+  "ggml_pack": "Runs only in the GGML draft profile, which draft.rs refuses on every backend except CUDA.",
+  "ggml_project": "Runs only in the GGML draft profile, which draft.rs refuses on every backend except CUDA."
+}

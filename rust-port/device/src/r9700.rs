@@ -27,7 +27,7 @@ pub(crate) const PRECISE: u32 = 16384;
 pub(crate) const BESIDE: u32 = 2048;
 // Load eight K32 blocks at a time in batches of up to 16 rows. Same bits, opt-in until qualified.
 pub(crate) const AHEAD: u32 = 65536;
-// Read the recurrent vectors eight rows ahead into shared memory. Same bits, opt-in until qualified.
+// Convolution, normalization and update of a recurrent mixer in one launch. Same bits, opt-in until qualified.
 pub(crate) const SCAN: u32 = 4096;
 // No clear gain on an R9700 at 128 rows, 4% at 1024.
 pub(crate) const SCAN_ROWS: u32 = 128;
@@ -35,6 +35,8 @@ pub(crate) const SCAN_ROWS: u32 = 128;
 pub(crate) const PACK: u32 = 131072;
 // Experts in tiles of 64 jobs for wide batches. Same bits, opt-in until qualified.
 pub(crate) const MANY: u32 = 1 << 18;
+// Choose what runs at the same time with times that grow with the rows. Same bits, opt-in until qualified.
+pub(crate) const TIMES: u32 = 1 << 23;
 pub(crate) const MANY_ROWS: u32 = 64;
 // One pass over the residual from the end of a block to the start of the next. Same bits.
 pub(crate) const TURN: u32 = 1 << 20;
@@ -74,6 +76,7 @@ fn items(value: &str) -> Option<u32> {
             "turn" => TURN,
             "near" => NEAR,
             "gate" => GATE,
+            "times" => TIMES,
             _ => return None,
         };
         (flags & bit == 0).then_some(flags | bit)
@@ -101,10 +104,12 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
                     | MANY
                     | TURN
                     | NEAR
-                    | GATE)
+                    | GATE
+                    | TIMES)
                 == 0)
                 .then_some(ALL | extra)
                 .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0)
+                .filter(|bits| bits & TIMES == 0 || bits & BESIDE != 0)
         }
         _ => items(value)
             .filter(|bits| bits & REUSE == 0 || bits & (DENSE | VOCAB) != 0)
@@ -117,7 +122,8 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
             .filter(|bits| bits & (PACK | MANY) == 0 || bits & EXPERTS != 0)
             .filter(|bits| bits & NEAR == 0 || bits & INDEX != 0)
             .filter(|bits| bits & SCAN == 0 || bits & RECURRENT != 0)
-            .filter(|bits| bits & GATE == 0 || bits & ROUTER != 0),
+            .filter(|bits| bits & GATE == 0 || bits & ROUTER != 0)
+            .filter(|bits| bits & TIMES == 0 || bits & BESIDE != 0),
     }
 }
 
@@ -271,6 +277,11 @@ mod tests {
         assert_eq!(parse_profile("many"), None);
         assert_eq!(parse_profile("all,gate"), Some(ALL | GATE));
         assert_eq!(parse_profile("gate"), None);
+        assert_eq!(
+            parse_profile("all,beside,times"),
+            Some(ALL | BESIDE | TIMES)
+        );
+        assert_eq!(parse_profile("all,times"), None);
         assert_eq!(parse_profile("dense,pack"), None);
         assert_eq!(
             ALL & (SHORT
@@ -285,7 +296,8 @@ mod tests {
                 | MANY
                 | NEAR
                 | TURN
-                | GATE),
+                | GATE
+                | TIMES),
             0
         );
         for invalid in [

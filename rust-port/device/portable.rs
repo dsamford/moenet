@@ -435,7 +435,16 @@ pub fn generate(backend: &str, files: &[syn::File]) -> String {
         functions.push(f);
     }
     for f in functions {
+        // Older AMD targets spill scalar registers in this kernel. Only
+        // gfx1201 uses it.
+        let guard = backend == "hip" && f.sig.ident == "resid_turn";
+        if guard {
+            out.push_str("#if defined(__gfx1201__)\n");
+        }
         emitter.function(f, backend, &mut out);
+        if guard {
+            out.push_str("#endif\n");
+        }
     }
     out
 }

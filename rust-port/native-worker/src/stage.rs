@@ -315,6 +315,10 @@ impl Segment {
         self.pos = pos;
         Ok(())
     }
+    /// The shared runner hands results back for reuse. Here every result is
+    /// a new vector, so there is nothing to keep.
+    #[allow(dead_code)] // also compiled by the block comparison binary
+    pub fn recycle(&mut self, _out: Vec<f32>) {}
     pub fn decode(&mut self, pos: usize, x: &[f32]) -> Result<Vec<f32>> {
         let rows = x.len() / self.stride;
         if pos != self.pos
