@@ -1,25 +1,14 @@
 // Device operations. Matrix offsets are GGUF row-major and never widened on
 // the host. Codes for a latent row serve all its selected up projections.
-fn pack_codes() {
+fn pack_codes_group() -> u32 {
     let lane: u32 = id() & 31;
     let block: u32 = group() * 8 + (id() >> 5);
     let mut x: f32 = 0.0;
     if block < param(3) {
         x = get(param(0) + block * 32 + lane);
     }
-    let mut m: f32 = absf(x);
-    let mut step: u32 = 1;
-    while step < 32 {
-        m = maxf(m, xor(m, step));
-        step *= 2;
-    }
-    let mut scale: f32 = m / 127.0;
-    let mut code: u32 = 0;
-    if scale >= as_f(8388608) {
-        code = round8(x * (1.0 / scale));
-    } else {
-        scale = 0.0;
-    }
+    let scale: f32 = pack_scale(x);
+    let code: u32 = pack_byte(x, scale);
     share(512 + id(), code as f32);
     barrier();
     if block < param(3) && (lane & 3) == 0 {
@@ -33,6 +22,56 @@ fn pack_codes() {
             put(param(2) + block, scale);
         }
     }
+    return 0;
+}
+
+fn pack_codes() {
+    pack_codes_group();
+}
+
+// Identical K32 reduction, minimum normal scale and rounding on both
+// standalone and fused paths. The inputs are already rounded to f32.
+fn pack_scale(x: f32) -> f32 {
+    let mut m: f32 = absf(x);
+    let mut step: u32 = 1;
+    while step < 32 {
+        m = maxf(m, xor(m, step));
+        step *= 2;
+    }
+    let scale: f32 = m / 127.0;
+    if scale >= as_f(8388608) {
+        return scale;
+    }
+    return 0.0;
+}
+
+fn pack_byte(x: f32, scale: f32) -> u32 {
+    if scale != 0.0 {
+        return round8(x * (1.0 / scale));
+    }
+    return 0;
+}
+
+// One logical warp owns a K32 block. Shuffle individual unsigned bytes
+// (exact as floats), never the packed word. No shared scratch or group
+// barrier is needed between consecutive columns on native warp32 devices.
+fn pack_epilogue(x: f32, block: u32, codes: u32, scales: u32, limit: u32) -> u32 {
+    let scale: f32 = pack_scale(x);
+    let a: u32 = pack_byte(x, scale);
+    let b: u32 = xor(a as f32, 1) as u32;
+    let c: u32 = xor(a as f32, 2) as u32;
+    let d: u32 = xor(a as f32, 3) as u32;
+    let lane: u32 = id() & 31;
+    if block < limit && (lane & 3) == 0 {
+        store(
+            codes + block * 8 + (lane >> 2),
+            a | (b << 8) | (c << 16) | (d << 24),
+        );
+        if lane == 0 {
+            put(scales + block, scale);
+        }
+    }
+    return 0;
 }
 
 fn proj_word(offset: u32) -> u32 {

@@ -2,6 +2,50 @@
 use super::*;
 use crate::driver::r9700;
 
+#[path = "../../fusion_bounds.rs"]
+mod bounds;
+
+// Keep the ordinary launches available for A/B testing and for paths
+// whose ISA, reduction profile or scratch ownership differs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Fusion {
+    #[default]
+    Off,
+    Decode,
+    Residual,
+    All,
+}
+impl Fusion {
+    fn parse(value: &str, qualified: bool) -> Result<Self> {
+        match value {
+            "auto" => Ok(if qualified { Self::Decode } else { Self::Off }),
+            "off" => Ok(Self::Off),
+            "residual" => Ok(Self::Residual),
+            "all" => Ok(Self::All),
+            _ => Err("MOENET_FUSION must be auto, off, residual or all".into()),
+        }
+    }
+    // Only enable the measured one-row scheduling change by default.
+    // The qualification sweep explicitly selects All for wider tiles.
+    fn for_rows(self, rows: u32) -> Self {
+        match self {
+            Self::Decode if rows == 1 => Self::All,
+            Self::Decode => Self::Off,
+            explicit => explicit,
+        }
+    }
+    fn qualified(matrix: bool, arch: Option<&str>, product: &str) -> bool {
+        matrix && arch == Some("sm_120") && product == "NVIDIA GeForce RTX 5090"
+    }
+    pub(super) fn select(gpu: &Gpu, matrix: bool) -> Result<Self> {
+        let value = std::env::var_os("MOENET_FUSION").unwrap_or_else(|| "auto".into());
+        Self::parse(
+            value.to_str().ok_or("invalid MOENET_FUSION")?,
+            Self::qualified(matrix, gpu.architecture().as_deref(), gpu.name()),
+        )
+    }
+}
+
 // One immutable input over consecutive projections on the same queue.
 // pack_codes depends only on the contiguous 32-value blocks, not on the
 // weight format. Float projections neither read nor change codes/scales.
@@ -81,11 +125,15 @@ impl Engine {
         Ok(())
     }
     pub(super) fn op(&mut self, name: &str, g: u32, p: &[u32]) -> Result<()> {
-        // These two kernels walk exactly 1024 logical threads in the read
+        // These kernels walk exactly 1024 logical threads in the read
         // reduction, or independent columns on write. CUDA can launch all
         // 32 logical warps at once, preserving each sum and its order.
         #[cfg(feature = "cuda")]
-        if matches!(name, "resid_read" | "resid_write") && matches!(&self.gpu, Gpu::Cuda(_)) {
+        if matches!(
+            name,
+            "resid_read" | "resid_write" | "resid_pair" | "resid_ffn" | "resid_ffn_pack"
+        ) && matches!(&self.gpu, Gpu::Cuda(_))
+        {
             return self.launch(name, g, 1024, self.dummy, p);
         }
         self.launch(name, g, 256, self.dummy, p)
@@ -132,6 +180,45 @@ impl Engine {
         )
     }
 
+    // A fused producer has populated the single codes/scales pair for
+    // exactly this projection. Never cache it across an intervening op.
+    fn project_packed(
+        &mut self,
+        m: &Matrix,
+        rows: u32,
+        output: u32,
+        mode: u32,
+        act: bool,
+    ) -> Result<()> {
+        if self.ggml
+            || !matches!(m.kind, 8 | 39)
+            || mode > 1
+            || bounds::packed_blocks(rows, m.k).is_none()
+        {
+            return Err("invalid packed projection handoff".into());
+        }
+        let mut src = ProjectionInput {
+            base: 0,
+            rows,
+            packed: Some((rows, m.k)),
+        };
+        self.project_input(m, &mut src, output, m.n, mode, act)
+    }
+
+    // A helper must still receive floats, and GGML has a different
+    // activation pack. In both cases leave the existing path untouched.
+    fn pack_for(&self, l: &Layer, name: &str, rows: u32, k: u32) -> Option<u32> {
+        let m = &l.matrices[name];
+        if self.fusion.for_rows(rows) != Fusion::All
+            || self.ggml
+            || l.parallel.is_some()
+            || m.k != k
+            || !matches!(m.kind, 8 | 39)
+        {
+            return None;
+        }
+        bounds::packed_blocks(rows, k)
+    }
     fn project_input(
         &mut self,
         m: &Matrix,
@@ -469,6 +556,13 @@ impl Engine {
         } else {
             self.op("rnn_update", h * 8, &p)?;
         }
+        if let Some(blocks) = self.pack_for(l, "attn_output.weight", rows, h * 64) {
+            let mut packed = [0; 20];
+            packed[..17].copy_from_slice(&p);
+            packed[17..].copy_from_slice(&[s.codes, s.scales, blocks]);
+            self.op("rnn_norm_pack", rows * h / 8, &packed)?;
+            return self.project_packed(&l.matrices["attn_output.weight"], rows, s.out, 0, false);
+        }
         self.op("rnn_norm", rows * h / 8, &p)?;
         self.distribute(l, "attn_output.weight", s.norm, s.out, rows, false, helpers)
     }
@@ -675,8 +769,24 @@ impl Engine {
     }
     pub(super) fn experts(&mut self, up: &Matrix, down: &Matrix, rows: u32) -> Result<()> {
         let s = self.s;
-        self.group(rows)?;
-        self.project(up, s.latent, s.hidden, up.n, rows, 1, true)?;
+        if let Some(blocks) = bounds::packed_blocks(rows, up.k).filter(|_| {
+            self.fusion.for_rows(rows) == Fusion::All
+                && !self.ggml
+                && self.matrix
+                && rows <= 16
+                && matches!(up.kind, 8 | 39)
+        }) {
+            let mut p = [0; 15];
+            p[..4].copy_from_slice(&[s.latent, s.codes, s.scales, blocks]);
+            p[9] = s.ids;
+            p[13] = rows * 10;
+            p[14] = s.groups;
+            self.op("group_pack", blocks / 8 + 1, &p)?;
+            self.project_packed(up, rows, s.hidden, 1, true)?;
+        } else {
+            self.group(rows)?;
+            self.project(up, s.latent, s.hidden, up.n, rows, 1, true)?;
+        }
         self.project(down, s.hidden, s.products, down.n, rows, 2, false)
     }
     pub(super) fn route_experts(&mut self, l: &Layer, d: &Config, rows: u32) -> Result<()> {
@@ -724,6 +834,7 @@ impl Engine {
         rows: u32,
         helpers: &mut [Engine],
         pending: Option<split::Pending>,
+        packed_ffn: bool,
     ) -> Result<()> {
         let s = self.s;
         let v = &l.vectors;
@@ -733,7 +844,11 @@ impl Engine {
         } else {
             ("ffn_up.weight", "ffn_down.weight")
         };
-        self.distribute(l, up, s.f, s.hidden, rows, true, helpers)?;
+        if packed_ffn {
+            self.project_packed(&l.matrices[up], rows, s.hidden, 0, true)?;
+        } else {
+            self.distribute(l, up, s.f, s.hidden, rows, true, helpers)?;
+        }
         self.distribute(l, down, s.hidden, s.y, rows, false, helpers)?;
         if routed {
             if let Some(split) = &l.split {
@@ -749,6 +864,29 @@ impl Engine {
                         rows,
                     )?;
                 }
+            }
+            if let Some(blocks) = self.pack_for(l, "ffn_latent_up.weight", rows, d.latent as u32) {
+                self.op(
+                    "combine_pack",
+                    rows,
+                    &[
+                        s.products,
+                        s.probs,
+                        v["ffn_routed_norm.weight"],
+                        s.combined,
+                        d.latent as u32,
+                        s.codes,
+                        s.scales,
+                        blocks,
+                    ],
+                )?;
+                return self.project_packed(
+                    &l.matrices["ffn_latent_up.weight"],
+                    rows,
+                    s.more,
+                    0,
+                    false,
+                );
             }
             self.op(
                 "combine",
@@ -786,17 +924,37 @@ impl Engine {
         let e = d.width as u32;
         let v = &l.vectors;
         let routed = l.block.ffn == Ffn::Routed;
-        self.op(
-            "resid_read",
-            rows,
-            &[
-                s.residual,
-                v["hc_attn_read.weight"],
-                v["attn_norm.weight"],
-                s.x,
-                e,
-            ],
-        )?;
+        let fused = self.fusion.for_rows(rows) != Fusion::Off && !self.ggml;
+        if routed && fused {
+            let groups = bounds::dual_read_groups(rows, e).ok_or("invalid dual read shape")?;
+            self.op(
+                "resid_pair",
+                groups,
+                &[
+                    s.residual,
+                    v["hc_attn_read.weight"],
+                    v["attn_norm.weight"],
+                    s.x,
+                    e,
+                    rows,
+                    v["hc_moe_read.weight"],
+                    v["ffn_pre_exp_norm.weight"],
+                    s.q,
+                ],
+            )?;
+        } else {
+            self.op(
+                "resid_read",
+                rows,
+                &[
+                    s.residual,
+                    v["hc_attn_read.weight"],
+                    v["attn_norm.weight"],
+                    s.x,
+                    e,
+                ],
+            )?;
+        }
         #[cfg(feature = "qualification")]
         if self.taps.is_some() && draft::speculate::BLOCKS.contains(&l.block.id) {
             let x = self.read_floats(s.x, (rows * e) as usize)?;
@@ -804,7 +962,7 @@ impl Engine {
                 taps.push((l.block.id, pos as usize, x));
             }
         }
-        if routed {
+        if routed && !fused {
             self.moe_read(l, e, rows)?;
         }
         let pending = if let Some(message) = incoming {
@@ -819,34 +977,38 @@ impl Engine {
             MixerKind::Recurrent => self.recurrent(l, d, pos, rows, helpers)?,
             MixerKind::Attention => self.attention(l, d, pos, rows, helpers)?,
         }
-        self.op(
-            "resid_write",
-            rows,
-            &[
-                s.residual,
-                v["hc_attn_mix.weight"],
-                v["hc_attn_write.weight"],
-                s.out,
-                0,
-                e,
-                0,
-            ],
-        )?;
+        let write = [
+            s.residual,
+            v["hc_attn_mix.weight"],
+            v["hc_attn_write.weight"],
+            s.out,
+            0,
+            e,
+            0,
+        ];
         if l.block.ffn == Ffn::None {
-            return Ok(());
+            return self.op("resid_write", rows, &write);
         }
-        self.op(
-            "resid_read",
-            rows,
-            &[
-                s.residual,
-                v["hc_ffn_read.weight"],
-                v["ffn_norm.weight"],
-                s.f,
-                e,
-            ],
-        )?;
-        self.feed_forward(l, d, rows, helpers, pending)?;
+        let read = [v["hc_ffn_read.weight"], v["ffn_norm.weight"], s.f];
+        let packed_ffn = if fused {
+            let up = if routed {
+                "ffn_up_shexp.weight"
+            } else {
+                "ffn_up.weight"
+            };
+            let pack = self.pack_for(l, up, rows, e).is_some();
+            let mut p = [0; 12];
+            p[..7].copy_from_slice(&write);
+            p[7..10].copy_from_slice(&read);
+            p[10..].copy_from_slice(&[s.codes, s.scales]);
+            self.op(if pack { "resid_ffn_pack" } else { "resid_ffn" }, rows, &p)?;
+            pack
+        } else {
+            self.op("resid_write", rows, &write)?;
+            self.op("resid_read", rows, &[s.residual, read[0], read[1], s.f, e])?;
+            false
+        };
+        self.feed_forward(l, d, rows, helpers, pending, packed_ffn)?;
         self.op(
             "resid_write",
             rows,
@@ -865,7 +1027,65 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::ProjectionInput;
+    use super::{Fusion, ProjectionInput};
+
+    #[test]
+    fn fusion_options_fail_closed_and_follow_device_qualification() {
+        for rows in [1, 2, 3, 4, 8, 16, 32, 128, 1024] {
+            assert_eq!(
+                Fusion::Decode.for_rows(rows),
+                if rows == 1 { Fusion::All } else { Fusion::Off }
+            );
+            for f in [Fusion::Residual, Fusion::Off, Fusion::All] {
+                assert_eq!(f.for_rows(rows), f);
+            }
+        }
+        let product = "NVIDIA GeForce RTX 5090";
+        assert!(Fusion::qualified(true, Some("sm_120"), product));
+        assert!(!Fusion::qualified(false, Some("sm_120"), product));
+        assert!(!Fusion::qualified(
+            true,
+            Some("sm_120"),
+            "NVIDIA GeForce RTX 5080"
+        ));
+        assert!(!Fusion::qualified(true, Some("gfx1201"), product));
+        for qualified in [false, true] {
+            assert_eq!(Fusion::parse("off", qualified).unwrap(), Fusion::Off);
+            assert_eq!(
+                Fusion::parse("residual", qualified).unwrap(),
+                Fusion::Residual
+            );
+            assert_eq!(Fusion::parse("all", qualified).unwrap(), Fusion::All);
+            assert_eq!(
+                Fusion::parse("auto", qualified).unwrap(),
+                if qualified {
+                    Fusion::Decode
+                } else {
+                    Fusion::Off
+                }
+            );
+            for bad in ["", "all,off", "on", "1", "AUTO", "all "] {
+                assert!(Fusion::parse(bad, qualified).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn packed_activation_is_reused_only_for_its_immediate_projection() {
+        for rows in [1, 4, 8, 16] {
+            for k in [768, 1536, 2560, 3072, 5632] {
+                let mut x = ProjectionInput {
+                    base: 0,
+                    rows,
+                    packed: Some((rows, k)),
+                };
+                assert!(!x.needs_pack(rows, k));
+                assert!(x.needs_pack(rows, k | (1 << 31)));
+                assert!(x.needs_pack(rows, k));
+                assert!(x.needs_pack(rows * 10, k));
+            }
+        }
+    }
 
     #[test]
     fn packed_input_is_local_to_one_shape_and_tile() {
@@ -886,3 +1106,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fusion_tests.rs"]
+mod fusion_tests;

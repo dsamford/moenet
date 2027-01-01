@@ -619,6 +619,7 @@ mod tests {
                 taps: None,
                 ggml: false,
                 dispatches: 0,
+                fusion: Default::default(),
                 matrix: false,
             })
         };

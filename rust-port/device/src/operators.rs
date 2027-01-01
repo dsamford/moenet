@@ -288,6 +288,7 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
     let dummy = gpu.alloc(4)?;
     let s = plan.s;
     let mut ctx = Engine {
+        fusion: super::graph::Fusion::select(&gpu, matrix)?,
         gpu,
         arena,
         dummy,

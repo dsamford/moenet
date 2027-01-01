@@ -59,6 +59,7 @@ struct Plan {
     cert: PathBuf,
     key: PathBuf,
     timeout_ms: u64,
+    establishment_timeout_ms: Option<u64>,
     handshake_ms: Option<u64>,
     shutdown_ms: Option<u64>,
     heartbeat_ms: Option<u64>,
@@ -97,6 +98,10 @@ fn verify(path: &Path, expected: [u8; 32]) -> Result<()> {
 const ATTEMPTS: usize = 8;
 
 impl Plan {
+    fn establishment(&self) -> Duration {
+        Duration::from_millis(self.establishment_timeout_ms.unwrap_or(self.timeout_ms))
+    }
+
     fn handshake(&self) -> Duration {
         Duration::from_millis(self.handshake_ms.unwrap_or(3000))
     }
@@ -125,6 +130,9 @@ impl Plan {
 
     fn validate(&self) -> Result<()> {
         if !(1..=600_000).contains(&self.timeout_ms)
+            || self
+                .establishment_timeout_ms
+                .is_some_and(|ms| !(1..=600_000).contains(&ms))
             || self
                 .handshake_ms
                 .is_some_and(|ms| !(1..=10000).contains(&ms))
@@ -309,7 +317,7 @@ async fn run(plan: Plan) -> Result<()> {
     plan.validate()?;
     let plan = Arc::new(plan);
     let timing = plan.timing()?;
-    let socket = timeout(timing.idle, plan.open())
+    let socket = timeout(plan.establishment(), plan.open())
         .await
         .map_err(|_| "transport admission timeout")??;
     if let Some(w) = &plan.worker {
@@ -373,6 +381,31 @@ mod tests {
         ] {
             p.peer_name = name.into();
             assert!(p.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn establishment_budget_is_independent_of_session_liveness() {
+        let mut p = fixture();
+        p.protocol = "moenet-prefill/2".into();
+        p.plan_sha256 = Some("ff".repeat(32));
+        for direction in [Direction::Dial, Direction::Listen] {
+            p.direction = direction;
+            p.establishment_timeout_ms = None;
+            assert_eq!(p.establishment(), p.timing().unwrap().idle);
+            for ms in [1, 600_000] {
+                p.establishment_timeout_ms = Some(ms);
+                p.validate().unwrap();
+                assert_eq!(p.establishment(), Duration::from_millis(ms));
+                assert_eq!(p.handshake(), Duration::from_secs(3));
+                let timing = p.timing().unwrap();
+                assert_eq!(timing.idle, Duration::from_secs(3));
+                assert_eq!(timing.heartbeat, Some(Duration::from_secs(1)));
+            }
+            for ms in [0, 600_001, u64::MAX] {
+                p.establishment_timeout_ms = Some(ms);
+                assert!(p.validate().is_err());
+            }
         }
     }
 

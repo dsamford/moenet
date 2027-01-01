@@ -56,7 +56,9 @@ inline void repack_mxfp4(queue &q, const uint8_t *raw, experts w, uint32_t e, ui
 // ---- quantizer ----
 
 // One run-time scale per 32 inputs. Rows from `rows` to `padded` get zero codes. With clamp > 0, act() comes first.
-inline void quantize(queue &q, const float *x, uint32_t rows, uint32_t padded, uint32_t stride, uint32_t k, acts a, float clamp = 0.0f) {
+// With `order`, row r comes from input row order[r] / share.
+inline void quantize(queue &q, const float *x, uint32_t rows, uint32_t padded, uint32_t stride, uint32_t k, acts a, float clamp = 0.0f,
+                     const uint32_t *order = nullptr, uint32_t share = 1) {
     q.parallel_for(range<2>(padded, k / B), [=](sycl::id<2> id) {
         const uint32_t r = (uint32_t) id[0], b = (uint32_t) id[1];
         uint32_t *out = a.code + (size_t) b * a.sb + (size_t) r * a.sr;
@@ -66,7 +68,7 @@ inline void quantize(queue &q, const float *x, uint32_t rows, uint32_t padded, u
             *scale = 0.0f;
             return;
         }
-        const float *in = x + (size_t) r * stride + b * B;
+        const float *in = x + (size_t) (order ? order[r] / share : r) * stride + b * B;
         float v[B], top = 0.0f;
         for (uint32_t j = 0; j < B; ++j) {
             v[j] = clamp > 0.0f ? act(in[j], clamp) : in[j];
@@ -140,6 +142,95 @@ inline void expert_product(queue &q, experts w, const uint32_t *ids, uint32_t pa
             sum = sycl::fma((float) s, expert_scale(exps[b * w.nt]) * a.d[(size_t) b * a.db + (size_t) row * a.dr], sum);
         }
         y[(size_t) i * w.n + n] = sum;
+    });
+}
+
+// Sorts `jobs` = rows * used jobs by expert, by row within an expert, and cuts every expert's jobs into runs of up to `most`.
+// The time grows with the jobs, not with their square: an expert occurs at most once per row, so one bit per expert and
+// row holds the batch, and the bits before a job's row give its place among its expert's jobs. n: up to 512 experts.
+inline void sort_jobs(queue &q, const uint32_t *ids, uint32_t rows, uint32_t used, uint32_t n, uint32_t most, const runs &s, uint32_t local) {
+    const runs c = s;
+    const uint32_t words = (rows + 31) / 32, jobs = rows * used;
+    q.parallel_for(range<1>((size_t) n * words), [=](sycl::id<1> i) { c.bits[i] = 0; });
+    q.parallel_for(range<1>(jobs), [=](sycl::id<1> i) {
+        const uint32_t row = (uint32_t) i[0] / used;
+        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space>(
+            c.bits[(size_t) ids[i] * words + row / 32]) |= 1u << (row % 32);
+    });
+    q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<uint32_t, 1> count(n, h), group(n, h);
+        h.parallel_for(nd_range<1>(local, local), [=](nd_item<1> it) {
+            const uint32_t l = (uint32_t) it.get_local_id(0);
+            for (uint32_t e = l; e < n; e += local) {
+                uint32_t v = 0;
+                for (uint32_t w = 0; w < words; ++w) v += sycl::popcount(c.bits[(size_t) e * words + w]);
+                count[e] = v;
+            }
+            sycl::group_barrier(it.get_group());
+            if (l == 0) {
+                uint32_t j = 0, g = 0;
+                for (uint32_t e = 0; e < n; ++e) {
+                    c.start[e] = j;
+                    group[e] = g;
+                    j += count[e];
+                    g += (count[e] + most - 1) / most;
+                }
+                *c.total = g;
+            }
+            sycl::group_barrier(it.get_group(), sycl::memory_scope::device);
+            for (uint32_t e = l; e < n; e += local)
+                for (uint32_t k = 0, g = group[e]; k < count[e]; k += most, ++g) c.run[g] = {e, c.start[e] + k, sycl::min(count[e] - k, most)};
+        });
+    });
+    q.parallel_for(range<1>(jobs), [=](sycl::id<1> i) {
+        const uint32_t e = ids[i], row = (uint32_t) i[0] / used;
+        const uint32_t *b = c.bits + (size_t) e * words;
+        uint32_t at = c.start[e] + sycl::popcount(b[row / 32] & ((1u << (row % 32)) - 1u));
+        for (uint32_t w = 0; w < row / 32; ++w) at += sycl::popcount(b[w]);
+        c.order[at] = (uint32_t) i[0];
+        c.place[i] = at;
+    });
+}
+
+// R rows of one run by one output. The weights are read and widened once for all of them.
+template <int R> inline void run_output(const experts &w, const run_of &g, uint32_t n, const acts &a, float *y) {
+    const uint32_t blocks = w.k / B;
+    const size_t tile = n / w.nt, lane = n % w.nt;
+    const uint64_t blob = w.table[g.expert];
+    const uint32_t *code = (const uint32_t *) blob + tile * blocks * 4 * w.nt + lane;
+    const uint8_t *exps = (const uint8_t *) blob + w.code_bytes() + tile * blocks * w.nt + lane;
+    float sum[R];
+    for (int r = 0; r < R; ++r) sum[r] = 0.0f;
+    for (uint32_t b = 0; b < blocks; ++b) {
+        int s[R];
+        for (int r = 0; r < R; ++r) s[r] = 0;
+        for (uint32_t j = 0; j < 4; ++j) {
+            const uint32_t c = code[(b * 4 + j) * w.nt], c0 = widen(c & 0x0f0f0f0fu), c1 = widen((c >> 4) & 0x0f0f0f0fu);
+            for (int r = 0; r < R; ++r) {
+                const uint32_t *in = a.code + (size_t) b * a.sb + (size_t) (g.first + r) * a.sr;
+                s[r] += dot4(c0, in[j * 2]) + dot4(c1, in[j * 2 + 1]);
+            }
+        }
+        const float f = expert_scale(exps[b * w.nt]);
+        for (int r = 0; r < R; ++r) sum[r] = sycl::fma((float) s[r], f * a.d[(size_t) b * a.db + (size_t) (g.first + r) * a.dr], sum[r]);
+    }
+    for (uint32_t r = 0; r < g.count; ++r) y[(size_t) (g.first + r) * w.n + n] = sum[r];
+}
+
+// The product of every run. Input and output rows are in sorted order. Shorter runs also read the rows after their end, so
+// the inputs need RUN rows of room behind the last job.
+inline constexpr uint32_t RUN = 8;
+inline void run_product(queue &q, experts w, const runs &s, uint32_t jobs, acts a, float *y) {
+    const run_of *run = s.run;
+    const uint32_t *total = s.total;
+    q.parallel_for(nd_range<2>({runs::most(jobs, w.count, RUN), w.n}, {1, B}), [=](nd_item<2> it) {
+        const uint32_t i = (uint32_t) it.get_global_id(0), n = (uint32_t) it.get_global_id(1);
+        if (i >= *total) return;
+        const run_of g = run[i];
+        if (g.count > 4) run_output<8>(w, g, n, a, y);
+        else if (g.count > 2) run_output<4>(w, g, n, a, y);
+        else if (g.count == 2) run_output<2>(w, g, n, a, y);
+        else run_output<1>(w, g, n, a, y);
     });
 }
 
@@ -269,11 +360,14 @@ inline void route(queue &q, const float *logits, uint32_t ls, const float *bias,
     });
 }
 
-// z = sum_i weights[i] y[i]
-inline void mix_experts(queue &q, const float *y, const float *weights, uint32_t rows, uint32_t used, uint32_t n, float *z) {
+// z = sum_i weights[i] y[i]. With `place`, the product of job j is at place[j].
+inline void mix_experts(queue &q, const float *y, const float *weights, uint32_t rows, uint32_t used, uint32_t n, float *z, const uint32_t *place = nullptr) {
     q.parallel_for(range<2>(rows, n), [=](sycl::id<2> id) {
         float sum = 0.0f;
-        for (uint32_t i = 0; i < used; ++i) sum = sycl::fma(weights[id[0] * used + i], y[(id[0] * used + i) * n + id[1]], sum);
+        for (uint32_t i = 0; i < used; ++i) {
+            const size_t job = id[0] * used + i;
+            sum = sycl::fma(weights[job], y[(place ? place[job] : job) * n + id[1]], sum);
+        }
         z[id[0] * n + id[1]] = sum;
     });
 }
@@ -498,8 +592,11 @@ inline void recur(queue &q, const recurrent &s, const float *y, uint32_t ys, uin
         }
         t[id[0] * c.width + id[1]] = silu(sum);
     });
-    q.parallel_for(range<2>(rows, c.width), [=](sycl::id<2> id) {
-        c.u[(size_t) ((pos + id[0]) % c.slots) * c.width + id[1]] = y[id[0] * ys + id[1]];
+    // The ring only holds the rows that a rollback and the next convolution can still need.
+    const uint32_t old = rows > c.slots ? rows - c.slots : 0;
+    q.parallel_for(range<2>(rows - old, c.width), [=](sycl::id<2> id) {
+        const size_t r = old + id[0];
+        c.u[(size_t) ((pos + r) % c.slots) * c.width + id[1]] = y[r * ys + id[1]];
     });
     q.parallel_for(range<2>(rows, vecs), [=](sycl::id<2> id) {
         const float *v = t + id[0] * c.width + id[1] * c.key;
@@ -531,6 +628,181 @@ inline void recur(queue &q, const recurrent &s, const float *y, uint32_t ys, uin
         }
     });
     head_norm(q, o, y + at_gate, ys, c.norm, rows, c.heads, c.value, eps, out);
+}
+
+// ---- recurrent mixer with staged inputs ----
+//
+// The same calculation as recur() for key 128, 3 steps and a multiple of 32 values, on devices with sub-groups of 16.
+// The scan keeps M in registers and reads its inputs through local memory. That follows an idea from Strata's gdp_scan
+// (MIT, https://github.com/Niko1221/Strata). Taking all products of a row from the state before it follows one from Basalt's
+// gdp_scan_prompt_kernel (MIT, https://github.com/jesdga95/basalt). The code is written for Moenet.
+// Sums run over one row at a time, never over a piece of the batch, so where a batch is cut does not change any bit.
+
+// Item i of a sub-group holds the elements i, i + 16, i + 32 .. of a vector.
+inline constexpr uint32_t rec_lanes = 16, rec_key = 128, rec_each = rec_key / rec_lanes;
+// Values per row and head: decay, 3 betas, products k0 k1, k0 k2, k1 k2, q k0, q k1, q k2.
+inline constexpr uint32_t rec_rates = 10;
+// Rows of inputs in local memory at a time, and rows of M per group. The first never changes a bit.
+#ifndef MSY_REC_STAGE
+#define MSY_REC_STAGE 16
+#endif
+inline constexpr uint32_t rec_stage = MSY_REC_STAGE, rec_group = 32, rec_items = rec_group / 2 * rec_lanes;
+inline constexpr size_t rec_local = (size_t) rec_stage * (4 * rec_key + 3 * rec_group + rec_rates) * sizeof(float);
+
+inline bool can_stage(const sycl::device &dev, uint32_t key, uint32_t value, uint32_t steps) {
+    if (key != rec_key || steps != 3 || !value || value % rec_group) return false;
+    if (dev.get_info<sycl::info::device::max_work_group_size>() < rec_items || dev.get_info<sycl::info::device::local_mem_size>() < rec_local) return false;
+    for (size_t n : dev.get_info<sycl::info::device::sub_group_sizes>()) if (n == rec_lanes) return true;
+    return false;
+}
+
+// Everything the scan needs that does not depend on M. y: [rows][ys] holds u, then gate, alpha and beta at the given offsets.
+// t: [rows][width] unit vectors q and k, then the values. rates: [rows][heads][rec_rates].
+inline void recur_prepare(queue &q, const recurrent &s, const float *y, uint32_t ys, uint32_t at_alpha, uint32_t at_beta, uint32_t pos, uint32_t rows,
+                          float *t, float *rates) {
+    const recurrent c = s;
+    const uint32_t vecs = c.heads * 4;  // q, then k of every step
+    const auto mixed = [=](uint32_t r, uint32_t at) {  // silu of the convolution, channel `at` of row r
+        const uint32_t p = pos + r;
+        float sum = 0.0f;
+        for (uint32_t i = 0; i < c.conv; ++i) {
+            const uint32_t back = c.conv - 1 - i;
+            if (back > p) continue;
+            const float v = back <= r ? y[(size_t) (r - back) * ys + at] : c.u[(size_t) ((p - back) % c.slots) * c.width + at];
+            sum = sycl::fma(c.conv_w[(size_t) i * c.width + at], v, sum);
+        }
+        return silu(sum);
+    };
+    // q and k as unit vectors, then the values.
+    q.parallel_for(nd_range<2>({rows, (size_t) vecs * rec_lanes}, {1, rec_lanes}), [=](nd_item<2> it) [[sycl::reqd_sub_group_size(rec_lanes)]] {
+        const uint32_t r = (uint32_t) it.get_global_id(0), first = (uint32_t) it.get_group(1) * rec_key + (uint32_t) it.get_sub_group().get_local_linear_id();
+        float v[rec_each], sum = 0.0f;
+        for (uint32_t e = 0; e < rec_each; ++e) {
+            v[e] = mixed(r, first + e * rec_lanes);
+            sum = sycl::fma(v[e], v[e], sum);
+        }
+        sum = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
+        const float f = 1.0f / sycl::sqrt(sum + 1e-6f);
+        for (uint32_t e = 0; e < rec_each; ++e) t[(size_t) r * c.width + first + e * rec_lanes] = v[e] * f;
+    });
+    q.parallel_for(range<2>(rows, c.width - vecs * rec_key), [=](sycl::id<2> id) {
+        const uint32_t at = vecs * rec_key + (uint32_t) id[1];
+        t[id[0] * c.width + at] = mixed((uint32_t) id[0], at);
+    });
+    // The ring only holds the rows that a rollback and the next convolution can still need.
+    const uint32_t old = rows > c.slots ? rows - c.slots : 0;
+    q.parallel_for(range<2>(rows - old, c.width), [=](sycl::id<2> id) {
+        const size_t r = old + id[0];
+        c.u[(size_t) ((pos + r) % c.slots) * c.width + id[1]] = y[r * ys + id[1]];
+    });
+    q.parallel_for(nd_range<2>({rows, (size_t) c.heads * rec_lanes}, {1, rec_lanes}), [=](nd_item<2> it) [[sycl::reqd_sub_group_size(rec_lanes)]] {
+        const auto sg = it.get_sub_group();
+        const size_t r = it.get_global_id(0);
+        const uint32_t h = (uint32_t) it.get_group(1), lane = (uint32_t) it.get_sub_group().get_local_linear_id();
+        const float *in = t + r * c.width + (size_t) h * rec_key + lane, *own = y + r * ys;
+        const size_t step = (size_t) c.heads * rec_key;
+        float sum[6] = {};
+        for (uint32_t e = 0; e < rec_key; e += rec_lanes) {
+            const float qv = in[e], k0 = in[step + e], k1 = in[2 * step + e], k2 = in[3 * step + e];
+            sum[0] = sycl::fma(k0, k1, sum[0]);
+            sum[1] = sycl::fma(k0, k2, sum[1]);
+            sum[2] = sycl::fma(k1, k2, sum[2]);
+            sum[3] = sycl::fma(qv, k0, sum[3]);
+            sum[4] = sycl::fma(qv, k1, sum[4]);
+            sum[5] = sycl::fma(qv, k2, sum[5]);
+        }
+        for (float &x : sum) x = sycl::reduce_over_group(sg, x, sycl::plus<float>());
+        if (lane) return;
+        float *to = rates + (r * c.heads + h) * rec_rates;
+        float decay = softplus(own[at_alpha + h] + c.dt[h]) * c.a[h];
+        if (c.decay_min < 0.0f) decay = sycl::clamp(decay, c.decay_min, 0.0f);
+        to[0] = sycl::exp(decay);
+        for (uint32_t i = 0; i < 3; ++i) to[1 + i] = sigmoid(own[at_beta + i * c.heads + h]);
+        for (uint32_t i = 0; i < 6; ++i) to[4 + i] = sum[i];
+    });
+}
+
+// M after rows from first_kept on goes into the snapshots. out: [rows][heads * value], normalized per head.
+inline void recur_scan(queue &q, const recurrent &s, const float *y, uint32_t ys, uint32_t at_gate, uint32_t pos, uint32_t rows, uint32_t first_kept,
+                       float eps, const float *t, const float *rates, float *o, float *out) {
+    const recurrent c = s;
+    const uint32_t vecs = c.heads * 4;
+    // One group for 32 rows of M of one head. A sub-group holds two of them from the first row to the last.
+    q.submit([&](sycl::handler &g) {
+        sycl::local_accessor<float, 1> vec(range<1>(rec_stage * 4 * rec_key), g), val(range<1>(rec_stage * 3 * rec_group), g), rate(range<1>(rec_stage * rec_rates), g);
+        g.parallel_for(nd_range<1>((size_t) c.heads * (c.value / rec_group) * rec_items, rec_items), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(rec_lanes)]] {
+            const auto sg = it.get_sub_group();
+            const uint32_t group = (uint32_t) it.get_group(0), parts = c.value / rec_group, h = group / parts, v0 = group % parts * rec_group;
+            // SYCL doesn't say which items of a group form a sub-group, so ask the sub-group.
+            const uint32_t lane = (uint32_t) sg.get_local_linear_id(), part = (uint32_t) sg.get_group_linear_id(), own = part * 2, me = part * rec_lanes + lane;
+            const size_t snap = (size_t) c.heads * c.value * rec_key, cell = ((size_t) h * c.value + v0 + own) * rec_key + lane;
+            const float scale = 1.0f / sycl::sqrt((float) rec_key);
+            float m[2][rec_each];
+            for (uint32_t a = 0; a < 2; ++a)
+                for (uint32_t e = 0; e < rec_each; ++e) m[a][e] = c.m[(size_t) (pos % c.snaps) * snap + cell + a * rec_key + e * rec_lanes];
+            for (uint32_t at = 0; at < rows; at += rec_stage) {
+                const uint32_t n = sycl::min(rec_stage, rows - at);
+                for (uint32_t i = me; i < n * 4 * rec_key; i += rec_items) {
+                    const uint32_t r = i / (4 * rec_key), j = i % (4 * rec_key);
+                    vec[i] = t[(size_t) (at + r) * c.width + (j / rec_key * c.heads + h) * rec_key + j % rec_key];
+                }
+                for (uint32_t i = me; i < n * 3 * rec_group; i += rec_items) {
+                    const uint32_t r = i / (3 * rec_group), j = i % (3 * rec_group);
+                    val[i] = t[(size_t) (at + r) * c.width + vecs * rec_key + (j / rec_group * c.heads + h) * c.value + v0 + j % rec_group];
+                }
+                for (uint32_t i = me; i < n * rec_rates; i += rec_items) rate[i] = rates[((size_t) (at + i / rec_rates) * c.heads + h) * rec_rates + i % rec_rates];
+                sycl::group_barrier(it.get_group());
+                for (uint32_t r = 0; r < n; ++r) {
+                    const uint32_t in = r * 4 * rec_key + lane;
+                    float w[rec_rates], delta[2][3];
+                    for (uint32_t i = 0; i < rec_rates; ++i) w[i] = rate[r * rec_rates + i];
+                    // Products of the decayed state with q and the keys. The products between the keys then give what each
+                    // step sees after the steps before it.
+                    for (uint32_t a = 0; a < 2; ++a) {
+                        float dot[4] = {};
+                        for (uint32_t e = 0; e < rec_each; ++e) {
+                            m[a][e] *= w[0];
+                            for (uint32_t i = 0; i < 4; ++i) dot[i] = sycl::fma(m[a][e], vec[in + i * rec_key + e * rec_lanes], dot[i]);
+                        }
+                        for (float &x : dot) x = sycl::reduce_over_group(sg, x, sycl::plus<float>());
+                        const uint32_t row = r * 3 * rec_group + own + a;
+                        const float d0 = w[1] * (val[row] - dot[1]);
+                        const float d1 = w[2] * (val[row + rec_group] - sycl::fma(d0, w[4], dot[2]));
+                        const float d2 = w[3] * (val[row + 2 * rec_group] - sycl::fma(d1, w[6], sycl::fma(d0, w[5], dot[3])));
+                        delta[a][0] = d0, delta[a][1] = d1, delta[a][2] = d2;
+                        if (!lane)
+                            o[((size_t) (at + r) * c.heads + h) * c.value + v0 + own + a] =
+                                sycl::fma(d2, w[9], sycl::fma(d1, w[8], sycl::fma(d0, w[7], dot[0]))) * scale;
+                    }
+                    for (uint32_t e = 0; e < rec_each; ++e)
+                        for (uint32_t i = 0; i < 3; ++i) {
+                            const float k = vec[in + (1 + i) * rec_key + e * rec_lanes];
+                            for (uint32_t a = 0; a < 2; ++a) m[a][e] = sycl::fma(delta[a][i], k, m[a][e]);
+                        }
+                    if (at + r + 1 >= first_kept)
+                        for (uint32_t a = 0; a < 2; ++a)
+                            for (uint32_t e = 0; e < rec_each; ++e) c.m[(size_t) ((pos + at + r + 1) % c.snaps) * snap + cell + a * rec_key + e * rec_lanes] = m[a][e];
+                }
+                sycl::group_barrier(it.get_group());
+            }
+        });
+    });
+    // As head_norm(), one sub-group per head.
+    const float *gate = y + at_gate, *weight = c.norm;
+    const uint32_t n = c.value;
+    q.parallel_for(nd_range<2>({rows, (size_t) c.heads * rec_lanes}, {1, rec_lanes}), [=](nd_item<2> it) [[sycl::reqd_sub_group_size(rec_lanes)]] {
+        const size_t r = it.get_global_id(0), h = it.get_group(1), at = (r * c.heads + h) * n;
+        const uint32_t lane = (uint32_t) it.get_sub_group().get_local_linear_id();
+        float sum = 0.0f;
+        for (uint32_t v = lane; v < n; v += rec_lanes) {
+            const float x = o[at + v] * silu(gate[r * ys + h * n + v]);
+            out[at + v] = x;
+            sum = sycl::fma(x, x, sum);
+        }
+        sum = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
+        const float f = 1.0f / sycl::sqrt(sum / (float) n + eps);
+        for (uint32_t v = lane; v < n; v += rec_lanes) out[at + v] = out[at + v] * f * weight[h * n + v];
+    });
 }
 
 }  // namespace msy::base

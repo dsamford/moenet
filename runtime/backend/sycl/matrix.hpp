@@ -8,9 +8,13 @@
 #pragma once
 #include "common.hpp"
 
-#include <sycl/ext/intel/esimd.hpp>
-#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
-#include <sycl/ext/intel/experimental/esimd/math.hpp>
+#ifdef MSY_STAND_IN
+#  include "tools/stand_in.hpp"
+#else
+#  include <sycl/ext/intel/esimd.hpp>
+#  include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#  include <sycl/ext/intel/experimental/esimd/math.hpp>
+#endif
 
 // The matrix width a device code image is compiled for: 16, 8, 0 for targets without the unit, -1 for portable code
 // (compiled on the user's machine, only for the kernels that are used).
@@ -28,9 +32,15 @@
 
 namespace msy::mx {
 
+#ifdef MSY_STAND_IN
+namespace es = esimd_stand_in;
+namespace xes = esimd_stand_in;
+namespace xmx = esimd_stand_in::xmx;
+#else
 namespace es = sycl::ext::intel::esimd;
 namespace xes = sycl::ext::intel::experimental::esimd;
 namespace xmx = sycl::ext::intel::esimd::xmx;
+#endif
 using queue = sycl::queue;
 
 template <int N> inline constexpr bool compiled = MSY_MATRIX_WIDTH == -1 || MSY_MATRIX_WIDTH == N;
@@ -124,6 +134,34 @@ template <int L> ESIMD_INLINE es::simd<uint32_t, L> widen_codes(es::simd<uint32_
     return (mag & ~neg) | (minus & neg);
 }
 
+// One tile of a block: 32 inputs by N outputs of 4-bit codes, widened to int8 in the order dpas wants.
+template <int N> ESIMD_INLINE es::simd<int8_t, 32 * N> expert_codes(const uint32_t *p) SYCL_ESIMD_FUNCTION {
+    es::simd<uint32_t, 4 * N> c;
+    c.copy_from(p, es::overaligned_tag<64>{});
+    es::simd<uint32_t, 8 * N> v;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        es::simd<uint32_t, N> part = c.template select<N, 1>(k * N);
+        v.template select<N, 1>(2 * k * N) = part & 0x0f0f0f0fu;
+        v.template select<N, 1>((2 * k + 1) * N) = (part >> 4) & 0x0f0f0f0fu;
+    }
+    v = widen_codes<8 * N>(v);
+    es::simd<int8_t, 32 * N> bytes = v.template bit_cast_view<int8_t>();
+    return bytes;
+}
+
+template <int N> ESIMD_INLINE es::simd<float, N> expert_scales(const uint8_t *p) SYCL_ESIMD_FUNCTION {
+    es::simd<uint32_t, N / 4> packed;
+    packed.copy_from((const uint32_t *) p);
+    es::simd<uint8_t, N> e8 = packed.template bit_cast_view<uint8_t>();
+    es::simd<uint32_t, N> e = es::convert<uint32_t>(e8);
+    es::simd<uint32_t, N> bits = (e - 1u) << 23;
+    // Every lane shifts before the merge, including normal exponents above 31.
+    bits.merge(es::simd<uint32_t, N>(0x200000u) << (e & 1u), e < 2u);  // subnormal scales
+    es::simd<float, N> f = bits.template bit_cast_view<float>();
+    return f;
+}
+
 // One pair and NB tiles per thread. Inputs are row-major (in.sb == 8).
 template <int N, int NB, bool placed> struct expert_kernel {
     experts w;
@@ -154,25 +192,10 @@ template <int N, int NB, bool placed> struct expert_kernel {
                 const float dv = d[b];
 #pragma unroll
                 for (int j = 0; j < NB; ++j) {
-                    es::simd<uint32_t, 4 * N> c;
-                    c.copy_from(code + ((size_t) j * blocks + b) * 4 * N, es::overaligned_tag<64>{});
-                    es::simd<uint32_t, 8 * N> v;
-#pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        es::simd<uint32_t, N> part = c.template select<N, 1>(k * N);
-                        v.template select<N, 1>(2 * k * N) = part & 0x0f0f0f0fu;
-                        v.template select<N, 1>((2 * k + 1) * N) = (part >> 4) & 0x0f0f0f0fu;
-                    }
-                    v = widen_codes<8 * N>(v);
-                    es::simd<int8_t, 32 * N> bytes = v.template bit_cast_view<int8_t>();
+                    const size_t at = (size_t) j * blocks + b;
+                    es::simd<int8_t, 32 * N> bytes = expert_codes<N>(code + at * 4 * N);
                     es::simd<int, N> s = xmx::dpas<8, 1, int, int8_t, int8_t>(bytes, av);
-                    es::simd<uint32_t, N / 4> packed;
-                    packed.copy_from((const uint32_t *) (exps + ((size_t) j * blocks + b) * N));
-                    es::simd<uint8_t, N> e8 = packed.template bit_cast_view<uint8_t>();
-                    es::simd<uint32_t, N> e = es::convert<uint32_t>(e8);
-                    es::simd<uint32_t, N> bits = (e - 1u) << 23;
-                    bits.merge(es::simd<uint32_t, N>(0x200000u) << e, e < 2u);  // subnormal scales
-                    es::simd<float, N> f = bits.template bit_cast_view<float>();
+                    es::simd<float, N> f = expert_scales<N>(exps + at * N);
                     es::simd<float, N> g = f * dv;
                     sum[j] = xes::fma<float, N>(es::simd<float, N>(es::convert<float>(s)), g, sum[j]);
                 }
@@ -187,6 +210,91 @@ template <bool placed = false>
 inline void expert_product(queue &q, const experts &w, const uint32_t *ids, uint32_t pairs, uint32_t share, const acts &in, float *y) {
     if (w.nt == 16) q.parallel_for(sycl::nd_range<2>({pairs, w.n / 16}, {1, 1}), expert_kernel<16, 1, placed>{w, ids, share, in, y});
     else q.parallel_for(sycl::nd_range<2>({pairs, w.n / 8}, {1, 1}), expert_kernel<8, 1, placed>{w, ids, share, in, y});
+}
+
+// `RC * RT` rows of one run and NB tiles per thread. The weights are read and widened once for all rows.
+template <int N, int RC, int RT, int NB>
+ESIMD_INLINE void run_tiles(const experts &w, const run_of &g, uint32_t t0, const acts &in, float *y) SYCL_ESIMD_FUNCTION {
+    const uint32_t blocks = w.k / B;
+    const uint8_t *blob = (const uint8_t *) w.table[g.expert];
+    const uint32_t *code = (const uint32_t *) blob + (size_t) t0 * blocks * 4 * N;
+    const uint8_t *exps = blob + w.code_bytes() + (size_t) t0 * blocks * N;
+    es::simd<float, RC * N> sum[RT][NB];
+#pragma unroll
+    for (int i = 0; i < RT; ++i)
+#pragma unroll
+        for (int j = 0; j < NB; ++j) sum[i][j] = 0.0f;
+    for (uint32_t b = 0; b < blocks; ++b) {
+        es::simd<int8_t, RC * 32> a[RT];
+        es::simd<float, RC> d[RT];
+#pragma unroll
+        for (int i = 0; i < RT; ++i) {
+            const size_t row = g.first + i * RC;
+            a[i].copy_from((const int8_t *) (in.code + (size_t) b * in.sb + row * in.sr), es::overaligned_tag<32>{});
+            d[i].copy_from(in.d + (size_t) b * in.db + row * in.dr);
+        }
+#pragma unroll
+        for (int j = 0; j < NB; ++j) {
+            const size_t at = (size_t) j * blocks + b;
+            es::simd<int8_t, 32 * N> bytes = expert_codes<N>(code + at * 4 * N);
+            es::simd<float, N> f = expert_scales<N>(exps + at * N);
+#pragma unroll
+            for (int i = 0; i < RT; ++i) {
+                es::simd<int, RC * N> s = xmx::dpas<8, RC, int, int8_t, int8_t>(bytes, a[i]);
+#pragma unroll
+                for (int r = 0; r < RC; ++r) {
+                    es::simd<float, N> v = es::convert<float>(es::simd<int, N>(s.template select<N, 1>(r * N)));
+                    es::simd<float, N> h = f * (float) d[i][r];
+                    sum[i][j].template select<N, 1>(r * N) = xes::fma<float, N>(v, h, es::simd<float, N>(sum[i][j].template select<N, 1>(r * N)));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < RT; ++i)
+#pragma unroll
+        for (int r = 0; r < RC; ++r) {
+            const uint32_t row = i * RC + r;
+            if (row >= g.count) return;
+#pragma unroll
+            for (int j = 0; j < NB; ++j) {
+                es::simd<float, N> v = sum[i][j].template select<N, 1>(r * N);
+                v.copy_to(y + (size_t) (g.first + row) * w.n + (size_t) (t0 + j) * N);
+            }
+        }
+}
+
+// Runs of up to RUN rows. Input and output rows are in sorted order. Shorter runs also read the rows after their end, so the
+// inputs need RUN rows of room behind the last job.
+inline constexpr uint32_t RUN = 32;
+
+template <int N, int NB> struct run_kernel {
+    experts w;
+    const run_of *run;
+    const uint32_t *total;
+    acts in;
+    float *y;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        if constexpr (compiled<N>) {
+            const uint32_t i = (uint32_t) it.get_global_id(0), t0 = (uint32_t) it.get_global_id(1) * NB;
+            if (i >= *total) return;
+            const run_of g = run[i];
+            if (g.count == 1) run_tiles<N, 1, 1, NB>(w, g, t0, in, y);
+            else if (g.count == 2) run_tiles<N, 2, 1, NB>(w, g, t0, in, y);
+            else if (g.count <= 4) run_tiles<N, 4, 1, NB>(w, g, t0, in, y);
+            else if (g.count <= 8) run_tiles<N, 8, 1, NB>(w, g, t0, in, y);
+            else if (g.count <= 16) run_tiles<N, 8, 2, NB>(w, g, t0, in, y);
+            else run_tiles<N, 8, 4, NB>(w, g, t0, in, y);
+        }
+    }
+};
+
+inline void run_product(queue &q, const experts &w, const runs &s, uint32_t jobs, const acts &in, float *y) {
+    constexpr int NB = 1;
+    const size_t most = runs::most(jobs, w.count, RUN);
+    if (w.nt == 16) q.parallel_for(sycl::nd_range<2>({most, w.n / (16 * NB)}, {1, 1}), run_kernel<16, NB>{w, s.run, s.total, in, y});
+    else q.parallel_for(sycl::nd_range<2>({most, w.n / (8 * NB)}, {1, 1}), run_kernel<8, NB>{w, s.run, s.total, in, y});
 }
 
 }  // namespace msy::mx

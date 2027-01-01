@@ -7,7 +7,42 @@ use std::{
     process::{ChildStdin, ChildStdout, Command, Stdio},
 };
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Case {
+    Full,
+    ResidualOnly,
+    Int8Taps,
+    Int8Both,
+}
+
+// Every 32-value block has an exact scale, a signed off-grid input and
+// half-way cases. The replacement rows differ from the discarded suffix.
+pub(crate) fn tap_row(
+    block: usize,
+    pos: usize,
+    replacement: bool,
+    decoded_int8: bool,
+) -> impl Iterator<Item = f32> {
+    (0..wire::WIDTH).map(move |i| {
+        let scale = (1 << ((i / 32 + block + pos) % 4)) as f32;
+        let (raw, rounded) = match i % 32 {
+            0 => (127., 127.),
+            1 => (-3.25, -3.),
+            2 => (1.5, 2.),
+            3 => (-2.5, -2.),
+            4 => (block as f32, block as f32),
+            5 => (pos as f32, pos as f32),
+            _ => {
+                let x = if replacement { -17. } else { 17. };
+                (x, x)
+            }
+        };
+        scale * if decoded_int8 { rounded } else { raw }
+    })
+}
+
 pub(crate) fn exercise(
+    case: Case,
     serve: impl FnOnce(ChildStdout, ChildStdin, Contract) -> Result<()> + Send + 'static,
 ) {
     let config: Value =
@@ -36,13 +71,25 @@ pub(crate) fn exercise(
         "transport":config["transport"],"link":{"file":link,"sha256":format!("{:x}",Sha256::digest(&raw))},
         "timeout_ms":15000
     })).unwrap();
-    let contract = Contract::new(3, 38, &"ab".repeat(32)).unwrap();
+    let residual_only = case == Case::ResidualOnly;
+    let int8_taps = matches!(case, Case::Int8Taps | Case::Int8Both);
+    let mut contract = Contract::new(3, 38, &"ab".repeat(32))
+        .unwrap()
+        .with_mode(residual_only, !residual_only)
+        .unwrap();
+    if int8_taps {
+        contract = contract.with_format(wire::FeatureFormat::Int8).unwrap();
+    }
+    if case == Case::Int8Both {
+        contract = contract.with_link(wire::FeatureFormat::Int8).unwrap();
+    }
+    assert_eq!(contract.mask, if residual_only { 0 } else { 15 });
     let input = child.stdout.take().unwrap();
     let output = child.stdin.take().unwrap();
     let worker = std::thread::spawn(move || serve(input, output, contract));
     let io = endpoint.open(contract).unwrap();
-    let depth = admit(&io.read().unwrap(), contract, 1048576, 64, 8).unwrap();
-    assert_eq!(depth, 4);
+    let depth = admit(&io.read().unwrap(), contract, 1048576, 64, 2).unwrap();
+    assert_eq!(depth, 2);
     let mut r = Session {
         contract,
         io,
@@ -54,9 +101,28 @@ pub(crate) fn exercise(
         rewinds: 0,
     };
     for (pos, n, kept) in [(0, 64, 64), (64, 4, 2), (66, 4, 4)] {
-        let mut residual: Vec<f32> = (0..STRIDE * n).map(|i| -(i as f32)).collect();
+        // Use exact signed INT8 grid values only for the packed residual case.
+        let mut residual: Vec<f32> = (0..STRIDE * n)
+            .map(|i| match case {
+                Case::Int8Both => {
+                    let code = if (i / 3) % 32 == 0 {
+                        -127.
+                    } else {
+                        ((i + pos) % 255) as f32 - 127.
+                    };
+                    code * (1 << (i % 3)) as f32
+                }
+                _ => -(i as f32),
+            })
+            .collect();
         let initial = crate::stage::raw(&residual).to_vec();
         let mut taps = vec![];
+        if residual_only {
+            assert!(r.exchange(pos, &mut residual, Some(&mut taps)).is_err());
+            r.exchange(pos, &mut residual, None).unwrap();
+            assert_eq!(crate::stage::raw(&residual), &initial);
+            continue;
+        }
         r.exchange(pos, &mut residual, Some(&mut taps)).unwrap();
         assert_eq!(crate::stage::raw(&residual), &initial);
         let last = vec![-0.0; kept * wire::WIDTH];
@@ -66,8 +132,14 @@ pub(crate) fn exercise(
         assert_eq!(state.len(), kept * 5 * wire::WIDTH);
         for (i, row) in state.chunks_exact(5 * wire::WIDTH).enumerate() {
             for (x, block) in row.chunks_exact(wire::WIDTH).zip([3, 12, 22, 32]) {
-                let expected = (block * 1000 + pos + i) as f32;
-                assert!(x.iter().all(|&v| v.to_bits() == expected.to_bits()));
+                let expected = tap_row(block, pos + i, pos == 66, int8_taps);
+                assert!(
+                    x.iter()
+                        .zip(expected)
+                        .all(|(v, e)| v.to_bits() == e.to_bits()),
+                    "wrong tap at block {block}, row {}",
+                    pos + i
+                );
             }
             assert!(row[4 * wire::WIDTH..]
                 .iter()
@@ -82,4 +154,6 @@ pub(crate) fn exercise(
         "{:?}",
         log.collect::<Vec<_>>()
     );
+    // The next case binds a new listener and pins a new dial plan.
+    std::fs::remove_file(link).unwrap();
 }

@@ -122,17 +122,16 @@ fn resid_check() {
 
 // [from, read, norm, output, width]. Preserve the same 32 logical warps
 // on both 1024-thread and 256-thread devices. Output cannot alias from.
-fn resid_read() {
-    let width: u32 = param(4);
-    let base: u32 = group() * width;
+fn resid_row(row: u32, read_at: u32, norm: u32, dst: u32, width: u32, pack: u32) -> u32 {
+    let base: u32 = row * width;
     let mut tid: u32 = id();
     while tid < 1024 {
         let mut sq: f32 = 0.0;
         let mut col: u32 = tid;
         while col < width {
             let idx: u32 = base + col;
-            let x: f32 = resid_stream(param(0) + idx * 3, param(1));
-            put(param(3) + idx, x);
+            let x: f32 = resid_stream(param(0) + idx * 3, read_at);
+            put(dst + idx, x);
             sq = fma(x, x, sq);
             col += 1024;
         }
@@ -143,11 +142,50 @@ fn resid_read() {
         tid += threads();
     }
     let inv: f32 = 1.0 / sqrt(resid_ordered(32) / (width as f32) + 1.0e-5);
-    let mut e: u32 = id();
-    while e < width {
-        let out: u32 = param(3) + base + e;
-        put(out, get(out) * inv * get(param(2) + e));
-        e += threads();
+    // A full group participates even on Flash's final half tile.
+    let mut step: u32 = 0;
+    while step < width {
+        let col: u32 = step + id();
+        let mut x: f32 = 0.0;
+        if col < width {
+            let out: u32 = dst + base + col;
+            x = get(out) * inv * get(norm + col);
+            if pack == 0 {
+                put(out, x);
+            }
+        }
+        if pack != 0 {
+            pack_epilogue(
+                x,
+                (base + col) / 32,
+                param(10),
+                param(11),
+                (base + width) / 32,
+            );
+        }
+        step += threads();
+    }
+    return 0;
+}
+
+fn resid_read() {
+    resid_row(group(), param(1), param(2), param(3), param(4), 0);
+}
+
+// Independent mixer and expert normalizations of the same immutable row.
+// Each group uses its own original reduction and writes a distinct arena.
+fn resid_pair() {
+    if group() < param(5) {
+        resid_row(group(), param(1), param(2), param(3), param(4), 0);
+    } else {
+        resid_row(
+            group() - param(5),
+            param(6),
+            param(7),
+            param(8),
+            param(4),
+            0,
+        );
     }
 }
 
@@ -161,7 +199,7 @@ fn resid_mix(off: u32, y: f32, x0: f32, x1: f32, x2: f32) -> f32 {
 
 // [X, mix, write, y, y2, width, has_y2]. Load all streams before
 // committing this column in place. A missing y2 is never dereferenced.
-fn resid_write() {
+fn resid_commit() -> u32 {
     let width: u32 = param(5);
     let mut e: u32 = id();
     while e < width {
@@ -179,6 +217,24 @@ fn resid_write() {
         put(src + 2, resid_mix(2, y, x0, x1, x2));
         e += threads();
     }
+    return 0;
+}
+
+fn resid_write() {
+    resid_commit();
+}
+
+// Column e in both phases belongs to physical lane e % threads(). The
+// 1024 logical reduction lanes are an integer multiple of the group
+// size. No cross-lane visibility of the in-place update is required.
+fn resid_ffn() {
+    resid_commit();
+    resid_row(group(), param(7), param(8), param(9), param(5), 0);
+}
+
+fn resid_ffn_pack() {
+    resid_commit();
+    resid_row(group(), param(7), param(8), param(9), param(5), 1);
 }
 
 // [input, w, b, out, n, input_stride]. Launch 128 threads for index
@@ -374,7 +430,7 @@ fn route() {
 // [products, probabilities, norm, output, latent]. Exactly 256 threads.
 // Stage the ordered sum in the output so normalization does not reread
 // the ten expert products. Each thread consumes only its own columns.
-fn combine() {
+fn combine_rows(pack: u32) -> u32 {
     let latent: u32 = param(4);
     let weights: u32 = param(1) + group() * 10;
     let part: u32 = param(0) + group() * 10 * latent;
@@ -405,7 +461,21 @@ fn combine() {
     }
     e = id();
     while e < latent {
-        put(dst + e, get(dst + e) * inv * get(param(2) + e));
+        let x: f32 = get(dst + e) * inv * get(param(2) + e);
+        if pack == 1 {
+            pack_epilogue(x, (group() * latent + e) / 32, param(5), param(6), param(7));
+        } else {
+            put(dst + e, x);
+        }
         e += threads();
     }
+    return 0;
+}
+
+fn combine() {
+    combine_rows(0);
+}
+
+fn combine_pack() {
+    combine_rows(1);
 }

@@ -36,13 +36,19 @@ SOFTWARE.
 
 The 8-bit products in `runtime/backend/metal/tensor.metal` follow the structure of [MLX](https://github.com/ml-explore/mlx)'s `quantized_nax.h` (one tensor operation per group of 32 inputs, then the scales of the group), written anew for Moenet's storage. MLX is copyright © 2023 Apple Inc. and licensed under the [MIT License](https://github.com/ml-explore/mlx/blob/main/LICENSE), whose text is the same as the MIT text above.
 
-## Radiance and Basalt
+## Radiance and Basalt (HIP kernels)
 
 `state_ahead_kernel` in `runtime/backend/hip/kernels.h` is written for Moenet. No code was copied or translated.
 
 - **Confirmed influence:** the layout of its thread blocks (32 state rows, one wave per input vector, keys in shared memory, sums over four lanes) follows `gdp_update` in `libr4d/r4d_gdp.hip` of [Radiance](https://codeberg.org/StillDeadcode/radiance) v2.12.0 (`45bdf760b626`). Copyright 2026 Deadcode and the radiance contributors, Apache License 2.0.
 - **Possible influence:** reading later rows into shared memory while earlier ones are calculated, as in `src/models/mistral5/kernels/gdp_scan.cuh` of [Basalt](https://github.com/jesdga95/basalt) (`62b401a698ca`). Copyright (c) 2026 Jesús Gulfo, MIT License.
 - **Indirect at most:** Radiance's file names FLA (flash-linear-attention) as a reference for precision, and other Radiance kernels name Triton. We used neither.
+
+## Strata and Basalt (SYCL kernels)
+
+`recur_prepare` and `recur_scan` in `runtime/backend/sycl/baseline.hpp` were written for Moenet and copy no code from other projects. Two ideas come from
+MIT-licensed kernels: [Strata](https://github.com/Niko1221/Strata) keeps the recurrent state in registers and reads the inputs through local memory, and
+[Basalt](https://github.com/jesdga95/basalt) takes all products of a row from the state before it.
 
 ## Prebuilt runtime packages
 

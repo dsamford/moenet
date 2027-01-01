@@ -27,6 +27,18 @@ mod wire;
 struct Admission {
     #[cfg(feature = "qualification")]
     dflash2_target_sha256: Option<String>,
+    #[cfg(feature = "qualification")]
+    #[serde(default)]
+    residual_only: bool,
+    #[cfg(feature = "qualification")]
+    #[serde(default)]
+    network: stage::remote_wire::Network,
+    #[cfg(feature = "qualification")]
+    #[serde(default)]
+    feature_format: stage::remote_wire::FeatureFormat,
+    #[cfg(feature = "qualification")]
+    #[serde(default)]
+    link_format: stage::remote_wire::FeatureFormat,
     family: String,
     shards: Vec<Artifact>,
     #[serde(default)]
@@ -69,6 +81,8 @@ struct Settings {
     cap: u32,
     timing: bool,
     flags: u32,
+    #[cfg(feature = "qualification")]
+    remote: Option<stage::remote_wire::Contract>,
 }
 
 fn setting<T: std::str::FromStr>(key: &str) -> Result<Option<T>> {
@@ -115,7 +129,9 @@ impl Admission {
             return Err("invalid host card count or layer file count".into());
         }
         #[cfg(feature = "qualification")]
-        let taps = self.readout_contract(f)?.map_or(0, |c| c.mask.count_ones());
+        let remote = self.readout_contract(f)?;
+        #[cfg(feature = "qualification")]
+        let taps = remote.map_or(0, |c| c.mask.count_ones());
         #[cfg(not(feature = "qualification"))]
         let taps = 0;
         let local = prefill::offer_with_readouts(
@@ -149,6 +165,8 @@ impl Admission {
             cap: self.rows,
             timing: false,
             flags: 0,
+            #[cfg(feature = "qualification")]
+            remote,
         };
         Ok((f, window, settings, count))
     }
@@ -359,9 +377,11 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         None
     };
     #[cfg(feature = "qualification")]
-    if remote.is_some() {
+    if let Some(c) = remote {
         settings.flags |= stage::remote_wire::FLAG;
-        gpu.enable_readouts();
+        if c.mask != 0 {
+            gpu.enable_readouts();
+        }
     }
     let mut stdout = io::stdout();
     stdout
@@ -421,7 +441,11 @@ pub(super) fn serve(path: &Path) -> Result<()> {
                     c,
                     pos,
                     (x.len() / settings.stride as usize) as u32,
-                    gpu.take_readouts()?,
+                    if c.mask == 0 {
+                        Vec::new()
+                    } else {
+                        gpu.take_readouts()?
+                    },
                 )?;
                 return Ok((data, Some(queue::Extra::Taps(batch))));
             }
@@ -435,6 +459,13 @@ pub(super) fn serve(path: &Path) -> Result<()> {
 impl Admission {
     fn readout_contract(&self, family: Family) -> Result<Option<stage::remote_wire::Contract>> {
         let Some(sha) = &self.dflash2_target_sha256 else {
+            if self.residual_only
+                || self.network == stage::remote_wire::Network::Wan
+                || self.link_format != stage::remote_wire::FeatureFormat::Unset
+                || self.feature_format != stage::remote_wire::FeatureFormat::Unset
+            {
+                return Err("remote formats require a pinned Nano target".into());
+            }
             return Ok(None);
         };
         if family != Family::Nano
@@ -448,10 +479,10 @@ impl Admission {
         {
             return Err("incompatible DFlash2 worker or target pin".into());
         }
-        Ok(Some(stage::remote_wire::Contract::new(
-            self.stage.first,
-            self.stage.end,
-            sha,
-        )?))
+        Ok(Some(
+            stage::remote_wire::Contract::new(self.stage.first, self.stage.end, sha)?
+                .with_mode(self.residual_only, false)?
+                .formats(self.network, self.link_format, self.feature_format)?,
+        ))
     }
 }

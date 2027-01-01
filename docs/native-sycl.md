@@ -98,6 +98,16 @@ Stop on a failed command. Use `--device N` to select a native ordinal and `--pat
 path. Without a path filter the checker exercises all advertised Intel paths. Record the complete full-size output, device,
 driver, compiler and revision. A small run only checks basic operation.
 
+### Before a changed kernel runs on a card
+
+On a card, one wrong address resets the engine and leaves the process hanging. `runtime/backend/sycl/tools/check-stand-in.sh` finds
+it on a CPU device first. It runs the self-test with the real matrix kernels at batches of up to 2,048 rows. The ESIMD operations
+are plain C++ there, and every buffer lies between two unreadable pages, so an access outside of it ends the program.
+
+It was written after a test kernel read past the end of a table and reset two cards on 2026-12-31. With that error put back, the
+stand-in crashes in the same test. It doesn't cover the compiler's ESIMD code, the matrix unit itself, or a wrong address
+inside another valid buffer.
+
 ### Optional recorded-row tools
 
 These tools use device zero. On Linux, build next to the libraries and substitute the paths to a compatible MXFP4
@@ -131,7 +141,41 @@ card, or a driver that computes something else, gives an error that names the ba
 
 `MNB_PATH` or `mnb_open_options.path` chooses a path. Options (`key=value;key=value`): `max_alloc` (bytes, to test the splitting
 of experts), `staging` (bytes copied per loading step), `profile=1` (times per step on stderr; it waits after every step, so
-the total is slower than normal).
+the total is slower than normal), `sort_from` (rows from which the jobs are sorted by expert) and `scores` (bytes of attention scores
+per piece). The last two never change a result. `recurrent=plain` or `recurrent=staged` forces one of the two recurrent kernels, see
+[Large batches](#large-batches).
+
+## Large batches
+
+The backend takes up to 2,048 rows per batch, for prompts. A row's result and state have the same bits at every batch size.
+
+- **Experts:** the jobs of a batch are sorted by expert. One kernel then multiplies up to 32 rows of an expert and reads its weights
+  once for all of them. The matrix instruction takes 8 rows at a time.
+- **Attention:** scores and probabilities are computed in pieces of at most 64 MB, but at least 16 rows.
+- **Recurrent blocks:** the convolution state keeps only the rows that a rollback or the next batch can need. There are two kernels
+  for the update. *Staged* keeps the state in registers for the whole batch and reads its inputs through local memory, 16 rows at a
+  time. It needs a key width of 128, 3 update steps, a multiple of 32 values, sub-groups of 16 and about 39 KB of local memory. Every
+  other shape or device gets *plain*. The two agree within rounding, not bit for bit. `profile=1` names the one that ran, and
+  `recurrent=staged` fails where that kernel doesn't fit. On an Arc Pro B60, two routed blocks with recurrent layers took 8% less time
+  with *staged* at 5 rows, 11% at 16 and 41% at 1,024.
+
+A block with experts on a second card still takes at most 16 rows.
+
+Prompt rows per second for blocks 3 to 5 (3 routed layers, public file, generated inputs, 8,192 rows per figure), 2026-12-31:
+
+| Rows per batch | B50 | B60 | B70 |
+|---|---|---|---|
+| 16 | 1,384 | 2,012 | 2,615 |
+| 32 | 1,853 | 2,840 | 3,725 |
+| 64 | 2,449 | 3,910 | 5,260 |
+| 128 | 3,326 | 5,377 | 7,388 |
+| 256 | 4,454 | 6,870 | 9,918 |
+| 512 | 5,612 | 8,299 | 11,978 |
+| 1,024 | 6,357 | 9,298 | 13,398 |
+| 2,048 | 6,756 | 9,785 | 14,260 |
+
+Outputs are bit-identical over all sizes and on all three cards. Real text chooses other experts, so its speed can differ. Sorting
+starts at 16 rows (`sort_from`): below 12 rows it takes longer than it saves, 3 to 7% at 5 rows, and at 16 rows it saves 4 to 7%.
 
 ## Storage
 

@@ -135,14 +135,17 @@ fn retire(
             }
             output
                 .write_all(&frame.header)
-                .and_then(|_| {
-                    if local.is_none() {
-                        write_words(&mut output, payload)
-                    } else {
-                        Ok(())
-                    }
-                })
-                .map_err(|_| "worker reply failed")?;
+                .map_err(|_| "worker header write failed")?;
+            if local.is_none() {
+                #[cfg(feature = "qualification")]
+                if let Some(contract) = s.remote {
+                    contract.write_residual(&mut output, payload)?;
+                } else {
+                    write_words(&mut output, payload).map_err(|_| "worker reply failed")?;
+                }
+                #[cfg(not(feature = "qualification"))]
+                write_words(&mut output, payload).map_err(|_| "worker reply failed")?;
+            }
             #[cfg(feature = "qualification")]
             if let Some(Extra::Taps(batch)) = &extra {
                 batch.send(&mut output, frame.seq, frame.pos, frame.rows)?;

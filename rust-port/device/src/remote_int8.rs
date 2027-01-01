@@ -1,0 +1,211 @@
+//! Nano INT8 bodies for DFlash2 taps and three-stream residual links.
+//! Wire order is row, stream, column, with all signed code bytes before
+//! all little-endian binary32 scales. Local residuals interleave streams.
+use super::{Result, WIDTH};
+
+const BLOCK: usize = 32;
+const ROW_BYTES: usize = WIDTH + 4 * (WIDTH / BLOCK);
+
+fn rows(len: usize, stride: usize) -> Result<usize> {
+    let n = len / stride;
+    if !len.is_multiple_of(stride) || !(1..=16).contains(&n) {
+        return Err("invalid INT8 body length".into());
+    }
+    Ok(n)
+}
+
+pub(super) fn encode(x: &[f32]) -> Result<Vec<u8>> {
+    encode_streams::<1>(x)
+}
+
+pub(super) fn decode(bytes: &[u8]) -> Result<Vec<f32>> {
+    decode_streams::<1>(bytes)
+}
+
+pub(super) fn encode_residual(x: &[f32]) -> Result<Vec<u8>> {
+    encode_streams::<3>(x)
+}
+
+pub(super) fn decode_residual(bytes: &[u8]) -> Result<Vec<f32>> {
+    decode_streams::<3>(bytes)
+}
+
+// First local index of a wire block. Subsequent lanes advance by STREAMS.
+fn block_start<const STREAMS: usize>(k: usize) -> usize {
+    let first = k * BLOCK;
+    let row = first / (WIDTH * STREAMS);
+    let stream = first / WIDTH % STREAMS;
+    let col = first % WIDTH;
+    (row * WIDTH + col) * STREAMS + stream
+}
+
+fn encode_streams<const STREAMS: usize>(x: &[f32]) -> Result<Vec<u8>> {
+    let n = rows(x.len(), WIDTH * STREAMS)?;
+    let mut body = vec![0; n * ROW_BYTES * STREAMS];
+    let (codes, scales) = body.split_at_mut(x.len());
+    for (k, (out, scale_bytes)) in codes
+        .chunks_exact_mut(BLOCK)
+        .zip(scales.chunks_exact_mut(4))
+        .enumerate()
+    {
+        let base = block_start::<STREAMS>(k);
+        let mut peak = 0.0f32;
+        for lane in 0..BLOCK {
+            let value = x[base + lane * STREAMS];
+            if !value.is_finite() {
+                return Err("nonfinite INT8 input".into());
+            }
+            peak = peak.max(value.abs());
+        }
+        let scale = peak / 127.0;
+        if !(scale * 127.0).is_finite() {
+            return Err("INT8 reconstruction overflow".into());
+        }
+        if scale < f32::MIN_POSITIVE {
+            // Preserve the initialized positive zero scale and zero codes.
+            continue;
+        }
+        scale_bytes.copy_from_slice(&scale.to_le_bytes());
+        for (lane, byte) in out.iter_mut().enumerate() {
+            // The wire codec rounds the binary32 quotient before rounding
+            // to an integer. Multiplication by a rounded reciprocal differs.
+            *byte = (x[base + lane * STREAMS] / scale).round_ties_even() as i8 as u8;
+        }
+    }
+    Ok(body)
+}
+
+fn decode_streams<const STREAMS: usize>(bytes: &[u8]) -> Result<Vec<f32>> {
+    let count = rows(bytes.len(), ROW_BYTES * STREAMS)? * WIDTH * STREAMS;
+    let (codes, scales) = bytes.split_at(count);
+    let mut out = vec![0.0; count];
+    for (k, (block, scale_bytes)) in codes
+        .chunks_exact(BLOCK)
+        .zip(scales.chunks_exact(4))
+        .enumerate()
+    {
+        let base = block_start::<STREAMS>(k);
+        let scale = f32::from_le_bytes(scale_bytes.try_into().unwrap());
+        if scale.is_sign_negative() || scale.is_subnormal() || !(scale * 127.0).is_finite() {
+            return Err("invalid INT8 scale".into());
+        }
+        for (lane, &byte) in block.iter().enumerate() {
+            let code = byte as i8;
+            if code == i8::MIN || (scale == 0.0 && code != 0) {
+                return Err("invalid INT8 code".into());
+            }
+            out[base + lane * STREAMS] = f32::from(code) * scale;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn residual_streams_transpose_within_each_row_and_keep_independent_scales() {
+        let mut x = vec![0.0; 2 * 3 * WIDTH];
+        let mut wire = vec![0; 2 * 3 * 3456];
+        for (row, stream, col, code, scale) in [
+            (0, 0, 0, 127i8, 1.0f32),
+            (0, 1, 0, -127, 0.5),
+            (0, 2, 31, 127, 2.0),
+            (0, 2, 32, -127, 4.0),
+            (1, 0, 0, -127, 0.25),
+            (1, 1, 63, 127, 16.0),
+            (1, 2, WIDTH - 1, -127, 8.0),
+        ] {
+            x[row * 3 * WIDTH + 3 * col + stream] = f32::from(code) * scale;
+            let pos = (row * 3 + stream) * WIDTH + col;
+            wire[pos] = code as u8;
+            let offset = x.len() + 4 * (pos / 32);
+            wire[offset..offset + 4].copy_from_slice(&scale.to_le_bytes());
+        }
+        assert_eq!(encode_residual(&x).unwrap(), wire);
+        assert_eq!(decode_residual(&wire).unwrap(), x);
+        assert!(encode_residual(&x[..WIDTH]).is_err());
+        assert!(decode_residual(&wire[..3456]).is_err());
+        assert!(encode_residual(&vec![0.0; 17 * 3 * WIDTH]).is_err());
+        assert!(decode_residual(&vec![0; 17 * 3 * 3456]).is_err());
+    }
+
+    #[test]
+    fn known_tail_bytes_round_ties_and_keep_scales_after_all_rows() {
+        let mut x = vec![-0.0f32; WIDTH * 2];
+        x[..8].copy_from_slice(&[127., -127., 0.5, -0.5, 1.5, -1.5, 2.5, -2.5]);
+        x[32] = 1.;
+        x[33] = f32::from_bits(0x3f30_60c1); // quotient rounds to 87.5, reciprocal gives 87
+        x[WIDTH] = -63.5;
+        x[WIDTH + 1] = 3.5;
+        let mut wire = vec![0; 2 * 3456];
+        wire[..8].copy_from_slice(&[127, 129, 0, 0, 2, 254, 2, 254]);
+        wire[32..34].copy_from_slice(&[127, 88]);
+        wire[WIDTH..WIDTH + 2].copy_from_slice(&[129, 7]);
+        let scales = &mut wire[2 * WIDTH..];
+        scales[..8].copy_from_slice(&[0, 0, 128, 63, 4, 2, 1, 60]);
+        scales[384..388].copy_from_slice(&[0, 0, 0, 63]);
+        assert_eq!(encode(&x).unwrap(), wire);
+        let mut expected = vec![0.0f32; 2 * WIDTH];
+        expected[..8].copy_from_slice(&[127., -127., 0., 0., 2., -2., 2., -2.]);
+        expected[32] = 1.;
+        expected[33] = f32::from_bits(0x3f31_62c6);
+        expected[WIDTH..WIDTH + 2].copy_from_slice(&[-63.5, 3.5]);
+        let actual = decode(&wire).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (i, (got, want)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(got.to_bits(), want.to_bits(), "tap word {i}");
+        }
+    }
+
+    #[test]
+    fn smallest_normal_scale_and_last_block_of_sixteen_rows() {
+        let mut x = vec![0.0f32; WIDTH * 16];
+        let threshold = 127.0 * f32::MIN_POSITIVE;
+        x[0] = f32::from_bits(threshold.to_bits() - 1);
+        *x.last_mut().unwrap() = -threshold;
+        let wire = encode(&x).unwrap();
+        assert_eq!(wire.len(), 16 * 3456);
+        assert!(wire[..x.len() - 1].iter().all(|&b| b == 0));
+        assert_eq!(wire[x.len() - 1], 129);
+        assert!(wire[x.len()..wire.len() - 4].iter().all(|&b| b == 0));
+        assert_eq!(&wire[wire.len() - 4..], &[0, 0, 128, 0]);
+        let decoded = decode(&wire).unwrap();
+        assert_eq!(decoded[0].to_bits(), 0);
+        assert_eq!(decoded.last().unwrap().to_bits(), (-threshold).to_bits());
+    }
+
+    #[test]
+    fn reject_malformed_taps_before_exposing_values() {
+        for n in [0, WIDTH - 1, WIDTH + 1, 17 * WIDTH] {
+            assert!(encode(&vec![0.; n]).is_err());
+        }
+        for n in [0, ROW_BYTES - 1, ROW_BYTES + 1, 17 * ROW_BYTES] {
+            assert!(decode(&vec![0; n]).is_err());
+        }
+        let mut x = vec![0.0; WIDTH];
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+            x[WIDTH - 1] = bad;
+            assert!(encode(&x).is_err());
+        }
+        let mut body = vec![0; ROW_BYTES];
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            -1.,
+            -0.,
+            f32::from_bits(1),
+            f32::MAX,
+        ] {
+            body[ROW_BYTES - 4..].copy_from_slice(&bad.to_le_bytes());
+            assert!(decode(&body).is_err());
+        }
+        body[ROW_BYTES - 4..].copy_from_slice(&1.0f32.to_le_bytes());
+        body[WIDTH - 1] = 128;
+        assert!(decode(&body).is_err());
+        body[ROW_BYTES - 4..].fill(0);
+        body[WIDTH - 1] = 1;
+        assert!(decode(&body).is_err());
+    }
+}

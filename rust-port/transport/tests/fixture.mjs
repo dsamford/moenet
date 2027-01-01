@@ -25,9 +25,9 @@ export async function withTransport(baseline, run) {
     return path;
   }
 
-  function launch(exe, config) {
+  function launch(exe, config, timeout = 40_000) {
     const plan = save('link', JSON.stringify(config));
-    const proc = spawn(resolve(exe), [plan], {cwd: dir, windowsHide: true, timeout: 40_000});
+    const proc = spawn(resolve(exe), [plan], {cwd: dir, windowsHide: true, timeout});
     children.add(proc);
     const lines = createInterface({input: proc.stderr});
     const chunks = [], log = [];

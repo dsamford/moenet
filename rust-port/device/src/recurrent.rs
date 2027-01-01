@@ -187,7 +187,7 @@ fn rnn_update() {
 
 // Launch exactly rows * heads logical warps, each covering 64 elements.
 // The update kernel must have finished reading all staged coefficients.
-fn rnn_norm() {
+fn rnn_normalize(pack: u32) -> u32 {
     let unit: u32 = (group() * threads() + id()) / 32;
     let lane: u32 = id() % 32;
     let src: u32 = unit * 64 + lane;
@@ -196,6 +196,22 @@ fn rnn_norm() {
     let hi: f32 = get(param(4) + src + 32);
     let sq: f32 = fma(hi, hi, fma(lo, lo, 0.0));
     let inv: f32 = 1.0 / sqrt(sum(sq) / 64.0 + 1.0e-5);
-    put(param(5) + src, lo * inv * get(w));
-    put(param(5) + src + 32, hi * inv * get(w + 32));
+    let x: f32 = lo * inv * get(w);
+    let y: f32 = hi * inv * get(w + 32);
+    if pack == 1 {
+        pack_epilogue(x, unit * 2, param(17), param(18), param(19));
+        pack_epilogue(y, unit * 2 + 1, param(17), param(18), param(19));
+    } else {
+        put(param(5) + src, x);
+        put(param(5) + src + 32, y);
+    }
+    return 0;
+}
+
+fn rnn_norm() {
+    rnn_normalize(0);
+}
+
+fn rnn_norm_pack() {
+    rnn_normalize(1);
 }

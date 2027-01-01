@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import {copyFileSync, existsSync, readFileSync} from 'node:fs';
-import {connect} from 'node:net';
+import {connect, createServer} from 'node:net';
 import {join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {connect as tlsConnect} from 'node:tls';
@@ -200,8 +200,47 @@ await withTransport(baseline, async fixture => {
 
   const v2 = 'moenet-prefill/2';
   const idle = {timeout_ms: 3000, heartbeat_ms: 300};
-  await roundTrip(session('echo', v2, idle), 2 * idle.timeout_ms + 200);
+  // A local coordinator may need to load a model before it can dial.
+  const delayed = session('echo', v2, {...idle, establishment_timeout_ms: 15_000});
+  await delayed.service.port();
+  await delay(idle.timeout_ms + 500);
+  delayed.unopened();
+  await roundTrip(delayed, 2 * idle.timeout_ms + 200);
+  console.log('Accepted a pinned worker after waiting longer than the idle budget.');
   console.log('Kept prefill/2 idle for two timeouts with exact readiness, payload and EOF.');
+
+  // A short establishment budget also caps both sides of a login, even
+  // with a much longer idle and per-candidate handshake allowance.
+  const deadline = {establishment_timeout_ms: 2000, timeout_ms: 15_000, handshake_ms: 10_000};
+  const early = session('echo', v2, deadline);
+  const quietPort = await early.service.port();
+  const establishedAt = performance.now();
+  const candidate = connect({host, port: quietPort});
+  candidate.on('error', () => {});
+  try {
+    await once(candidate, 'connect');
+    const result = await early.service.done;
+    assert.equal(result.code, 1, result.log);
+    assert.match(result.log, /transport admission timeout/);
+    assert(performance.now() - establishedAt < 9000, 'listener used the idle budget for admission');
+    early.unopened();
+  } finally { candidate.destroy(); }
+  console.log('Listener enforced the establishment deadline while a candidate was silent.');
+
+  const quietServer = createServer(socket => {
+    socket.on('error', () => {});
+    socket.resume();
+  });
+  quietServer.listen(0, host);
+  await once(quietServer, 'listening');
+  try {
+    const service = launch({...dial(quietServer.address().port), ...deadline});
+    const result = await service.done;
+    assert.equal(result.code, 1, result.log);
+    assert.match(result.log, /transport admission timeout/);
+    assert.equal(result.bytes.length, 0);
+  } finally { quietServer.close(); }
+  console.log('Dialer enforced the establishment deadline before the longer handshake timeout.');
 
   const crash = session('crash', v2);
   const peer = await crash.peer();
@@ -301,12 +340,14 @@ await withTransport(baseline, async fixture => {
     console.log('Passed Unix EOF, delayed SIGTERM and 500 ms of simulated work before exit.');
   }
 
-  const oneWay = session('echo', v2, idle);
+  const oneWay = session('echo', v2, {...idle, establishment_timeout_ms: 15_000});
   const muted = await admit(oneWay, v2);
   try {
+    const start = performance.now();
     const result = await oneWay.service.done;
     assert.equal(result.code, 1, result.log);
     assert.match(result.log, /timeout/i);
+    assert(performance.now() - start < 10_000, 'establishment deadline replaced heartbeat timeout');
     oneWay.reaped();
   } finally { muted.destroy(); }
   console.log('Detected missing inbound heartbeats despite successful outbound writes.');

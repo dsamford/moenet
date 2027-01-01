@@ -604,7 +604,7 @@ impl Session {
                     Some(split.submit(ctx, &mut self.helpers, rows, self.config.latent as u32)?);
             }
         }
-        ctx.feed_forward(l, &self.config, rows, &mut self.helpers, pending)?;
+        ctx.feed_forward(l, &self.config, rows, &mut self.helpers, pending, false)?;
         ctx.op(
             "draft_norm",
             rows,

@@ -476,6 +476,7 @@ struct Engine {
     s: Scratch,
     ggml: bool,
     dispatches: u64,
+    fusion: graph::Fusion,
     matrix: bool,
 }
 impl Engine {
@@ -503,6 +504,8 @@ impl Engine {
             let (label, columns, threads) = gpu.matrix_info().ok_or("missing matrix path")?;
             eprintln!("matrix_path,{label},{columns},{threads}");
         }
+        let fusion = graph::Fusion::select(&gpu, matrix)?;
+        eprintln!("kernel_fusion,{fusion:?}");
         let arena = gpu.alloc(plan.words as usize * 4)?;
         let dummy = gpu.alloc(4)?;
         Ok(Self {
@@ -514,6 +517,7 @@ impl Engine {
             taps: None,
             ggml: false,
             dispatches: 0,
+            fusion,
             matrix,
         })
     }
@@ -780,6 +784,25 @@ impl Segment {
         })
     }
 
+    #[cfg(feature = "qualification")]
+    #[allow(dead_code)] // Used only by moenet-compare.
+    pub(crate) fn audit_fusion(&mut self, enabled: bool) -> Result<()> {
+        if !self.helpers.is_empty() || !self.remote.is_empty() || self.ctx.ggml {
+            return Err("fusion sweep requires an isolated target segment".into());
+        }
+        self.reset()?;
+        self.ctx.fusion = if enabled {
+            graph::Fusion::All
+        } else {
+            graph::Fusion::Off
+        };
+        Ok(())
+    }
+
+    pub(crate) fn dispatch_count(&self) -> u64 {
+        self.ctx.dispatches
+    }
+
     pub fn audit(&self) -> Result<()> {
         if self.relay_bytes != 0 {
             let direct = if self.incoming == split::Transfer::Peer {
@@ -811,7 +834,7 @@ impl Segment {
             "native_rust_segment,{},{},dispatches,{},device_bytes,{}",
             self.layers[0].block.id,
             self.layers.last().unwrap().block.id,
-            self.ctx.dispatches,
+            self.dispatch_count(),
             self.bytes
         );
         for (i, h) in self.helpers.iter().enumerate() {
@@ -1166,6 +1189,7 @@ mod tests {
             taps: None,
             ggml: false,
             dispatches: 0,
+            fusion: super::graph::Fusion::All,
             matrix: false,
         };
         let x: Vec<_> = (0..16 * 128)

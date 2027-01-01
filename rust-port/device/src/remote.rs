@@ -12,6 +12,14 @@ mod pipe;
 pub(crate) struct Peer {
     first: usize,
     end: usize,
+    #[serde(default)]
+    residual_only: bool,
+    #[serde(default)]
+    network: wire::Network,
+    #[serde(default)]
+    feature_format: wire::FeatureFormat,
+    #[serde(default)]
+    link_format: wire::FeatureFormat,
     endpoint: pipe::Endpoint,
 }
 
@@ -88,16 +96,24 @@ pub(super) fn connect(
     peers: Vec<Peer>,
     depth: u32,
 ) -> Result<()> {
-    for p in &peers {
-        p.endpoint.validate()?;
-    }
-    for p in peers {
+    let dflash2 = stages.iter().any(|s| s.ctx.taps.is_some());
+    // Check every override and endpoint before opening any link.
+    let contracts = peers
+        .iter()
+        .map(|p| {
+            let c = Contract::new(p.first, p.end, &plan.shards[0].sha256)?
+                .with_mode(p.residual_only, dflash2)?
+                .formats(p.network, p.link_format, p.feature_format)?;
+            p.endpoint.validate()?;
+            Ok(c)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (p, c) in peers.into_iter().zip(contracts) {
         let idx = plan
             .stages
             .iter()
             .position(|s| s.offloaded.contains(&(p.first..p.end)))
             .ok_or("missing remote placement")?;
-        let c = Contract::new(p.first, p.end, &plan.shards[0].sha256)?;
         let io = p.endpoint.open(c)?;
         let window = admit(&io.read()?, c, plan.capacity, plan.tokens.len(), depth)?;
         stages[idx].remote.push(Session {
@@ -123,6 +139,7 @@ impl Session {
     ) -> Result<()> {
         let rows = data.len() / STRIDE;
         if !data.len().is_multiple_of(STRIDE)
+            || (taps.is_some() && self.contract.residual_only)
             || !(1..=256).contains(&rows)
             || pos > self.end
             || self.end - pos > 7
@@ -131,39 +148,45 @@ impl Session {
         {
             return Err("bad remote target cursor, rows or input".into());
         }
-        // Bound both directions by negotiated credit. Reading replies while
-        // the independent writer is transmitting avoids full-pipe deadlock.
-        let mut offset = pos;
-        for batch in data.chunks_mut(STRIDE * 16 * self.depth) {
-            let mut encoded = Vec::with_capacity(batch.len() * 4 + 16 * self.depth);
-            let mut frames = Vec::new();
-            for frame in batch.chunks(STRIDE * 16) {
-                let n = (frame.len() / STRIDE) as u32;
-                self.sequence = self
-                    .sequence
-                    .checked_add(1)
-                    .ok_or("remote sequence exhausted")?;
-                encoded.extend(wire::msg(
-                    self.sequence,
-                    self.contract.first,
-                    offset as u32,
-                    n,
-                )?);
-                wire::write_words(&mut encoded, frame).map_err(|_| "encode remote residual")?;
-                frames.push((self.sequence, offset as u32, n));
-                offset += n as usize;
+        // Only validated replies release a credit. The independent pipe
+        // writer takes an owned frame before its input can be overwritten.
+        let count = rows.div_ceil(16) as u32;
+        let final_sequence = self
+            .sequence
+            .checked_add(count)
+            .ok_or("remote sequence exhausted")?;
+        let mut sent = 0;
+        let span = |i: u32| {
+            let first = i as usize * 16;
+            let n = 16.min(rows - first);
+            (
+                self.sequence + i + 1,
+                (pos + first) as u32,
+                n as u32,
+                first * STRIDE..(first + n) * STRIDE,
+            )
+        };
+        for retired in 0..count {
+            let limit = wire::window_end(count, retired, self.depth as u32)
+                .ok_or("invalid remote window")?;
+            while sent < limit {
+                let (seq, at, n, range) = span(sent);
+                let mut encoded = Vec::with_capacity(self.contract.request_size(n)?);
+                encoded.extend(self.contract.header(seq, at, n)?);
+                self.contract.write_residual(&mut encoded, &data[range])?;
+                self.io.send(encoded)?;
+                sent += 1;
             }
-            self.io.send(encoded)?;
-            for (frame, (seq, at, n)) in batch.chunks_mut(STRIDE * 16).zip(frames) {
-                let (next, features) = self.contract.parse(&self.io.read()?, seq, at, n)?;
-                if let Some(out) = taps.as_mut() {
-                    out.extend(features);
-                }
-                frame.copy_from_slice(&next);
+            let (seq, at, n, range) = span(retired);
+            let (next, features) = self.contract.parse(&self.io.read()?, seq, at, n)?;
+            if let Some(out) = taps.as_mut() {
+                out.extend(features);
             }
+            data[range].copy_from_slice(&next);
         }
+        self.sequence = final_sequence;
         self.rewinds += (self.end - pos) as u64;
-        self.end = offset;
+        self.end = pos + rows;
         self.rows += rows as u64;
         Ok(())
     }
@@ -237,8 +260,10 @@ pub(super) fn close(stages: &mut [Segment]) -> Result<Vec<Value>> {
             output.push(
                 json!({"first":c.first,"end":c.end,"tap_mask":c.mask,"frames":r.sequence,
                 "rows":r.rows,"rewound":r.rewinds,"discarded":r.end-retained,"retained":retained,
-                "feature_bytes":r.rows*u64::from(c.mask.count_ones())*wire::WIDTH as u64*4,
-                "depth":r.depth}),
+                "feature_bytes":r.rows*u64::from(c.mask.count_ones())*c.feature_format.bytes() as u64,
+                "feature_format":c.feature_format.label(),"link_format":c.link_format.label(),
+                "residual_bytes_each_way":r.rows*3*c.link_format.bytes() as u64,
+                "residual_only":c.residual_only,"depth":r.depth}),
             );
         }
     }
@@ -252,6 +277,45 @@ pub(crate) mod fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn feature_suppression_is_pinned_even_for_intervals_without_taps() {
+        for (first, end) in [(3, 38), (7, 12)] {
+            let c = Contract::new(first, end, &"ab".repeat(32)).unwrap();
+            assert!(c.with_mode(true, true).is_err());
+            let control = c.with_mode(true, false).unwrap();
+            assert_eq!(control.mask, 0);
+            let mut bytes = wire::words([0x33474452, c.layers(), 4096, wire::READY, 1, 0]);
+            bytes.extend(control.hello(64, 4));
+            assert!(admit(&bytes, c, 4096, 64, 2).is_err());
+            assert_eq!(admit(&bytes, control, 4096, 64, 2).unwrap(), 2);
+            bytes[24..].copy_from_slice(&c.hello(64, 4));
+            assert!(admit(&bytes, control, 4096, 64, 2).is_err());
+        }
+    }
+
+    #[test]
+    fn rolling_credit_never_exceeds_depth_or_crosses_a_coordinator_chunk() {
+        for total in 1..=16 {
+            for depth in 1..=128 {
+                let mut sent = 0;
+                for retired in 0..total {
+                    let next = wire::window_end(total, retired, depth).unwrap();
+                    assert!(retired < next && next <= total && next - retired <= depth);
+                    if retired == 0 {
+                        assert_eq!(next, depth.min(total));
+                    } else {
+                        assert_eq!(next - sent, u32::from(sent < total));
+                    }
+                    sent = next;
+                }
+                assert_eq!(sent, total);
+                assert!(wire::window_end(total, total, depth).is_none());
+            }
+        }
+        assert!(wire::window_end(17, 0, 1).is_none());
+        assert!(wire::window_end(1, 0, 0).is_none());
+        assert!(wire::window_end(1, 0, 129).is_none());
+    }
     #[test]
     fn require_exact_pins_window_flags_and_shape() {
         let c = Contract::new(3, 38, &"af".repeat(32)).unwrap();
