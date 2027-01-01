@@ -18,8 +18,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -44,23 +43,34 @@ struct Session {
     /// Codes of workers that have to take part. Others may.
     #[serde(default)]
     required: Vec<String>,
+    /// From older files, only to refuse it with a reason.
+    #[serde(default)]
+    layers_mib: Value,
 }
 
 const FAMILY: &str = "nano";
 /// So many starts in a row without success end this program.
 const TRIES: u32 = 5;
-/// A run of this length counts as a success.
+/// The same part may fail this often in a row while it loads. Then the cause
+/// stays, for example too little memory, and loading again only takes time.
+const LOADS: u32 = 2;
+/// An engine that answered for so long counts as a success.
 const STABLE: Duration = Duration::from_secs(60);
 /// A lost worker may come back for so long. Then others may take its layers.
 const AWAY: Duration = Duration::from_secs(30);
 const LOOK: Duration = Duration::from_secs(5);
 /// A worker whose part failed twice in this time isn't chosen again, if the
-/// others can hold all layers.
+/// others can hold all layers. The same counts for one that was lost `LOSSES`
+/// times, even if it came back each time.
+const LOSSES: usize = 3;
 const DOUBT: Duration = Duration::from_secs(10 * 60);
 
 impl Session {
     fn open(path: &Path) -> Result<Self> {
         let mut s: Self = state::load(path)?;
+        if !s.layers_mib.is_null() {
+            return Err("remove `layers_mib` from the session file. `budget_mib` of the stage's device now limits everything on this card except a drafter".into());
+        }
         s.engine.check()?;
         if let Some(name) = drafter(&s.serve["draft"])? {
             // The engine and the workers' links have to agree on it.
@@ -169,8 +179,25 @@ impl Chosen {
     /// The workers whose own links couldn't be opened again. Others may have
     /// lost theirs once at the same time, which says nothing about them.
     fn refusing<'a>(&'a self, broken: &Broken) -> impl Iterator<Item = &'a str> {
-        let broken: Vec<u32> = broken.lock().unwrap().iter().filter(|(_, n)| **n > 1).map(|(first, _)| *first).collect();
-        let of = self.ranges.iter().filter(move |r| broken.contains(&(r.first as u32)));
+        let broken: Vec<u32> = broken.lock().unwrap().down.iter().filter(|(_, n)| **n > 1).map(|(first, _)| *first).collect();
+        self.workers(broken)
+    }
+
+    /// The workers that were lost again and again.
+    fn failing<'a>(&'a self, broken: &Broken) -> impl Iterator<Item = &'a str> {
+        let often: Vec<u32> = {
+            let mut b = broken.lock().unwrap();
+            b.lost.retain(|_, of| {
+                of.retain(|t| t.elapsed() < DOUBT);
+                !of.is_empty()
+            });
+            b.lost.iter().filter(|(_, of)| of.len() >= LOSSES).map(|(first, _)| *first).collect()
+        };
+        self.workers(often)
+    }
+
+    fn workers(&self, firsts: Vec<u32>) -> impl Iterator<Item = &str> {
+        let of = self.ranges.iter().filter(move |r| firsts.contains(&(r.first as u32)));
         of.map(|r| self.all[r.worker].id.as_str())
     }
 }
@@ -302,11 +329,11 @@ fn file_digest(path: &Path) -> Result<String> {
 pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) -> Result<()> {
     let s = Session::open(path)?;
     let mut failures = 0;
+    let mut starts = Starts::default();
     let mut next = None;
     let doubts = Doubts::default();
     loop {
-        let began = Instant::now();
-        match once(&folder, &s, next.take(), &doubts, &mut stop).await {
+        match once(&folder, &s, next.take(), &doubts, &mut starts, &mut stop).await {
             Ok(None) => return Ok(()),
             Ok(chosen) => {
                 next = chosen;
@@ -316,7 +343,7 @@ pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) 
             Err(e) if e.is::<Final>() => return Err(e),
             Err(e) => {
                 eprintln!("moenet_session,failed,{e}");
-                failures = if began.elapsed() > STABLE { 1 } else { failures + 1 };
+                failures = if starts.stable() { 1 } else { failures + 1 };
                 if failures >= TRIES {
                     return Err(format!("{TRIES} starts in a row failed, the last one: {e}").into());
                 }
@@ -330,6 +357,37 @@ pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) 
     }
 }
 
+/// What earlier starts tell about the next one.
+#[derive(Default)]
+struct Starts {
+    /// Failures while loading since an engine last served, by the worker
+    /// whose part it was. None is this machine.
+    loads: HashMap<Option<String>, u32>,
+    /// When the last engine began to serve.
+    serving: Option<Instant>,
+}
+
+impl Starts {
+    /// The time for loading doesn't count, or a large model that never loads
+    /// would be tried for ever.
+    fn stable(&self) -> bool {
+        self.serving.is_some_and(|t| t.elapsed() > STABLE)
+    }
+
+    fn ended(&mut self, serving: Option<Instant>, part: Option<&str>) {
+        self.serving = serving;
+        if serving.is_some() {
+            self.loads.clear();
+        } else {
+            *self.loads.entry(part.map(Into::into)).or_default() += 1;
+        }
+    }
+
+    fn hopeless(&self, part: Option<&str>) -> bool {
+        self.loads.get(&part.map(Into::into)).is_some_and(|n| *n >= LOADS)
+    }
+}
+
 /// None after the owner's stop, or the chain for the next engine. An engine
 /// that ends by itself is an error.
 async fn once(
@@ -337,6 +395,7 @@ async fn once(
     s: &Session,
     next: Option<Chosen>,
     doubts: &Doubts,
+    starts: &mut Starts,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Option<Chosen>> {
     let chosen = match next {
@@ -346,6 +405,11 @@ async fn once(
             _ = stop.wait_for(|s| *s) => return Ok(None),
         },
     };
+    // `prepare` has left it out if it could.
+    if let Some(id) = chosen.ranges.iter().map(|r| &chosen.all[r.worker].id).find(|id| starts.hopeless(Some(id))) {
+        return Err(Final(format!("the part of worker {id} failed {LOADS} times while it loaded, and no chain without it is possible. Its log says why. Too little free memory on its card is one cause")).into());
+    }
+    starts.serving = None;
     let config = write(folder, s, &chosen)?;
     let mut engine = Command::new(&s.engine.file);
     // Ctrl-C in a terminal is for this program only.
@@ -363,17 +427,21 @@ async fn once(
     let stdin = child.stdin.take();
     let log = child.stderr.take().ok_or("no log from the engine")?;
     let broken = Arc::new(Broken::default());
-    let serving = Arc::new(AtomicBool::new(false));
+    let serving = Arc::new(OnceLock::new());
     let failed = Arc::new(Mutex::new(None));
     let log = tokio::spawn(follow(log, broken.clone(), failed.clone(), serving.clone()));
     let next = tokio::select! {
         r = child.wait() => {
             let _ = timeout(Duration::from_secs(5), log).await;
             let mut why = format!("the engine ended with {}", r?);
-            if !serving.load(Ordering::Relaxed) {
-                if let Some(id) = &*failed.lock().unwrap() {
-                    doubts.add(id, 1);
+            let failed: Option<String> = failed.lock().unwrap().take();
+            starts.ended(serving.get().copied(), failed.as_deref());
+            if serving.get().is_none() {
+                if let Some(id) = failed {
+                    doubts.add(&id, 1);
                     why += &format!(", because the part of worker {id} failed. Its log says why");
+                } else if starts.hopeless(None) {
+                    return Err(Final(format!("{why} {LOADS} times while it loaded. Its last lines say why")).into());
                 }
             }
             return Err(why.into());
@@ -381,7 +449,7 @@ async fn once(
         _ = stop.wait_for(|s| *s) => None,
         c = replacement(folder, s, &chosen, &broken, doubts) => Some(c),
     };
-    let serving = serving.load(Ordering::Relaxed);
+    let serving = serving.get().is_some();
     if !finish(&mut child, stdin, serving).await? {
         // After a lost worker, and while it loads, an engine often can't end
         // without an error. It has ended, and that is enough here.
@@ -395,13 +463,35 @@ async fn once(
     Ok(next)
 }
 
-/// The ranges whose links are down, by their first block. The number counts
-/// the engine's messages about it since the link last worked.
-type Broken = Mutex<BTreeMap<u32, u32>>;
+/// What the engine said about its links, by the first block of their range.
+type Broken = Mutex<Troubles>;
 
-/// Ends only with another chain, for a worker that was lost and stays away or
-/// refuses its part now. Until then the engine keeps its layers, and uses the
-/// old links again once it can.
+#[derive(Default)]
+struct Troubles {
+    /// The links that are down. The number counts the messages about it since
+    /// the link last worked.
+    down: BTreeMap<u32, u32>,
+    /// When links that had worked were lost.
+    lost: BTreeMap<u32, Vec<Instant>>,
+}
+
+impl Troubles {
+    fn lost(&mut self, first: u32) {
+        let n = self.down.entry(first).or_default();
+        *n += 1;
+        if *n == 1 {
+            self.lost.entry(first).or_default().push(Instant::now());
+        }
+    }
+
+    fn back(&mut self, first: u32) {
+        self.down.remove(&first);
+    }
+}
+
+/// Ends only with another chain, for a worker that was lost and stays away,
+/// refuses its part now, or was lost again and again. Until then the engine
+/// keeps its layers, and uses the old links again once it can.
 async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broken, doubts: &Doubts) -> Chosen {
     let mut since = None;
     let (mut said, mut pause) = (String::new(), LOOK);
@@ -410,15 +500,18 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
         // The engine opens links only for a request. So the first message
         // says that a link ended. Another one says that for 30 s it couldn't
         // open it again, whether the worker is connected or not.
-        if broken.lock().unwrap().is_empty() {
+        // A worker that always comes back and fails again is connected most of
+        // the time, so its losses are counted too.
+        let failing: Vec<&str> = chosen.failing(broken).collect();
+        if failing.is_empty() && broken.lock().unwrap().down.is_empty() {
             since = None;
             continue;
         }
-        let refusing: Vec<&str> = chosen.refusing(broken).collect();
+        let blamed: Vec<&str> = chosen.refusing(broken).chain(failing.iter().copied()).collect();
         match all_here(folder, chosen).await {
-            Ok(true) if !refusing.is_empty() => {
+            Ok(true) if !blamed.is_empty() => {
                 since = None;
-                refusing.iter().filter(|id| !doubts.about(id)).for_each(|id| doubts.add(id, 2));
+                blamed.iter().filter(|id| !doubts.about(id)).for_each(|id| doubts.add(id, 2));
             }
             Ok(true) => {
                 since = None;
@@ -428,6 +521,17 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             _ => continue,
         }
         match prepare(folder, s, &chosen.all, doubts).await {
+            // With fewer layers, a worker that refuses its part may take it.
+            // One that fails again and again wouldn't get better. Another
+            // worker may only be connecting again, so this looks a few times.
+            Ok(c) if failing.iter().any(|id| c.ranges.iter().any(|r| c.all[r.worker].id == *id)) => {
+                eprintln!("moenet_waiting,there is no chain without worker {} now", failing.join(" and "));
+                if pause < AWAY {
+                    pause = (pause * 2).min(AWAY);
+                    continue;
+                }
+                pause = LOOK;
+            }
             // Loading everything again for the same chain helps nobody.
             Ok(c) if c.chain() != chosen.chain() => return c,
             Ok(_) => eprintln!("moenet_waiting,there is no better chain than the present one"),
@@ -444,7 +548,9 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             }
         }
         since = None;
-        broken.lock().unwrap().values_mut().for_each(|n| *n = 1);
+        let mut b = broken.lock().unwrap();
+        b.down.values_mut().for_each(|n| *n = 1);
+        b.lost.clear();
     }
 }
 
@@ -483,7 +589,7 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
     let plan = choose(true).or_else(|_| choose(false))?;
     for c in all.iter().filter(|c| doubts.about(&c.id)) {
         let used = plan.ranges.iter().any(|r| all[r.worker].id == c.id);
-        eprintln!("moenet_doubt,{},its part failed twice,{}", c.id, if used { "used" } else { "left out" });
+        eprintln!("moenet_doubt,{},its part failed repeatedly,{}", c.id, if used { "used" } else { "left out" });
     }
     for r in &plan.ranges {
         eprintln!("moenet_range,{},{},{}", all[r.worker].id, r.first, r.end);
@@ -513,7 +619,7 @@ async fn follow(
     log: impl tokio::io::AsyncRead + Unpin,
     broken: Arc<Broken>,
     failed: Arc<Mutex<Option<String>>>,
-    serving: Arc<AtomicBool>,
+    serving: Arc<OnceLock<Instant>>,
 ) {
     let mut log = BufReader::new(log);
     let mut line = vec![];
@@ -521,14 +627,14 @@ async fn follow(
         let text = String::from_utf8_lossy(&line);
         eprintln!("{}", text.trim_end());
         if let Some(address) = text.strip_prefix("serving,") {
-            serving.store(true, Ordering::Relaxed);
+            serving.get_or_init(Instant::now);
             eprintln!("moenet_serving,{}", address.trim_end());
         }
         let first = |s: &str| s.split(',').next().and_then(|n| n.trim_end().parse().ok());
         if let Some(first) = text.strip_prefix("remote_lost,").and_then(first) {
-            *broken.lock().unwrap().entry(first).or_default() += 1;
+            broken.lock().unwrap().lost(first);
         } else if let Some(first) = text.strip_prefix("remote_back,").and_then(first) {
-            broken.lock().unwrap().remove(&first);
+            broken.lock().unwrap().back(first);
         } else if let Some(id) = text.strip_prefix(link::PART).and_then(|t| t.split(',').next()) {
             // The engine ends after the first one, and that breaks the others.
             failed.lock().unwrap().get_or_insert_with(|| id.into());
@@ -548,6 +654,25 @@ fn a_worker_is_doubted_after_two_failures() {
 }
 
 #[test]
+fn a_part_that_never_loads_ends_the_session() {
+    let mut s = Starts::default();
+    for part in [None, Some("a")] {
+        s.ended(None, part);
+        assert!(!s.hopeless(part) && !s.stable());
+        s.ended(None, part);
+        // Also after a long time, because only serving counts.
+        assert!(s.hopeless(part) && !s.stable());
+    }
+    assert!(!s.hopeless(Some("b")));
+    s.ended(Some(Instant::now()), None);
+    assert!(!s.hopeless(None) && !s.hopeless(Some("a")) && !s.stable());
+    if let Some(t) = Instant::now().checked_sub(2 * STABLE) {
+        s.ended(Some(t), None);
+        assert!(s.stable());
+    }
+}
+
+#[test]
 fn only_a_range_that_failed_twice_counts() {
     let worker = |id: &str| Candidate {
         id: id.into(),
@@ -558,8 +683,27 @@ fn only_a_range_that_failed_twice_counts() {
     let ranges = vec![plan::Range { worker: 1, first: 3, end: 17 }, plan::Range { worker: 0, first: 17, end: 38 }];
     let chosen = Chosen { all: vec![worker("a"), worker("b")], ranges };
     for (counts, want) in [(vec![], vec![]), (vec![(3, 1), (17, 1)], vec![]), (vec![(3, 1), (17, 2)], vec!["a"]), (vec![(3, 3), (17, 2)], vec!["b", "a"])] {
-        let broken = Mutex::new(counts.into_iter().collect());
+        let broken = Mutex::new(Troubles { down: counts.into_iter().collect(), ..Default::default() });
         assert_eq!(chosen.refusing(&broken).collect::<Vec<_>>(), want);
+    }
+    // One that came back each time. Repeated messages about one loss, and
+    // losses long ago, don't count.
+    let broken = Broken::default();
+    let lose = |first, times| {
+        for _ in 0..times {
+            broken.lock().unwrap().lost(first);
+            broken.lock().unwrap().lost(first);
+            broken.lock().unwrap().back(first);
+        }
+    };
+    lose(3, 2);
+    lose(17, 2);
+    assert_eq!(chosen.failing(&broken).count(), 0);
+    lose(17, 1);
+    assert_eq!(chosen.failing(&broken).collect::<Vec<_>>(), ["a"]);
+    if let Some(old) = Instant::now().checked_sub(DOUBT) {
+        broken.lock().unwrap().lost.get_mut(&17).unwrap()[0] = old;
+        assert_eq!(chosen.failing(&broken).count(), 0);
     }
 }
 
