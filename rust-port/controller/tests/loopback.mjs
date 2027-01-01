@@ -625,12 +625,12 @@ const cases = {
     running.push(work(states[2], {args: allow(2, {model: {file: model, sha256: '1'.repeat(64)}})}));
     for (const id of ids) await ready(s, id);
 
-    const plan = ({device = {}, ...change} = {}) => {
+    const plan = ({device = {}, pipeline, ...change} = {}) => {
       const file = folder('session') + '.json';
       writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha},
         layer_ms: {prompt: 0.8, answer: 0.6}, network: 'wan', timeout_ms: 15_000, skip_selftest: true, required: ids.slice(0, 2),
         serve: {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
-          stages: [{first: 0, end: 40, device: {budget_mib: 22_000, ...device}}]}, listen: '127.0.0.1:1'}, ...change}));
+          stages: [{first: 0, end: 40, device: {budget_mib: 22_000, ...device}}]}, listen: '127.0.0.1:1', pipeline}, ...change}));
       return start('session', '--state', s.state, '--plan', file);
     };
     // The same bytes everywhere, and nothing private in them.
@@ -917,7 +917,8 @@ const cases = {
     set();
     for (const id of ids) await ready(s, id);
     const fast = ({log}) => log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).some(l => l.includes(ids[2]));
-    run = plan({required: []});
+    // One tile on the way at a time. With more, all three workers may take part.
+    run = plan({required: [], pipeline: 1});
     await run.line('moenet_serving,');
     assert.ok(fast(run), 'the fast worker takes part: ' + run.log.join('\n'));
     const [[, from], [healthy]] = run.log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).map(l => l.split(',').slice(1))
