@@ -844,6 +844,14 @@ impl Loaded {
                 rule.as_mut().map(|r| (r, &[][..])),
             )?[0],
         };
+        // Shows whether saved rows give the same bits as a full read.
+        #[cfg(feature = "qualification")]
+        if std::env::var_os("MOENET_TEST_ROW").is_some() {
+            let row = &residual[residual.len() - stride..];
+            let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let sum = Sha256::digest(bytes);
+            eprintln!("prompt_row,{pos},{sum:x}");
+        }
         let prefilled = start.elapsed();
         let mut decode_logits = Sha256::new();
         if audit {
