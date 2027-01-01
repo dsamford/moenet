@@ -73,6 +73,11 @@ impl Sock {
         self.left = usize::MAX;
     }
 
+    /// This machine's address on this connection.
+    pub fn here(&self) -> Option<IpAddr> {
+        Some(self.tcp.as_ref()?.local_addr().ok()?.ip())
+    }
+
     pub fn move_here(&mut self) -> Result<()> {
         let tcp = self.tcp.take().ok_or("no socket")?.into_std()?;
         self.tcp = Some(TcpStream::from_std(tcp)?);

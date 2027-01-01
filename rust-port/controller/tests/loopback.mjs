@@ -735,6 +735,100 @@ const cases = {
     await new Promise(r => proxy.close(r));
   },
 
+  async 'local or internet, and bandwidth limits'() {
+    const e = engine('echo'), s = await serve(folder('server')), worker = folder('worker'), id = await enrol(s, worker);
+    const rules = (state, ...flags) => run('links', '--state', state, ...flags);
+    const seen = async () => {
+      let l;
+      await until(async () => (l = JSON.parse((await rules(s.state)).match(/^\[[^]*/m)[0]).find(l => l.id === id))?.agreed, 'no class');
+      return l;
+    };
+    // The program reads its rules when it starts.
+    let w = work(worker, e), here = s;
+    await ready(here, id);
+    const first = await seen();
+    // A very busy computer needs more than 5 ms. Then both say internet.
+    if (first.here === 'private-near' && first.there === 'private-near') assert.deepEqual([first.class, first.formats.prompt], ['local', 'float32']);
+    const both = async (reason, text) => {
+      const l = await seen(), log = new RegExp('^moenet_link,[0-9a-f]{32},' + text, 'i');
+      assert.deepEqual([l.class, l.there], [text.toLowerCase(), reason]);
+      await until(() => w.log.some(x => log.test(x)) && here.log.some(x => log.test(x)), 'the same class on both sides');
+      assert.ok(![...w.log, ...here.log].some(x => x.startsWith('moenet_link,') && x.includes('127.0')));
+    };
+    const again = async (state, ...flags) => {
+      await rules(state, ...flags);
+      w.kill('SIGTERM');
+      const r = await w.done;
+      assert.equal(r.code, 0, r.log);
+      await here.stop();
+      here = await serve(s.state, s.port);
+      w = work(worker, e);
+      await ready(here, id);
+    };
+    // The worker's owner says internet, and the coordinator can't change that.
+    await rules(s.state, '--local', id);
+    await again(worker, '--internet', 'all', '--internet-mbps', '50');
+    await both('peer', 'Internet');
+    assert.equal((await seen()).formats.answer, 'int8');
+    // The echo is limited, the way to the worker isn't.
+    const l = await link(here, id, e, {timeout_ms: 60_000}), all = Buffer.alloc(12_000_000, 7);
+    let n = 0, from, to;
+    await new Promise(done => {
+      l.p.stdout.on('data', b => {
+        // The first part fills buffers.
+        if (n < 2_000_000 && n + b.length >= 2_000_000) from = [performance.now(), n + b.length];
+        n += b.length;
+        to = [performance.now(), n];
+        if (n === all.length + greeting.length) done();
+      });
+      l.p.stdin.end(all);
+    });
+    assert.equal((await l.done).code, 0);
+    const payload = (to[1] - from[1]) * 8 / 1000 / (to[0] - from[0]), line = payload * (16384 + 22 + 52 * 12) / 16384;
+    console.log('  limit 50 Mbit/s: ' + payload.toFixed(1) + ' of payload, ' + line.toFixed(1) + ' on the line');
+    assert.ok(line < 52.5 && line > 35, line);
+    // A full budget doesn't hold up the end. At 1 Mbit/s the rest would take a minute.
+    const stop = async mbps => {
+      await again(worker, '--internet-mbps', mbps);
+      const l = await link(here, id, e, {timeout_ms: 60_000});
+      let n = 0;
+      l.p.stdout.on('data', b => { n += b.length; });
+      l.p.stdin.write(Buffer.alloc(8_000_000));
+      await until(() => n > greeting.length, 'an echo');
+      await delay(1000);
+      const t = performance.now();
+      w.kill('SIGTERM');
+      assert.equal((await l.done).code, 1);
+      const ms = performance.now() - t;
+      assert.equal((await w.done).code, 0);
+      w = work(worker, e);
+      await ready(here, id);
+      return ms;
+    };
+    const free = await stop('auto'), full = await stop('1');
+    console.log('  stopped after ' + full.toFixed(0) + ' ms with a full budget, ' + free.toFixed(0) + ' ms without a limit');
+    assert.ok(full < free + 300);
+    // Without the worker's rule the coordinator's counts.
+    await again(worker, '--internet', 'auto', '--internet-mbps', 'auto');
+    assert.equal((await seen()).class, 'local');
+    for (const bad of [['--internet-mbps', '0'], ['--local', 'x'], ['--internet', '10.0.0.0/40'], ['--color', 'red']])
+      assert.equal((await start('links', '--state', worker, ...bad).done).code, 1);
+    // A hostile worker: notes out of their order end the connection.
+    w.kill('SIGTERM');
+    await w.done;
+    const m = member(worker);
+    for (const bad of [{pong: 7}, {ping: 1}, {view: {class: 'local', reason: 'public-address'}}, {view: {class: 'local', reason: 'peer', note: 'x'}}]) {
+      const t = await dial(s, 'moenet-tunnel/3', loginOptions(m));
+      t.send({proof: loginProof(t, m), purpose: 'notes'});
+      assert.ok((await t.next()).accepted);
+      assert.deepEqual(await t.next(), {module: 'class', body: {ping: 0}});
+      t.send({module: 'class', body: bad});
+      await t.closed();
+    }
+    assert.equal((await here.list()).workers.length, 1);
+    await here.stop();
+  },
+
   async 'a flood of handshakes slows nobody down'() {
     const e = engine('echo'), s = await serve(folder('server')), worker = folder('worker'), moved = folder('worker');
     const id = await enrol(s, worker), other = await enrol(s, moved, 'gpu-2');
