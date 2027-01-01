@@ -1,6 +1,10 @@
 //! `moenet-check`: does `moenet-net` work on this computer? Needs no card, no
 //! model and no internet, and opens only ports on 127.0.0.1. Everything is in
 //! a temporary folder. moenet-check [MOENET-NET]   (default: next to it)
+//!
+//! moenet-check card MOENET-GPU PLAN.json [TIMES]   stops the real engine at
+//! TIMES moments of a prompt and of an answer (default 20 each) and looks for
+//! driver faults. PLAN is one for `moenet-gpu run` that starts at block 0.
 #[path = "../../transport/tests/stop.rs"]
 mod stop;
 
@@ -306,8 +310,116 @@ fn rights(net: &Net, worker: &str) {
     println!("ok  a state folder that others may read is refused");
 }
 
+/// Runs the plan with its first `rows` tokens, and gives the time and the
+/// digest of the result.
+fn complete(gpu: &Path, root: &Path, plan: &Value, rows: usize) -> (Duration, String) {
+    let (file, out) = (root.join("whole.json"), root.join("whole.f32"));
+    let mut plan = plan.clone();
+    plan["tokens"].as_array_mut().unwrap().truncate(rows);
+    fs::write(&file, plan.to_string()).unwrap();
+    let at = Instant::now();
+    let r = Command::new(gpu).arg("run").args([&file, &out]).stdin(Stdio::null()).output().unwrap();
+    assert!(r.status.success(), "the engine failed: {}", String::from_utf8_lossy(&r.stderr));
+    let (took, mut hash) = (at.elapsed(), Sha256::new());
+    let (mut f, mut b) = (fs::File::open(&out).unwrap(), vec![0; 1 << 20]);
+    loop {
+        match f.read(&mut b).unwrap() {
+            0 => break,
+            n => hash.update(&b[..n]),
+        }
+    }
+    drop(f);
+    fs::remove_file(out).unwrap();
+    (took, hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Driver faults since `start`. None if this system can't tell.
+fn faults(start: Instant) -> Option<String> {
+    if !cfg!(windows) || wine() {
+        return None;
+    }
+    // 4101 is "the display driver stopped responding". nvlddmkm is NVIDIA's.
+    let ms = start.elapsed().as_millis() + 1000;
+    let q = format!("/q:*[System[(Provider[@Name='nvlddmkm'] or EventID=4101) and TimeCreated[timediff(@SystemTime) <= {ms}]]]");
+    let exe = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\wevtutil.exe");
+    let r = Command::new(exe).args(["qe", "System", &q, "/c:20", "/f:text"]).output().unwrap();
+    assert!(r.status.success(), "wevtutil failed");
+    Some(String::from_utf8_lossy(&r.stdout).trim().into())
+}
+
+async fn card(gpu: &Path, plan: &Path, times: u32, root: &Path) {
+    let start = Instant::now();
+    let base: Value = serde_json::from_str(&fs::read_to_string(plan).unwrap()).unwrap();
+    assert!(base.get("input").is_none(), "use a plan that starts at block 0, without input");
+    for (name, tile) in [("prompt", base["tile"].as_u64().unwrap() as usize), ("answer", 4)] {
+        let mut plan = base.clone();
+        plan["tile"] = tile.into();
+        let all = plan["tokens"].as_array().unwrap().len();
+        let (load, _) = complete(gpu, root, &plan, tile);
+        let (whole, digest) = complete(gpu, root, &plan, all);
+        println!("{name}: {tile} rows per batch, {load:.1?} with one batch, {whole:.1?} with all");
+        let work = whole.saturating_sub(load);
+        assert!(work > Duration::from_secs(1), "too short, give the plan more tokens");
+        let (file, out) = (root.join("stop.json"), root.join("stop.f32"));
+        fs::write(&file, plan.to_string()).unwrap();
+        let (mut longest, mut late) = (Duration::ZERO, 0);
+        for i in 0..times {
+            let _ = fs::remove_file(&out);
+            let mut c = tokio::process::Command::new(gpu);
+            c.arg("run").args([&file, &out]).stdin(Stdio::piped()).stderr(Stdio::piped());
+            let stop = moenet_transport::stop::engine(&mut c).unwrap();
+            let mut child = c.spawn().unwrap();
+            let mut log = child.stderr.take().unwrap();
+            tokio::time::sleep(load + work.mul_f64(0.9 * (f64::from(i) + 0.5) / f64::from(times))).await;
+            let at = Instant::now();
+            stop.ask(&child).unwrap();
+            let status = tokio::time::timeout(Duration::from_secs(60), child.wait()).await;
+            let status = status.unwrap_or_else(|_| panic!("stop {i}: still works after 60 s (process {:?})", child.id())).unwrap();
+            longest = longest.max(at.elapsed());
+            let mut text = String::new();
+            tokio::io::AsyncReadExt::read_to_string(&mut log, &mut text).await.unwrap();
+            if status.success() {
+                late += 1;
+            } else {
+                assert!(text.contains("stopped at safe boundary"), "stop {i}: {status} {text}");
+            }
+        }
+        let _ = fs::remove_file(&out);
+        assert!(late * 4 <= times, "{late} of {times} runs ended before their stop");
+        let (_, again) = complete(gpu, root, &plan, all);
+        assert!(again == digest, "the card calculates something else after the stops");
+        println!("ok  {} stops during the {name}, longest {longest:.1?}, {late} came too late, same result afterwards", times - late);
+    }
+    match faults(start) {
+        None => println!("SKIPPED  driver messages. Look at the kernel log"),
+        Some(t) if t.is_empty() => println!("ok  no message from the display driver"),
+        Some(t) => panic!("driver messages:\n{t}"),
+    }
+}
+
+/// `run` of the stand-in engine, to test the test above.
+fn run(plan: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    stop::lifetime::start()?;
+    let plan: Value = serde_json::from_str(&fs::read_to_string(plan)?)?;
+    let mut f = fs::File::create_new(out)?;
+    thread::sleep(Duration::from_millis(300));
+    for t in plan["tokens"].as_array().unwrap().chunks(plan["tile"].as_u64().unwrap() as usize) {
+        stop::lifetime::boundary()?;
+        thread::sleep(Duration::from_millis(5));
+        write!(f, "{t:?}")?;
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == "run") {
+        if let Err(e) = run(args[2].as_ref(), args[3].as_ref()) {
+            eprintln!("engine: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.get(1).is_some_and(|a| a == "prefill") {
         if let Err(e) = stop::engine(args[2].as_ref()) {
             eprintln!("engine: {e}");
@@ -324,14 +436,25 @@ fn main() {
         // Ctrl-Break needs a console. SAFETY: no arguments. Fails if there is one.
         unsafe { AllocConsole() };
     }
-    let exe = args.get(1).map(PathBuf::from).or_else(|| option_env!("CARGO_BIN_EXE_moenet-net").map(PathBuf::from).filter(|p| p.exists()));
-    let exe = exe.unwrap_or_else(|| std::env::current_exe().unwrap().with_file_name(format!("moenet-net{}", std::env::consts::EXE_SUFFIX)));
     let root = std::env::temp_dir().join(format!("moenet-check-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir(&root).unwrap();
     println!("moenet-check on {} {}", std::env::consts::OS, std::env::consts::ARCH);
-    sessions(&Net { exe: std::path::absolute(exe).unwrap(), root: root.clone() });
-    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(stop::tests());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    if args.get(1).is_some_and(|a| a == "card") {
+        let times = args.get(4).map_or(20, |n| n.to_str().unwrap().parse().unwrap());
+        rt.block_on(card(args[2].as_ref(), args[3].as_ref(), times, &root));
+    } else {
+        let exe = args.get(1).map(PathBuf::from).or_else(|| option_env!("CARGO_BIN_EXE_moenet-net").map(PathBuf::from).filter(|p| p.exists()));
+        let exe = exe.unwrap_or_else(|| std::env::current_exe().unwrap().with_file_name(format!("moenet-net{}", std::env::consts::EXE_SUFFIX)));
+        sessions(&Net { exe: std::path::absolute(exe).unwrap(), root: root.clone() });
+        rt.block_on(stop::tests());
+        // The card test, with this program in the engine's place.
+        let plan = root.join("plan.json");
+        let tokens: Vec<u32> = (0..1200).collect();
+        fs::write(&plan, json!({"tile": 4, "tokens": tokens}).to_string()).unwrap();
+        rt.block_on(card(&std::env::current_exe().unwrap(), &plan, 3, &root));
+    }
     fs::remove_dir_all(root).unwrap();
     println!("ALL PASSED");
 }

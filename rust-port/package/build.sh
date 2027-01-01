@@ -3,6 +3,7 @@
 # source gives the same files. Needs Docker, no card, and the internet once
 # for the tools and the locked crates.
 #   rust-port/package/build.sh [OUTPUT_DIR]     default: .cache/packages
+#   COMMIT     the source isn't in Git, but is this commit
 #   CPUS       limit for a shared machine
 #   SYSTEMS    default: "windows-x64 linux-x64"
 #   FEATURES_WINDOWS, FEATURES_LINUX   of the engine
@@ -18,6 +19,13 @@ if [[ -z ${COMMIT:-} && -n $(git -C "$source" status --porcelain -- rust-port) ]
 fi
 cache=${CACHE:-$source/.cache/package-build}
 mkdir -p "$cache/cargo" "$cache/target"
+# The commit itself, whatever changes in the working folder meanwhile.
+if [[ -z ${COMMIT:-} ]]; then
+    rm -rf "$cache/source"
+    mkdir "$cache/source"
+    git -C "$source" archive "$commit" | tar -x -C "$cache/source"
+    source=$cache/source
+fi
 docker build -t moenet-native-build - < "$source/runtime/backend/linux.Dockerfile"
 docker build -t moenet-rust-package - < "$here/Dockerfile"
 inside() {

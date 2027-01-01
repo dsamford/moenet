@@ -2,7 +2,7 @@
 //! this program with other arguments. It uses the real engine's `lifetime.rs`
 //! and writes down where each batch starts and ends. No card.
 #[path = "../../native-worker/src/lifetime.rs"]
-mod lifetime;
+pub mod lifetime;
 
 use moenet_transport::{relay, stop, worker, Worker};
 use std::{
@@ -122,8 +122,9 @@ pub async fn tests() {
         println!("after its end: {why}, {} batches", other.batches());
         assert!(other.batches() > 0);
 
-        std::env::set_var("MOENET_STOP_EVENT", "Local\\moenet-stop-missing");
-        let status = Command::new(std::env::current_exe().unwrap()).arg("prefill").arg(other.plan()).status().await;
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.env("MOENET_STOP_EVENT", "Local\\moenet-stop-missing").arg("prefill").arg(other.plan());
+        let status = c.status().await;
         assert!(!status.unwrap().success(), "an engine without its stop event must not start");
     }
     println!("stop: ok");
