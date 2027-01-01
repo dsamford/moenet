@@ -105,7 +105,7 @@ pub async fn check(folder: &Path, s: Subject<'_>, stop: watch::Receiver<bool>) -
         return passed(p);
     }
     let began = Instant::now();
-    eprintln!("moenet_selftest,{},first use with this version. It takes a minute or two, 4 GiB on the card and 6 GiB of memory. It covers short contexts only, up to {} rows", text("product"), ROWS);
+    eprintln!("moenet_selftest,{},first use with this version. It takes up to three minutes, longer with a slow disk, about 2 GiB on the card and 5 GiB of memory. It covers short contexts only, up to {} rows", text("product"), ROWS);
     let pass = match examine(&dir, &s, stop).await {
         Ok(Some(p)) => p,
         Ok(None) => return Ok(None),
