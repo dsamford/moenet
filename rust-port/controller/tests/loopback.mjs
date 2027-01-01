@@ -665,6 +665,25 @@ const cases = {
     await refused(await ask({}), /missing or full/);
     assert.equal(events().filter(e => e.start).length, before + 1);
 
+    // A fast worker with a good offer whose engine fails at every start.
+    for (const c of cards.cards) c.free = 32 * GiB;
+    cards.cards[0].pci = '0000:00:00.0';
+    cards.broken = 2;
+    set();
+    running[2].kill('SIGTERM');
+    assert.equal((await running[2].done).code, 0);
+    running[2] = work(states[2], {args: allow(2, {layer_ms: {prompt: 0.1, answer: 0.1}})});
+    for (const id of ids) await ready(s, id);
+    run = plan({required: []});
+    await run.line('moenet_serving,');
+    assert.match(run.log.join('\n'), new RegExp('moenet_doubt,' + ids[2] + ',its part failed twice,left out'));
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+    // If it has to take part, the reason names it.
+    const named = await plan({required: [ids[2]]}).done;
+    assert.equal(named.code, 1);
+    assert.match(named.log, new RegExp(`5 starts in a row failed, the last one: .*the part of worker ${ids[2]} failed`));
+
     // Sessions that can't work end with a reason.
     for (const [change, why] of [[{layers_mib: 2000}, /5 starts in a row/], [{engine: {file: process.execPath, sha256: '4'.repeat(64)}}, /missing or changed/],
       [{serve: {remote: []}}, /must not contain/], [{network: 'x'}, /invalid network/], [{timeout_ms: 5}, /between 1000/]])

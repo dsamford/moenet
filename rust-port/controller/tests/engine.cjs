@@ -37,6 +37,8 @@ async function prefill(file) {
   if (a.mode) return require('./mock.cjs');
   appendFileSync('events', JSON.stringify({start: a}) + '\n');
   const {first, end, device} = a.stage;
+  // Like a damaged model file.
+  if (json('cards.json').broken === device.index) throw Error('invalid tensor');
   assert.equal(a.prompt_tokens, 0);
   assert.equal(a.rows, 16);
   assert.ok(device.budget_mib > 0);
