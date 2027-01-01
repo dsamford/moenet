@@ -43,7 +43,7 @@ async function prefill(file) {
   assert.equal(a.prompt_tokens, 0);
   assert.equal(a.rows, 16);
   assert.ok(device.budget_mib > 0);
-  assert.equal(device.path, 'auto'); // without it, the engine takes its slow portable kernels
+  assert.ok(['auto', 'direct'].includes(device.path)); // without it, the engine takes its slow portable kernels
   process.stdout.write(Buffer.concat([words(0x33474452, count(first, end), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
     words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0), Buffer.from(a.dflash2_target_sha256, 'hex')]));
   const read = reader(process.stdin);
@@ -150,8 +150,11 @@ if (command === 'probe') {
 } else if (command === 'reach') {
   const q = JSON.parse(readFileSync(0, 'utf8'));
   assert.ok(q.shards.every(isAbsolute) && q.rollback === 7);
-  const most = Math.max(Math.floor((q.stage.device.budget_mib - 1024) / 1700), 0);
-  const ends = ROUTED.map((_, l) => Math.min(l + most, 28));
+  // The coordinator's card also holds the blocks around the routed layers.
+  const room = q.stage.device.budget_mib - (q.whole ? 7024 : 1024);
+  assert.ok(!q.whole || room >= 0, 'insufficient device budget');
+  const most = Math.max(Math.floor(room / 1700), 0);
+  const ends = ROUTED.map((_, l) => q.whole && l ? l : Math.min(l + most, 28));
   console.log(JSON.stringify({reach: q.capacities.flatMap(capacity => q.rows.map(rows => ({capacity, rows, ends})))}));
 } else if (command === 'version') {
   const {session} = json('cards.json');

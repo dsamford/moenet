@@ -88,21 +88,21 @@ Instead of one fixed plan, a worker's owner can set limits, and the coordinator 
  "capacity":65536,"available_mib":8192,"layer_ms":{"prompt":0.8,"answer":0.6}}
 ```
 
-Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is the largest context that this worker accepts. `layer_ms` is optional: the time of one layer for 16 prompt rows, and for a short batch of an answer. Three more limits are optional and go to the engine, see [SERVICE.md](../SERVICE.md): `tile_rows` (512 here), `states_mib` and `chats_mib`. With `"chats_mib":0`, this worker keeps no waiting chats, and then no machine of the session does. The coordinator learns the product name, the usable memory, the context, these times, which layers fit, and the SHA-256 values. It never learns paths or the PCI address.
+Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is the largest context that this worker accepts. `layer_ms` is optional: the time of one layer for 16 prompt rows, and for a short batch of an answer. `paths` in `device` is optional too and lists the kernels that a coordinator may ask for, `["auto"]` if it is missing. Three more limits are optional and go to the engine, see [SERVICE.md](../SERVICE.md): `tile_rows` (512 here), `states_mib` and `chats_mib`. With `"chats_mib":0`, this worker keeps no waiting chats, and then no machine of the session does. The coordinator learns the product name, the usable memory, the context, these times, which layers fit, and the SHA-256 values. It never learns paths or the PCI address.
 
 **On the coordinator,** with `serve` running, `moenet-net session --state DIR --plan SESSION.json`:
 
 ```json
 {"engine":{"file":"/opt/moenet/moenet-gpu","sha256":"..."},
  "serve":{"plan":{"family":"nano","capacity":65536,"stages":[...]},"listen":"127.0.0.1:8600"},
- "layers_mib":14000,"layer_ms":{"prompt":0.8,"answer":0.6},"network":"wan","timeout_ms":300000,
+ "layer_ms":{"prompt":0.8,"answer":0.6},"network":"wan","timeout_ms":300000,
  "required":["CODE"]}
 ```
 
-`serve` is the engine's own configuration, with one stage for all 40 blocks and without `remote`. `layers_mib` is the memory on this card for routed layers. `network` is `wan` (8-bit values between machines) or `lan` (32-bit values). Workers in `required` have to take part. Others are used if that helps. If `serve.draft` names no `strategy`, a DFlash2 file is used before an MTP checkpoint, on both sides of each link.
+`serve` is the engine's own configuration, with one stage for all 40 blocks and without `remote`. The `budget_mib` of its device limits everything on this card except a drafter, which has its own. `network` is `wan` (8-bit values between machines) or `lan` (32-bit values). Workers in `required` have to take part. Others are used if that helps. If `serve.draft` names no `strategy`, a DFlash2 file is used before an MTP checkpoint, on both sides of each link. Each owner also decides which kernels may calculate: the `path` of the stage's device (`auto`, if it isn't set) has to be one of the worker's `paths`.
 
 1. The program asks each waiting worker for its offer, and measures round trip and speed with about 4 MB in each direction.
-2. It looks for the chain with the best mix of prompt and answer speed. Which layers fit is calculated, not estimated: each engine says so for its own card, for every context and every first layer. `moenet-gpu reach` reads only the header of the model file for that.
+2. It looks for the chain with the best mix of prompt and answer speed. Which layers fit is calculated, not estimated: each engine says so for its own card, for every context and every first layer. The coordinator's engine counts the blocks around the routed layers and the output matrix too. `moenet-gpu reach` reads only the header of the model file for that.
 3. It writes the engine's configuration and one link file per worker, and starts `moenet-gpu serve`. `moenet_serving,ADDRESS` means that all machines are ready.
 4. Each worker checks its part against the offer: same model, whole layers, a context that it allows, and layers that fit into the free memory now. Only then does it write the engine's start file.
 5. If a worker is lost, the running answer fails, and the engine keeps its own layers. For the next request it starts all links again. The program makes a new plan if the worker stays away for 30 s, or if it is back but the engine couldn't open its link for 30 s. That happens if its owner allows less now, or its card is full. If the new plan is a different one, the program ends the engine and starts it again. Otherwise it waits. An error of the old engine at that point is only a warning. Five failed starts in a row end it, and the message names the worker whose part failed. No batch is sent twice.

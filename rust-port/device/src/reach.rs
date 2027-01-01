@@ -1,7 +1,7 @@
 //! Which layers fit on a card, for a plan over several machines. It reads only
 //! the headers of the model's files and never opens a card. The numbers are
 //! those of `preflight`, which decides again when a worker starts.
-use crate::{stage, Stage};
+use crate::{stage::{self, generate::answer::fits_without}, Stage};
 use moenet_reference::{gguf::Gguf, load::Limits, rad::Rad, Family, Result};
 use serde::Deserialize;
 use std::{
@@ -16,6 +16,10 @@ struct Question {
     shards: Vec<PathBuf>,
     /// The card and its helpers. `first` and `end` are ignored.
     stage: Stage,
+    /// The coordinator's card: all blocks around the routed layers and the
+    /// output matrix stay on it, and only the first routed layers.
+    #[serde(default)]
+    whole: bool,
     capacities: Vec<usize>,
     /// Most rows at once.
     rows: Vec<usize>,
@@ -69,6 +73,18 @@ pub(super) fn run() -> Result<()> {
         for &max_rows in &q.rows {
             let limits = Limits { capacity, max_rows, max_rollback: q.rollback, max_bytes: u64::MAX };
             let mut why = String::new();
+            if q.whole {
+                (q.stage.first, q.stage.end) = (0, family.blocks());
+                let n = (0..=routed.len()).rev().find(|&n| {
+                    let away = cut(n)..family.blocks() - 2;
+                    let fits = fits_without(&mut q.stage, away, family, &files, limits);
+                    fits.map_err(|e| why = e).is_ok()
+                });
+                let n = n.ok_or(why)?;
+                let ends: Vec<_> = (0..routed.len()).map(|l| if l == 0 { n } else { l }).collect();
+                all.push(serde_json::json!({"capacity": capacity, "rows": max_rows, "ends": ends}));
+                continue;
+            }
             let ends = ends(routed.len(), |first, end| {
                 (q.stage.first, q.stage.end) = (cut(first), cut(end));
                 match stage::preflight(&q.stage, family, &files, limits) {

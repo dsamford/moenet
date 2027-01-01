@@ -554,7 +554,7 @@ const cases = {
     const allow = (index, change = {}) => {
       const file = folder('offer') + '.json';
       writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
-        device: {backend: 'hip', index, product: 'Test card', pci: cards.cards[index].pci, budget_mib: 24_000},
+        device: {backend: 'hip', index, product: 'Test card', pci: cards.cards[index].pci, budget_mib: 24_000, paths: ['auto', 'direct']},
         capacity: 65536, available_mib: 4096, ...change}));
       return ['--offer', file];
     };
@@ -565,12 +565,12 @@ const cases = {
     running.push(work(states[2], {args: allow(2, {model: {file: model, sha256: '1'.repeat(64)}})}));
     for (const id of ids) await ready(s, id);
 
-    const plan = (change = {}) => {
+    const plan = ({device = {}, ...change} = {}) => {
       const file = folder('session') + '.json';
-      writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layers_mib: 16_000,
+      writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha},
         layer_ms: {prompt: 0.8, answer: 0.6}, network: 'wan', timeout_ms: 15_000, required: ids.slice(0, 2),
         serve: {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
-          stages: [{first: 0, end: 40, device: {}}]}, listen: '127.0.0.1:1'}, ...change}));
+          stages: [{first: 0, end: 40, device: {budget_mib: 22_000, ...device}}]}, listen: '127.0.0.1:1'}, ...change}));
       return start('session', '--state', s.state, '--plan', file);
     };
     const events = () => existsSync(join(root, 'events')) ? readFileSync(join(root, 'events'), 'utf8').trim().split('\n').map(JSON.parse) : [];
@@ -602,10 +602,10 @@ const cases = {
     for (const id of ids.slice(0, 2)) await ready(s, id);
     const count = events().filter(e => e.start).length;
     const drafted = {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
-      stages: [{first: 0, end: 40, device: {}}]}, listen: '127.0.0.1:1', draft: {dflash2: model, depth: 3, device: {}}};
+      stages: [{first: 0, end: 40, device: {budget_mib: 22_000, path: 'direct'}}]}, listen: '127.0.0.1:1', draft: {dflash2: model, depth: 3, device: {}}};
     run = plan({serve: drafted});
     await until(() => events().filter(e => e.start).length === count + 2, 'two more parts');
-    for (const {start: a} of events().filter(e => e.start).slice(count)) assert.equal(a.residual_only, false);
+    for (const {start: a} of events().filter(e => e.start).slice(count)) assert.deepEqual([a.residual_only, a.stage.device.path], [false, 'direct']);
     const written = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json')));
     assert.equal(written.draft.strategy, 'dflash2');
     assert.ok(written.remote.every(r => r.residual_only === false));
@@ -668,14 +668,14 @@ const cases = {
 
     // The worker decides itself. These requests don't come from our planner.
     const before = events().filter(e => e.start).length;
-    const good = {version: 1, family: 'nano', target_sha256: target, first: 17, end: 38, capacity: 32768, network: 'wan', readouts: false};
+    const good = {version: 1, family: 'nano', target_sha256: target, first: 17, end: 38, capacity: 32768, network: 'wan', readouts: false, path: 'auto'};
     const ask = async (change, digest) => {
       await ready(s, ids[0]);
       const assignment = JSON.stringify({...good, ...change});
       return link(s, ids[0], {sha: digest ?? sha(assignment)}, {assignment});
     };
     for (const change of [{capacity: 131072}, {capacity: 30000}, {first: 0}, {first: 6}, {first: 38}, {end: 39}, {end: 40}, {first: 20, end: 20},
-      {target_sha256: '2'.repeat(64)}, {version: 2}, {family: 'flash'}, {network: 'x'}, {exe: '/bin/sh'}, {shards: []}])
+      {target_sha256: '2'.repeat(64)}, {version: 2}, {family: 'flash'}, {network: 'x'}, {path: 'matrix'}, {path: 'baseline'}, {exe: '/bin/sh'}, {shards: []}])
       await refused(await ask(change), /doesn't allow this assignment/);
     await refused(await ask({}, '3'.repeat(64)), /hasn't chosen this plan/);
     await refused(await link(s, ids[0], {sha: '3'.repeat(64)}), /hasn't chosen this plan/);
@@ -725,7 +725,8 @@ const cases = {
     assert.match(named.log, new RegExp(`5 starts in a row failed, the last one: .*the part of worker ${ids[2]} failed`));
 
     // Sessions that can't work end with a reason.
-    for (const [change, why] of [[{layers_mib: 2000}, /5 starts in a row/], [{engine: {file: process.execPath, sha256: '4'.repeat(64)}}, /missing or changed/],
+    for (const [change, why] of [[{device: {budget_mib: 8000}}, /5 starts in a row/], [{device: {budget_mib: 5000}}, /insufficient device budget/],
+      [{device: {path: 'baseline'}}, /must be auto, matrix or direct/], [{device: {path: 'matrix'}}, /owner doesn't allow these kernels/], [{engine: {file: process.execPath, sha256: '4'.repeat(64)}}, /missing or changed/],
       [{serve: {remote: []}}, /must not contain/], [{serve: {draft: {dflash2: '/missing'}}}, /drafter is missing/], [{network: 'x'}, /invalid network/], [{timeout_ms: 5}, /between 1000/]])
       assert.match((r = await plan(change).done).log + r.code, why);
     for (const w of running) w.kill('SIGTERM');
@@ -763,8 +764,8 @@ const cases = {
     await ready(s, id);
     const config = folder('session') + '.json';
     // Too little memory here, so it only asks and measures.
-    writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layers_mib: 1, layer_ms: {prompt: 1, answer: 1},
-      network: 'wan', timeout_ms: 15_000, serve: {plan: {family: 'nano', capacity: 32768, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40}]}}}));
+    writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layer_ms: {prompt: 1, answer: 1},
+      network: 'wan', timeout_ms: 15_000, serve: {plan: {family: 'nano', capacity: 32768, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40, device: {budget_mib: 7100}}]}}}));
     const run = start('session', '--state', s.state, '--plan', config);
     const [, , , ms, to, back] = (await run.line('moenet_offer,')).split(',').map(parseFloat);
     console.log('  ' + ms + ' ms, ' + to + ' Mbit/s to the worker, ' + back + ' back');

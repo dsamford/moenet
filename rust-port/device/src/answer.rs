@@ -246,6 +246,28 @@ fn price(
     Ok(estimates)
 }
 
+fn head_bytes(files: &[Gguf], family: Family) -> Result<u64> {
+    Ok(device_bytes(
+        load::global_kind(files, "output.weight")?,
+        load::global_bytes(files, "output.weight", [family.config().width, VOCAB, 1])?,
+    ))
+}
+
+/// Whether this one stage fits beside the output matrix, while the blocks
+/// `away` are on other machines.
+pub(crate) fn fits_without(
+    stage: &mut Stage,
+    away: std::ops::Range<usize>,
+    family: Family,
+    files: &[Gguf],
+    limits: Limits,
+) -> Result<()> {
+    let head = head_bytes(files, family)?;
+    stage.later = head;
+    stage.offloaded = Some(away).filter(|a| !a.is_empty()).into_iter().collect();
+    price(std::slice::from_ref(stage), family, files, limits, head).map(drop)
+}
+
 pub(crate) fn family(plan: &Plan) -> Result<Family> {
     match plan.family.as_str() {
         "nano" => Ok(Family::Nano),
@@ -385,10 +407,7 @@ impl Loaded {
             max_rollback: 7,
             max_bytes: u64::MAX,
         };
-        let head_bytes = device_bytes(
-            load::global_kind(&files, "output.weight")?,
-            load::global_bytes(&files, "output.weight", [cfg.width, VOCAB, 1])?,
-        );
+        let head_bytes = head_bytes(&files, family)?;
         p.stages.last_mut().ok_or("no stages")?.later = head_bytes;
         let automatic = p.tile == 0;
         let shared = match &draft {

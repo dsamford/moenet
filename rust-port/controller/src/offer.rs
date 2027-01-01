@@ -40,6 +40,18 @@ pub struct Device {
     pub product: String,
     pub pci: String,
     pub budget_mib: u64,
+    /// Kernels that a coordinator may ask for.
+    #[serde(default = "paths")]
+    pub paths: Vec<String>,
+}
+
+fn paths() -> Vec<String> {
+    vec!["auto".into()]
+}
+
+/// The engine's names for its kernels.
+pub fn known_path(name: &str) -> bool {
+    ["auto", "matrix", "direct"].contains(&name)
 }
 
 /// The owner's file for `work --offer`.
@@ -99,6 +111,7 @@ pub struct Offer {
     pub budget_mib: u64,
     pub capacity: u32,
     pub layer_ms: Option<Speed>,
+    pub paths: Vec<String>,
     /// For each context from 4096 up to `capacity`, doubled each time.
     pub reach: Vec<Vec<usize>>,
 }
@@ -121,6 +134,9 @@ impl Offer {
         crypto::digest(&self.model_sha256)?;
         self.layer_ms.map(Speed::check).transpose()?;
         let printable = self.product.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
+        if !(1..=3).contains(&self.paths.len()) || !self.paths.iter().all(|p| known_path(p)) {
+            return Err("unknown kernels in the offer".into());
+        }
         if self.product.len() > 128 || !printable || self.budget_mib > 1 << 24 {
             return Err("invalid offer".into());
         }
@@ -147,6 +163,8 @@ pub struct Assignment {
     pub network: String,
     /// Only the DFlash2 drafter needs the states inside of the range.
     pub readouts: bool,
+    /// One of the kernels that the owner allows.
+    pub path: String,
 }
 
 /// Cuts between routed layers as model blocks.
@@ -168,6 +186,9 @@ impl Allowed {
         let d = &a.device;
         if d.budget_mib == 0 || d.budget_mib > 1 << 24 || d.product.is_empty() || d.pci.is_empty() || d.backend.starts_with('-') {
             return Err("invalid device in the offer".into());
+        }
+        if !(1..=3).contains(&d.paths.len()) || !d.paths.iter().all(|p| known_path(p)) {
+            return Err("`paths` may name auto, matrix and direct".into());
         }
         if a.capacity < 4096 || !a.capacity.is_power_of_two() || a.available_mib == 0 || a.available_mib > 1 << 24 {
             return Err("invalid capacity or available_mib in the offer".into());
@@ -203,14 +224,14 @@ impl Allowed {
         }
     }
 
-    fn stage(&self, first: usize, end: usize, budget: u64) -> Value {
+    fn stage(&self, first: usize, end: usize, budget: u64, path: &str) -> Value {
         let d = &self.device;
         json!({"first": first, "end": end, "device": {"backend": d.backend, "index": d.index,
-            "product": d.product, "pci": d.pci, "path": "auto", "budget_mib": budget}})
+            "product": d.product, "pci": d.pci, "path": path, "budget_mib": budget}})
     }
 
-    async fn reach(&self, budget: u64, contexts: &[u32]) -> Result<Vec<Vec<usize>>> {
-        reach(&self.engine.file, &self.model.file, self.stage(0, 1, budget), contexts, self.tile_rows).await
+    async fn reach(&self, budget: u64, path: &str, contexts: &[u32]) -> Result<Vec<Vec<usize>>> {
+        reach(&self.engine.file, &self.model.file, self.stage(0, 1, budget, path), contexts, self.tile_rows, false).await
     }
 
     pub async fn offer(&self) -> Result<Offer> {
@@ -224,7 +245,8 @@ impl Allowed {
             budget_mib,
             capacity: self.capacity,
             layer_ms: self.layer_ms,
-            reach: self.reach(budget_mib, &contexts(self.capacity)).await?,
+            paths: self.device.paths.clone(),
+            reach: self.reach(budget_mib, &self.device.paths[0], &contexts(self.capacity)).await?,
         }
         .check()
     }
@@ -242,6 +264,9 @@ impl Allowed {
         if a.target_sha256 != self.model.sha256 {
             return Err("the assignment is for another model".into());
         }
+        if !self.device.paths.contains(&a.path) {
+            return Err("the assignment asks for kernels that the owner doesn't allow".into());
+        }
         if !session_rules::allowed(first, end, n, a.capacity, self.capacity) {
             return Err("the assignment is outside of what the owner allows".into());
         }
@@ -251,7 +276,7 @@ impl Allowed {
     /// The engine's start file, or a refusal before it reads the whole model.
     pub async fn admission(&self, a: &Assignment) -> Result<Value> {
         let budget = self.budget().await?;
-        let ends = self.reach(budget, &[a.capacity]).await?.pop().ok_or("no answer from the engine")?;
+        let ends = self.reach(budget, &a.path, &[a.capacity]).await?.pop().ok_or("no answer from the engine")?;
         let first = layer(a.first).ok_or("the assignment cuts through a layer")?;
         if ends.get(first).is_none_or(|most| Some(a.end) > block(*most)) {
             return Err("these layers don't fit on the card".into());
@@ -259,7 +284,7 @@ impl Allowed {
         let mut v = json!({
             "family": "nano",
             "shards": [self.model],
-            "stage": self.stage(a.first, a.end, budget), "tile_rows": self.tile_rows,
+            "stage": self.stage(a.first, a.end, budget, &a.path), "tile_rows": self.tile_rows,
             "capacity": a.capacity, "rows": 16, "rollback": 7, "prompt_tokens": 0,
             "depth": "auto", "prefillWindowRows": 2048, "peers": [{"v": 1, "rows": 2048}],
             "host_cards": 1, "available_bytes": self.available_mib << 20,
@@ -275,14 +300,15 @@ impl Allowed {
 }
 
 /// Which layers fit, for each context. The engine reads the model's header
-/// and calculates as it does at the start of a worker.
-pub async fn reach(exe: &Path, model: &Path, stage: Value, contexts: &[u32], rows: u32) -> Result<Vec<Vec<usize>>> {
+/// and calculates as it does at the start of a worker. With `whole`, the
+/// stage is the coordinator's, which holds the rest of the model too.
+pub async fn reach(exe: &Path, model: &Path, stage: Value, contexts: &[u32], rows: u32, whole: bool) -> Result<Vec<Vec<usize>>> {
     #[derive(Deserialize)]
     struct One {
         capacity: u32,
         ends: Vec<usize>,
     }
-    let question = json!({"family": "nano", "shards": [model], "stage": stage, "capacities": contexts, "rows": [rows], "rollback": 7});
+    let question = json!({"family": "nano", "shards": [model], "stage": stage, "capacities": contexts, "rows": [rows], "rollback": 7, "whole": whole});
     let mut v = ask(exe, &["reach"], &question.to_string())
         .await
         .map_err(|e| format!("the engine can't say which layers fit, maybe because it is an older one. {e}"))?;

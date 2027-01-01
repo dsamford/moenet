@@ -37,8 +37,6 @@ struct Session {
     engine: File,
     /// The engine's own configuration for `serve`, without `remote`.
     serve: Value,
-    /// Memory on this machine's card for routed layers.
-    layers_mib: u64,
     layer_ms: Speed,
     /// "wan" sends 8-bit values, "lan" sends 32-bit values.
     network: String,
@@ -73,8 +71,8 @@ impl Session {
         for id in &s.required {
             crypto::parse_code(id)?;
         }
-        if !["lan", "wan"].contains(&s.network.as_str()) || s.layers_mib == 0 || s.layers_mib > 1 << 24 {
-            return Err("invalid network or layers_mib in the session file".into());
+        if !["lan", "wan"].contains(&s.network.as_str()) {
+            return Err("invalid network in the session file".into());
         }
         if s.serve.get("remote").is_some() {
             return Err("`serve` must not contain `remote`. This program writes it".into());
@@ -85,6 +83,9 @@ impl Session {
             return Err("`serve.plan` needs family nano and one stage with all 40 blocks".into());
         }
         s.target()?;
+        if !offer::known_path(s.kernels()) {
+            return Err("`path` of the stage's device must be auto, matrix or direct".into());
+        }
         let c = s.capacity()?;
         if c < 4096 || !c.is_power_of_two() {
             return Err("the context has to be a power of two from 4096".into());
@@ -98,17 +99,18 @@ impl Session {
         Ok(sha)
     }
 
+    /// What every card of the chain calculates with.
+    fn kernels(&self) -> &str {
+        let p = &self.serve["plan"]["stages"][0]["device"]["path"];
+        if p.is_null() { "auto" } else { p.as_str().unwrap_or_default() }
+    }
+
     /// Which layers fit beside the rest on this machine's card.
     async fn ends(&self) -> Result<Vec<usize>> {
         let p = &self.serve["plan"];
-        let mut stage = p["stages"][0].clone();
-        stage["device"]["budget_mib"] = self.layers_mib.into();
-        for h in stage["helpers"].as_array_mut().into_iter().flatten() {
-            h["device"]["budget_mib"] = self.layers_mib.into();
-        }
         let rows = p["tile"].as_u64().and_then(|n| n.try_into().ok()).filter(|n| *n > 0).unwrap_or_else(offer::rows);
         let model = p["shards"][0]["file"].as_str().ok_or("`serve.plan` names no model")?;
-        let mut all = offer::reach(&self.engine.file, Path::new(model), stage, &[self.capacity()?], rows).await?;
+        let mut all = offer::reach(&self.engine.file, Path::new(model), p["stages"][0].clone(), &[self.capacity()?], rows, true).await?;
         all.pop().ok_or_else(|| "no answer from the engine".into())
     }
 
@@ -220,6 +222,8 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
             "a smaller context"
         } else if !offer::same_engine((engine, &s.engine.sha256), (offer.session, &offer.engine_sha256)) {
             "another engine version"
+        } else if !offer.paths.iter().any(|p| p == s.kernels()) {
+            "its owner doesn't allow these kernels"
         } else {
             if !quiet {
                 eprintln!(
@@ -260,6 +264,7 @@ fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<
             capacity: s.capacity()?,
             network: s.network.clone(),
             readouts,
+            path: s.kernels().into(),
         };
         let text = serde_json::to_string(&a)?;
         let link = json!({
