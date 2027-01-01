@@ -6,6 +6,7 @@ use super::*;
 use serde_json::Value;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+use crate::driver::r9700::Attention;
 use wire::control::{Control, Offer, MAX_TILE};
 #[path = "remote_pipe.rs"]
 mod pipe;
@@ -24,6 +25,13 @@ pub(crate) struct Peer {
     #[serde(default)]
     link_format: wire::FeatureFormat,
     endpoint: pipe::Endpoint,
+}
+
+impl Peer {
+    /// Whether rows lose bits on this link.
+    pub(super) fn packed(&self) -> bool {
+        self.link_format.packed(self.network)
+    }
 }
 
 /// Bytes before the first frame: readiness, contract and offer.
@@ -134,6 +142,8 @@ const RETURN: Duration = Duration::from_secs(30);
 
 struct Link {
     stage: usize,
+    /// Kind of attention that the local layers run.
+    precise: bool,
     contract: Contract,
     endpoint: pipe::Endpoint,
 }
@@ -142,6 +152,12 @@ impl Link {
         let c = self.contract;
         let io = self.endpoint.open(c)?;
         let (depth, offer) = admit(&io.read()?, c, capacity, prompt, depth)?;
+        if offer.precise != self.precise {
+            let [there, here] = [offer.precise, self.precise].map(Attention::label);
+            return Err(format!(
+                "the worker runs {there} attention and the coordinator {here}"
+            ));
+        }
         Ok(Session::new(c, io, depth, offer, capacity))
     }
 }
@@ -162,6 +178,10 @@ impl Links {
     ) -> Result<Self> {
         let dflash2 = stages.iter().any(|s| s.ctx.taps.is_some());
         let mut links = vec![];
+        let precise = match peers.is_empty() {
+            true => false,
+            false => one_kind(stages.iter().map(Segment::precise))?,
+        };
         for p in peers {
             let contract = Contract::new(p.first, p.end, &plan.shards[0].sha256)?
                 .with_mode(p.residual_only, dflash2)?
@@ -173,6 +193,7 @@ impl Links {
                     .iter()
                     .position(|s| s.offloaded.contains(&(p.first..p.end)))
                     .ok_or("missing remote placement")?,
+                precise,
                 contract,
                 endpoint: p.endpoint,
             });
@@ -279,6 +300,16 @@ impl Links {
             s.remote.clear();
         }
     }
+}
+/// The kind of attention of all local layers.
+fn one_kind(mut all: impl Iterator<Item = Result<bool>>) -> Result<bool> {
+    let first = all.next().ok_or("no local layers")??;
+    for kind in all {
+        if kind? != first {
+            return Err("the local cards run different kinds of attention".into());
+        }
+    }
+    Ok(first)
 }
 fn lost(c: Contract, e: &str) -> String {
     eprintln!("remote_lost,{},{},{e}", c.first, c.end);
@@ -586,6 +617,7 @@ mod tests {
         tile: 512,
         slots: 40,
         chunks: 7,
+        precise: false,
     };
     /// A link to a program that only waits for the end of its input.
     #[cfg(unix)]
@@ -605,6 +637,7 @@ mod tests {
         let link = |first: u32| {
             Link {
             stage: 0,
+            precise: false,
             contract: Contract::new(first as usize, first as usize + 1, &"ab".repeat(32)).unwrap(),
             endpoint: serde_json::from_value(json!({
                 "transport":{"file":"/x","sha256":"ab"},"link":{"file":"/y","sha256":"cd"},"timeout_ms":5000
@@ -646,6 +679,14 @@ mod tests {
         }
         (list[0].frames, list[0].rows, list[0].end) = (1, 16, 16);
         assert!(list[0].ended_at(12) && !list[0].ended_at(17) && !list[0].ended_at(8));
+    }
+    #[test]
+    fn local_cards_have_one_kind_of_attention() {
+        let kind = |all: &[bool]| one_kind(all.iter().map(|&k| Ok(k)));
+        assert_eq!(kind(&[true, true]), Ok(true));
+        assert_eq!(kind(&[false]), Ok(false));
+        assert!(kind(&[]).is_err() && kind(&[false, true]).is_err());
+        assert!(one_kind([Ok(true), Err("x".into())].into_iter()).is_err());
     }
     #[test]
     fn feature_suppression_is_pinned_even_for_intervals_without_taps() {

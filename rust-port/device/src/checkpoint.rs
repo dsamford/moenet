@@ -57,6 +57,11 @@ impl Segment {
             })
             .collect()
     }
+    /// Whether attention here really runs the precise kernels. A half-width
+    /// stage has too few heads per card for them.
+    pub(crate) fn precise(&self) -> Result<bool> {
+        Ok(self.ctx.gpu.precise()? && self.twin.is_none())
+    }
     /// Host bytes of one saved state, on all of its cards.
     pub(crate) fn saved_bytes(&self) -> u64 {
         let words: u32 = self.recurrent(0).iter().map(|r| r.1).sum();

@@ -5,6 +5,7 @@
 //! both cases it runs the same tiles as a new process, so an answer never
 //! depends on earlier requests.
 use super::*;
+use crate::driver::r9700::{self, Attention};
 use crate::private::Private;
 use crate::stage::remote_wire::control::Control;
 use crate::{topology, Plan, VOCAB};
@@ -170,6 +171,8 @@ pub(crate) struct Setup {
     pub(crate) chat_bytes: usize,
     /// More than one answer, of any length.
     pub(crate) many: bool,
+    /// None: precise where `scored` allows it and nothing is remote.
+    pub(crate) attention: Option<Attention>,
 }
 
 struct Head {
@@ -389,16 +392,11 @@ fn marks(bounds: &[usize], total: usize, newest: usize) -> Vec<usize> {
 /// Whether `online,precise` attention passed the paired 840 questions in a
 /// session like this one. Anything else, also a half-width stage, keeps the
 /// kernels that write the same bits as the earlier ones.
-fn scored(family: Family, local: bool, head: DType, stages: &[Stage]) -> bool {
+fn scored(family: Family, head: DType, stages: &[Stage]) -> bool {
     family == Family::Nano
-        && local
         && head == DType::Q8_0
         && !stages.is_empty()
-        && !stages.iter().any(Stage::halved)
-        && stages
-            .iter()
-            .flat_map(Stage::cards)
-            .all(|c| c.backend == "hip")
+        && stages.iter().all(Stage::scored)
 }
 
 impl Loaded {
@@ -413,6 +411,7 @@ impl Loaded {
             state_bytes,
             chat_bytes,
             many,
+            attention,
         } = setup;
         let family = family(&p)?;
         if p.input.is_some() || (p.tile != 0 && p.tile < 8) || !p.logits {
@@ -439,8 +438,17 @@ impl Loaded {
             max_bytes: u64::MAX,
         };
         let head = load::global_kind(&files, "output.weight")?;
-        if scored(family, remote.is_empty(), head, &p.stages) {
-            crate::driver::r9700::scored_session()?;
+        let fits = scored(family, head, &p.stages);
+        match attention {
+            None if fits && remote.is_empty() => r9700::scored_session()?,
+            None => {}
+            Some(Attention::Precise) if !fits => {
+                return Err("precise attention needs Nano in Q8_0 with whole layers on R9700s".into());
+            }
+            Some(Attention::Precise) if remote.iter().any(remote::Peer::packed) => {
+                return Err("precise attention needs float32 links".into());
+            }
+            Some(kind) => r9700::attention(kind)?,
         }
         let head_bytes = head_bytes(&files, family)?;
         p.stages.last_mut().ok_or("no stages")?.later = head_bytes;
@@ -537,6 +545,13 @@ impl Loaded {
                 p.stages.len() > 1 || !s.helpers.is_empty(),
                 &mut used,
             )?);
+        }
+        if let Some(kind) = attention {
+            for s in &stages {
+                if s.precise()? != (kind == Attention::Precise) {
+                    return Err("a card can't run the attention in the plan".into());
+                }
+            }
         }
         let last = &mut stages.last_mut().unwrap().ctx;
         let matrix = last.upload(&shape, kind, &head_rows, None)?;
@@ -1168,19 +1183,18 @@ fn only_a_session_like_the_scored_one_takes_other_bits() -> Result<()> {
     };
     let hip = [stage("hip", None)?, stage("hip", Some("hip"))?];
     let (nano, q8) = (Family::Nano, DType::Q8_0);
-    assert!(scored(nano, true, q8, &hip));
-    assert!(!scored(Family::Flash, true, q8, &hip));
-    assert!(!scored(nano, false, q8, &hip));
+    assert!(scored(nano, q8, &hip));
+    assert!(!scored(Family::Flash, q8, &hip));
     for other in [DType::BF16, DType::Int8Rotated, DType::Int8Group] {
-        assert!(!scored(nano, true, other, &hip));
+        assert!(!scored(nano, other, &hip));
     }
-    assert!(!scored(nano, true, q8, &[]));
+    assert!(!scored(nano, q8, &[]));
     let mut split = json!({"first":0,"end":20,"device":{"backend":"hip","index":0,"product":"test","budget_mib":1,"pci":"0000:01:00.0"}});
     split["helpers"] = json!([{"half_width":true,"blocks":{},"device":{"backend":"hip","index":1,"product":"test","budget_mib":1,"pci":"0000:02:00.0"}}]);
     let split: Stage = serde_json::from_value(split).map_err(|e| e.to_string())?;
-    assert!(!scored(nano, true, q8, &[stage("hip", None)?, split]));
+    assert!(!scored(nano, q8, &[stage("hip", None)?, split]));
     for mixed in [stage("cuda", None)?, stage("hip", Some("intel"))?] {
-        assert!(!scored(nano, true, q8, &[stage("hip", None)?, mixed]));
+        assert!(!scored(nano, q8, &[stage("hip", None)?, mixed]));
     }
     Ok(())
 }

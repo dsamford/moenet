@@ -78,6 +78,8 @@ A worker computes the same tiles as the cards here. The coordinator names each o
 | `states_mib` | 1024 | Host memory for conversation states, at most 64 of them. With less than two states, every prompt is read in full |
 | `chats_mib` | a quarter of the free memory, at most 4096 | Host memory for the attention rows of waiting conversations. 0 turns them off for the whole service |
 
+`"attention": "exact"` or `"precise"`, at the top level of the service's configuration, of a `generate` request and of a worker's admission file, names the attention kernels of R9700s. `moenet-gpu probe` lists in `attention` what a card can run. Without the field, a service with all layers on its own R9700s chooses for itself ([KERNEL-SELECTION.md](KERNEL-SELECTION.md)), and one with remote layers runs `exact`. Every worker tells the coordinator at the start which kind it runs, and the coordinator refuses another kind than its own. `precise` needs Nano in Q8_0, whole layers on R9700s at both ends, and links with `"link_format": "float32"`. A program that can't run the kind in its file doesn't start, and `MOENET_GFX1201` can't contradict the file.
+
 The worker checks every message against these limits before it computes or allocates anything. A wrong one ends the session. After a lost connection all states are gone, and the next prompt is read in full.
 
 Both programs need the same session version, which `moenet-gpu version` prints. Update the coordinator and all workers together: version 2 and older programs refuse each other before a model loads, or at the first message without the network program.

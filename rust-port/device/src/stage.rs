@@ -2213,6 +2213,11 @@ impl Stage {
     pub(crate) fn wants_peer(&self) -> bool {
         self.transfer == split::Transfer::Peer
     }
+    /// Whether the cards and their layout are like those in which
+    /// `online,precise` attention passed the paired 840 questions.
+    pub(crate) fn scored(&self) -> bool {
+        !self.halved() && self.cards().all(|c| c.backend == "hip")
+    }
     /// Whether two cards share every block of this stage.
     pub(crate) fn halved(&self) -> bool {
         self.helpers.iter().any(|h| h.half_width)

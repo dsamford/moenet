@@ -47,6 +47,8 @@ struct Config {
     /// Layers on other machines, as for `generate`.
     #[serde(default)]
     remote: Vec<answer::remote::Peer>,
+    /// Attention kernels, as for `generate`.
+    attention: Option<crate::driver::r9700::Attention>,
     draft: Option<draft::speculate::Options>,
     /// `127.0.0.1:PORT`, `[::1]:PORT` or `unix:/absolute/path`.
     listen: String,
@@ -326,6 +328,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
             state_bytes,
             chat_bytes,
             many: true,
+            attention: config.attention,
         },
         files,
         &shared.tok,

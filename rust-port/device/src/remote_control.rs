@@ -14,6 +14,8 @@ pub(crate) const MAX_SLOTS: u32 = 64;
 /// Waiting chats, and chunks of their rows, that one worker can hold.
 pub(crate) const MAX_CHATS: u32 = 64;
 pub(crate) const MAX_CHUNKS: u32 = 1 << 16;
+/// In the same word as the chunks. Programs that don't know the bit refuse it.
+const PRECISE: u32 = 1 << 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Offer {
@@ -23,14 +25,19 @@ pub(crate) struct Offer {
     pub slots: u32,
     /// Chunks of attention rows that it keeps for waiting chats.
     pub chunks: u32,
+    /// The worker runs the precise attention kernels. This is its own word: it
+    /// finds mistakes, not a worker that lies.
+    pub precise: bool,
 }
 impl Offer {
     pub const BYTES: usize = 16;
     pub fn bytes(self) -> Vec<u8> {
-        words([SES2, self.tile, self.slots, self.chunks])
+        let chunks = self.chunks | if self.precise { PRECISE } else { 0 };
+        words([SES2, self.tile, self.slots, chunks])
     }
     pub fn parse(h: [u32; 4]) -> Result<Self> {
-        let [tag, tile, slots, chunks] = h;
+        let [tag, tile, slots, last] = h;
+        let (chunks, precise) = (last & !PRECISE, last & PRECISE != 0);
         if tag != SES2
             || !(16..=MAX_TILE).contains(&tile)
             || !tile.is_multiple_of(16)
@@ -43,6 +50,7 @@ impl Offer {
             tile,
             slots,
             chunks,
+            precise,
         })
     }
 }
@@ -234,6 +242,7 @@ mod tests {
         tile: 64,
         slots: 2,
         chunks: 3,
+        precise: false,
     };
     fn tile(rows: u32) -> Control {
         Control::Tile { rows, plain: false }
@@ -268,6 +277,10 @@ mod tests {
             assert!(bad == [1, 0] || c.unwrap().is_err());
         }
         assert_eq!(Offer::parse(read(&OFFER.bytes())), Ok(OFFER));
+        assert_eq!(read(&OFFER.bytes()), [SES2, 64, 2, 3]);
+        let precise = Offer { precise: true, ..OFFER };
+        assert_eq!(read(&precise.bytes()), [SES2, 64, 2, 1 << 31 | 3]);
+        assert_eq!(Offer::parse(read(&precise.bytes())), Ok(precise));
         for bad in [
             [0, 64, 2, 0],
             [SES2, 0, 2, 0],
@@ -275,6 +288,8 @@ mod tests {
             [SES2, 40, 2, 0],
             [SES2, 64, 65, 0],
             [SES2, 64, 2, MAX_CHUNKS + 1],
+            [SES2, 64, 2, 1 << 30],
+            [SES2, 64, 2, PRECISE | (MAX_CHUNKS + 1)],
         ] {
             assert!(Offer::parse(bad).is_err());
         }

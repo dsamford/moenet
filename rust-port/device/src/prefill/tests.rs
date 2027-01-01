@@ -501,6 +501,7 @@ fn distributed_dflash2_loopback() {
                 tile: 64,
                 slots: 0,
                 chunks: 0,
+                precise: false,
             };
             let s = Settings {
                 stride: STRIDE as u32,
@@ -560,6 +561,7 @@ fn a_named_tile_is_one_computation_and_states_keep_their_order() {
         tile: 64,
         slots: 2,
         chunks: 0,
+        precise: false,
     };
     let s = Settings {
         prompt: 0,
@@ -665,6 +667,7 @@ fn control_messages_need_an_offer_and_rising_numbers() {
         tile: 64,
         slots: 1,
         chunks: 0,
+        precise: false,
     };
     let read = |offer, parts: &[Vec<u8>]| {
         let s = Settings {
