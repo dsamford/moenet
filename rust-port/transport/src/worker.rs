@@ -1,6 +1,6 @@
 //! The launcher owns and reaps the worker. A link failure closes stdin first
 //! and drains stdout for a bounded grace period so a GPU batch may finish.
-use super::{relay, Result, Worker};
+use crate::{relay, Result, Worker};
 use std::{
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -11,7 +11,7 @@ use tokio::{
     time::{sleep_until, timeout, timeout_at, Instant},
 };
 
-pub(crate) async fn run(
+pub async fn run(
     worker: &Worker,
     socket: impl AsyncRead + AsyncWrite + Unpin,
     timing: relay::Timing,
