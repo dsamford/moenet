@@ -56,7 +56,7 @@ pub(super) fn run(a: &Path, b: &Path, dir: &Path) -> Result<()> {
     let second = dir.join("paged.f32");
     for (mode, plan, path) in [("eager", &eager, &first), ("paged", &paged, &second)] {
         eprintln!("resident_phase,{mode}");
-        run_loaded(plan, f, &mut files, path, Instant::now())?;
+        run_loaded(plan, f, &mut files, path, Instant::now(), |_| Ok(()))?;
     }
     let mut a = File::open(first).map_err(|e| e.to_string())?;
     let mut b = File::open(second).map_err(|e| e.to_string())?;

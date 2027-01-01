@@ -8,7 +8,9 @@ use crate::{
     offer::{self, Assignment, Attention, File, Offer, Speed},
     plan::{self, Card, Link, Remote},
     platform,
+    report::{self, Kernels, Own, Reason, Shared, Teller, Tested},
     rules::pause,
+    selftest::{self, Subject},
     state, Final, Result,
 };
 use moenet_reference::{gguf::Gguf, weights::DType};
@@ -54,6 +56,11 @@ struct Session {
     /// From older files, only to refuse it with a reason.
     #[serde(default)]
     layers_mib: Value,
+    /// True: the owner goes without the card's test before its first use.
+    #[serde(default)]
+    skip_selftest: bool,
+    #[serde(skip)]
+    tested: Option<Tested>,
 }
 
 const FAMILY: &str = "nano";
@@ -404,7 +411,7 @@ fn skipped(quiet: bool, id: &str, why: &str) {
 }
 
 /// Writes the files of one session and returns the engine's configuration.
-fn write(folder: &Path, s: &Session, chosen: &Chosen) -> Result<PathBuf> {
+fn write(folder: &Path, s: &Session, chosen: &Chosen, session: &str) -> Result<PathBuf> {
     let Chosen { all, plan, .. } = chosen;
     let (attention, _) = chosen.attention();
     let dir = std::path::absolute(state::folder(folder))?.join("session");
@@ -425,6 +432,7 @@ fn write(folder: &Path, s: &Session, chosen: &Chosen) -> Result<PathBuf> {
             network: w.network().into(),
             readouts,
             path: s.kernels().into(),
+            session: Some(session.into()),
             attention,
         };
         let text = serde_json::to_string(&a)?;
@@ -456,15 +464,36 @@ fn file_digest(path: &Path) -> Result<String> {
     Ok(crypto::text(crypto::sha(&std::fs::read(path)?)))
 }
 
-pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) -> Result<()> {
-    let s = Session::open(path)?;
+pub async fn run(folder: PathBuf, path: &Path, stop: watch::Receiver<bool>) -> Result<()> {
+    let mut s = Session::open(path)?;
     platform::one_engine(&folder)?;
+    // The engine's own default may be the portable kernels.
+    if let Some(d) = s.serve.pointer_mut("/plan/stages/0/device").and_then(Value::as_object_mut) {
+        d.entry("path").or_insert("auto".into());
+    }
+    let plan = &s.serve["plan"];
+    let model: File = serde_json::from_value(plan["shards"][0].clone()).map_err(|_| "`serve.plan` names no model")?;
+    let card = Subject { engine: &s.engine, model: &model, device: plan["stages"][0]["device"].clone(), attention: s.attention, skip: s.skip_selftest };
+    s.tested = selftest::check(&folder, card, stop.clone()).await?;
+    if s.tested.is_none() {
+        return Ok(());
+    }
+    let mut last = None;
+    let result = engines(&folder, &s, stop, &mut last).await;
+    if let Some(session) = last {
+        report::wait(&folder, &session).await;
+    }
+    result
+}
+
+/// `last` is the number of the newest session.
+async fn engines(folder: &Path, s: &Session, mut stop: watch::Receiver<bool>, last: &mut Option<String>) -> Result<()> {
     let mut failures = 0;
     let mut starts = Starts::default();
     let mut next = None;
     let doubts = Doubts::default();
     loop {
-        match once(&folder, &s, next.take(), &doubts, &mut starts, &mut stop).await {
+        match once(folder, s, next.take(), &doubts, &mut starts, &mut stop, last).await {
             Ok(None) => return Ok(()),
             Ok(chosen) => {
                 next = chosen;
@@ -546,6 +575,7 @@ async fn once(
     doubts: &Doubts,
     starts: &mut Starts,
     stop: &mut watch::Receiver<bool>,
+    last: &mut Option<String>,
 ) -> Result<Option<Chosen>> {
     // Otherwise, a failure before the next engine starts would count as one of
     // the last engine.
@@ -558,13 +588,60 @@ async fn once(
         },
     };
     chosen.tell();
-    let config = write(folder, s, &chosen)?;
+    let session = report::session()?;
+    let config = write(folder, s, &chosen, &session)?;
+    let teller = teller(folder, s, &chosen, session);
+    *last = Some(teller.session.clone());
+    let result = engine(folder, s, &chosen, &config, doubts, starts, teller.own.clone(), stop).await;
+    let reason = match &result {
+        Ok(None) => Reason::Stopped,
+        Ok(Some(_)) => Reason::Changed,
+        Err(_) => Reason::Failed,
+    };
+    teller.end(reason).await;
+    result
+}
+
+fn teller(folder: &Path, s: &Session, chosen: &Chosen, session: String) -> Teller {
+    let whole = |x: f64| x.clamp(0., 1e12) as u64;
+    let range = |r: &plan::Range| {
+        let Candidate { link, way, .. } = &chosen.all[r.worker];
+        let network = match way.format {
+            Format::Int8 => report::Network::Wan,
+            Format::Float32 => report::Network::Lan,
+        };
+        report::Range {
+            first: r.first as u32, end: r.end as u32, network, rtt_us: whole(link.rtt_ms * 1000.), there_kbit: whole(link.up_mbps * 1000.),
+            back_kbit: whole(link.down_mbps * 1000.), links: 0, lost: 0, stream: None,
+        }
+    };
+    let product = s.serve["plan"]["stages"][0]["device"]["product"].as_str().unwrap_or_default();
+    let capacity = s.capacity().unwrap_or_default();
+    let mut own = report::own(product, s.tested.unwrap_or(Tested::UNKNOWN), capacity, chosen.plan.ranges.iter().map(range).collect());
+    own.kernels = Kernels::named(&s.serve["plan"]["stages"][0]["device"]);
+    own.attention = Some(chosen.attention().0);
+    let workers = chosen.plan.ranges.iter().map(|r| chosen.all[r.worker].id.clone()).collect();
+    Teller::start(folder, session, workers, own)
+}
+
+/// Runs one engine until the owner's stop, its own end or a better chain.
+#[allow(clippy::too_many_arguments)]
+async fn engine(
+    folder: &Path,
+    s: &Session,
+    chosen: &Chosen,
+    config: &Path,
+    doubts: &Doubts,
+    starts: &mut Starts,
+    own: Shared<Own>,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Option<Chosen>> {
     let mut engine = Command::new(&s.engine.file);
     // Ctrl-C in a terminal is for this program only.
     let ask = platform::engine(&mut engine)?;
     let mut child = engine
         .arg("serve")
-        .arg(&config)
+        .arg(config)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -576,7 +653,7 @@ async fn once(
     let broken = Arc::new(Broken::default());
     let serving = Arc::new(OnceLock::new());
     let failed = Arc::new(Mutex::new(None));
-    let log = tokio::spawn(follow(log, broken.clone(), failed.clone(), serving.clone()));
+    let log = tokio::spawn(follow(log, broken.clone(), failed.clone(), serving.clone(), own));
     let next = tokio::select! {
         r = child.wait() => {
             let _ = timeout(Duration::from_secs(5), log).await;
@@ -594,7 +671,7 @@ async fn once(
             return Err(why.into());
         }
         _ = stop.wait_for(|s| *s) => None,
-        c = replacement(folder, s, &chosen, &broken, doubts) => Some(c),
+        c = replacement(folder, s, chosen, &broken, doubts) => Some(c),
     };
     let serving = serving.get().is_some();
     if serving {
@@ -791,12 +868,14 @@ async fn follow(
     broken: Arc<Broken>,
     failed: Arc<Mutex<Option<String>>>,
     serving: Arc<OnceLock<Instant>>,
+    own: Shared<Own>,
 ) {
     let mut log = BufReader::new(log);
     let mut line = vec![];
     while let Ok(1..) = (&mut log).take(4096).read_until(b'\n', &mut line).await {
         let text = String::from_utf8_lossy(&line);
         eprintln!("{}", text.trim_end());
+        report::lock(&own).line(text.trim_end());
         if let Some(address) = text.strip_prefix("serving,") {
             serving.get_or_init(Instant::now);
             eprintln!("moenet_serving,{}", address.trim_end());

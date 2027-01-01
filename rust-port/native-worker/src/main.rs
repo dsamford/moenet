@@ -8,6 +8,15 @@ mod pool;
 mod stage;
 use stage::TensorRef;
 include!("../../file_runner.rs");
+
+fn stream(p: Plan, out: &Path) -> Result<()> {
+    let f = family(&p)?;
+    topology(&p, f)?;
+    let start = Instant::now();
+    let mut files = checkpoints(&p)?;
+    run_loaded(&p, f, &mut files, out, start, |_| Ok(()))
+}
+
 fn main() -> Result<()> {
     lifetime::start()?;
     let args = std::env::args().skip(1).collect::<Vec<_>>();

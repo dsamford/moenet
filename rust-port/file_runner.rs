@@ -62,23 +62,27 @@ impl Source {
     }
 }
 
-fn stream(p: Plan, out: &Path) -> Result<()> {
-    let f = match p.family.as_str() {
-        "nano" => Family::Nano,
-        "flash" => Family::Flash,
-        _ => return Err("invalid family".into()),
-    };
-    topology(&p, f)?;
-    let start = Instant::now();
-    let mut files = checkpoints(&p)?;
-    run_loaded(&p, f, &mut files, out, start)
+fn family(p: &Plan) -> Result<Family> {
+    match p.family.as_str() {
+        "nano" => Ok(Family::Nano),
+        "flash" => Ok(Family::Flash),
+        _ => Err("invalid family".into()),
+    }
 }
 
 fn checkpoints(p: &Plan) -> Result<Vec<Gguf>> {
     open_shards(&p.shards)
 }
 
-fn run_loaded(p: &Plan, f: Family, files: &mut [Gguf], out: &Path, start: Instant) -> Result<()> {
+/// `loaded` may still refuse a stage before the first batch.
+fn run_loaded(
+    p: &Plan,
+    f: Family,
+    files: &mut [Gguf],
+    out: &Path,
+    start: Instant,
+    loaded: impl Fn(&Segment) -> Result<()>,
+) -> Result<()> {
     let d = f.config();
     let stride = d.width * d.streams;
     let limits = Limits {
@@ -143,6 +147,7 @@ fn run_loaded(p: &Plan, f: Family, files: &mut [Gguf], out: &Path, start: Instan
     // Resolve every directed edge before creating any result or advancing
     // a model cursor. Admission errors cannot silently change the route.
     Segment::connect(&mut segments)?;
+    segments.iter().try_for_each(loaded)?;
     eprintln!("admission_and_load_ns,{}", start.elapsed().as_nanos());
     let mut file = File::create_new(out).map_err(|_| "expected a fresh output file")?;
     let mut expected = Vec::new();
