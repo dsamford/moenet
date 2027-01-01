@@ -90,7 +90,8 @@ fn check_attention(s: &Segment, kind: Option<Attention>) -> Result<()> {
 }
 
 /// Times of one batch of `tile` rows and of a short one, for the plan's single
-/// stage. Its input has `tile` rows. null: the card was too busy.
+/// stage. Its input has `tile` rows. null: the card was too busy. Only times
+/// leave this run, so it doesn't take the minute for the checkpoint's digest.
 fn speed(plan: &str, out: &str) -> Result<()> {
     let (p, kind) = read_plan(plan)?;
     let f = family(&p)?;
@@ -115,7 +116,11 @@ fn speed(plan: &str, out: &str) -> Result<()> {
     let mut rows = vec![];
     let file = File::open(&input.file).map_err(|_| "missing residual stream")?;
     Source::Residual(file).tile(&p.tokens, d.streams, d.width * d.streams, &mut rows)?;
-    let mut files = checkpoints(&p)?;
+    let open = |a: &Artifact| match Rad::magic(&a.file)? {
+        true => Gguf::from_rad(Rad::open(&a.file)?, Family::Nano),
+        false => Gguf::open(&a.file),
+    };
+    let mut files = p.shards.iter().map(open).collect::<Result<Vec<_>>>()?;
     let mut s = Segment::new(stage, f, &mut files, limits, false, &mut BTreeSet::new())?;
     check_attention(&s, kind)?;
     let prompt = stage::timing::measure(&mut s, p.tile, &rows, &d)?;

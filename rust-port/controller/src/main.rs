@@ -86,6 +86,7 @@ On a worker:
     both with [--share DIR --share-model MODEL [--share-parts PARTS] [--share-max-mbps N] [--share-during-sessions yes]]
     which lets the coordinator's owner fetch these files while this program runs
   moenet-net selftest --state DIR --offer OFFER.json   (`work` does it by itself)
+    tests and measures the cards
   moenet-net cards --engine FILE [--model FILE --write OFFER.json]
     lists this computer's cards, and writes a file for --offer with all of them
 On either side:
@@ -317,7 +318,11 @@ async fn run(args: Vec<String>) -> Result<()> {
         "selftest" => {
             let mut f = Flags::parse(rest, &["state", "offer"])?;
             let a = offer::Allowed::open(&f.path("offer")?)?;
-            let tested = selftest::all(&f.path("state")?, &a, stopping()).await?;
+            let (state, stop) = (f.path("state")?, stopping());
+            let mut tested = selftest::all(&state, &a, stop.clone()).await?;
+            if tested.is_some() && !speed::worker(&state, &a, &stop).await? {
+                tested = None;
+            }
             println!("{}", tested.map_or("Stopped".into(), |t| format!("{t:?}")));
             Ok(())
         }
