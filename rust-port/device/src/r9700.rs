@@ -14,6 +14,8 @@ pub(crate) const REUSE: u16 = 128;
 pub(crate) const EXPERTS: u16 = 256;
 // Experimental output head. Keep existing A/B profiles stable during qualification.
 pub(crate) const SHORT: u16 = 512;
+// One packed matrix for the six products of a recurrent mixer. Same bits, opt-in until qualified.
+pub(crate) const JOINED: u16 = 1024;
 const ALL: u16 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
 #[cfg(any(feature = "hip", test))]
@@ -22,6 +24,8 @@ fn parse(value: &str) -> Option<u16> {
         "off" => Some(0),
         "all" => Some(ALL),
         "all,short" => Some(ALL | SHORT),
+        "all,joined" => Some(ALL | JOINED),
+        "all,short,joined" => Some(ALL | SHORT | JOINED),
         _ => value
             .split(',')
             .try_fold(0, |flags, item| {
@@ -36,12 +40,14 @@ fn parse(value: &str) -> Option<u16> {
                     "vocab" => VOCAB,
                     "reuse" => REUSE,
                     "short" => SHORT,
+                    "joined" => JOINED,
                     _ => return None,
                 };
                 (flags & bit == 0).then_some(flags | bit)
             })
             .filter(|bits| bits & REUSE == 0 || bits & (DENSE | VOCAB) != 0)
-            .filter(|bits| bits & SHORT == 0 || bits & VOCAB != 0),
+            .filter(|bits| bits & SHORT == 0 || bits & VOCAB != 0)
+            .filter(|bits| bits & JOINED == 0 || bits & DENSE != 0),
     }
 }
 
@@ -94,7 +100,10 @@ mod tests {
         assert_eq!(parse("index,router"), Some(INDEX | ROUTER));
         assert_eq!(parse("vocab,short"), Some(VOCAB | SHORT));
         assert_eq!(parse("all,short"), Some(ALL | SHORT));
-        assert_eq!(ALL & SHORT, 0);
+        assert_eq!(parse("all,joined"), Some(ALL | JOINED));
+        assert_eq!(parse("all,short,joined"), Some(ALL | SHORT | JOINED));
+        assert_eq!(parse("dense,joined"), Some(DENSE | JOINED));
+        assert_eq!(ALL & (SHORT | JOINED), 0);
         for invalid in [
             "",
             "all,index",
@@ -105,6 +114,8 @@ mod tests {
             "reuse",
             "short",
             "dense,short",
+            "joined",
+            "vocab,joined",
             "vocab,short,short",
         ] {
             assert_eq!(parse(invalid), None);

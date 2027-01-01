@@ -205,7 +205,25 @@ struct Layer {
     persistent: [u32; 3],
     vectors: BTreeMap<&'static str, u32>,
     matrices: BTreeMap<&'static str, Matrix>,
+    /// The mixer products of one input as one matrix, in output order.
+    joined: Option<Matrix>,
 }
+/// Recurrent mixer products in the order of their columns in a mixed row.
+const RECURRENT_MIXER: [&str; 6] = [
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_gate.weight",
+    "ssm_alpha.weight",
+    "ssm_beta.weight",
+];
+/// Attention products of the mixer input. Each has its own dense output.
+const ATTENTION_MIXER: [&str; 4] = [
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "indexer.attn_k.weight",
+];
 struct Layout {
     words: u32,
     s: Scratch,
@@ -343,6 +361,7 @@ fn layout_except(
             persistent,
             vectors,
             matrices: BTreeMap::new(),
+            joined: None,
         });
     }
     Ok(Layout {
@@ -521,6 +540,56 @@ impl Engine {
             matrix,
         })
     }
+    /// One packed matrix instead of the mixer products that share an input,
+    /// so that they need one launch. Encoded columns are only placed after
+    /// each other. None keeps the separate matrices.
+    fn join(
+        &mut self,
+        block: usize,
+        names: &[&str],
+        shapes: &[Shape],
+        files: &mut [Gguf],
+        limits: Limits,
+    ) -> Result<Option<Matrix>> {
+        if !self.matrix || self.ggml || !self.gpu.gfx1201(crate::driver::r9700::JOINED) {
+            return Ok(None);
+        }
+        let mut data = Vec::new();
+        let (mut k, mut n) = (0, 0);
+        for &name in names {
+            lifetime::boundary()?;
+            // A border sender has no mixer.
+            let Some(t) = shapes.iter().find(|t| t.name == name) else {
+                return Ok(None);
+            };
+            let name = format!("blk.{block}.{name}");
+            let file = files
+                .iter_mut()
+                .find(|file| file.tensor_bytes(&name).is_ok())
+                .ok_or("missing planned tensor")?;
+            if dtype(file.tensor_shape(&name)?.0)? != 8 {
+                return Ok(None);
+            }
+            let weight = file.load_tensor(&name, limits.max_bytes)?;
+            if weight.shape() != (t.k, t.n, 1) || (n > 0 && t.k != k) {
+                return Err(format!("invalid shape for {name}"));
+            }
+            data.extend_from_slice(weight.encoded());
+            (k, n) = (t.k, n + t.n);
+        }
+        let t = Shape {
+            name: "mixer.weight",
+            k,
+            n,
+            m: 1,
+            linear: true,
+        };
+        let m = self.upload(&t, 8, &data, None)?;
+        if !m.amd_packed || m.banks.len() != 1 {
+            return Err("joined mixer needs one packed bank".into());
+        }
+        Ok(Some(m))
+    }
     fn upload(
         &mut self,
         t: &Shape,
@@ -689,8 +758,17 @@ impl Segment {
                     layer.resident = Some(resident::Resident::new(slots)?);
                 }
             }
-            for t in borders.shapes(&d, layer.block)? {
+            let shapes = borders.shapes(&d, layer.block)?;
+            let mixer: &[&str] = match layer.block.mixer {
+                MixerKind::Recurrent => &RECURRENT_MIXER,
+                MixerKind::Attention => &ATTENTION_MIXER,
+            };
+            layer.joined = engines[0].join(layer.block.id, mixer, &shapes, files, limits)?;
+            for t in shapes {
                 lifetime::boundary()?;
+                if layer.joined.is_some() && mixer.contains(&t.name) {
+                    continue;
+                }
                 let name = format!("blk.{}.{}", layer.block.id, t.name);
                 let file = files
                     .iter_mut()

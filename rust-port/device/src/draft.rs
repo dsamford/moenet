@@ -362,6 +362,7 @@ impl Session {
             ],
             vectors: BTreeMap::new(),
             matrices: BTreeMap::new(),
+            joined: None,
         };
         let shapes = draft_weights::shapes(f)?;
         let mut sizes = vec![4 + 4 * scratch.words as u64; 1 + p.helpers.len()];
