@@ -62,7 +62,11 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
         .lines()
         .filter(|line| line.trim_start().starts_with("MN_ENTRY void "))
         // Count only entries that survive the architecture guards.
-        .filter(|line| target == "gfx1201" || !line.trim_start().starts_with("MN_ENTRY void amd_"))
+        .filter(|line| {
+            let name = line.trim_start().trim_start_matches("MN_ENTRY void ");
+            let only_gfx1201 = ["amd_", "resid_turn(", "half_write_read(", "half_norm_pack("];
+            target == "gfx1201" || !only_gfx1201.iter().any(|n| name.starts_with(n))
+        })
         .filter(|line| {
             arch.has_matrix()
                 || !line
@@ -119,7 +123,7 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
     let symbols = if !arch.has_matrix() {
         "--disassemble-symbols=quant_project"
     } else if target == "gfx1201" {
-        "--disassemble-symbols=quant_project,matrix_project,amd_dense,amd_vocab_short"
+        "--disassemble-symbols=quant_project,matrix_project,amd_dense,amd_dense_joined,amd_dense_wide,amd_joined_wide,amd_vocab_short,amd_dense_ahead,amd_joined_ahead,amd_expert_ahead,amd_expert_pack,amd_expert_many,amd_dense_fold,amd_expert_fold"
     } else {
         "--disassemble-symbols=quant_project,matrix_project"
     };
@@ -157,7 +161,28 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
         Isa::Wmma3 | Isa::Wmma4 => ("v_wmma_i32_16x16x16_iu8", 2),
     };
     if target == "gfx1201" {
-        for name in ["amd_dense", "amd_vocab_short"] {
+        for name in ["amd_expert_pack", "amd_expert_many"] {
+            let mut pack = body(name)
+                .lines()
+                .map(str::trim_start)
+                .filter(|l| l.starts_with(opcode));
+            assert!(
+                pack.clone().count() >= minimum && pack.all(signed),
+                "missing signed WMMA pair in {name}"
+            );
+        }
+        for name in [
+            "amd_dense",
+            "amd_dense_joined",
+            "amd_dense_wide",
+            "amd_joined_wide",
+            "amd_vocab_short",
+            "amd_dense_ahead",
+            "amd_joined_ahead",
+            "amd_expert_ahead",
+            "amd_dense_fold",
+            "amd_expert_fold",
+        ] {
             let mut dense = body(name)
                 .lines()
                 .map(str::trim_start)

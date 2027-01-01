@@ -1,0 +1,286 @@
+// A stand-in for the GPU engine, without model or card. It follows the
+// interface in README.md: probe, reach, version, prefill and serve.
+'use strict';
+const {createHash} = require('node:crypto');
+const {spawn} = require('node:child_process');
+const {appendFileSync, existsSync, readFileSync} = require('node:fs');
+const {basename, isAbsolute} = require('node:path');
+const assert = require('node:assert/strict');
+
+const command = basename(process.argv[1]), args = process.argv.slice(2);
+const json = f => JSON.parse(readFileSync(f, 'utf8'));
+const sha = f => createHash('sha256').update(readFileSync(f)).digest('hex');
+const words = (...v) => { const b = Buffer.alloc(4 * v.length); v.forEach((x, i) => b.writeUInt32LE(x, 4 * i)); return b; };
+const ROUTED = [3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37];
+const count = (first, end) => ROUTED.filter(b => b >= first && b < end).length;
+// Session version 2, see remote_control.rs of the engine.
+const OFFER = 0x32534553, CONTROL = 0x314c5443;
+const [TILE, SAVE, RESTORE, DROP, KEEP, LOAD, FORGET] = [1, 2, 3, 4, 5, 6, 7];
+/** Stands for the history on a card: each reply depends on all rows before it. */
+const history = (state, body) => createHash('sha256').update(state).update(body).digest();
+const EMPTY = Buffer.alloc(32);
+/** What a worker answers: the other bits, and its history in the first bytes. */
+const answer = (state, body) => { const b = Buffer.from(body.map(x => x ^ 255)); state.copy(b); return b; };
+const size = (network, rows) => 16 + rows * 3 * (network === 'wan' ? 3072 + 384 : 4 * 3072);
+
+/** Reads exactly n bytes, or null at a clean end. */
+function reader(stream) {
+  let have = Buffer.alloc(0), ended = false, wake = () => {};
+  stream.on('data', b => { have = Buffer.concat([have, b]); wake(); });
+  stream.on('end', () => { ended = true; wake(); });
+  stream.on('error', () => { ended = true; wake(); });
+  return async n => {
+    while (have.length < n) {
+      if (ended) { assert.equal(have.length, 0, 'cut frame'); return null; }
+      await new Promise(r => { wake = r; });
+    }
+    const b = have.subarray(0, n);
+    have = have.subarray(n);
+    return b;
+  };
+}
+
+/** Like the real one, which takes the slow kernels if nobody asks. */
+function kernels(device) {
+  if (device.path === 'auto') console.error('native_policy,auto,test,matrix');
+}
+
+/** The bit for the greeting. Like the engine, it refuses what its card can't do. */
+const attention = (plan, device) => {
+  const known = json('cards.json').cards[device.index]?.attention;
+  assert.ok(known ? known.includes(plan.attention) : !('attention' in plan), 'attention in the plan');
+  return plan.attention === 'precise' ? 2 ** 31 : 0;
+};
+
+async function prefill(file) {
+  const a = json(file);
+  if (a.mode) return require('./mock.cjs');
+  appendFileSync('events', JSON.stringify({start: a}) + '\n');
+  const {first, device} = a.stage, {end} = [a.stage, ...a.more].at(-1);
+  const stages = [a.stage, ...a.more], helpers = stages.flatMap(s => s.helpers ?? []);
+  assert.equal(a.host_cards, stages.length + helpers.length);
+  // The real one refuses a helper without work, and experts of other blocks.
+  for (const s of stages) for (const h of s.helpers ?? []) {
+    const blocks = Object.keys(h.blocks).map(Number);
+    assert.ok(blocks.length && blocks.every(b => b >= s.first && b < s.end), 'helper assigned outside routed stage');
+    assert.ok(h.device.budget_mib > 0 && h.device.path === s.device.path);
+  }
+  // Like a damaged model file.
+  if (json('cards.json').broken === device.index) throw Error('invalid tensor');
+  assert.ok(a.tile_rows >= 16);
+  assert.equal(a.prompt_tokens, 0);
+  assert.equal(a.rows, 16);
+  assert.ok(device.budget_mib > 0);
+  assert.ok(['auto', 'direct'].includes(device.path)); // without it, the engine takes its slow portable kernels
+  process.stdout.write(Buffer.concat([words(0x33474452, count(first, end), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
+    words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0), Buffer.from(a.dflash2_target_sha256, 'hex'),
+    words(OFFER, a.tile_rows, a.states_mib === 64 ? 4 : 64, (a.chats_mib === 0 ? 0 : 1024) + attention(a, device))]));
+  kernels(device);
+  console.error('admission_and_load_ns,5000000');
+  const read = reader(process.stdin);
+  let last = 0, batches = 0, all = 0, resets = 0, tiles = 0, left = 0, state = EMPTY, last_row = 0, loaded;
+  const states = new Map(), chats = new Map(), controls = {};
+  for (let h; (h = await read(16));) {
+    if (h.readUInt32LE(0) === CONTROL) {
+      const seq = h.readUInt32LE(4), what = h.readUInt32LE(8), op = what & 255, slot = what >>> 8, value = h.readUInt32LE(12);
+      assert.ok(seq > last && !left);
+      last = seq;
+      controls[op] = (controls[op] ?? 0) + 1;
+      if (op === TILE) { assert.ok(slot < 2 && value && value <= a.tile_rows); left = value; tiles++; }
+      else if (op === SAVE) { assert.ok(value === last_row && loaded === undefined); states.set(slot, {state, pos: value}); }
+      else if (op === RESTORE) {
+        // Only what this connection has kept.
+        assert.ok(states.get(slot)?.pos === value && !(loaded < value), 'refused control message');
+        ({state} = states.get(slot));
+        [last_row, loaded] = [value, undefined];
+      } else if (op === DROP) assert.ok(states.delete(slot));
+      else if (op === KEEP) { assert.ok(a.chats_mib !== 0 && value && value <= last_row); chats.set(slot, value); }
+      else if (op === LOAD) { assert.ok(value <= chats.get(slot), 'refused control message'); loaded = value; }
+      else { assert.equal(op, FORGET); assert.ok(chats.delete(slot)); }
+      continue;
+    }
+    const seq = h.readUInt32LE(4), packed = h.readUInt32LE(12), pos = packed >>> 16, rows = packed & 65535;
+    assert.ok(seq > last && h.readUInt32LE(8) === first);
+    last = seq;
+    batches++;
+    all += rows;
+    if (left) { assert.equal(rows, Math.min(left, 16)); left -= rows; }
+    if (!pos) { resets++; state = EMPTY; }
+    else assert.equal(pos, last_row);
+    assert.equal(loaded, undefined);
+    last_row = pos + rows;
+    // Fails in the middle of its second answer, each time.
+    if (json('cards.json').flaky === device.index && resets > 1) throw Error('a card fell over');
+    const body = Buffer.from(await read(size(a.network, rows) - 16));
+    state = history(state, body);
+    process.stdout.write(Buffer.concat([h, answer(state, body)]));
+  }
+  console.error('segment_total,' + [batches, all, 1000 * batches, 0]);
+  appendFileSync('events', JSON.stringify({end: {first, batches, resets, tiles, controls}}) + '\n');
+}
+
+async function serve(file) {
+  const config = json(file), {plan, remote} = config;
+  let stopping = false;
+  const fail = why => { console.error('stand-in: ' + why); process.exit(1); };
+  let links = [], lost;
+  const gone = (r, why) => { console.error(`remote_lost,${r.first},${r.end},${why}`); return r; };
+  const connect = () => remote.map(r => {
+    const {transport, link} = r.endpoint, l = json(link.file);
+    assert.ok(isAbsolute(transport.file) && sha(transport.file) === transport.sha256 && sha(link.file) === link.sha256);
+    assert.equal(l.direction + ' ' + l.protocol, 'dial moenet-prefill/2');
+    for (const k of ['plan_sha256', 'peer_sha256']) assert.match(l[k], /^[0-9a-f]{64}$/);
+    const p = spawn(transport.file, [link.file], {stdio: ['pipe', 'pipe', 'inherit']});
+    p.stdin.on('error', () => {});
+    const ended = new Promise(done => p.on('close', code => {
+      if (!stopping && !lost && up) lost = gone(r, 'the link ended');
+      done(code);
+    }));
+    return {...r, p, ended, read: reader(p.stdout), seq: 0};
+  });
+  /** False if a worker isn't there. Nothing is sent twice. */
+  let up = false, served = false;
+  const open = async () => {
+    links = connect();
+    for (const l of links) {
+    const b = await l.read(104);
+    if (!b) { lost = l; if (!served) gone(l, 'no link'); return false; }
+    assert.equal(b.readUInt32LE(4), count(l.first, l.end));
+    assert.equal(b.readUInt32LE(8), plan.capacity);
+    assert.equal(b.subarray(56, 88).toString('hex'), plan.shards[0].sha256);
+    assert.equal(b.readUInt32LE(88), OFFER);
+    [l.tile, l.slots, l.chunks] = [92, 96, 100].map(i => b.readUInt32LE(i));
+    assert.equal(l.chunks >= 2 ** 31, config.attention === 'precise', 'different attention');
+    l.chunks %= 2 ** 31;
+    }
+    return up = true;
+  };
+  const close = () => {
+    up = false;
+    for (const l of links) console.error('remote_total,' + [l.first, l.end, l.frames, l.frames, 0, 100, 200]);
+    for (const l of links) l.p.stdin.end(); return Promise.all(links.map(l => l.ended));
+  };
+  if (!await open()) return fail('no worker');
+  served = true;
+  kernels(config.plan.stages[0].device ?? {});
+  console.error('serving,' + config.listen);
+  const control = (l, op, slot, value) => l.p.stdin.write(words(CONTROL, ++l.seq, op | slot << 8, value));
+  /** Rows of text `text`, in frames that are all on their way together. */
+  const frames = async (l, text, from, rows) => {
+    const sent = [];
+    for (let pos = from; pos < from + rows; pos += 16) {
+      const n = Math.min(16, from + rows - pos), body = Buffer.alloc(size(l.network, n) - 16, text + pos);
+      sent.push([words(0x3147534d, ++l.seq, l.first, pos << 16 | n), body]);
+      l.p.stdin.write(Buffer.concat(sent.at(-1)));
+      l.frames = (l.frames ?? 0) + 1;
+    }
+    for (const [head, body] of sent) {
+      const reply = await l.read(16 + body.length);
+      if (!reply) return false;
+      assert.deepEqual(reply.subarray(0, 16), head);
+      l.state = history(l.state, body);
+      assert.ok(reply.subarray(16).equals(answer(l.state, body)), 'another history');
+    }
+  };
+  const once = async rows => {
+    for (const l of links) l.state = EMPTY;
+    for (let pos = 0; pos < 64; pos += rows) for (const l of links) if (await frames(l, 1, pos, rows) === false) return false;
+  };
+  // Two chats take turns. Each one goes on from its state on the workers.
+  // That only works on one and the same connection.
+  const chats = async () => {
+    const tile = Math.min(...links.map(l => l.tile)), waiting = Math.min(...links.map(l => l.chunks)) > 0;
+    const read = async (chat, from, rows) => {
+      for (const l of links) { control(l, TILE, 0, rows); if (await frames(l, 100 * chat, from, rows) === false) return false; }
+    };
+    const change = (now, next, end) => links.forEach(l => {
+      if (now !== undefined && waiting) control(l, KEEP, now, end);
+      if (next === undefined) return;
+      if (waiting) control(l, LOAD, next, end);
+      control(l, RESTORE, next, end);
+      l.state = l.kept[next];
+    });
+    const save = (chat, pos) => links.forEach(l => { control(l, SAVE, chat, pos); (l.kept ??= [])[chat] = l.state; });
+    let end = tile + 16;
+    for (const chat of [0, 1]) {
+      links.forEach(l => { l.state = EMPTY; });
+      if (await read(chat, 0, tile) === false || await read(chat, tile, 16) === false) return false;
+      save(chat, end);
+      change(chat, undefined, end);
+    }
+    for (const chat of [0, 1, 0]) {
+      // Chat 0 is one answer longer at its second turn.
+      const from = chat ? tile + 16 : end;
+      change(undefined, chat, from);
+      for (const l of links) if (await frames(l, 100 * chat, from, 4) === false) return false;
+      if (!chat) end = from + 4;
+      save(chat, from + 4);
+      change(chat, undefined, from + 4);
+    }
+    for (const chat of [0, 1]) for (const l of links) {
+      control(l, DROP, chat, 0);
+      if (waiting) control(l, FORGET, chat, 0);
+    }
+  };
+  // Several answers on the same connections.
+  const three = async () => {
+    for (const rows of [16, 4, 16]) if (await once(rows) === false) return;
+    if (await chats() === false) return;
+    for (const n of [64, 32, 16]) console.error('answer,' + n + ',0,8,10,20,length\ndraft,4,8,' + n / 16);
+    console.error('answered,3');
+  };
+  await three();
+  // Like the real one: after a signal it can't end its links in order.
+  process.on('SIGTERM', () => fail('stopped by a signal'));
+  assert.equal(config.stop_with_stdin, true);
+  process.stdin.resume().on('end', async () => {
+    stopping = true;
+    const codes = await close();
+    // Like the real one after a loss: its counters don't match any more.
+    process.exit(lost || codes.some(Boolean) ? 1 : 0);
+  });
+  // After a loss: other ranges are closed too, and the next request starts
+  // all links again.
+  for (let since, both; ;) {
+    await new Promise(r => setTimeout(r, 1000));
+    if (!lost || stopping) continue;
+    await close();
+    const was = lost;
+    if (stopping) continue;
+    // Another link can end at the same time. Its own worker is fine.
+    if (!both) {
+      both = existsSync('both') ? links.filter(l => l.first !== was.first) : [];
+      both.forEach(l => gone(l, 'the link ended'));
+    }
+    since ??= Date.now();
+    if (!await open()) {
+      // The real one tries for 30 s. Then this request fails too.
+      if (Date.now() - since > 5000) { gone(lost, 'no link'); since = undefined; }
+      continue;
+    }
+    for (const l of [was, ...both]) console.error(`remote_back,${l.first},${l.end}`);
+    lost = since = both = undefined;
+    await three();
+  }
+}
+
+const bad = e => { console.error(e.message.split('\n')[0]); process.exit(1); };
+if (command === 'probe') {
+  const card = json('cards.json').cards[args[1]];
+  if (!card || card.backend !== args[0]) process.exit(1);
+  console.log(JSON.stringify({...card, architecture: 'none'}));
+} else if (command === 'reach') {
+  const q = JSON.parse(readFileSync(0, 'utf8'));
+  assert.ok(q.shards.every(isAbsolute) && q.rollback === 7);
+  // The coordinator's last card also holds the blocks after the routed layers.
+  const room = q.stage.device.budget_mib - (q.tail ? 7024 : 1024);
+  if (q.tail && room < 0) bad(Error('insufficient device budget'));
+  const most = Math.max(Math.floor(room / 1700), 0);
+  const ends = ROUTED.map((_, l) => Math.min(l + most, 28));
+  console.log(JSON.stringify({reach: q.capacities.flatMap(capacity => q.rows.map(rows => ({capacity, rows, ends})))}));
+} else if (command === 'version') {
+  const {session} = json('cards.json');
+  if (!session) process.exit(1);
+  console.log(JSON.stringify({session}));
+} else if (command === 'prefill') prefill(args[0]).catch(bad);
+else if (command === 'serve') serve(args[0]).catch(bad);

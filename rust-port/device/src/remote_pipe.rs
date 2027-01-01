@@ -5,7 +5,7 @@ use crate::{verify, Artifact};
 use std::{
     io::{Read, Write},
     process::{Child, Command, Stdio},
-    sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
+    sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
@@ -71,6 +71,9 @@ impl Endpoint {
     }
 }
 
+/// Most frames on their way to a worker and back.
+const MOST: usize = moenet_reference::prefill::MAX_DEPTH as usize;
+
 pub(super) struct Pipe {
     child: Child,
     writer: Option<SyncSender<Vec<u8>>>,
@@ -84,7 +87,7 @@ fn replies(
     c: Contract,
     send: &SyncSender<Result<Option<Vec<u8>>>>,
 ) -> Result<()> {
-    let ready = wire::exact(&mut r, 88)?;
+    let ready = wire::exact(&mut r, super::READY)?;
     send.send(Ok(Some(ready)))
         .map_err(|_| "controller closed")?;
     loop {
@@ -103,10 +106,13 @@ fn replies(
         if first != c.first || c.header(seq, pos, rows)? != h {
             return Err("wrong remote stream".into());
         }
-        let mut b = vec![0; c.reply_size(rows)?];
+        let mut b = vec![0; c.plain().reply_size(rows)?];
         b[..16].copy_from_slice(&h);
-        r.read_exact(&mut b[16..])
-            .map_err(|_| "truncated residual or readout")?;
+        let short = |_| "truncated residual or readout";
+        r.read_exact(&mut b[16..]).map_err(short)?;
+        let end = b.len();
+        b.resize(c.announced(&b[end - 32..], rows)?, 0);
+        r.read_exact(&mut b[end..]).map_err(short)?;
         send.send(Ok(Some(b))).map_err(|_| "controller closed")?;
     }
 }
@@ -114,12 +120,13 @@ pub(super) fn fields<const N: usize>(b: &[u8]) -> [u32; N] {
     std::array::from_fn(|i| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))
 }
 impl Pipe {
-    fn start(child: Child, c: Contract, timeout: Duration) -> Result<Self> {
-        // One coordinator call can emit at most 16 frames. Permit a
-        // replacement after each reply even while the first write drains.
-        // Session limits outstanding frames to the negotiated depth.
-        let (tx, rx) = sync_channel::<Vec<u8>>(16);
-        let (send, replies_rx) = sync_channel(2);
+    pub(super) fn start(child: Child, c: Contract, timeout: Duration) -> Result<Self> {
+        // One coordinator call emits at most one tile, its frames and a few
+        // control messages. Session limits them to what the worker offered.
+        let (tx, rx) = sync_channel::<Vec<u8>>(256);
+        // Room for a full window. A prompt pipeline takes replies only between
+        // other steps, and a link that stands still must not stop the worker.
+        let (send, replies_rx) = sync_channel(MOST + 2);
         let mut pipe = Self {
             child,
             timeout,
@@ -156,10 +163,10 @@ impl Pipe {
             .try_send(b)
             .map_err(|_| "dialer unavailable or stalled".into())
     }
-    fn receive(&self) -> Result<Option<Vec<u8>>> {
+    fn receive(&self, check: impl Fn() -> Result<()>) -> Result<Option<Vec<u8>>> {
         let start = Instant::now();
         loop {
-            lifetime::boundary()?;
+            check()?;
             let left = self.timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
                 return Err("remote worker response timeout".into());
@@ -175,7 +182,24 @@ impl Pipe {
         }
     }
     pub fn read(&self) -> Result<Vec<u8>> {
-        self.receive()?.ok_or("premature remote EOF".into())
+        self.receive(lifetime::boundary)?
+            .ok_or("premature remote EOF".into())
+    }
+    /// The next reply, if it is here.
+    pub fn poll(&self) -> Result<Option<Vec<u8>>> {
+        match self.replies.try_recv() {
+            Ok(reply) => Ok(Some(reply?.ok_or("premature remote EOF")?)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err("transport reader exited".into()),
+        }
+    }
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+    /// Whether the link still stands and owes nothing. Only between answers.
+    pub fn idle(&mut self) -> bool {
+        matches!(self.replies.try_recv(), Err(TryRecvError::Empty))
+            && matches!(self.child.try_wait(), Ok(None))
     }
     fn wait(&mut self, timeout: Duration) -> Result<()> {
         let start = Instant::now();
@@ -196,7 +220,9 @@ impl Pipe {
     }
     pub fn finish(&mut self) -> Result<()> {
         self.writer.take();
-        if self.receive()?.is_some() {
+        // No batch is open. A stop signal is the usual reason to be here, so
+        // it must not end the wait for the worker's own end.
+        if self.receive(|| Ok(()))?.is_some() {
             return Err("extra remote reply".into());
         }
         self.wait(self.timeout)

@@ -1,14 +1,13 @@
 #[cfg(feature = "hip")]
 mod amd;
+mod cuda_source;
 mod nvvm;
 mod portable;
-use quote::quote;
 use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
 };
-use syn::{visit_mut::VisitMut, Expr, Item};
 
 // Keep both PTX variants for forward compatibility and older devices.
 // Only the build operator's SDK may supply the assembler. Do not run a
@@ -63,17 +62,6 @@ fn cuda_images(toolkit: &Path, out: &Path) {
     fs::write(out.join("cuda_images.rs"), entries).unwrap();
 }
 
-struct Calls;
-impl VisitMut for Calls {
-    fn visit_expr_mut(&mut self, e: &mut Expr) {
-        syn::visit_mut::visit_expr_mut(self, e);
-        if let Expr::Call(c) = e {
-            let ident = &c.func;
-            let args = &c.args;
-            *e = syn::parse_quote!(self.#ident(#args));
-        }
-    }
-}
 fn cuda(files: &[syn::File], out: &Path) {
     let toolkit = PathBuf::from(env::var_os("CUDA_PATH").expect("CUDA 13.2 SDK required"));
     let math = nvvm::math(&toolkit);
@@ -89,46 +77,7 @@ fn cuda(files: &[syn::File], out: &Path) {
         let dir = out.join(package);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("Cargo.toml"),format!("[package]\nname=\"{package}\"\nversion=\"0.0.1\"\nedition=\"2021\"\n[lib]\npath=\"lib.rs\"\n[workspace]\n")).unwrap();
-        let mut src = String::from(include_str!("nvidia.rs"));
-        for file in files {
-            for item in &file.items {
-                let Item::Fn(f) = item else {
-                    panic!("device functions only")
-                };
-                let name = &f.sig.ident;
-                if !matrix && (name == "matrix_group" || name.to_string().starts_with("group_")) {
-                    continue;
-                }
-                let params = &f.sig.inputs;
-                let ret = &f.sig.output;
-                let mut body = f.block.clone();
-                Calls.visit_block_mut(&mut body);
-                src.push_str(
-                    &quote! {impl Thread { #[inline(always)] fn #name(&self, #params) #ret #body }}
-                        .to_string(),
-                );
-                if params.is_empty() && matches!(ret, syn::ReturnType::Default) {
-                    src.push_str(&quote!{#[no_mangle] pub unsafe extern "ptx-kernel" fn #name(arena:*mut u32, weights:*const u32, args:Args) {
-                    Thread{arena,weights,args}.#name();
-                }}.to_string());
-                }
-                src.push('\n');
-            }
-        }
-        src.push_str(include_str!("float_cuda.rs"));
-        if !matrix {
-            src.push_str("impl Thread { #[inline(always)] fn fast_tanh(&self,x:f32)->f32 {unsafe { native_tanhf(x) }} }");
-        }
-        if matrix {
-            src.push_str(include_str!("matrix.rs"));
-            src.push_str(include_str!("attention_cuda.rs"));
-            src.push_str(include_str!("ggml_attention.rs"));
-            src.push_str(include_str!("ggml_gate.rs"));
-            if mx {
-                src.push_str(include_str!("ggml_mx120.rs"));
-            }
-            src.push_str(include_str!("bundle.rs"));
-        }
+        let src = cuda_source::assemble(files, matrix, mx);
         fs::write(dir.join("lib.rs"), src).unwrap();
         let cache = env::var_os("MOENET_PTX_CACHE")
             .map(PathBuf::from)
@@ -228,35 +177,26 @@ fn cuda(files: &[syn::File], out: &Path) {
 }
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let files = [
-        "attention",
-        "recurrent",
-        "residual",
-        "projection",
-        "ggml_project",
-        "group",
-        "draft_kernels",
-        "dflash_ops",
-        "dflash_mix",
-        "dflash_project",
-        "dflash_selector",
-    ]
-    .map(|name| {
+    let files = cuda_source::FILES.map(|name| {
         let file = format!("src/{name}.rs");
         println!("cargo:rerun-if-changed={file}");
         syn::parse_file(&fs::read_to_string(file).unwrap()).unwrap()
     });
     for f in [
         "build.rs",
+        "cuda_source.rs",
         "nvvm.rs",
         "nvidia.rs",
         "float_cuda.rs",
         "matrix.rs",
+        "attention_near.rs",
         "attention_cuda.rs",
+        "recurrent_cuda.rs",
         "ggml_attention.rs",
         "ggml_gate.rs",
         "ggml_mx120.rs",
         "bundle.rs",
+        "matrix_wide.rs",
         "portable.rs",
     ] {
         println!("cargo:rerun-if-changed={f}");
@@ -286,15 +226,28 @@ fn main() {
         if enabled {
             source.push('\n');
             source.push_str(&fs::read_to_string(shader).expect("native matrix shader"));
+            if target == "intel" {
+                for kernel in ["intel_packed.cl", "intel_mixer.cl"] {
+                    println!("cargo:rerun-if-changed={kernel}");
+                    source.push_str(&fs::read_to_string(kernel).expect("Intel shader"));
+                }
+            }
             if target == "hip" {
                 for kernel in [
                     "amd_pack.cl",
                     "amd_dense.cl",
+                    "amd_wide.cl",
                     "amd_attention.cl",
+                    "amd_online.cl",
                     "amd_index.cl",
+                    "amd_near.cl",
                     "amd_recurrent.cl",
+                    "amd_expert.cl",
                     "amd_router.cl",
+                    "amd_gate.cl",
                     "amd_verify.cl",
+                    "amd_halves.cl",
+                    "amd_fold.cl",
                 ] {
                     println!("cargo:rerun-if-changed={kernel}");
                     source.push('\n');
@@ -304,8 +257,14 @@ fn main() {
         }
         fs::write(out.join(filename), source).unwrap();
     }
+    // Kernels for CUDA alone. They call the shared helpers above.
+    let wide = cuda_source::CUDA_FILES.map(|name| {
+        let file = format!("src/{name}.rs");
+        println!("cargo:rerun-if-changed={file}");
+        syn::parse_file(&fs::read_to_string(file).unwrap()).unwrap()
+    });
     if cfg!(feature = "cuda") {
-        cuda(&files, &out);
+        cuda(&[&files[..], &wide[..]].concat(), &out);
     }
     #[cfg(feature = "hip")]
     {

@@ -25,7 +25,7 @@ inline uint mn_apple_word(MN_CONTEXT, uint base, uint part) {
 
 inline float mn_apple_scale(MN_CONTEXT, uint base) {
     uint bits = proj_word(a, w, p, s, tid, gid, dim, base);
-    if (p[7] == 8u) return mn_widen(bits & 65535u);
+    if (p[7] != 39u) return mn_scale(p[7], bits & 65535u);
     uint e = bits & 255u;
     return as_type<float>(e < 2u ? (2097152u << e) : ((e - 1u) << 23u));
 }

@@ -1,0 +1,5 @@
+{
+  "matrix120a.ptx:rough_head": "Never runs on CUDA yet: rough_head.rs refuses the 2-bit draft matrix there.",
+  "matrix120a.ptx:rough_merge": "Never runs on CUDA yet: rough_head.rs refuses the 2-bit draft matrix there.",
+  "segment.ptx:ggml_project": "Never runs from this file: draft.rs refuses GGML drafts on cards without the 8-bit matrix product, and all others load a matrix file."
+}

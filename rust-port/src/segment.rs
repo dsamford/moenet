@@ -85,6 +85,15 @@ impl Segment {
         {
             return Err("remove incompatible executors before changing arithmetic".into());
         }
+        // GGML has no product for these rows, a mixture would match neither.
+        if self
+            .layers
+            .iter()
+            .flat_map(|l| l.weights.map.values())
+            .any(|w| crate::grouped::block_bytes(w.kind()).is_some())
+        {
+            return Err("rows with 128-wide groups have no GGML arithmetic".into());
+        }
         for layer in &mut self.layers {
             layer.weights.ggml = true;
             for w in layer.weights.map.values_mut() {

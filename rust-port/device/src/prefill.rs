@@ -1,5 +1,6 @@
 //! One persistent residual worker. The caller owns network negotiation and
 //! supplies the authenticated local plan. Never infer a prompt from its width.
+use crate::driver::r9700::{self, Attention};
 use crate::{open_shards, stage, Artifact, Segment, Stage};
 use moenet_reference::{
     load::Limits,
@@ -7,6 +8,11 @@ use moenet_reference::{
     Family, Result,
 };
 use serde::Deserialize;
+use stage::generate::answer::{
+    chats::{self, Parked},
+    Parts,
+};
+use stage::remote_wire::control::{self, Control};
 use std::{
     collections::BTreeSet,
     env,
@@ -25,18 +31,13 @@ mod wire;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Admission {
-    #[cfg(feature = "qualification")]
     dflash2_target_sha256: Option<String>,
-    #[cfg(feature = "qualification")]
     #[serde(default)]
     residual_only: bool,
-    #[cfg(feature = "qualification")]
     #[serde(default)]
     network: stage::remote_wire::Network,
-    #[cfg(feature = "qualification")]
     #[serde(default)]
     feature_format: stage::remote_wire::FeatureFormat,
-    #[cfg(feature = "qualification")]
     #[serde(default)]
     link_format: stage::remote_wire::FeatureFormat,
     family: String,
@@ -48,6 +49,10 @@ struct Admission {
     border: Option<edge::Approvals>,
     host_cards: Option<u32>,
     stage: Stage,
+    /// The following blocks on further cards of this computer. Only for a
+    /// remote coordinator. Each batch passes all cards in this order.
+    #[serde(default)]
+    more: Vec<Stage>,
     capacity: u32,
     rows: u32,
     rollback: u32,
@@ -66,6 +71,21 @@ struct Admission {
     stream_marks: bool,
     #[serde(default)]
     cross_batch: bool,
+    /// Most rows that a remote coordinator may have computed at once. Without
+    /// it, the largest tile up to 512 rows that fits.
+    tile_rows: Option<u32>,
+    /// Host memory for the states of a remote coordinator.
+    #[serde(default = "states_mib")]
+    states_mib: u64,
+    /// Host memory for the attention rows of its waiting chats. Without it, a
+    /// quarter of the free memory, at most 4 GiB.
+    chats_mib: Option<usize>,
+    /// Which attention kernels this worker has to run, for a remote
+    /// coordinator. None: what the environment of this process selects.
+    attention: Option<Attention>,
+}
+fn states_mib() -> u64 {
+    1024
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -81,8 +101,9 @@ struct Settings {
     cap: u32,
     timing: bool,
     flags: u32,
-    #[cfg(feature = "qualification")]
     remote: Option<stage::remote_wire::Contract>,
+    /// Tiles and states for a coordinator of session version 2.
+    offer: Option<control::Offer>,
 }
 
 fn setting<T: std::str::FromStr>(key: &str) -> Result<Option<T>> {
@@ -96,6 +117,10 @@ fn setting<T: std::str::FromStr>(key: &str) -> Result<Option<T>> {
 }
 
 impl Admission {
+    /// The cards in layer order.
+    fn chain(&self) -> impl Iterator<Item = &Stage> {
+        std::iter::once(&self.stage).chain(&self.more)
+    }
     fn negotiate(&self, queue_mib: u32) -> Result<(Family, Window, Settings, u32)> {
         let f = match self.family.as_str() {
             "nano" if self.layer_files || self.shards.len() == 1 => Family::Nano,
@@ -103,10 +128,13 @@ impl Admission {
             _ => return Err("invalid prefill family or shard count".into()),
         };
         let stage = &self.stage;
+        let end = self.more.last().unwrap_or(stage).end;
         let routes = f.routed();
         if !routes.contains(&stage.first)
-            || stage.end <= stage.first
-            || !(routes.contains(&stage.end) || stage.end == f.blocks() - 2)
+            || !self
+                .chain()
+                .all(|s| s.end > s.first && (routes.contains(&s.end) || s.end == f.blocks() - 2))
+            || !self.chain().zip(&self.more).all(|(a, b)| a.end == b.first)
             || !matches!(self.rollback, 3 | 7)
             || (self.cross_batch && f == Family::Flash)
             || self.prompt_tokens > self.capacity
@@ -116,24 +144,29 @@ impl Admission {
         {
             return Err("invalid prefill stage, rollback, stream or context".into());
         }
+        if !self.more.is_empty() && self.dflash2_target_sha256.is_none() {
+            return Err("several cards need a pinned remote coordinator".into());
+        }
         stage.validate_incoming(None)?;
+        for (a, b) in self.chain().zip(&self.more) {
+            b.validate_incoming(Some(a))?;
+            if b.wants_peer() {
+                return Err("the cards of a worker need \"transfer\":\"staged\"".into());
+            }
+        }
         let count = routes
             .iter()
-            .filter(|&&b| (stage.first..stage.end).contains(&b))
+            .filter(|&&b| (stage.first..end).contains(&b))
             .count() as u32;
-        let required = 1 + stage.helpers.len() as u32;
+        let required = self.chain().map(|s| 1 + s.helpers.len() as u32).sum();
         let cards = self.host_cards.unwrap_or(required);
         if cards < required
             || self.layer_files && self.shards.len() != count as usize + usize::from(self.sends())
         {
             return Err("invalid host card count or layer file count".into());
         }
-        #[cfg(feature = "qualification")]
         let remote = self.readout_contract(f)?;
-        #[cfg(feature = "qualification")]
         let taps = remote.map_or(0, |c| c.mask.count_ones());
-        #[cfg(not(feature = "qualification"))]
-        let taps = 0;
         let local = prefill::offer_with_readouts(
             f,
             cards,
@@ -165,8 +198,8 @@ impl Admission {
             cap: self.rows,
             timing: false,
             flags: 0,
-            #[cfg(feature = "qualification")]
             remote,
+            offer: None,
         };
         Ok((f, window, settings, count))
     }
@@ -254,8 +287,11 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         .map_err(|e| format!("invalid prefill plan: {e}"))?;
     let (family, window, mut settings, layers) =
         plan.negotiate(setting("MOENET_PREFILL_QUEUE_MIB")?.unwrap_or(2048))?;
-    #[cfg(feature = "qualification")]
     let remote = plan.readout_contract(family)?;
+    if let Some(kind) = plan.attention {
+        plan.attention_fits(kind, family, remote)?;
+        r9700::attention(kind)?;
+    }
     let cap = setting::<u32>("MOENET_GPU_JOIN_ROWS")?;
     let spare = setting::<u64>("MOENET_PREFILL_SPARE_BYTES")?;
     for (key, expected) in [
@@ -281,9 +317,10 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     eprintln!("authenticated_files_ns,{}", start.elapsed().as_nanos());
     let stage = &plan.stage;
     if plan.layer_files {
+        let last = plan.more.last().unwrap_or(stage).end;
         let mut cursor = stage.first;
         for (index, file) in files.iter().enumerate() {
-            if index == layers as usize && cursor != stage.end {
+            if index == layers as usize && cursor != last {
                 return Err("nonadjacent border layer".into());
             }
             let end = family
@@ -298,7 +335,7 @@ pub(super) fn serve(path: &Path) -> Result<()> {
             }
             cursor = end;
         }
-        if !plan.sends() && cursor != stage.end {
+        if !plan.sends() && cursor != last {
             return Err("incomplete standalone layers".into());
         }
     }
@@ -343,21 +380,53 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         Ok(bytes)
     })?;
     settings.cap = window.accept_worker(allowed, Some(width))?;
+    // A remote coordinator names every tile itself. The bits depend on the
+    // tile, so it can't follow from the time at which frames arrive.
+    let (width, bytes) = match remote {
+        Some(_) => {
+            let most = plan.tile_rows.unwrap_or(512);
+            if !(16..=control::MAX_TILE).contains(&most) || !most.is_power_of_two() {
+                return Err("tile_rows must be a power of two in 16..=1024".into());
+            }
+            // The widest one that fits on every card.
+            fit(most.max(width), width, |w| {
+                let need = stage::preflight(stage, family, &files, settings.limits(w))?;
+                if need > budget {
+                    return Err("tile exceeds the budget".into());
+                }
+                let more = plan.more.iter();
+                let more = more.map(|s| stage::preflight(s, family, &files, settings.limits(w)));
+                Ok(need + more.sum::<Result<u64>>()?)
+            })?
+        }
+        None if plan.tile_rows.is_some() => {
+            return Err("tile_rows needs a pinned remote target".into());
+        }
+        None => (width, bytes),
+    };
     let incoming = borders
         .incoming
         .clone()
         .map(moenet_reference::border::Receiver::new);
     let outgoing = borders.outgoing.clone();
-    let mut gpu = Segment::new_probed(
+    let mut used = BTreeSet::new();
+    let mut gpus = vec![Segment::new_probed(
         stage,
         family,
         &mut files,
         settings.limits(width),
-        split,
-        &mut BTreeSet::new(),
+        split || !plan.more.is_empty(),
+        &mut used,
         borders,
         live,
-    )?;
+    )?];
+    for s in &plan.more {
+        let limits = settings.limits(width);
+        gpus.push(Segment::new(
+            s, family, &mut files, limits, true, &mut used,
+        )?);
+    }
+    Segment::connect(&mut gpus)?;
     drop(files);
     eprintln!("admission_and_load_ns,{}", start.elapsed().as_nanos());
     eprintln!(
@@ -376,27 +445,56 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     } else {
         None
     };
-    #[cfg(feature = "qualification")]
-    if let Some(c) = remote {
-        settings.flags |= stage::remote_wire::FLAG;
-        if c.mask != 0 {
-            gpu.enable_readouts();
+    let mut states = Vec::new();
+    let mut parked = Parked::default();
+    if remote.is_some() {
+        let precise = stage::generate::remote::one_kind(gpus.iter().map(Segment::precise))?;
+        if plan
+            .attention
+            .is_some_and(|kind| precise != (kind == Attention::Precise))
+        {
+            return Err("this card can't run the attention in the plan".into());
         }
+        settings.flags |= stage::remote_wire::FLAG;
+        let room = plan.states_mib.saturating_mul(1 << 20)
+            / gpus.iter().map(Segment::saved_bytes).sum::<u64>().max(1);
+        // Blocks without attention need no memory for a chat.
+        let row = gpus.iter().map(Segment::row_bytes).sum::<usize>();
+        let chunks = chats::budget(plan.chats_mib, 4)? / (chats::ROWS * row).max(1);
+        parked.chunks = chunks.min(control::MAX_CHUNKS as usize);
+        let offer = control::Offer {
+            tile: width,
+            slots: room.min(u64::from(control::MAX_SLOTS)) as u32,
+            chunks: parked.chunks as u32,
+            precise,
+        };
+        eprintln!(
+            "remote_offer,rows,{},states,{},chunks,{},attention,{}",
+            offer.tile,
+            offer.slots,
+            offer.chunks,
+            Attention::label(precise)
+        );
+        states.resize_with(offer.slots as usize, || None);
+        settings.offer = Some(offer);
     }
+    let state = gpus.iter().map(Segment::state_bytes).sum();
     let mut stdout = io::stdout();
     stdout
-        .write_all(&settings.ready(family, layers, gpu.state_bytes()))
+        .write_all(&settings.ready(family, layers, state))
         .and_then(|_| stdout.flush())
         .map_err(|_| "cannot write worker readiness")?;
-    #[cfg(feature = "qualification")]
     if let Some(contract) = remote {
         stdout
             .write_all(&contract.hello(settings.prompt, window.depth))
+            .and_then(|_| stdout.write_all(&settings.offer.unwrap().bytes()))
             .and_then(|_| stdout.flush())
             .map_err(|_| "cannot write readout handshake")?;
     }
+    // A frame keeps its place until its reply is out. The coordinator of a
+    // pipeline fills the whole window.
     let depth = if width > settings.tile {
-        window.depth.min(2 * width / settings.tile)
+        window.depth
     } else {
         1
     };
@@ -409,19 +507,30 @@ pub(super) fn serve(path: &Path) -> Result<()> {
             slots,
             border: incoming,
         },
-        |frame, x| {
+        |job| {
+            let (frame, x) = match job {
+                queue::Job::Rows(frame, x) => (frame, x),
+                queue::Job::State(c) => {
+                    keep(&mut gpus, &mut states, &mut parked, c)?;
+                    return Ok((Vec::new(), None));
+                }
+            };
             let pos = frame.pos;
-            match frame.action {
-                wire::Action::Reset => gpu.reset()?,
-                wire::Action::Rewind => gpu.rollback(pos as usize)?,
-                wire::Action::Append => (),
+            parked.active.cut(pos as usize);
+            let remote = remote.map(|c| if frame.plain { c.plain() } else { c });
+            if let Some(c) = remote {
+                gpus.iter_mut()
+                    .for_each(|g| g.collect_readouts(c.mask != 0));
             }
-            let (data, products) = Segment::border_pipeline(
-                std::slice::from_mut(&mut gpu),
-                pos as usize,
-                x,
-                frame.incoming.as_ref(),
-            )?;
+            for gpu in &mut gpus {
+                match frame.action {
+                    wire::Action::Reset => gpu.reset()?,
+                    wire::Action::Rewind => gpu.rollback(pos as usize)?,
+                    wire::Action::Append => (),
+                }
+            }
+            let (data, products) =
+                Segment::border_pipeline(&mut gpus, pos as usize, x, frame.incoming.as_ref())?;
             let extra = match (&outgoing, products) {
                 (Some(session), Some(m)) => {
                     session.validate(frame.rows as usize, &m)?;
@@ -435,7 +544,6 @@ pub(super) fn serve(path: &Path) -> Result<()> {
                 (None, None) => None,
                 _ => return Err("missing or unexpected border products".into()),
             };
-            #[cfg(feature = "qualification")]
             if let Some(c) = remote {
                 let batch = stage::remote_wire::Batch::capture(
                     c,
@@ -444,7 +552,8 @@ pub(super) fn serve(path: &Path) -> Result<()> {
                     if c.mask == 0 {
                         Vec::new()
                     } else {
-                        gpu.take_readouts()?
+                        let all = gpus.iter_mut().map(Segment::take_readouts);
+                        all.collect::<Result<Vec<_>>>()?.concat()
                     },
                 )?;
                 return Ok((data, Some(queue::Extra::Taps(batch))));
@@ -452,11 +561,72 @@ pub(super) fn serve(path: &Path) -> Result<()> {
             Ok((data, extra))
         },
     )?;
-    gpu.audit()
+    gpus.iter().try_for_each(Segment::audit)
 }
 
-#[cfg(feature = "qualification")]
+/// Carry out a message that the reader has already checked.
+fn keep(
+    stages: &mut [Segment],
+    states: &mut [Option<Vec<stage::checkpoint::Saved>>],
+    parked: &mut Parked,
+    c: &Control,
+) -> Result<()> {
+    let wrong = "state message without a state";
+    match *c {
+        Control::Save { slot, pos } => {
+            let place = states.get_mut(slot as usize).ok_or(wrong)?;
+            // Free the old one first, so that the limit holds all the time.
+            *place = None;
+            // All cards or none.
+            let saved = stages.iter_mut().map(Segment::save);
+            let saved = saved.collect::<Result<Vec<_>>>()?;
+            if saved.iter().any(|s| s.pos() != pos) {
+                return Err("state at another position".into());
+            }
+            *place = Some(saved);
+        }
+        Control::Restore { slot, .. } => {
+            let saved = states.get(slot as usize).and_then(Option::as_ref);
+            for (stage, saved) in stages.iter_mut().zip(saved.ok_or(wrong)?) {
+                stage.restore(saved)?;
+            }
+        }
+        Control::Drop { slot } => *states.get_mut(slot as usize).ok_or(wrong)? = None,
+        Control::Keep { chat, rows } => {
+            let draft = &mut None;
+            parked.keep(chat, rows as usize, &mut Parts { stages, draft })?;
+        }
+        Control::Load { chat, rows } => {
+            let draft = &mut None;
+            parked.load(chat, rows as usize, &mut Parts { stages, draft })?;
+        }
+        Control::Forget { chat } => parked.forget(chat),
+        Control::Tile { .. } => return Err(wrong.into()),
+    }
+    Ok(())
+}
+
 impl Admission {
+    /// The weights aren't checked here: the coordinator allows `precise` only
+    /// for a Q8_0 file, and the contract pins that file's hash.
+    fn attention_fits(
+        &self,
+        kind: Attention,
+        family: Family,
+        remote: Option<stage::remote_wire::Contract>,
+    ) -> Result<()> {
+        let contract = remote.ok_or("attention needs a pinned remote target")?;
+        if kind == Attention::Exact {
+            return Ok(());
+        }
+        if family != Family::Nano || !self.stage.scored() || !self.more.iter().all(Stage::scored) {
+            return Err("precise attention needs Nano with whole layers on R9700s".into());
+        }
+        if contract.packed() {
+            return Err("precise attention needs float32 links".into());
+        }
+        Ok(())
+    }
     fn readout_contract(&self, family: Family) -> Result<Option<stage::remote_wire::Contract>> {
         let Some(sha) = &self.dflash2_target_sha256 else {
             if self.residual_only
@@ -479,8 +649,9 @@ impl Admission {
         {
             return Err("incompatible DFlash2 worker or target pin".into());
         }
+        let end = self.more.last().unwrap_or(&self.stage).end;
         Ok(Some(
-            stage::remote_wire::Contract::new(self.stage.first, self.stage.end, sha)?
+            stage::remote_wire::Contract::new(self.stage.first, end, sha)?
                 .with_mode(self.residual_only, false)?
                 .formats(self.network, self.link_format, self.feature_format)?,
         ))

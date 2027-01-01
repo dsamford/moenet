@@ -8,7 +8,7 @@ The one-row RTX 5090 target schedule removes **180 launches on Nano** and **228 
 
 | Value | Selection |
 |---|---|
-| unset or `auto` | `Decode` only for the NVIDIA GeForce RTX 5090 on the SM120 matrix path. Apply all eligible fusions to a one-row invocation and leave wider calls unchanged. All other devices keep separate launches. |
+| unset or `auto` | `Decode` only for the NVIDIA GeForce RTX 5090 on the SM120 matrix path. Apply all eligible fusions to a one-row invocation and leave wider calls unchanged. An R9700 with gfx1201 kernels uses `all`. All other devices keep separate launches. |
 | `off` | Separate kernels for the control. |
 | `residual` | Pair the two routed residual reads. Combine the mixer update and FFN normalization when a feed-forward block exists. |
 | `all` | Also produce INT8 codes and scales in eligible normalization kernels, and group short expert rows while packing their inputs. |
@@ -46,6 +46,20 @@ Host load averaged **99.27% for Nano and 91.76% for Flash**. Both failed the bef
 | Matching archived block and logit digests | All | All |
 
 The [archived vectors](tests/native/full-vectors.json) passed independent post-run verification. Each width and each warm arm checked every residual against the same reference. Both models scored 20 of 26 next-token predictions on this small prompt. This fixture tests numerical parity. It cannot establish answer quality, long-context behavior or the effects of lossy transmission.
+
+## CUDA mixer kernels
+
+Independent of fusion, `MOENET_CUDA_KERNELS` selects the mixer kernels of an NVIDIA card. It is read once per process. Unset means `all`, `off` keeps the earlier kernels, and a comma-separated subset isolates contributions. Every setting writes the same bits.
+
+| Name | Kernels | What one 32-lane warp holds |
+|---|---|---|
+| `attention` | [attn_score_eight, attn_value_sixteen, attn_gather_eight](device/src/attention_wide.rs) | Eight query heads for 64 keys. Values: 16 heads per thread. |
+| `recurrent` | [rnn_update_eight](device/src/recurrent_wide.rs), after `rnn_prepare` at every width | Eight state rows of one head. Sums take nine lane exchanges for eight rows instead of 40. |
+| `dense` | [matrix_bundle_sixteen, matrix_project_sixteen](device/matrix_wide.rs) from 256 groups | One 16 by 32 weight tile for 16 input rows. |
+| `router` | [router_project_eight](device/float_cuda.rs) from 32 rows | One router output for eight input rows. |
+| `pack` | [pack_codes_wide](device/src/packing_wide.rs) | One block of 32 codes, without shared memory or a barrier. |
+
+On a reserved card, `cuda::mixer_tests::cuda_wide_mixer_kernels` compares both sets, including every untouched word around the live scores and partial values.
 
 ## Reproduce
 

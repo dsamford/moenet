@@ -89,6 +89,14 @@ pub fn flash_headers(paths: &[PathBuf], limits: Limits) -> Result<u64> {
 }
 
 fn model<R: Read + Seek>(family: Family, d: &Config, file: &Gguf<R>) -> Result<()> {
+    if let Some(f) = file.rad_family() {
+        // Opening it compared every parameter.
+        return if f == family {
+            Ok(())
+        } else {
+            Err("RAD file of another model".into())
+        };
+    }
     let space = match family {
         Family::Nano => "score",
         Family::Flash => "logit",
@@ -428,6 +436,10 @@ pub fn global_bytes(files: &[Gguf], name: &str, shape: [usize; 3]) -> Result<u64
         return Err(format!("wrong GGUF shape for global {name}"));
     }
     file.tensor_bytes(name)
+}
+
+pub fn global_kind(files: &[Gguf], name: &str) -> Result<DType> {
+    Ok(files[global_source(files, name)?].tensor_shape(name)?.0)
 }
 
 pub fn global(files: &mut [Gguf], name: &str, limit_bytes: u64) -> Result<Weight> {

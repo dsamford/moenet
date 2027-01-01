@@ -6,6 +6,9 @@
 //! the device offsets and kernel-specific aliasing and lifetime contracts.
 use std::ops::Range;
 
+#[macro_use]
+#[path = "../../log_line.rs"]
+mod log_line;
 mod hip;
 pub use hip::watch::{enable_hip_worker_watchdog, set_hip_cancel_check};
 mod intel;
@@ -66,13 +69,56 @@ trait Driver: std::any::Any {
     fn write(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()>;
     fn read(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()>;
     fn enqueue(&mut self, call: Launch<'_>) -> Result<()>;
+    /// May start before earlier launches have finished. Running in order is always allowed.
+    fn enqueue_beside(&mut self, call: Launch<'_>) -> Result<()> {
+        self.enqueue(call)
+    }
     fn peer_copy(&mut self, _src: &mut dyn Driver, _copy: PeerCopy) -> Result<bool> {
         Ok(false)
+    }
+    /// Add one zeroed, page-locked host allocation to the buffer list.
+    fn host_buffer(&mut self, _bytes: usize) -> Result<bool> {
+        Ok(false)
+    }
+    /// Add a finished weight buffer to the list of another queue of this
+    /// device.
+    fn lend(&mut self, _id: usize, _other: &mut dyn Driver) -> Result<bool> {
+        Ok(false)
+    }
+    /// Add one zeroed host allocation to both devices' buffer lists.
+    fn shared_host(&mut self, _other: &mut dyn Driver, _bytes: usize) -> Result<bool> {
+        Ok(false)
+    }
+    fn exchange_fence(&mut self, _other: &mut dyn Driver) -> Result<bool> {
+        Ok(false)
+    }
+    /// Whether the next four calls work. They let transfers run beside launches.
+    fn transfers_beside(&self) -> bool {
+        false
+    }
+    /// A point in the queue, numbered from 1, for `reach`.
+    fn mark(&mut self) -> Result<u64> {
+        Err("no marks on this device".into())
+    }
+    fn reach(&mut self, _mark: u64) -> Result<()> {
+        Err("no marks on this device".into())
+    }
+    fn write_beside(&mut self, _id: usize, _region: Range<usize>, _data: &[u8]) -> Result<()> {
+        Err("no independent transfers on this device".into())
+    }
+    fn read_beside(&mut self, _id: usize, _region: Range<usize>, _dst: &mut [u8]) -> Result<()> {
+        Err("no independent transfers on this device".into())
     }
     fn flush(&mut self) -> Result<()> {
         Ok(())
     }
     fn finish(&mut self) -> Result<()>;
+    /// Whether everything queued is complete. A device without a cheap query
+    /// waits for it.
+    fn idle(&mut self) -> Result<bool> {
+        self.finish()?;
+        Ok(true)
+    }
 }
 
 fn region(sizes: &[usize], id: u32, offset: usize, len: usize) -> Result<Range<usize>> {
@@ -241,6 +287,34 @@ impl Device {
         let at = region(&self.sizes, buf, offset, data.len())?;
         self.execute(|d| d.read(buf as usize, at, data))
     }
+    /// Whether `mark`, `reach`, `write_beside` and `read_beside` work.
+    pub fn transfers_beside(&self) -> bool {
+        self.driver.transfers_beside()
+    }
+    /// Mark this point of the queue. Marks are reached in order.
+    pub fn mark(&mut self) -> Result<u64> {
+        self.execute(|d| d.mark())
+    }
+    /// Wait until everything before the mark is complete and readable.
+    pub fn reach(&mut self, mark: u64) -> Result<()> {
+        self.execute(|d| d.reach(mark))
+    }
+    /// Write without waiting for earlier launches. Later launches see the
+    /// data. No launch before this point may still use the region: reach a
+    /// mark behind its last use first.
+    pub fn write_beside(&mut self, buf: u32, offset: usize, data: &[u8]) -> Result<()> {
+        if self.pending.is_some() {
+            return Err("incomplete device weight bank".into());
+        }
+        let at = region(&self.sizes, buf, offset, data.len())?;
+        self.execute(|d| d.write_beside(buf as usize, at, data))
+    }
+    /// Read without waiting for the queue. The region's last write must lie
+    /// before a mark that has been reached, and no later launch may write it.
+    pub fn read_beside(&mut self, buf: u32, offset: usize, data: &mut [u8]) -> Result<()> {
+        let at = region(&self.sizes, buf, offset, data.len())?;
+        self.execute(|d| d.read_beside(buf as usize, at, data))
+    }
     /// Try to copy exact bytes from a peer without a host staging buffer.
     /// Success orders prior source writes before the copy, and the copy
     /// before later uses on either queue. False leaves both buffers alone.
@@ -260,13 +334,88 @@ impl Device {
             src: src_buf as usize,
             src_at: region(&src.sizes, src_buf, src_offset, len)?,
         };
-        if self.failed || src.failed {
+        self.both(src, |a, b| a.peer_copy(b, copy))
+    }
+    /// One zeroed, page-locked host buffer that kernels read and write in
+    /// place, for data that is rarely used. It takes no device memory. Either
+    /// launch argument accepts it. Copies between devices do not.
+    /// None, before any allocation, when this backend has no such buffer.
+    pub fn host_buffer(&mut self, bytes: usize) -> Result<Option<u32>> {
+        if self.pending.is_some() {
+            return Err("incomplete device weight bank".into());
+        }
+        if bytes == 0 || bytes > isize::MAX as usize {
+            return Err("invalid allocation size".into());
+        }
+        let id = u32::try_from(self.sizes.len()).map_err(|_| "too many GPU allocations")?;
+        if !self.execute(|d| d.host_buffer(bytes))? {
+            return Ok(None);
+        }
+        self.sizes.push(bytes);
+        Ok(Some(id))
+    }
+    /// Let `other`, a second queue of the same physical device, read a
+    /// finished weight buffer. Returns its id there. Neither side can write
+    /// it from now on. The one that closes last frees it.
+    /// None if the two are not on one device that supports this.
+    pub fn lend(&mut self, buf: u32, other: &mut Self) -> Result<Option<u32>> {
+        if self.pending.is_some() || other.pending.is_some() {
+            return Err("incomplete device weight bank".into());
+        }
+        let bytes = *self
+            .sizes
+            .get(buf as usize)
+            .ok_or("unknown device buffer")?;
+        let id = u32::try_from(other.sizes.len()).map_err(|_| "too many GPU allocations")?;
+        if !self.both(other, |a, b| a.lend(buf as usize, b))? {
+            return Ok(None);
+        }
+        other.sizes.push(bytes);
+        Ok(Some(id))
+    }
+    /// One zeroed, page-locked host buffer that kernels on both devices
+    /// read and write in place. Returns its id here and on `other`. Either
+    /// launch argument accepts it. Copies between devices do not.
+    /// None, before any allocation, when this pair cannot share memory.
+    pub fn shared_host(&mut self, other: &mut Self, bytes: usize) -> Result<Option<(u32, u32)>> {
+        if self.pending.is_some() || other.pending.is_some() {
+            return Err("incomplete device weight bank".into());
+        }
+        if bytes == 0 || bytes > isize::MAX as usize {
+            return Err("invalid allocation size".into());
+        }
+        let id = |d: &Self| u32::try_from(d.sizes.len()).map_err(|_| "too many GPU allocations");
+        let ids = (id(self)?, id(other)?);
+        if !self.both(other, |a, b| a.shared_host(b, bytes))? {
+            return Ok(None);
+        }
+        self.sizes.push(bytes);
+        other.sizes.push(bytes);
+        Ok(Some(ids))
+    }
+    /// Queued order between two devices, without a CPU wait: everything
+    /// launched on either device before this call completes, and its shared
+    /// writes are visible, before anything launched later on either device.
+    ///
+    /// Two generations per shared slot suffice when each device writes
+    /// generation k%2 of its own region between fences k-1 and k, and reads
+    /// the other region of that generation only between fences k and k+1.
+    pub fn exchange_fence(&mut self, other: &mut Self) -> Result<bool> {
+        self.both(other, |a, b| a.exchange_fence(b))
+    }
+    // An error can affect both queues. Neither may be used again.
+    fn both(
+        &mut self,
+        other: &mut Self,
+        submit: impl FnOnce(&mut dyn Driver, &mut dyn Driver) -> Result<bool>,
+    ) -> Result<bool> {
+        if self.failed || other.failed {
             return Err("GPU queue failed, recreate device".into());
         }
-        let result = self.driver.peer_copy(src.driver.as_mut(), copy);
+        let result = submit(self.driver.as_mut(), other.driver.as_mut());
         if result.is_err() {
             self.failed = true;
-            src.failed = true;
+            other.failed = true;
         }
         result
     }
@@ -284,12 +433,30 @@ impl Device {
         let call = validate(self.sizes.len(), name, groups, threads, buffers, params)?;
         self.execute(|d| d.enqueue(call))
     }
+    /// Like `launch`, but independent of the launch before it: the two may
+    /// run at the same time. The next ordinary launch waits for both.
+    pub fn launch_beside(
+        &mut self,
+        name: &str,
+        groups: [u32; 3],
+        threads: u32,
+        buffers: &[u32],
+        params: &[u32],
+    ) -> Result<()> {
+        let call = validate(self.sizes.len(), name, groups, threads, buffers, params)?;
+        self.execute(|d| d.enqueue_beside(call))
+    }
     /// Submit queued work to this device without waiting for completion.
     pub fn flush(&mut self) -> Result<()> {
         self.execute(|d| d.flush())
     }
     pub fn finish(&mut self) -> Result<()> {
         self.execute(|d| d.finish())
+    }
+    /// Whether everything queued is complete, without waiting for it if the
+    /// device can tell. Only `finish` has a time limit.
+    pub fn idle(&mut self) -> Result<bool> {
+        self.execute(|d| d.idle())
     }
 }
 

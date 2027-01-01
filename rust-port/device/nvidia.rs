@@ -72,6 +72,16 @@ impl Thread {
     fn put(&self, i: u32, x: f32) {
         self.store(i, x.to_bits())
     }
+    // One half of a packed cache. index counts halves from word base.
+    #[inline(always)]
+    fn load_half(&self, base: u32, index: u32) -> f32 {
+        let x = unsafe { *self.arena.add(base as usize).cast::<u16>().add(index as usize) };
+        self.float(x as u32)
+    }
+    #[inline(always)]
+    fn store_byte(&self, base: u32, index: u32, x: u32) {
+        unsafe { *self.arena.add(base as usize).cast::<u8>().add(index as usize) = x as u8 }
+    }
     #[inline(always)]
     fn as_u(&self, x: f32) -> u32 {
         x.to_bits()

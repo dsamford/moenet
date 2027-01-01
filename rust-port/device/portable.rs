@@ -141,6 +141,10 @@ static inline float mn_sum(float x, uint tid, MN_SHARED float *s) {
     x += mn_xor(x, 8u, tid, s);
     return x + mn_xor(x, 16u, tid, s);
 }
+// The scale of one int8 block. See proj_scale for the kinds.
+static inline float mn_scale(uint kind, uint x) {
+    return kind >= 40u ? MN_AS_F(x << 16u) : mn_widen(x);
+}
 static inline uint mn_round8(float x) {
     return (uint)((int)rint(clamp(x, -127.0f, 127.0f))) & 255u;
 }
@@ -431,7 +435,16 @@ pub fn generate(backend: &str, files: &[syn::File]) -> String {
         functions.push(f);
     }
     for f in functions {
+        // Older AMD targets spill scalar registers in this kernel. Only
+        // gfx1201 uses it.
+        let guard = backend == "hip" && f.sig.ident == "resid_turn";
+        if guard {
+            out.push_str("#if defined(__gfx1201__)\n");
+        }
         emitter.function(f, backend, &mut out);
+        if guard {
+            out.push_str("#endif\n");
+        }
     }
     out
 }

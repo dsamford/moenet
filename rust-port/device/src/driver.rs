@@ -1,9 +1,14 @@
 //! Private dispatch surface. Never accept a library or shader path in a plan.
 use moenet_reference::Result;
+#[path = "intel.rs"]
+#[cfg_attr(not(feature = "intel"), allow(dead_code))]
+pub(crate) mod intel;
 #[path = "../../isa_bounds.rs"]
 mod isa_bounds;
 #[path = "r9700.rs"]
 pub(crate) mod r9700;
+#[path = "selection.rs"]
+pub(crate) mod selection;
 #[cfg(not(any(
     feature = "cuda",
     feature = "hip",
@@ -47,6 +52,47 @@ impl Gpu {
             Self::Other(g) => g.flush(),
         }
     }
+    /// Whether transfers can run beside launches, see `moenet_accelerator`.
+    pub(crate) fn transfers_beside(&self) -> bool {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => false,
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.transfers_beside(),
+        }
+    }
+    pub(crate) fn mark(&mut self) -> Result<u64> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("no marks on this device".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.mark(),
+        }
+    }
+    pub(crate) fn reach(&mut self, _mark: u64) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("no marks on this device".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.reach(_mark),
+        }
+    }
+    pub(crate) fn write_beside(&mut self, _b: u32, _at: usize, _bytes: &[u8]) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("no independent transfers on this device".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.write_beside(_b, _at, _bytes),
+        }
+    }
+    pub(crate) fn read_beside(&mut self, _b: u32, _at: usize, _bytes: &mut [u8]) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("no independent transfers on this device".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.read_beside(_b, _at, _bytes),
+        }
+    }
     pub fn try_peer_copy(
         &mut self,
         dst: (u32, usize),
@@ -68,10 +114,67 @@ impl Gpu {
             _ => Ok(false),
         }
     }
+    /// One host buffer that kernels use in place. None when this backend
+    /// has none.
+    pub fn host_buffer(&mut self, bytes: usize) -> Result<Option<u32>> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(g) => g.host_buffer(bytes),
+            #[cfg(feature = "hip")]
+            Self::Other(g) => g.host_buffer(bytes),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = bytes;
+                Ok(None)
+            }
+        }
+    }
+    /// The id of a finished weight buffer on another queue of this card.
+    /// None when the two cannot share it. See `Device::lend`.
+    pub fn lend(&mut self, buf: u32, other: &mut Self) -> Result<Option<u32>> {
+        match (self, other) {
+            #[cfg(feature = "hip")]
+            (Self::Other(a), Self::Other(b)) => a.lend(buf, b),
+            #[cfg(feature = "cuda")]
+            (Self::Cuda(a), Self::Cuda(b)) => a.lend(buf, b),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = buf;
+                Ok(None)
+            }
+        }
+    }
+    /// One host buffer that kernels on both devices use in place, with its
+    /// id here and there. None when this pair cannot share memory.
+    pub fn shared_host(&mut self, other: &mut Self, bytes: usize) -> Result<Option<(u32, u32)>> {
+        match (self, other) {
+            #[cfg(feature = "hip")]
+            (Self::Other(a), Self::Other(b)) => a.shared_host(b, bytes),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = bytes;
+                Ok(None)
+            }
+        }
+    }
+    /// Order earlier work on both devices before later work on both,
+    /// without a CPU wait. See `Device::exchange_fence` for slot reuse.
+    pub fn exchange_fence(&mut self, other: &mut Self) -> Result<bool> {
+        match (self, other) {
+            #[cfg(feature = "hip")]
+            (Self::Other(a), Self::Other(b)) => a.exchange_fence(b),
+            #[allow(unreachable_patterns)]
+            _ => Ok(false),
+        }
+    }
     pub fn open(backend: &str, ordinal: usize) -> Result<Self> {
         #[cfg(feature = "hip")]
         if backend == "hip" {
             r9700::initialize()?;
+        }
+        #[cfg(feature = "intel")]
+        if backend == "intel" {
+            intel::initialize()?;
         }
         match backend {
             #[cfg(feature = "cuda")]
@@ -213,8 +316,31 @@ impl Gpu {
     pub fn launch(&mut self, k: &str, g: u32, t: u32, a: u32, w: u32, p: &[u32]) -> Result<()> {
         call!(self, launch(k, [g, 1, 1], t, &[a, w], p))
     }
+    /// Independent of the launch before it. Runs in order where the device
+    /// has no such launch.
+    pub fn launch_beside(
+        &mut self,
+        k: &str,
+        g: u32,
+        t: u32,
+        a: u32,
+        w: u32,
+        p: &[u32],
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(d) => d.launch(k, [g, 1, 1], t, &[a, w], p),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(d) => d.launch_beside(k, [g, 1, 1], t, &[a, w], p),
+        }
+    }
     pub fn finish(&mut self) -> Result<()> {
         call!(self, finish())
+    }
+    /// Poll a submitted hop so other cards and network frames can progress.
+    /// Backends with independent peer streams may still need a full drain.
+    pub(crate) fn idle(&mut self) -> Result<bool> {
+        call!(self, idle())
     }
 }
 
@@ -238,3 +364,36 @@ mod r9700_dense_tests;
 #[cfg(all(test, feature = "hip"))]
 #[path = "r9700_mixer_tests.rs"]
 mod r9700_mixer_tests;
+
+// The standalone peer target includes cuda.rs without this dispatch module.
+#[cfg(all(test, feature = "cuda", not(feature = "bounds")))]
+#[test]
+#[ignore = "requires an available CUDA GPU"]
+fn cuda_poll_then_read_hop() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let ordinal = std::env::var("MOENET_TEST_GPU_0")
+        .map_or(Ok(0), |s| s.parse())
+        .map_err(|_| "invalid ordinal")?;
+    let mut gpu = Gpu::Cuda(crate::cuda::Device::open(
+        ordinal,
+        include_bytes!(concat!(env!("OUT_DIR"), "/segment.ptx")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/matrix.ptx")),
+    )?);
+    let arena = gpu.alloc(8)?;
+    let weights = gpu.alloc(4)?;
+    for value in [0x1234_5678u32, 0x9abc_def0] {
+        gpu.write(arena, 0, &value.to_le_bytes())?;
+        gpu.launch("resid_move", 1, 256, arena, weights, &[0, 1, 1])?;
+        let start = Instant::now();
+        while !gpu.idle()? {
+            if start.elapsed() > Duration::from_secs(10) {
+                return Err("CUDA hop poll timeout".into());
+            }
+            std::thread::yield_now();
+        }
+        let mut observed = [0; 4];
+        gpu.read_output(arena, 4, &mut observed)?;
+        assert_eq!(observed, value.to_le_bytes());
+    }
+    Ok(())
+}

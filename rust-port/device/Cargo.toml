@@ -9,6 +9,8 @@ license="MIT"
 [features]
 cuda=["dep:rayon"]
 qualification=[]
+# Test builds: checks every memory access of the kernels on the card.
+bounds=["cuda","qualification"]
 hip=["dep:moenet-accelerator"]
 intel=["dep:moenet-accelerator"]
 metal=["dep:moenet-accelerator"]
@@ -20,11 +22,14 @@ libloading="=0.8.9"
 rayon={version="=1.12.0",optional=true}
 vstd="=0.0.0-2026-08-30-0159"
 serde={version="=1.0.228",features=["derive"]}
-serde_json="=1.0.149"
+serde_json="=1.0.158"
 sha2="=0.10.9"
 
 [target.'cfg(unix)'.dependencies]
 libc="=0.2.192"
+
+[dev-dependencies]
+moenet-pilot={path="../pilot"}
 
 [build-dependencies]
 libloading="=0.8.9"

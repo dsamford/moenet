@@ -5,6 +5,58 @@ use super::*;
 use moenet_reference::prefill::{coordinator_rows, CoordinatorBatch, MAX_DEPTH};
 use std::ops::Range;
 
+/// Only homogeneous, local Nano requests can change the rows seen by
+/// every layer. The coordinator and wire protocols have separate limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Local {
+    Frame,
+    Hip,
+    Cuda,
+}
+
+impl Local {
+    pub(super) fn policy(
+        family: Family,
+        standalone: bool,
+        stages: &[Stage],
+        draft: Option<&str>,
+    ) -> Self {
+        if !standalone || family != Family::Nano || stages.is_empty() {
+            return Self::Frame;
+        }
+        let backend = stages[0].device.backend.as_str();
+        if draft.is_some_and(|b| b != backend)
+            || !stages
+                .iter()
+                .flat_map(Stage::cards)
+                .all(|c| c.backend == backend)
+        {
+            return Self::Frame;
+        }
+        match backend {
+            "cuda" => Self::Cuda,
+            "hip" => Self::Hip,
+            _ => Self::Frame,
+        }
+    }
+
+    pub(super) fn ceiling(self, tokens: usize) -> usize {
+        match self {
+            Self::Cuda => exchange_bounds::cuda_prompt_cap(tokens),
+            Self::Hip => 256,
+            Self::Frame => 16,
+        }
+    }
+}
+
+/// The caller checks the last candidate so its error reaches the user.
+pub(super) fn choose(ceiling: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    [512, 256, 128, 64]
+        .into_iter()
+        .find(|&rows| rows <= ceiling && fits(rows))
+        .unwrap_or(16)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Prompt {
     pub(super) frame: u32,
@@ -40,8 +92,12 @@ impl Prompt {
         })
     }
 
+    /// Tiles go out in frames, which need their own alignment.
+    pub(super) fn framed(&self) -> bool {
+        self.width != self.frame
+    }
     pub(super) fn batch(&self, pos: usize, rows: usize) -> Result<Option<CoordinatorBatch>> {
-        if self.width == self.frame {
+        if !self.framed() {
             return Ok(None);
         }
         let pos = u32::try_from(pos).map_err(|_| "position overflow")?;
@@ -69,6 +125,13 @@ pub(super) fn checkpoints(
             .collect(),
         None => (pos + 1..=pos + rows).filter(wanted).collect(),
     }
+}
+
+/// Last tile end of an overlapped prefill that leaves at least `window` rows
+/// for a drafter.
+pub(super) fn overlap_end(bounds: &[usize], total: usize, window: usize) -> Option<usize> {
+    let most = total.saturating_sub(window);
+    bounds.iter().copied().rfind(|&n| n <= most)
 }
 
 // Return local layer indices, absolute positions and row counts. A stage
@@ -110,6 +173,9 @@ impl Tile<'_> {
     }
 
     fn run(&self, stage: &mut Segment, d: &Config) -> Result<()> {
+        if stage.twin.is_some() {
+            return Err("half_width stages do not support joined prefill yet".into());
+        }
         if !stage.remote.is_empty() {
             return super::remote::run(
                 stage,
@@ -124,11 +190,18 @@ impl Tile<'_> {
         // reused from its start, and each layer retains its own full history.
         let result = schedule(span, self.batch, |range, at, rows| {
             stage.ctx.s.residual = base + (at - self.batch.position()) * self.stride as u32;
-            for layer in &stage.layers[range] {
+            let layers = &stage.layers[range];
+            for (i, layer) in layers.iter().enumerate() {
                 lifetime::boundary()?;
-                stage
-                    .ctx
-                    .block(layer, d, at, rows, &mut stage.helpers, None)?;
+                stage.ctx.block(
+                    layer,
+                    layers.get(i + 1),
+                    d,
+                    at,
+                    rows,
+                    &mut stage.helpers,
+                    None,
+                )?;
             }
             Ok(())
         });
@@ -221,6 +294,133 @@ mod tests {
     use super::*;
 
     #[test]
+    fn automatic_rows_take_the_widest_tile_that_fits() {
+        for (largest, want) in [(4096, 256), (255, 128), (64, 64), (63, 16), (0, 16)] {
+            assert_eq!(choose(256, |rows| rows <= largest), want);
+        }
+        assert_eq!(choose(16, |_| unreachable!()), 16);
+    }
+
+    #[test]
+    fn local_cuda_width_is_bounded_by_prompt_and_budgets() {
+        for (tokens, want) in [
+            (1, 16),
+            (16, 16),
+            (17, 64),
+            (64, 64),
+            (65, 128),
+            (129, 256),
+            (256, 256),
+            (257, 512),
+            (512, 512),
+            (4097, 512),
+        ] {
+            assert_eq!(Local::Cuda.ceiling(tokens), want);
+            assert_eq!(Local::Hip.ceiling(tokens), 256);
+            assert_eq!(Local::Frame.ceiling(tokens), 16);
+        }
+        for (budget, want) in [(512, 512), (511, 256), (255, 128), (127, 64), (63, 16)] {
+            let mut checks = vec![];
+            assert_eq!(
+                choose(512, |n| {
+                    checks.push(n);
+                    n <= budget
+                }),
+                want
+            );
+            assert_eq!(
+                checks,
+                [512, 256, 128, 64]
+                    .into_iter()
+                    .filter(|&n| n >= want)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn cuda_automatic_width_requires_local_nano_on_one_backend() {
+        let card =
+            |backend: &str| json!({"backend":backend,"index":0,"product":"gpu","budget_mib":16000});
+        let stage = |owner: &str, helper: &str| -> Stage {
+            serde_json::from_value(json!({"first":0,"end":40,"device":card(owner),
+                "helpers":[{"device":card(helper),"blocks":{}}]}))
+            .unwrap()
+        };
+        let policy = |family, standalone, target: Stage, draft: Option<&str>| {
+            Local::policy(family, standalone, &[target], draft)
+        };
+        let cuda = || stage("cuda", "cuda");
+        for draft in [None, Some("cuda")] {
+            assert_eq!(policy(Family::Nano, true, cuda(), draft), Local::Cuda);
+            assert_eq!(policy(Family::Nano, false, cuda(), draft), Local::Frame);
+            assert_eq!(policy(Family::Flash, true, cuda(), draft), Local::Frame);
+            assert_eq!(
+                policy(Family::Nano, true, stage("cuda", "hip"), draft),
+                Local::Frame
+            );
+        }
+        assert_eq!(
+            policy(Family::Nano, true, cuda(), Some("hip")),
+            Local::Frame
+        );
+        assert_eq!(
+            policy(Family::Nano, true, stage("hip", "hip"), Some("hip")),
+            Local::Hip
+        );
+        assert_eq!(
+            policy(Family::Nano, true, stage("intel", "intel"), None),
+            Local::Frame
+        );
+        assert_eq!(
+            Local::policy(Family::Nano, true, &[cuda(), stage("hip", "hip")], None),
+            Local::Frame
+        );
+    }
+
+    #[test]
+    fn a_helper_on_the_drafts_card_counts_against_its_room() {
+        let gib = |n: u64| n << 30;
+        let card = |index: u64, n: u64| json!({"backend":"hip","index":index,"product":"x","budget_mib":n*1024});
+        let stage: Stage = serde_json::from_value(json!({"first":0,"end":40,"device":card(0,28),
+        "helpers":[{"device":card(1,28),"blocks":{}}]}))
+        .unwrap();
+        let draft = |index| -> crate::stage::draft::speculate::Options {
+            serde_json::from_value(json!({"device":card(index,5),"depth":3,"checkpoint":"/mtp"}))
+                .unwrap()
+        };
+        let stages = [stage];
+        // The helper needs 20 GiB at 128 rows and 24 GiB at 256. 28 are free.
+        let target = |rows: usize| vec![vec![gib(1), gib(if rows == 256 { 24 } else { 20 })]];
+        let choose = |d: &crate::stage::draft::speculate::Options| {
+            choose(256, |rows| {
+                d.beside(&stages, &target(rows), gib(28)).is_ok()
+            })
+        };
+        assert_eq!(choose(&draft(1)), 128);
+        assert_eq!(choose(&draft(0)), 256);
+        assert_eq!(choose(&draft(2)), 256);
+        let d = draft(1);
+        assert!(d
+            .beside(&stages, &[vec![u64::MAX, gib(24)]], gib(28))
+            .is_err());
+        // 384 MiB stay for the HIP runtime.
+        let most = gib(23) - (384 << 20);
+        assert!(d.beside(&stages, &[vec![0, most]], gib(28)).is_ok());
+        assert!(d.beside(&stages, &[vec![0, most + 1]], gib(28)).is_err());
+    }
+
+    #[test]
+    fn a_plan_without_a_tile_is_only_for_generation() {
+        let plan: Plan = serde_json::from_str(
+            r#"{"family":"nano","shards":[{"file":"a","sha256":"b"}],"stages":[],"tokens":[1]}"#,
+        )
+        .unwrap();
+        assert_eq!(plan.tile, 0);
+        assert!(topology(&plan, Family::Nano).is_err());
+    }
+
+    #[test]
     fn require_an_explicit_nano_window_for_wider_prompts() -> Result<()> {
         for f in [Family::Nano, Family::Flash] {
             for tile in [8, 16, 64, 512] {
@@ -271,6 +471,22 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn overlap_leaves_the_complete_drafter_window_in_serial_tiles() {
+        for tile in [8, 16, 64, 128, 256, 4096] {
+            for total in [1, 2047, 2048, 2049, 2303, 2304, 2305, 32768, 131071] {
+                let bounds: Vec<_> = (0..total)
+                    .step_by(tile)
+                    .map(|at| (at + tile).min(total))
+                    .collect();
+                let end = overlap_end(&bounds, total, 2048).unwrap_or(0);
+                assert!(end.is_multiple_of(tile) && end < total);
+                assert!(end == 0 || total - end >= 2048);
+                assert!(total - end < 2048 + tile || end == 0);
+            }
+        }
     }
 
     #[test]

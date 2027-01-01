@@ -26,6 +26,38 @@ test('AMD comparison needs the original profile and an unambiguous device',()=>{
     assert.throws(()=>validate({...plan,stages:[{...plan.stages[0],device:d}]}));
 });
 
+test('opt-in gfx1201 profiles follow the worker dependencies and allow all plus extras',()=>{
+  const valid=['all','dense,joined','experts,ahead','ahead,dense','recurrent,scan','vocab,short',
+    'experts,pack','pack,experts','all,ahead','all,joined,scan','all,pack','all,short,joined,ahead,scan,pack'];
+  const v=options([...args,'--profiles',['off',...valid].join(':'),'--require-pack']);
+  assert.deepEqual(v.profiles,['off',...valid]);
+  assert.equal(v['require-pack'],true);
+  for(const p of ['all,','all,all','all,index','all,experts,pack','all,off','all,pack,pack','pack,all',
+    'all,ahead,ahead','all,unknown','short','dense,short','joined','vocab,joined','ahead','router,ahead',
+    'dense,scan','scan','pack','dense,pack','experts,pack,pack','off,pack','experts,pack,scan']){
+    assert.throws(()=>options([...args,'--profiles','off:'+p]),/Invalid gfx1201 profile/,p);
+  }
+  assert.throws(()=>options([...args,'--require-pack']),/needs a pack profile/);
+});
+
+test('require-pack proves a single dispatch marker on each routed candidate and none on controls',()=>{
+  const marker='\nrust_gfx1201_kernel,amd_expert_pack';
+  const packed=fixture.replace('dense,reuse','all,pack');
+  const run=log=>audit(log,plan,'all,pack',pin,true);
+  assert.equal(run(packed+marker).expertPack,true);
+  assert.equal(audit(packed,plan,'all,pack',pin).expertPack,false);
+  assert.throws(()=>run(packed),/Missing expert pack/);
+  assert.throws(()=>run(packed+marker+marker),/Unexpected expert pack/);
+  assert.throws(()=>run(packed+marker+',1'),/Invalid expert pack/);
+  assert.throws(()=>run(packed+marker+'_other'),/Missing expert pack/);
+  const control=fixture.replace('dense,reuse','all');
+  assert.equal(audit(control,plan,'all',pin,true).expertPack,false);
+  assert.throws(()=>audit(control+marker,plan,'all',pin),/Unexpected expert pack/);
+  const flash={...plan,family:'flash',shards:Array(3).fill(plan.shards[0])};
+  assert.equal(validate(flash),device);
+  assert.equal(audit(packed+marker,flash,'all,pack',pin,true).expertPack,true);
+});
+
 test('paired AMD result separates full-tile statistics and rejects partial or mislabeled runs',()=>{
   const r=audit(fixture,plan,'dense,reuse',pin);
   assert.equal(r.first.fullMedianNs,150);

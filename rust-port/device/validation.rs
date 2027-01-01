@@ -14,6 +14,8 @@ mod oracle;
 #[path = "../native-worker/src/pool.rs"]
 mod pool;
 use oracle::TensorRef;
+#[path = "src/arena_map.rs"]
+mod arena_map;
 #[cfg(feature = "cuda")]
 #[path = "src/cuda.rs"]
 mod cuda;
@@ -22,12 +24,16 @@ mod cuda;
 mod device_bounds;
 #[path = "src/driver.rs"]
 mod driver;
+#[path = "src/private.rs"]
+#[allow(dead_code)]
+mod private;
 #[path = "src/stage.rs"]
 #[allow(dead_code)]
 mod stage;
 use moenet_reference::{
     gguf::Gguf,
     load::{self, Limits},
+    rad::Rad,
     readout,
     tokenizer::Tokenizer,
     Family, Ffn, MixerKind, Result, Target,

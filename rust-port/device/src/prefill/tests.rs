@@ -21,8 +21,8 @@ pub(super) fn settings() -> Settings {
         cap: 64,
         timing: false,
         flags: 0,
-        #[cfg(feature = "qualification")]
         remote: None,
+        offer: None,
     }
 }
 
@@ -37,6 +37,12 @@ pub(super) fn message(seq: u32, pos: u32, rows: u32) -> Vec<u8> {
         b.extend(((seq * 100 + k) as f32).to_le_bytes());
     }
     b
+}
+fn frame(next: Result<Option<wire::Input>>) -> wire::Frame {
+    match next {
+        Ok(Some(wire::Input::Frame(f))) => f,
+        _ => panic!("expected a frame"),
+    }
 }
 fn words(a: [u32; 4]) -> Vec<u8> {
     a.into_iter().flat_map(u32::to_le_bytes).collect()
@@ -273,7 +279,7 @@ fn long_positions_and_context_overrun() {
     }
     let mut reader = Reader::new(Cursor::new(bytes), settings());
     for k in 0..4097 {
-        assert_eq!(reader.next(vec![]).unwrap().unwrap().pos, 16 * k);
+        assert_eq!(frame(reader.next(vec![])).pos, 16 * k);
     }
 }
 
@@ -339,9 +345,9 @@ fn data_control_and_resident_boundaries_keep_replies_ordered() {
 fn rejected_draft_ends_eligibility_and_failure_stops_work() {
     let input = [message(1, 0, 16), message(2, 15, 16), message(3, 31, 16)].concat();
     let mut r = Reader::new(Cursor::new(&input), settings());
-    assert!(r.next(vec![]).unwrap().unwrap().join);
-    assert!(!r.next(vec![]).unwrap().unwrap().join);
-    assert!(!r.next(vec![]).unwrap().unwrap().join);
+    assert!(frame(r.next(vec![])).join);
+    assert!(!frame(r.next(vec![])).join);
+    assert!(!frame(r.next(vec![])).join);
     let mut calls = 0;
     assert!(queue::run(
         settings(),
@@ -372,7 +378,7 @@ fn no_lookahead_through_unmarked_or_ambiguous_streams() {
         assert!(Reader::new(Cursor::new(payload), s).next(vec![]).is_err());
     }
     let mut r = Reader::new(Cursor::new(message(1, 0, 16)), s);
-    assert!(!r.next(vec![]).unwrap().unwrap().join);
+    assert!(!frame(r.next(vec![])).join);
 }
 
 #[test]
@@ -491,26 +497,37 @@ fn distributed_dflash2_loopback() {
         Case::Int8Both,
     ] {
         fixture::exercise(case, move |input, mut output, contract| {
+            let offer = control::Offer {
+                tile: 64,
+                slots: 0,
+                chunks: 0,
+                precise: false,
+            };
             let s = Settings {
                 stride: STRIDE as u32,
                 flags: FLAG,
                 remote: Some(contract),
+                offer: Some(offer),
                 ..settings()
             };
             output
                 .write_all(&s.ready(Family::Nano, contract.layers(), 123))
                 .and_then(|_| output.write_all(&contract.hello(s.prompt, 4)))
+                .and_then(|_| output.write_all(&offer.bytes()))
                 .and_then(|_| output.flush())
                 .map_err(|_| "readiness")?;
             let mut rewound = false;
             // This listener bridges process stdio (no child). Unlike a spawned
             // worker's pipe, its stdout only closes after both peers finish.
             // Signal end of test input at the exact final request boundary.
-            let bytes = 4 * contract.request_size(16)? + 2 * contract.request_size(4)?;
+            let bytes = 5 * contract.request_size(16)? + 3 * contract.request_size(4)? + 16;
             let input = std::io::Read::take(input, bytes as u64);
             let (seen, third) = sync_channel(1);
             let output = Paced(output, Some(third));
-            queue::serve(s, 4, input, output, queue::Links::default(), |f, x| {
+            queue::serve(s, 4, input, output, queue::Links::default(), |job| {
+                let queue::Job::Rows(f, x) = job else {
+                    return Err("no states here".into());
+                };
                 if f.pos == 66 {
                     assert_eq!(f.action, Action::Rewind);
                     rewound = true;
@@ -519,6 +536,7 @@ fn distributed_dflash2_loopback() {
                 if (f.pos as usize..f.pos as usize + n).contains(&32) {
                     seen.send(()).unwrap();
                 }
+                let contract = if f.plain { contract.plain() } else { contract };
                 let taps = contract
                     .blocks()
                     .map(|b| {
@@ -534,5 +552,243 @@ fn distributed_dflash2_loopback() {
             assert!(rewound);
             Ok(())
         });
+    }
+}
+
+#[test]
+fn a_named_tile_is_one_computation_and_states_keep_their_order() {
+    let offer = control::Offer {
+        tile: 64,
+        slots: 2,
+        chunks: 0,
+        precise: false,
+    };
+    let s = Settings {
+        prompt: 0,
+        cap: 16,
+        offer: Some(offer),
+        ..settings()
+    };
+    let save = |slot, pos| Control::Save { slot, pos };
+    let mut stream = vec![];
+    let mut replies = vec![];
+    let mut seq = 0;
+    let mut send = |c: Option<Control>, frames: &[(u32, u32)]| {
+        if let Some(c) = c {
+            seq += 1;
+            stream.extend(c.bytes(seq));
+        }
+        for &(pos, rows) in frames {
+            seq += 1;
+            let m = message(seq, pos, rows);
+            stream.extend(&m);
+            replies.extend(m);
+        }
+    };
+    send(
+        Some(Control::Tile {
+            rows: 37,
+            plain: false,
+        }),
+        &[(0, 16), (16, 16), (32, 5)],
+    );
+    send(Some(save(1, 37)), &[(37, 3), (38, 2)]);
+    send(Some(Control::Restore { slot: 1, pos: 37 }), &[]);
+    send(
+        Some(Control::Tile {
+            rows: 20,
+            plain: false,
+        }),
+        &[(37, 16), (53, 4)],
+    );
+    send(Some(Control::Drop { slot: 1 }), &[(57, 1)]);
+    let input = stream.clone();
+    let output = Capture::default();
+    let mut log = vec![];
+    queue::serve(
+        s,
+        1,
+        Cursor::new(stream),
+        output.clone(),
+        queue::Links::default(),
+        |job| match job {
+            queue::Job::Rows(f, x) => {
+                log.push(format!("{:?} {} {}", f.action, f.pos, x.len() / 3));
+                Ok((x.to_vec(), None))
+            }
+            queue::Job::State(c) => {
+                log.push(format!("{c:?}"));
+                Ok((vec![], None))
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        log,
+        [
+            "Reset 0 37",
+            "Save { slot: 1, pos: 37 }",
+            "Append 37 3",
+            "Rewind 38 2",
+            "Restore { slot: 1, pos: 37 }",
+            "Append 37 20",
+            "Drop { slot: 1 }",
+            "Append 57 1",
+        ]
+    );
+    assert_eq!(*output.0.lock().unwrap(), replies);
+    // Every cut of the input ends in an error, except between two messages
+    // outside a tile. No cut waits or computes a part of a tile.
+    for end in 0..input.len() {
+        let mut rows = vec![];
+        let result = queue::serve(
+            s,
+            1,
+            Cursor::new(input[..end].to_vec()),
+            io::sink(),
+            queue::Links::default(),
+            |job| match job {
+                queue::Job::Rows(f, x) => {
+                    rows.push((f.pos, x.len() / 3));
+                    Ok((x.to_vec(), None))
+                }
+                queue::Job::State(_) => Ok((vec![], None)),
+            },
+        );
+        let first = 16 + 3 * 16 + 37 * 12;
+        assert_eq!(rows.is_empty(), end < first, "{end}");
+        assert!(end == 0 || end >= first || result.is_err(), "{end}");
+    }
+}
+
+#[test]
+fn control_messages_need_an_offer_and_rising_numbers() {
+    let offer = control::Offer {
+        tile: 64,
+        slots: 1,
+        chunks: 0,
+        precise: false,
+    };
+    let read = |offer, parts: &[Vec<u8>]| {
+        let s = Settings {
+            prompt: 0,
+            offer,
+            ..settings()
+        };
+        let mut reader = Reader::new(Cursor::new(parts.concat()), s);
+        loop {
+            match reader.next(vec![]) {
+                Ok(Some(_)) => (),
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        }
+    };
+    let tile = |seq| {
+        Control::Tile {
+            rows: 32,
+            plain: false,
+        }
+        .bytes(seq)
+    };
+    let frames = [message(2, 0, 16), message(3, 16, 16)].concat();
+    assert!(read(Some(offer), &[tile(1), frames.clone()]));
+    assert!(!read(None, &[tile(1), frames.clone()]));
+    assert!(!read(Some(offer), &[tile(2), frames.clone()]));
+    assert!(!read(Some(offer), &[tile(1), message(2, 0, 16)]));
+    assert!(!read(
+        Some(offer),
+        &[tile(1), message(2, 0, 16), message(3, 15, 16)]
+    ));
+    assert!(!read(
+        Some(offer),
+        &[frames, Control::Save { slot: 0, pos: 16 }.bytes(4)]
+    ));
+}
+
+/// A worker whose card only waits, for `prompts_fill_simulated_links`. The
+/// test program writes to standard output itself, so frames go to file 3.
+#[cfg(all(unix, feature = "qualification"))]
+#[test]
+#[ignore = "started by another test"]
+fn worker_with_a_waiting_card() {
+    use crate::stage::{generate::answer::remote::line::timed, remote_wire::Batch};
+    use std::io::Write;
+    let Some(first) = std::env::var_os("MOENET_TEST_FIRST") else {
+        return;
+    };
+    let contract = timed::contract(first.to_str().unwrap().parse().unwrap());
+    let offer = control::Offer {
+        tile: 1024,
+        slots: 4,
+        chunks: 0,
+        precise: false,
+    };
+    let s = Settings {
+        block: contract.first,
+        capacity: 1 << 17,
+        prompt: 0,
+        stride: 9216,
+        cap: 1024,
+        flags: crate::stage::remote_wire::FLAG,
+        remote: Some(contract),
+        offer: Some(offer),
+        ..settings()
+    };
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/fd/3")
+        .unwrap();
+    out.write_all(&s.ready(Family::Nano, contract.layers(), 1))
+        .unwrap();
+    out.write_all(&contract.hello(0, 128)).unwrap();
+    out.write_all(&offer.bytes()).unwrap();
+    queue::serve(
+        s,
+        128,
+        std::io::stdin(),
+        out,
+        queue::Links::default(),
+        |job| match job {
+            queue::Job::Rows(f, x) => {
+                let rows = x.len() / 9216;
+                let ms = timed::COST * 9. * rows as f64;
+                std::thread::sleep(std::time::Duration::from_secs_f64(ms / 1e3));
+                let none = Batch::capture(contract, f.pos, rows as u32, vec![])?;
+                Ok((x.to_vec(), Some(queue::Extra::Taps(none))))
+            }
+            queue::Job::State(_) => Ok((vec![], None)),
+        },
+    )
+    .unwrap();
+}
+#[cfg(all(unix, feature = "qualification"))]
+#[test]
+fn several_tiles_are_on_their_way_to_a_worker() {
+    crate::stage::generate::answer::remote::line::timed::tiles_on_the_way(
+        "prefill::tests::worker_with_a_waiting_card",
+    );
+}
+/// Real frames and pipes over links with a delay and a rate. It measures time,
+/// so it needs a quiet machine. MOENET_LINKSIM is the link simulator.
+#[cfg(all(unix, feature = "qualification"))]
+#[test]
+#[ignore = "needs the link simulator"]
+fn prompts_fill_simulated_links() {
+    use crate::stage::generate::answer::remote::line::timed;
+    let simulator = std::env::var("MOENET_LINKSIM").unwrap();
+    for mbit in [265., 187.] {
+        let net = timed::Net {
+            simulator: &simulator,
+            delay: 21.,
+            mbit,
+            worker: "prefill::tests::worker_with_a_waiting_card",
+        };
+        for machines in 1..=3 {
+            let rate = |serial| timed::speed(&net, machines, 512, 16384, serial);
+            let (one, all) = (rate(true), rate(false));
+            println!("{machines} machines, {mbit} Mbit/s: {one:.0} -> {all:.0} tokens/s");
+            assert!(all > 1.5 * one);
+        }
     }
 }

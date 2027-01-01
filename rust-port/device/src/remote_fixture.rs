@@ -88,18 +88,9 @@ pub(crate) fn exercise(
     let output = child.stdin.take().unwrap();
     let worker = std::thread::spawn(move || serve(input, output, contract));
     let io = endpoint.open(contract).unwrap();
-    let depth = admit(&io.read().unwrap(), contract, 1048576, 64, 2).unwrap();
+    let (depth, offer) = admit(&io.read().unwrap(), contract, 1048576, Some(64), 2).unwrap();
     assert_eq!(depth, 2);
-    let mut r = Session {
-        contract,
-        io,
-        depth,
-        sequence: 0,
-        end: 0,
-        capacity: 1048576,
-        rows: 0,
-        rewinds: 0,
-    };
+    let mut r = Session::new(contract, io, depth, offer, 1048576);
     for (pos, n, kept) in [(0, 64, 64), (64, 4, 2), (66, 4, 4)] {
         // Use exact signed INT8 grid values only for the packed residual case.
         let mut residual: Vec<f32> = (0..STRIDE * n)
@@ -118,12 +109,15 @@ pub(crate) fn exercise(
         let initial = crate::stage::raw(&residual).to_vec();
         let mut taps = vec![];
         if residual_only {
-            assert!(r.exchange(pos, &mut residual, Some(&mut taps)).is_err());
-            r.exchange(pos, &mut residual, None).unwrap();
+            assert!(r
+                .exchange(pos, &mut residual, Some(&mut taps), false)
+                .is_err());
+            r.exchange(pos, &mut residual, None, false).unwrap();
             assert_eq!(crate::stage::raw(&residual), &initial);
             continue;
         }
-        r.exchange(pos, &mut residual, Some(&mut taps)).unwrap();
+        r.exchange(pos, &mut residual, Some(&mut taps), false)
+            .unwrap();
         assert_eq!(crate::stage::raw(&residual), &initial);
         let last = vec![-0.0; kept * wire::WIDTH];
         let state =
@@ -146,7 +140,19 @@ pub(crate) fn exercise(
                 .all(|&v| v.to_bits() == (-0f32).to_bits()));
         }
     }
-    assert_eq!((r.rows, r.rewinds, r.end, r.sequence), (72, 2, 70, 6));
+    // A tile whose features nobody wants comes back without them.
+    let mut residual: Vec<f32> = vec![127.; 20 * STRIDE];
+    let initial = residual.clone();
+    r.exchange(70, &mut residual, None, true).unwrap();
+    assert_eq!(residual, initial);
+    let (_, _, sent, received) = r.totals();
+    let size = |c: Contract, n| c.reply_size(n).unwrap() as u64;
+    let small = size(contract.plain(), 16) + size(contract.plain(), 4);
+    let full = 4 * size(contract, 16) + 2 * size(contract, 4);
+    assert_eq!(received, READY as u64 + full + small);
+    let request = |n| contract.request_size(n).unwrap() as u64;
+    assert_eq!(sent, 5 * request(16) + 3 * request(4) + 16);
+    assert_eq!((r.rows, r.rewinds, r.end, r.sequence), (92, 2, 90, 9));
     r.io.finish().unwrap();
     worker.join().unwrap().unwrap();
     assert!(

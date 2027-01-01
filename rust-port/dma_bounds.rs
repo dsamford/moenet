@@ -10,6 +10,23 @@ pub const SLOT: usize = 8388608;
 pub const COUNT: usize = 2;
 pub const HOST_BYTES: usize = SLOT * COUNT;
 
+pub const MAPS: usize = 4;
+pub const MAP_BYTES: usize = 4096 * 10 * 4;
+
+/// Host-side route mappings stay inside one slot until a completion event
+/// allows reuse. A partial tile must still consist of whole u32 IDs.
+pub fn map_offset(slot:usize, bytes:usize) -> (r:Option<usize>)
+    ensures
+        r.is_some() == (slot < MAPS && 0 < bytes <= MAP_BYTES && bytes % 4 == 0),
+        r.is_some() ==> r.unwrap() == slot * MAP_BYTES,
+        r.is_some() ==> r.unwrap() + bytes <= (slot+1) * MAP_BYTES <= MAPS * MAP_BYTES,
+{
+    assert(MAPS == 4 && MAP_BYTES == 163840);
+    if slot >= MAPS || bytes == 0 || bytes > MAP_BYTES || bytes % 4 != 0 {
+        None
+    } else { Some(slot * MAP_BYTES) }
+}
+
 /// The half-open range must fit the allocation. The destination and every
 /// addressed byte must be representable. A zero-byte operation is allowed
 /// at a representable one-past address. No wrapping end pointer is formed.

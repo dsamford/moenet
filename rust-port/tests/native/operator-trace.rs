@@ -36,11 +36,22 @@ pub(super) fn capture(
     let (latent, hidden) = (up.k as usize, up.n as usize);
     let coded = matches!(up.kind, 8 | 39);
     // Observe the final timed invocation, before any scratch can be reused.
-    let activated = jobs(ctx, c, s.hidden, hidden * 4)?;
+    let fused = ctx.expert_pack_layout(up, down, rows).is_some();
+    let (codes, scales) = if fused {
+        let a = s.expert.ok_or("missing expert arena")?;
+        (a.codes, a.scales)
+    } else {
+        (s.codes, s.scales)
+    };
+    let mut activated = if fused {
+        Vec::new()
+    } else {
+        jobs(ctx, c, s.hidden, hidden * 4)?
+    };
     let mut down_pack = Vec::new();
     if coded {
-        down_pack.push(jobs(ctx, c, s.scales, hidden / 32 * 4)?);
-        down_pack.push(jobs(ctx, c, s.codes, hidden)?);
+        down_pack.push(jobs(ctx, c, scales, hidden / 32 * 4)?);
+        down_pack.push(jobs(ctx, c, codes, hidden)?);
     }
 
     // The fused projection has no pre-activation buffer. Replay that same
@@ -54,13 +65,30 @@ pub(super) fn capture(
         stages.push(download(ctx, s.codes, c.rows * latent)?);
     }
     stages.push(jobs(ctx, c, s.hidden, hidden * 4)?);
+    if fused {
+        // No float activation survives the fused launch. Reconstruct it
+        // with the control and check both packed arrays before exporting.
+        ctx.project(up, s.latent, s.hidden, up.n, rows, 1, true)?;
+        activated = jobs(ctx, c, s.hidden, hidden * 4)?;
+        let blocks = rows * SLOTS as u32 * (up.n / 32);
+        ctx.op(
+            "pack_codes",
+            blocks.div_ceil(8),
+            &[s.hidden, s.codes, s.scales, blocks],
+        )?;
+        if jobs(ctx, c, s.scales, hidden / 32 * 4)? != down_pack[0]
+            || jobs(ctx, c, s.codes, hidden)? != down_pack[1]
+        {
+            return Err("fused expert pack differs from control".into());
+        }
+    }
     ctx.experts(up, down, rows)?;
     let padded = download(ctx, s.products, c.rows * SLOTS * latent * 4)?;
     if products(&padded, c, latent)? != first
-        || jobs(ctx, c, s.hidden, hidden * 4)? != activated
+        || (!fused && jobs(ctx, c, s.hidden, hidden * 4)? != activated)
         || (coded
-            && (jobs(ctx, c, s.scales, hidden / 32 * 4)? != down_pack[0]
-                || jobs(ctx, c, s.codes, hidden)? != down_pack[1]))
+            && (jobs(ctx, c, scales, hidden / 32 * 4)? != down_pack[0]
+                || jobs(ctx, c, codes, hidden)? != down_pack[1]))
     {
         return Err("operator trace replay differs from timed execution".into());
     }

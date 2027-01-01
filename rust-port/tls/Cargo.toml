@@ -1,0 +1,23 @@
+[package]
+name = "moenet-tls"
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+publish = false
+
+# Every crate that does cryptography or decides what rustls accepts is pinned
+# exactly. Change a version only together with REVIEW.md.
+[dependencies]
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"] }
+getrandom = "=0.4.4"
+hmac = { version = "=0.13.0", features = ["zeroize"] }
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "zeroize"] }
+ml-kem = { version = "=0.3.8", default-features = false, features = ["zeroize"] }
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "pkcs8"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std"] }
+sha2 = { version = "=0.11.3", features = ["zeroize"] }
+x25519-dalek = { version = "=3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = "=1.9.2"
+
+[dev-dependencies]
+serde_json = "=1.0.158"

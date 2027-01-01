@@ -40,8 +40,11 @@ static inline uint amd_job(__global const uint *a, uint mode, uint first_job,
 #endif
 }
 
-MN_ENTRY void matrix_project(__global uint *a, __global const uint *w, mn_parameters params) {
-    __private const uint *p = params.words;
+// Specialize at compile time. Ordinary matrix_project keeps its original
+// stores and does not allocate the expert epilogue's local memory.
+static inline __attribute__((always_inline)) void amd_project_body(
+    __global uint *a, __global const uint *w, __private const uint *p,
+    uint pack, __local float *tile_values) {
     uint tid = MN_LANE, gid = (uint)get_group_id(0), dim = MN_WIDTH;
     uint lane = tid & MN_WAVE_MASK, part = lane >> 4, col = lane & 15u;
     uint n = p[5], tiles = (n + 63u) / 64u, batch = gid / tiles, mode = p[8];
@@ -144,7 +147,7 @@ MN_ENTRY void matrix_project(__global uint *a, __global const uint *w, mn_parame
 #endif
         } else {
             uint off = addr * 34u;
-            d = mn_widen(AMD_WORD(off) & 65535u);
+            d = mn_scale(p[7], AMD_WORD(off) & 65535u);
 #if defined(AMD_MFMA16)
             uint bytes = off + 2u + sub;
             weights = as_int(AMD_WORD(bytes));
@@ -204,6 +207,29 @@ MN_ENTRY void matrix_project(__global uint *a, __global const uint *w, mn_parame
     }
 #undef AMD_MX
 #undef AMD_WORD
+#if defined(__gfx1201__)
+    if (pack) {
+        // The host admits only complete 64-column tiles for this entry.
+        // The early record/bank exits above are uniform across all four
+        // waves. Every live value has exactly one writer in [16][64].
+#pragma unroll
+        for (uint i = 0; i < AMD_M_ROWS; ++i) {
+            uint job = AMD_OUTPUT(i);
+            if (job < count)
+                tile_values[job * 64u + (first & 63u) + col] = mn_act(accum[i]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        // Each wave now owns all 32 values of one scale. Use the original
+        // flattened job, never the sorted record or the repeated tail slot.
+        for (uint half_row = tid >> 5; half_row < count * 2u; half_row += 4u) {
+            uint dst = amd_job(a, 1u, first_job, record, count, half_row >> 1);
+            uint block = dst * (n / 32u) + (gid % tiles) * 2u + (half_row & 1u);
+            pack_epilogue(a,w,p,s,tid,gid,dim, tile_values[half_row * 32u + lane],
+                          block, p[20], p[21], p[22]);
+        }
+        return;
+    }
+#endif
 #pragma unroll
     for (uint i = 0; i < AMD_M_ROWS; ++i) {
         uint job = AMD_OUTPUT(i);
@@ -226,6 +252,18 @@ MN_ENTRY void matrix_project(__global uint *a, __global const uint *w, mn_parame
         }
     }
 }
+MN_ENTRY void matrix_project(__global uint *a, __global const uint *w, mn_parameters params) {
+    amd_project_body(a, w, params.words, 0u, 0);
+}
+#if defined(__gfx1201__)
+MN_ENTRY void amd_expert_pack(__global uint *a, __global const uint *w, mn_parameters params) {
+    __local float tile_values[16 * 64];
+    __private const uint *p = params.words;
+    // No wave may leave before the barrier on a partial tile.
+    if (!p[5] || (p[5] & 63u) || p[8] != 1u || !p[12] || !p[16] || MN_WIDTH != 128u) return;
+    amd_project_body(a, w, p, 1u, tile_values);
+}
+#endif
 #undef AMD_M_ROWS
 #undef AMD_OUTPUT
 #endif

@@ -186,6 +186,55 @@ fn draft_pick() {
     }
 }
 
+// Every score that a draw with min_p may accept, per 1024 scores: their
+// number, then up to 15 pairs of token and score. The bound lies below the
+// host's, which decides with the exact weights. More than 15, or a row that
+// draft_pick found invalid, makes the host read the complete row.
+fn draft_keep() {
+    let lane: u32 = id();
+    let row: u32 = group() / 256;
+    let best: u32 = param(1) + row * 3;
+    let top: f32 = get(best + 1);
+    let reach: f32 = as_f(param(2));
+    let low: f32 = (top + reach) - 4.0e-6 * (2.0 * maxf(top, -top) - reach + 1.0);
+    let first: u32 = param(0) + row * 262144;
+    let base: u32 = (group() % 256) * 1024 + lane;
+    let mut n: u32 = 0;
+    let mut j: u32 = 0;
+    while j < 1024 {
+        if get(first + base + j) >= low {
+            n += 1;
+        }
+        j += 256;
+    }
+    share(lane, n as f32);
+    barrier();
+    let mut at: u32 = 0;
+    let mut i: u32 = 0;
+    while i < lane {
+        at += shared(i) as u32;
+        i += 1;
+    }
+    let dst: u32 = param(3) + group() * 31;
+    if lane == 255 {
+        n += at;
+        if bits(best) >= 262144 {
+            n = 1024;
+        }
+        store(dst, n);
+    }
+    j = 0;
+    while j < 1024 {
+        let x: f32 = get(first + base + j);
+        if x >= low && at < 15 {
+            store(dst + 1 + 2 * at, base + j);
+            store(dst + 2 + 2 * at, as_u(x));
+            at += 1;
+        }
+        j += 256;
+    }
+}
+
 // Two contiguous column shards. Preserve every output bit, including -0.
 fn tensor_join() {
     let i: u32 = group() * 256 + id();

@@ -1,6 +1,7 @@
 //! Native DFlash2 and MTP sessions. A caller supplies only target-confirmed
 //! tokens and states. Draft KV writes after the cursor are never committed.
 use super::*;
+use crate::private::Private;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,10 +13,15 @@ use std::{
 
 #[path = "dflash.rs"]
 mod dflash;
+#[cfg(all(test, feature = "qualification"))]
+#[path = "drafter_tests.rs"]
+mod drafter_tests;
+#[path = "rough_head.rs"]
+mod rough_head;
+use rough_head::RoughHead;
 #[cfg(unix)]
 #[path = "draft_pipe.rs"]
 mod draft_pipe;
-#[cfg(feature = "qualification")]
 #[path = "speculate.rs"]
 pub(crate) mod speculate;
 
@@ -32,6 +38,8 @@ const VOCAB: u32 = 262144;
 // Verification, projection qualification and the wire frame stay at 16.
 // Only confirmed prompt input can use the wider native graph.
 const ROWS: u32 = 16;
+/// Width that `draft_far` is written for.
+const FAR_WIDTH: u32 = 3072;
 const PLAN_BYTES: u64 = 512 << 20;
 
 #[derive(Deserialize)]
@@ -55,6 +63,23 @@ struct Plan {
     state_digest: bool,
     #[serde(default)]
     checkpoint: PathBuf,
+    /// Use the drafter inside the target's own file.
+    #[serde(skip)]
+    inside: bool,
+    /// Radiance file with a 2-bit output matrix for the MTP drafter.
+    #[serde(default)]
+    draft_head: Option<PathBuf>,
+    /// Keep the token embeddings in page-locked system memory. A guess reads
+    /// one row of them.
+    #[serde(default)]
+    host_embeddings: bool,
+    /// Use the target's output matrix. Only for a drafter inside `generate`.
+    #[serde(skip)]
+    target_head: bool,
+    /// Optional cache for the two CUDA MTP expert banks. Independent of
+    /// target residency. Absence keeps the whole draft layer resident.
+    #[serde(default)]
+    expert_slots: Option<usize>,
     device: Card,
     #[serde(default)]
     helpers: Vec<Helper>,
@@ -89,8 +114,8 @@ fn prompt_rows(f: Family, pipeline: Option<u32>, setting: Option<&str>, ggml: bo
 }
 
 fn request_limit(rows: u32, width: usize) -> u64 {
-    // A wide Nano commit can contain 256 * 3072 serialized target states.
-    // Keep the original stream cap for both families once decoding starts.
+    // The sidecar accepts at most 256 rows, including DFlash2 taps. Local
+    // generator commits never pass through the sidecar or its request buffer.
     (4 << 20).max(u64::from(rows) * width as u64 * 32 + 4096)
 }
 
@@ -137,22 +162,50 @@ impl Plan {
         if !(4096..=1048576).contains(&self.capacity) {
             return Err("invalid draft context".into());
         }
-        let enabled = primary(family, self.strategy, self.dflash2.is_some())?;
+        let inside = self.inside && self.strategy == Strategy::Dflash2;
+        let enabled = primary(family, self.strategy, self.dflash2.is_some() || inside)?;
         if enabled && (self.ggml || self.fork_native_q8 || !self.helpers.is_empty()) {
             return Err(
                 "DFlash2 uses one native GPU. Select mtp explicitly for MTP-only profiles".into(),
             );
         }
-        if !enabled && self.checkpoint.as_os_str().is_empty() {
+        if !enabled && !self.inside && self.checkpoint.as_os_str().is_empty() {
             return Err("supply an MTP checkpoint for this target".into());
+        }
+        let native = !enabled && !self.ggml;
+        if let Some(slots) = self.expert_slots {
+            if !(1..=512).contains(&slots) {
+                return Err("draft expert_slots must be between 1 and 512".into());
+            }
+            if !native
+                || self.inside
+                || self.fork_native_q8
+                || self.device.backend != "cuda"
+                || !self.helpers.is_empty()
+            {
+                return Err(
+                    "draft expert_slots needs a GGUF MTP drafter on one native CUDA device".into(),
+                );
+            }
+        }
+        if (self.host_embeddings || self.target_head)
+            && !(native && matches!(self.device.backend.as_str(), "hip" | "cuda"))
+        {
+            return Err(
+                "host_embeddings and target_head need the native MTP drafter on HIP or CUDA".into(),
+            );
         }
         self.strategy = if enabled {
             Strategy::Dflash2
         } else {
             Strategy::Mtp
         };
-        if self.device.path.is_none() && !self.ggml && !self.fork_native_q8 {
-            self.device.path = Some("auto".into());
+        if self.ggml {
+            // This profile repeats GGML's own arithmetic.
+            let cards = self.helpers.iter_mut().map(|h| &mut h.device);
+            for card in std::iter::once(&mut self.device).chain(cards) {
+                card.path.get_or_insert_with(|| "direct".into());
+            }
         }
         Ok(())
     }
@@ -161,6 +214,15 @@ impl Plan {
             dflash::FEATURES
         } else {
             f.config().width
+        }
+    }
+    /// A pinned GGUF draft has one up and one down bank. Both use the
+    /// same slot count, with all encoded scales retained.
+    fn expert_bank_bytes(&self, full: u64) -> Result<u64> {
+        match self.expert_slots {
+            Some(slots) => super::upload_bounds::pool_bytes(full, slots)
+                .ok_or_else(|| "invalid paged draft bank size".into()),
+            None => Ok(full),
         }
     }
 }
@@ -271,11 +333,12 @@ impl Verification {
 }
 
 struct Session {
-    #[cfg(feature = "qualification")]
     device_bytes: u64,
     proposal: Option<Proposal>,
     fork_native_q8: bool,
     commit_limit: u32,
+    /// Widest commit of a prompt. A proposal narrows `commit_limit`.
+    prompt_rows: u32,
     state_digest: bool,
     ctx: Engine,
     helpers: Vec<Engine>,
@@ -284,14 +347,20 @@ struct Session {
     pos: u32,
     embeddings: u32,
     bf16_embedding: bool,
+    /// Entry that reads an embedding row and prepares both inputs.
+    pair: &'static str,
     tokens: u32,
     carry: u32,
     hidden: u32,
     totals: u32,
     logits: u32,
+    rough: Option<RoughHead>,
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(resident) = &self.layer.resident {
+            resident.audit_draft(self.layer.block.id);
+        }
         if !self.helpers.is_empty() {
             let _ = self.ctx.gpu.finish();
             for h in &mut self.helpers {
@@ -308,18 +377,50 @@ impl Drop for Session {
 }
 impl Session {
     fn open(f: Family, p: &Plan) -> Result<Self> {
-        Self::load(f, p, Engine::open)
+        Self::load(
+            f,
+            p,
+            &mut draft_weights::open(f, &p.checkpoint)?,
+            Engine::open,
+        )
+    }
+    /// Check the budgets of this plan against an authenticated file. Stops
+    /// before opening a device.
+    fn price(f: Family, p: &Plan, file: &mut Gguf) -> Result<()> {
+        let mut admitted = false;
+        match Self::load(f, p, file, |_, _, _, _| {
+            admitted = true;
+            Err("price only".into())
+        }) {
+            Err(e) if !admitted => Err(e),
+            _ => Ok(()),
+        }
     }
     fn load(
         f: Family,
         p: &Plan,
+        file: &mut Gguf,
+        open: impl FnMut(&Card, &Layout, bool, &mut BTreeSet<Pci>) -> Result<Engine>,
+    ) -> Result<Self> {
+        Self::load_beside(f, p, file, None, open)
+    }
+    /// `lent` is the target's output matrix on its card, for `target_head`.
+    fn load_beside(
+        f: Family,
+        p: &Plan,
+        file: &mut Gguf,
+        mut lent: Option<(&mut Engine, &Matrix)>,
         mut open: impl FnMut(&Card, &Layout, bool, &mut BTreeSet<Pci>) -> Result<Engine>,
     ) -> Result<Self> {
         if !(4096..=1048576).contains(&p.capacity) {
             return Err("invalid draft context".into());
         }
+        // An explicit checkpoint can itself be a RAD file. Check its
+        // authenticated container before pricing or opening either device.
+        if p.expert_slots.is_some() && (file.has_mtp() || file.has_drafters()) {
+            return Err("draft expert_slots needs a GGUF MTP checkpoint".into());
+        }
         let split = Split::draft(&p.helpers, f.blocks())?;
-        let mut file = draft_weights::open(f, &p.checkpoint)?;
         let config = f.config();
         let width = config.width as u32;
         let mut plan = layout(
@@ -340,7 +441,7 @@ impl Session {
         };
         let mut alloc = |n: u32| -> Result<u32> {
             let (start, end) = reserve(plan.words, n as u64).ok_or("draft arena overflow")?;
-            plan.words = end;
+            plan.words = crate::arena_map::after(plan.words, start, end);
             Ok(start)
         };
         let tokens = alloc(p.prompt_rows)?;
@@ -354,7 +455,7 @@ impl Session {
             block: draft_weights::block(f),
             split,
             parallel: split::Parallel::plan(&p.helpers)?,
-            resident: None,
+            resident: p.expert_slots.map(resident::Resident::new).transpose()?,
             persistent: [
                 alloc(p.capacity * 128)?,
                 alloc(p.capacity * 128)?,
@@ -362,6 +463,9 @@ impl Session {
             ],
             vectors: BTreeMap::new(),
             matrices: BTreeMap::new(),
+            joined: None,
+            joined_rest: None,
+            gate: false,
         };
         let shapes = draft_weights::shapes(f)?;
         let mut sizes = vec![4 + 4 * scratch.words as u64; 1 + p.helpers.len()];
@@ -373,8 +477,15 @@ impl Session {
                     .vectors
                     .insert(t.name, alloc((t.k * t.n * t.m) as u32)?);
             } else {
-                let size = file.tensor_bytes(&draft_weights::name(f, t.name))?;
+                let name = draft_weights::name(f, t.name);
+                let size = file.tensor_bytes(&name)?;
                 max_tensor = max_tensor.max(size);
+                if p.host_embeddings && t.name == "token_embd.weight"
+                    || p.target_head && t.name == "output.weight"
+                {
+                    continue;
+                }
+                let size = device_bytes(file.tensor_shape(&name)?.0, size);
                 if let Some(q) = &layer.parallel {
                     if q.charge(t, size, &mut sizes)? {
                         continue;
@@ -387,11 +498,25 @@ impl Session {
                         }
                         continue;
                     }
+                    sizes[0] = sizes[0]
+                        .checked_add(p.expert_bank_bytes(size)?)
+                        .ok_or("draft size overflow")?;
+                    continue;
                 }
                 sizes[0] += size;
             }
         }
         sizes[0] += 4 * plan.words as u64;
+        let rough = match &p.draft_head {
+            Some(_) if p.ggml => return Err("GGML has no 2-bit draft matrix".into()),
+            Some(path) => Some(rough_head::read(path, VOCAB as usize, config.width)?),
+            None => None,
+        };
+        // A published file brings this matrix with its drafter.
+        let inside = rough.is_none() && file.has_mtp();
+        if rough.is_some() || inside {
+            sizes[0] += rough_head::bytes(VOCAB as usize, config.width);
+        }
         let cards = std::iter::once(&p.device).chain(p.helpers.iter().map(|h| &h.device));
         for (size, card) in sizes.iter().zip(cards.clone()) {
             if p.ggml && card.backend != "cuda" {
@@ -425,16 +550,32 @@ impl Session {
         let mut embeddings = None;
         for t in &shapes {
             lifetime::boundary()?;
-            let w = file.load_tensor(&draft_weights::name(f, t.name), max_tensor)?;
+            if p.target_head && t.name == "output.weight" {
+                let (owner, full) = lent.take().ok_or("no target matrix to share")?;
+                let m = engines[0].borrow(owner, full, t)?;
+                layer.matrices.insert(t.name, m);
+                continue;
+            }
+            let name = draft_weights::name(f, t.name);
+            if t.linear && t.m == 512 {
+                if let Some(resident) = &mut layer.resident {
+                    // Keep a view of the authenticated file. The target's
+                    // pager and ordered combine also serve MTP proposals.
+                    resident.add(&mut engines[0], file, &name, t)?;
+                    continue;
+                }
+            }
+            let w = file.load_tensor(&name, max_tensor)?;
+            let (kind, rows) = device_rows(&w)?;
             if t.m == 512 {
                 if let Some(split) = &mut layer.split {
-                    split.upload(&mut engines, t, dtype(w.kind())?, w.encoded())?;
+                    split.upload(&mut engines, t, kind, &rows)?;
                     continue;
                 }
             }
             if t.linear {
                 if let Some(q) = &mut layer.parallel {
-                    if let Some(m) = q.upload(&mut engines, t, dtype(w.kind())?, w.encoded())? {
+                    if let Some(m) = q.upload(&mut engines, t, kind, &rows)? {
                         layer.matrices.insert(t.name, m);
                         continue;
                     }
@@ -449,18 +590,44 @@ impl Session {
                 )?;
             } else if t.name == "token_embd.weight" {
                 let data = w.encoded();
-                let b = ctx.gpu.alloc_weight(data.len())?;
+                let b = if p.host_embeddings {
+                    eprintln!("draft_embeddings,host_bytes,{}", data.len());
+                    ctx.gpu
+                        .host_buffer(data.len())?
+                        .ok_or("this device has no page-locked buffers")?
+                } else {
+                    ctx.gpu.alloc_weight(data.len())?
+                };
                 // Embeddings are addressed by token, never by MMA tile.
                 for (i, chunk) in data.chunks(16 << 20).enumerate() {
                     ctx.gpu.write(b, i * (16 << 20), chunk)?;
                 }
                 embeddings = Some(b);
             } else {
-                let m = ctx.upload(t, dtype(w.kind())?, w.encoded(), None)?;
+                let m = ctx.upload(t, kind, &rows, None)?;
                 layer.matrices.insert(t.name, m);
             }
         }
         let mut ctx = engines.remove(0);
+        let rough = match rough {
+            None if inside && RoughHead::supported(&ctx) => {
+                let head = file.draft_head(VOCAB as usize, config.width)?;
+                Some(rough_head::words(&head)?)
+            }
+            rough => rough,
+        };
+        let rough = rough
+            .map(|w| RoughHead::new(&mut ctx, &layer.matrices["output.weight"], &w))
+            .transpose()?;
+        eprintln!(
+            "draft_output,{},{}",
+            if p.target_head { "target" } else { "own" },
+            if rough.is_some() {
+                "2-bit first"
+            } else {
+                "full"
+            }
+        );
         for h in &mut engines {
             h.gpu.finish()?;
         }
@@ -472,11 +639,11 @@ impl Session {
             eprintln!("draft_prefill,rows,{},frame,{ROWS}", p.prompt_rows);
         }
         Ok(Self {
-            #[cfg(feature = "qualification")]
             device_bytes: bytes,
             proposal: None,
             fork_native_q8: p.fork_native_q8,
             commit_limit: p.prompt_rows,
+            prompt_rows: p.prompt_rows,
             state_digest: p.state_digest,
             ctx,
             helpers: engines,
@@ -484,13 +651,60 @@ impl Session {
             config,
             pos: 0,
             bf16_embedding,
+            // CUDA reads the mapped address with the ordinary kernel.
+            pair: if p.host_embeddings
+                && bf16_embedding
+                && width == FAR_WIDTH
+                && p.device.backend == "hip"
+            {
+                "draft_far"
+            } else {
+                "draft_pair"
+            },
             embeddings: embeddings.ok_or("missing embedding")?,
             tokens,
             carry,
             hidden,
             totals,
             logits,
+            rough,
         })
+    }
+    /// The last confirmed hidden state is the only thing that later rows
+    /// overwrite. The draft's K/V rows are addressed by absolute position.
+    fn save(&mut self) -> Result<Vec<u8>> {
+        self.read(self.carry, self.config.width as u32)
+    }
+    /// Continue at `pos`, or start anew at zero. Wide commits are allowed
+    /// again until the next proposal.
+    fn restore(&mut self, pos: u32, carry: &[u8]) -> Result<()> {
+        if carry.len() != self.config.width * 4 {
+            return Err("saved draft state of another plan".into());
+        }
+        self.ctx.settle()?;
+        for h in &mut self.helpers {
+            h.settle()?;
+        }
+        self.write(self.carry, carry)?;
+        (self.pos, self.proposal, self.commit_limit) = (pos, None, self.prompt_rows);
+        Ok(())
+    }
+    /// The K/V rows of confirmed positions, between answers only.
+    fn rows(&self, at: usize, rows: usize) -> Result<[(usize, usize); 3]> {
+        if at + rows > self.ctx.s.capacity as usize {
+            return Err("draft rows outside the context".into());
+        }
+        Ok(checkpoint::cached(self.layer.persistent, at, rows))
+    }
+    fn read_rows(&mut self, at: usize, rows: usize) -> Result<Private<u8>> {
+        let ranges = self.rows(at, rows)?;
+        self.ctx.settle()?;
+        self.ctx.read_ranges(&ranges)
+    }
+    fn write_rows(&mut self, at: usize, rows: usize, data: &[u8]) -> Result<()> {
+        let ranges = self.rows(at, rows)?;
+        self.ctx.settle()?;
+        self.ctx.write_ranges(&ranges, data)
     }
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<()> {
         self.ctx
@@ -523,7 +737,7 @@ impl Session {
         let s = self.ctx.s;
         let v = &self.layer.vectors;
         self.ctx.launch(
-            "draft_pair",
+            self.pair,
             rows * 2,
             256,
             self.embeddings,
@@ -621,6 +835,10 @@ impl Session {
         )
     }
     fn head(&mut self, rows: u32, input: u32, dst: u32) -> Result<()> {
+        if let (1, Some(r)) = (rows, &self.rough) {
+            let m = &self.layer.matrices["output.weight"];
+            return r.pick(&mut self.ctx, m, input, self.logits, dst, self.tokens);
+        }
         let tmp = self.ctx.s.hidden;
         self.ctx
             .linear(&self.layer, "output.weight", input, self.logits, rows)?;
@@ -955,9 +1173,42 @@ mod tests {
         .unwrap();
         p.select(Family::Nano).unwrap();
         assert_eq!(p.strategy, Strategy::Dflash2);
-        assert_eq!(p.device.path.as_deref(), Some("auto"));
+        assert_eq!(p.device.path(), "auto");
         assert_eq!(p.width(Family::Nano), 15360);
         p.ggml = true;
+        assert!(p.select(Family::Nano).is_err());
+        (p.dflash2, p.strategy) = (None, Strategy::Mtp);
+        p.select(Family::Nano).unwrap();
+        assert_eq!(p.device.path(), "direct");
+    }
+
+    #[test]
+    fn paged_draft_rejects_helpers_and_diagnostic_or_embedded_profiles() {
+        let profile = json!({
+            "family":"nano","checkpoint":"mtp","expert_slots":1,
+            "device":{"backend":"cuda","product":"test","index":0,"budget_mib":4096}
+        });
+        let plan = || serde_json::from_value::<Plan>(profile.clone()).unwrap();
+        let mut p = plan();
+        p.select(Family::Nano).unwrap();
+        assert_eq!(p.strategy, Strategy::Mtp);
+        for option in ["ggml", "fork_native_q8"] {
+            let mut v = profile.clone();
+            v[option] = json!(true);
+            let mut p: Plan = serde_json::from_value(v).unwrap();
+            assert!(p.select(Family::Nano).is_err());
+        }
+        let mut p = plan();
+        p.inside = true;
+        assert!(p.select(Family::Nano).is_err());
+        let mut p = plan();
+        p.helpers.push(
+            serde_json::from_value(json!({
+                "device":{"backend":"cuda","product":"test","index":1,"budget_mib":4096},
+                "blocks":{"40":[19]}
+            }))
+            .unwrap(),
+        );
         assert!(p.select(Family::Nano).is_err());
     }
 
@@ -1005,7 +1256,7 @@ mod tests {
 
     #[test]
     fn initial_prompt_commits_close_on_first_proposal() {
-        for limit in [64u32, 128, 256] {
+        for limit in [64u32, 128, 256, 512] {
             for n in [1, 16, 17, limit - 1, limit, limit + 1] {
                 let mut r = Round {
                     tokens: vec![42; n as usize],
@@ -1050,12 +1301,13 @@ mod tests {
 
     #[test]
     fn wide_fixture_preserves_token_and_state_boundaries() {
-        let full = fixture_round(0, 275, 7);
-        for n in [16u32, 64, 128, 256] {
+        let total = 512 + 19;
+        let full = fixture_round(0, total, 7);
+        for n in [16u32, 64, 128, 256, 512] {
             let mut pos = 0;
-            while pos < 275 {
-                let end = 275.min(pos + n);
-                let r = fixture_round(pos, end, if end == 275 { 7 } else { 0 });
+            while pos < total {
+                let end = total.min(pos + n);
+                let r = fixture_round(pos, end, if end == total { 7 } else { 0 });
                 assert_eq!(r.tokens, full.tokens[pos as usize..end as usize]);
                 assert_eq!(
                     r.states,
@@ -1143,7 +1395,8 @@ mod tests {
         })).map_err(|e|e.to_string())?;
         p.helpers.push(helper);
         p.device.path = Some("matrix".into());
-        let mut s = Session::load(family, &p, |card, layout, multi, _| {
+        let mut file = draft_weights::open(family, &p.checkpoint)?;
+        let mut s = Session::load(family, &p, &mut file, |card, layout, multi, _| {
             assert!(multi);
             Engine::open(card, layout, true, &mut BTreeSet::new())
         })?;

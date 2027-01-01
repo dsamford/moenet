@@ -20,6 +20,10 @@ fn open_shards(shards: &[Artifact]) -> Result<Vec<Gguf>> {
                 .map_err(|_| "cannot guard pinned checkpoint")?
         };
         verify(&shard.file, &shard.sha256)?;
+        if Rad::magic(&shard.file)? {
+            files.push(Gguf::from_rad(Rad::open(&shard.file)?, Family::Nano)?);
+            continue;
+        }
         #[cfg(windows)]
         let file = Gguf::open_mapped(&shard.file)?;
         #[cfg(not(windows))]

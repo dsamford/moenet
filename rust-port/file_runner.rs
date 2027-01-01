@@ -1,6 +1,7 @@
 use moenet_reference::{
     gguf::Gguf,
     load::{self, Limits},
+    rad::Rad,
     readout, Family, Result,
 };
 use serde::Deserialize;
@@ -61,23 +62,27 @@ impl Source {
     }
 }
 
-fn stream(p: Plan, out: &Path) -> Result<()> {
-    let f = match p.family.as_str() {
-        "nano" => Family::Nano,
-        "flash" => Family::Flash,
-        _ => return Err("invalid family".into()),
-    };
-    topology(&p, f)?;
-    let start = Instant::now();
-    let mut files = checkpoints(&p)?;
-    run_loaded(&p, f, &mut files, out, start)
+fn family(p: &Plan) -> Result<Family> {
+    match p.family.as_str() {
+        "nano" => Ok(Family::Nano),
+        "flash" => Ok(Family::Flash),
+        _ => Err("invalid family".into()),
+    }
 }
 
 fn checkpoints(p: &Plan) -> Result<Vec<Gguf>> {
     open_shards(&p.shards)
 }
 
-fn run_loaded(p: &Plan, f: Family, files: &mut [Gguf], out: &Path, start: Instant) -> Result<()> {
+/// `loaded` may still refuse a stage before the first batch.
+fn run_loaded(
+    p: &Plan,
+    f: Family,
+    files: &mut [Gguf],
+    out: &Path,
+    start: Instant,
+    loaded: impl Fn(&Segment) -> Result<()>,
+) -> Result<()> {
     let d = f.config();
     let stride = d.width * d.streams;
     let limits = Limits {
@@ -142,6 +147,7 @@ fn run_loaded(p: &Plan, f: Family, files: &mut [Gguf], out: &Path, start: Instan
     // Resolve every directed edge before creating any result or advancing
     // a model cursor. Admission errors cannot silently change the route.
     Segment::connect(&mut segments)?;
+    segments.iter().try_for_each(loaded)?;
     eprintln!("admission_and_load_ns,{}", start.elapsed().as_nanos());
     let mut file = File::create_new(out).map_err(|_| "expected a fresh output file")?;
     let mut expected = Vec::new();
@@ -212,8 +218,47 @@ fn run_loaded(p: &Plan, f: Family, files: &mut [Gguf], out: &Path, start: Instan
                 return Err(format!("reset changed output at {pos}"));
             }
             eprintln!("segment_ns,{pass},{pos},{}", elapsed.as_nanos());
+            if let Some(last) = segments.last_mut() {
+                last.recycle(x);
+            }
         }
         eprintln!("pass_sha256,{pass},{:x}", sha.finalize());
+    }
+    #[cfg(feature = "qualification")]
+    let overlap = std::env::var("MOENET_LOCAL_OVERLAP").unwrap_or_default();
+    #[cfg(feature = "qualification")]
+    if overlap == "1" || overlap == "2" {
+        if stream.is_some() || head.is_some() {
+            return Err("overlap check needs residual output and at most 4096 rows".into());
+        }
+        for s in &mut segments {
+            s.reset()?
+        }
+        let mut tiles = inputs.chunks(p.tile * stride).enumerate();
+        let mut checked = 0;
+        let start = Instant::now();
+        let next = |_| Ok(tiles.next().map(|(i, x)| (i * p.tile, x.to_vec())));
+        let done = |_: &mut Segment, pos: usize, rows: Vec<f32>| {
+                let mut sha = Sha256::new();
+                for v in &rows {
+                    sha.update(v.to_le_bytes());
+                }
+                if pos != checked * p.tile || sha.finalize() != expected[checked] {
+                    return Err(format!("overlap changed output at {pos}"));
+                }
+                checked += 1;
+                Ok(rows)
+        };
+        if overlap == "2" && Segment::has_boxes(&segments) {
+            let still = std::env::var_os("MOENET_TEST_STILL").is_some();
+            Segment::overlap_ahead(&mut segments, still, next, done)?;
+        } else {
+            Segment::overlap(&mut segments, next, done)?;
+        }
+        if checked != expected.len() {
+            return Err("overlap lost a tile".into());
+        }
+        eprintln!("verified_overlap,{checked},{}", start.elapsed().as_nanos());
     }
     lifetime::boundary()?;
     for s in &segments {

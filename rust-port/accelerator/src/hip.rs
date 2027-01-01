@@ -1,5 +1,6 @@
 //! AMDGPU code-object loader with a private stream and by-value arguments.
 //! The HIP library outlives every submitted kernel and allocation.
+mod bounce;
 #[cfg(test)]
 mod faults;
 mod fence;
@@ -12,7 +13,7 @@ use fence::Queue;
 use libloading::Library;
 use std::rc::Rc;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ffi::{c_char, c_void, CStr, CString},
     ops::Range,
     ptr::{from_mut, null_mut},
@@ -108,14 +109,19 @@ hip_api! {
     alloc:hipMalloc(*mut Ptr,usize)->i32,
     free:hipFree(Ptr)->i32,
     copy:hipMemcpy(Ptr,*const c_void,usize,i32)->i32,
+    copy_on:hipMemcpyWithStream(Ptr,*const c_void,usize,i32,Ptr)->i32,
+    query_event:hipEventQuery(Ptr)->i32,
     can_peer:hipDeviceCanAccessPeer(*mut i32,i32,i32)->i32,
     enable_peer:hipDeviceEnablePeerAccess(i32,u32)->i32,
+    host_alloc:hipHostMalloc(*mut Ptr,usize,u32)->i32,
+    host_free:hipHostFree(Ptr)->i32,
     copy_peer:hipMemcpyPeerAsync(Ptr,i32,*const c_void,i32,usize,Ptr)->i32,
     create_event:hipEventCreateWithFlags(*mut Ptr,u32)->i32,
     record_event:hipEventRecord(Ptr,Ptr)->i32,
     wait_event:hipStreamWaitEvent(Ptr,Ptr,u32)->i32,
     destroy_event:hipEventDestroy(Ptr)->i32,
     launch:hipModuleLaunchKernel(Ptr,u32,u32,u32,u32,u32,u32,u32,Ptr,*mut Ptr,*mut Ptr)->i32,
+    launch_beside:hipExtModuleLaunchKernel(Ptr,u32,u32,u32,u32,u32,u32,usize,Ptr,*mut Ptr,*mut Ptr,Ptr,Ptr,u32)->i32,
     create:hipStreamCreateWithFlags(*mut Ptr,u32)->i32,
     query:hipStreamQuery(Ptr)->i32,
     destroy:hipStreamDestroy(Ptr)->i32,
@@ -214,6 +220,11 @@ pub(super) struct Host {
     name: String,
     module: Ptr,
     queue: Rc<Queue>,
+    /// For copies beside launches, opened at its first use.
+    side: Ptr,
+    /// Recorded events not yet waited for, the newest is number `marked`.
+    marks: VecDeque<Ptr>,
+    marked: u64,
     watch: Watch,
     threads: u32,
     groups: u32,
@@ -222,8 +233,27 @@ pub(super) struct Host {
     allocations: Vec<Ptr>,
     peer_access: BTreeMap<i32, bool>,
     verifier: verify::Verifier,
+    shared: Vec<Shared>,
+    bounce: bounce::Bounce,
     // Keep an aligned backing image alive for lazy module initialization.
     image: Vec<u64>,
+}
+
+// hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent. HIP
+// does not promise that coarse-grained host memory is visible after an event:
+// https://rocm.docs.amd.com/projects/HIP/en/latest/how-to/hip_runtime_api/memory_management/coherence_control.html
+const SHARED: u32 = 0x4000_0003;
+
+// Host memory in the buffer lists of one or two devices, or weights on the
+// card that a second Host of the same device uses too. Each Host lets go
+// after its own streams are idle. The last one frees it. `peer` is the other
+// device's queue, or the own one if there is no other device.
+struct Shared {
+    id: usize,
+    memory: Rc<Ptr>,
+    peer: Rc<Queue>,
+    /// Weights on the card, used by two queues of this device.
+    lent: bool,
 }
 
 fn enable_access(access: i32, enable: impl FnOnce() -> i32) -> Result<bool> {
@@ -259,6 +289,8 @@ impl Drop for Host {
             // resident too. In particular, do not call hipFree on a timeout.
             std::mem::forget(self.api._module.take());
             std::mem::forget(std::mem::take(&mut self.image));
+            // The other device must never see itself as the last user.
+            std::mem::forget(std::mem::take(&mut self.shared));
             use std::io::Write;
             let _ = writeln!(
                 std::io::stderr().lock(),
@@ -315,6 +347,9 @@ impl Host {
             name: String::new(),
             module: null_mut(),
             queue: Queue::new(ordinal, null_mut()),
+            side: null_mut(),
+            marks: VecDeque::new(),
+            marked: 0,
             watch,
             threads: 0,
             groups: 0,
@@ -322,6 +357,8 @@ impl Host {
             allocations: vec![],
             peer_access: BTreeMap::new(),
             verifier: verify::Verifier::default(),
+            shared: Vec::new(),
+            bounce: bounce::Bounce::new()?,
             kernels: BTreeMap::new(),
             image: vec![0u64; source.len().div_ceil(8)],
         };
@@ -420,8 +457,26 @@ impl Host {
         // SAFETY: all outstanding stream uses of these allocations are
         // confirmed complete. Errors stop cleanup, never trigger a retry.
         unsafe {
-            for ptr in self.allocations.drain(..) {
-                self.api.check("free", (self.api.free)(ptr))?;
+            for (id, ptr) in self.allocations.drain(..).enumerate() {
+                if !self.shared.iter().any(|s| s.id == id) {
+                    self.api.check("free", (self.api.free)(ptr))?;
+                }
+            }
+            while let Some(shared) = self.shared.pop() {
+                if let Some(ptr) = Rc::into_inner(shared.memory) {
+                    if shared.lent {
+                        self.api.check("free lent weights", (self.api.free)(ptr))?;
+                    } else {
+                        self.api
+                            .check("free shared host memory", (self.api.host_free)(ptr))?;
+                    }
+                }
+            }
+            if !self.bounce.memory.is_null() {
+                self.api.check(
+                    "free locked host memory",
+                    (self.api.host_free)(self.bounce.memory),
+                )?;
             }
             if !self.verifier.status.is_null() {
                 self.api
@@ -429,6 +484,15 @@ impl Host {
             }
             if !self.module.is_null() {
                 self.api.check("unload", (self.api.unload)(self.module))?;
+            }
+            // Copies on the side stream block the host, so it is idle.
+            for event in self.marks.drain(..) {
+                self.api
+                    .check("destroy mark", (self.api.destroy_event)(event))?;
+            }
+            if !self.side.is_null() {
+                self.api
+                    .check("destroy side stream", (self.api.destroy)(self.side))?;
             }
             if !self.queue.stream.is_null() {
                 self.api
@@ -468,12 +532,58 @@ impl Host {
         self.peer_access.insert(source, enabled);
         Ok(enabled)
     }
+    /// Zeroed, page-locked pages without an owner yet.
+    fn host_memory(&self, bytes: usize) -> Result<Ptr> {
+        self.select()?;
+        let mut memory = null_mut();
+        // SAFETY: valid output pointer. The new pages have no other user, so
+        // the CPU can clear them before any device learns the address.
+        unsafe {
+            self.api.check(
+                "allocate shared host memory",
+                (self.api.host_alloc)(&mut memory, bytes, SHARED),
+            )?;
+            if memory.is_null() {
+                return Err("HIP returned no shared host memory".into());
+            }
+            memory.cast::<u8>().write_bytes(0, bytes);
+        }
+        Ok(memory)
+    }
+    fn is_shared(&self, id: usize) -> bool {
+        self.shared.iter().any(|s| s.id == id)
+    }
+    // Address of a shared buffer after every stream that can use it is idle.
+    fn shared_at(&mut self, id: usize) -> Result<Option<Ptr>> {
+        let Some(shared) = self.shared.iter().find(|s| s.id == id && !s.lent) else {
+            return Ok(None);
+        };
+        // A drain forgets its links, and the peer can have launched since.
+        // After the peer let go, its stream no longer exists.
+        if Rc::strong_count(&shared.memory) > 1 && !Rc::ptr_eq(&shared.peer, &self.queue) {
+            self.queue.link(&shared.peer);
+        }
+        let memory = *shared.memory;
+        self.finish()?;
+        Ok(Some(memory))
+    }
     fn wait_for(&self, producer: &Self) -> Result<()> {
+        producer.signal(|event| self.await_event(event))
+    }
+    fn await_event(&self, event: Ptr) -> Result<()> {
+        self.select()?;
+        // SAFETY: the caller recorded this live event on another stream.
+        self.api.check("wait peer event", unsafe {
+            (self.api.wait_event)(self.queue.stream, event, 0)
+        })
+    }
+    // Record everything submitted so far, then let `consume` queue waits.
+    fn signal(&self, consume: impl FnOnce(Ptr) -> Result<()>) -> Result<()> {
         // hipEventReleaseToSystem | hipEventDisableTiming. A device-only
         // fence is insufficient for visibility on the other GPU.
         const FLAGS: u32 = 0x8000_0002;
-        producer.select()?;
-        let api = &producer.api;
+        self.select()?;
+        let api = &self.api;
         let mut event = null_mut();
         // SAFETY: a new event per dependency avoids re-recording a pending
         // event. HIP defers destruction of in-flight events. Once enqueued,
@@ -483,14 +593,11 @@ impl Host {
             let queued = (|| {
                 api.check(
                     "record peer event",
-                    (api.record_event)(event, producer.queue.stream),
+                    (api.record_event)(event, self.queue.stream),
                 )?;
-                self.select()?;
-                self.api.check(
-                    "wait peer event",
-                    (self.api.wait_event)(self.queue.stream, event, 0),
-                )
+                consume(event)
             })();
+            self.select()?;
             let released = api.check("destroy peer event", (api.destroy_event)(event));
             queued.and(released)
         }
@@ -521,7 +628,7 @@ impl Driver for Host {
         let _guard = self.watch.arm();
         self.queue.ready()?;
         src.queue.ready()?;
-        if !self.allow_peer(src.ordinal)? {
+        if self.is_shared(copy.dst) || src.is_shared(copy.src) || !self.allow_peer(src.ordinal)? {
             return Ok(false);
         }
         let check = self.prepare_check(copy.src_at.len())?;
@@ -554,6 +661,103 @@ impl Driver for Host {
         // until verification has completed. An error poisons both devices.
         self.finish()?;
         self.read_check(check)?;
+        Ok(true)
+    }
+    fn host_buffer(&mut self, bytes: usize) -> Result<bool> {
+        let _guard = self.watch.arm();
+        self.queue.ready()?;
+        let memory = Rc::new(self.host_memory(bytes)?);
+        self.shared.push(Shared {
+            id: self.allocations.len(),
+            memory: Rc::clone(&memory),
+            peer: Rc::clone(&self.queue),
+            lent: false,
+        });
+        self.allocations.push(*memory);
+        Ok(true)
+    }
+    fn lend(&mut self, id: usize, other: &mut dyn Driver) -> Result<bool> {
+        let Some(other) = (other as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return Ok(false);
+        };
+        if self.ordinal != other.ordinal || Rc::ptr_eq(&self.queue, &other.queue) {
+            return Ok(false);
+        }
+        let _guard = self.watch.arm();
+        other.queue.ready()?;
+        // The upload may still unpack on this queue. Nobody writes later.
+        self.finish()?;
+        let memory = match self.shared.iter().find(|s| s.id == id) {
+            Some(s) if s.lent => Rc::clone(&s.memory),
+            Some(_) => return Ok(false),
+            None => {
+                let memory = Rc::new(self.allocations[id]);
+                self.shared.push(Shared {
+                    id,
+                    memory: Rc::clone(&memory),
+                    peer: Rc::clone(&other.queue),
+                    lent: true,
+                });
+                memory
+            }
+        };
+        other.shared.push(Shared {
+            id: other.allocations.len(),
+            memory: Rc::clone(&memory),
+            peer: Rc::clone(&self.queue),
+            lent: true,
+        });
+        other.allocations.push(*memory);
+        Ok(true)
+    }
+    fn shared_host(&mut self, other: &mut dyn Driver, bytes: usize) -> Result<bool> {
+        let Some(other) = (other as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return Ok(false);
+        };
+        if self.ordinal == other.ordinal {
+            return Ok(false);
+        }
+        let _guard = self.watch.arm();
+        other.queue.ready()?;
+        let memory = Rc::new(self.host_memory(bytes)?);
+        let queues = [Rc::clone(&other.queue), Rc::clone(&self.queue)];
+        for (host, peer) in [self, other].into_iter().zip(queues) {
+            host.shared.push(Shared {
+                id: host.allocations.len(),
+                memory: Rc::clone(&memory),
+                peer,
+                lent: false,
+            });
+            host.allocations.push(*memory);
+        }
+        Ok(true)
+    }
+    fn exchange_fence(&mut self, other: &mut dyn Driver) -> Result<bool> {
+        let Some(other) = (other as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return Ok(false);
+        };
+        if self.ordinal == other.ordinal {
+            return Ok(false);
+        }
+        let _guard = self.watch.arm();
+        self.queue.ready()?;
+        other.queue.ready()?;
+        self.queue.link(&other.queue);
+        // Record on both streams before either waits. In the other order one
+        // stream would also wait for the other's wait.
+        let submitted = self.signal(|here| {
+            other.signal(|there| {
+                self.await_event(there)?;
+                other.await_event(here)
+            })
+        });
+        if let Err(error) = submitted {
+            self.queue.reject();
+            return match self.drain() {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(format!("{error}; fence drain failed: {cleanup}")),
+            };
+        }
         Ok(true)
     }
     fn architecture(&self) -> Option<&'static str> {
@@ -617,31 +821,182 @@ impl Driver for Host {
     }
     fn write(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
         let _guard = self.watch.arm();
+        if self.shared.iter().any(|s| s.id == id && s.lent) {
+            return Err("lent weights cannot change".into());
+        }
+        if let Some(memory) = self.shared_at(id)? {
+            // SAFETY: checked region of live host memory, all users idle.
+            unsafe {
+                let at = memory.cast::<u8>().add(region.start);
+                at.copy_from_nonoverlapping(data.as_ptr(), data.len());
+            }
+            return Ok(());
+        }
         self.finish()?;
-        // SAFETY: checked device region, blocking copy from a live slice.
-        self.api.check("upload", unsafe {
-            (self.api.copy)(
-                self.allocations[id].wrapping_byte_add(region.start),
-                data.as_ptr().cast(),
-                data.len(),
-                1,
-            )
-        })
+        self.upload(self.allocations[id].wrapping_byte_add(region.start), data)
     }
     fn read(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()> {
         let _guard = self.watch.arm();
+        if let Some(memory) = self.shared_at(id)? {
+            // SAFETY: checked region of live host memory, all users idle.
+            unsafe {
+                let at = memory.cast::<u8>().add(region.start);
+                at.copy_to_nonoverlapping(dst.as_mut_ptr(), dst.len());
+            }
+            return Ok(());
+        }
         self.finish()?;
-        // SAFETY: checked device region, blocking copy into a live slice.
-        self.api.check("readback", unsafe {
-            (self.api.copy)(
-                dst.as_mut_ptr().cast(),
-                self.allocations[id].wrapping_byte_add(region.start),
-                dst.len(),
-                2,
-            )
-        })
+        self.readback(self.allocations[id].wrapping_byte_add(region.start), dst)
     }
     fn enqueue(&mut self, call: Launch<'_>) -> Result<()> {
+        self.start(call, false)
+    }
+    fn enqueue_beside(&mut self, call: Launch<'_>) -> Result<()> {
+        self.start(call, true)
+    }
+    fn transfers_beside(&self) -> bool {
+        true
+    }
+    fn mark(&mut self) -> Result<u64> {
+        let _guard = self.watch.arm();
+        self.select()?;
+        let event = self.record(self.queue.stream)?;
+        self.marks.push_back(event);
+        self.marked += 1;
+        Ok(self.marked)
+    }
+    fn reach(&mut self, mark: u64) -> Result<()> {
+        if mark > self.marked {
+            return Err("unknown HIP mark".into());
+        }
+        if !self.queue.alone() {
+            // A peer may still read this device's buffers.
+            return self.finish();
+        }
+        let _guard = self.watch.arm();
+        // Marks complete in order, so drop every one up to this.
+        while self.marked - (self.marks.len() as u64) < mark {
+            self.select()?;
+            let event = self.marks[0];
+            self.queue.drain(
+                self.watch.timeout,
+                |q| {
+                    // SAFETY: a live event, recorded on this device's stream.
+                    fence::query_status(q.ordinal, unsafe { (self.api.query_event)(event) })
+                },
+                watch::cancelled,
+            )?;
+            self.marks.pop_front();
+            // SAFETY: a completed event with no other user.
+            self.api
+                .check("destroy mark", unsafe { (self.api.destroy_event)(event) })?;
+        }
+        self.queue.ready()
+    }
+    fn write_beside(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
+        let _guard = self.watch.arm();
+        self.select()?;
+        self.copy_beside(
+            self.allocations[id].wrapping_byte_add(region.start),
+            data.as_ptr().cast(),
+            data.len(),
+            1,
+        )?;
+        // The copy is complete. The wait makes later launches drop what
+        // the card's caches may still hold of the region.
+        let event = self.record(self.side)?;
+        // SAFETY: both streams belong to this device. HIP keeps an event
+        // that is still in use after its handle is destroyed.
+        unsafe {
+            let waits = self.api.check(
+                "wait for upload",
+                (self.api.wait_event)(self.queue.stream, event, 0),
+            );
+            waits.and(
+                self.api
+                    .check("destroy upload event", (self.api.destroy_event)(event)),
+            )
+        }
+    }
+    fn read_beside(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()> {
+        let _guard = self.watch.arm();
+        self.select()?;
+        self.copy_beside(
+            dst.as_mut_ptr().cast(),
+            self.allocations[id].wrapping_byte_add(region.start),
+            dst.len(),
+            2,
+        )
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.queue.ready()
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let _guard = self.watch.arm();
+        self.drain()?;
+        self.queue.ready()
+    }
+    fn idle(&mut self) -> Result<bool> {
+        if !self.queue.alone() {
+            // A peer may still read this device's buffers.
+            return self.finish().map(|()| true);
+        }
+        self.queue.ready()?;
+        let _guard = self.watch.arm();
+        self.select()?;
+        // SAFETY: a live stream of the selected device. The query never waits.
+        let status = unsafe { (self.api.query)(self.queue.stream) };
+        fence::query_status(self.ordinal, status).inspect_err(|_| self.queue.quarantine())
+    }
+}
+
+impl Host {
+    /// hipEventReleaseToSystem | hipEventDisableTiming, as in `wait_for`:
+    /// the other engine reads memory, not the shader caches.
+    fn record(&self, stream: Ptr) -> Result<Ptr> {
+        let mut event = null_mut();
+        // SAFETY: a new event per use, and a live stream of this device.
+        unsafe {
+            self.api.check(
+                "create event",
+                (self.api.create_event)(&mut event, 0x8000_0002),
+            )?;
+            let recorded = self
+                .api
+                .check("record event", (self.api.record_event)(event, stream));
+            if let Err(error) = recorded {
+                let _ = (self.api.destroy_event)(event);
+                return Err(error);
+            }
+        }
+        Ok(event)
+    }
+
+    /// A copy on a second stream that returns when it is complete.
+    fn copy_beside(
+        &mut self,
+        dst: Ptr,
+        src: *const c_void,
+        bytes: usize,
+        direction: i32,
+    ) -> Result<()> {
+        // SAFETY: the caller checked the device region and holds the host
+        // slice. Nobody else uses the side stream, and it has no work left
+        // when the call returns.
+        unsafe {
+            if self.side.is_null() {
+                self.api
+                    .check("open side stream", (self.api.create)(&mut self.side, 1))?;
+            }
+            self.api.check(
+                "copy beside launches",
+                (self.api.copy_on)(dst, src, bytes, direction, self.side),
+            )
+        }
+    }
+
+    fn start(&mut self, call: Launch<'_>, beside: bool) -> Result<()> {
         let _guard = self.watch.arm();
         self.select()?;
         if call.name == verify::ENTRY {
@@ -665,21 +1020,17 @@ impl Driver for Host {
             params: *call.params,
         };
         args.params[WORDS - 1] = call.threads;
-        self.launch_native(f, args, call.groups, call.threads)
-    }
-    fn flush(&mut self) -> Result<()> {
-        self.queue.ready()
+        self.launch_native(f, args, call.groups, call.threads, beside)
     }
 
-    fn finish(&mut self) -> Result<()> {
-        let _guard = self.watch.arm();
-        self.drain()?;
-        self.queue.ready()
-    }
-}
-
-impl Host {
-    fn launch_native(&self, f: Ptr, mut args: Arguments, groups: u32, threads: u32) -> Result<()> {
+    fn launch_native(
+        &self,
+        f: Ptr,
+        mut args: Arguments,
+        groups: u32,
+        threads: u32,
+        beside: bool,
+    ) -> Result<()> {
         let mut bytes = size_of_val(&args);
         let mut extra = [
             1usize as Ptr,
@@ -692,6 +1043,36 @@ impl Host {
         // Its two device pointers remain allocated through stream completion.
         // 1, 2, 3 are HIP's documented
         // BUFFER_POINTER, BUFFER_SIZE, END sentinels.
+        if beside {
+            // hipExtAnyOrderLaunch: this packet has no barrier bit, so it may
+            // start before earlier ones finish. Every other packet has one
+            // and waits for all. The extent is in threads, and the driver
+            // has checked that it fits 32 bits.
+            const ANY_ORDER: u32 = 1;
+            // SAFETY: as for the ordinary launch below. Both events are absent.
+            return unsafe {
+                self.api.check(
+                    "independent launch",
+                    (self.api.launch_beside)(
+                        f,
+                        groups * threads,
+                        1,
+                        1,
+                        threads,
+                        1,
+                        1,
+                        0,
+                        self.queue.stream,
+                        null_mut(),
+                        extra.as_mut_ptr(),
+                        null_mut(),
+                        null_mut(),
+                        ANY_ORDER,
+                    ),
+                )
+            };
+        }
+        // SAFETY: see above.
         unsafe {
             self.api.check(
                 "launch",

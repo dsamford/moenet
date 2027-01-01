@@ -2,6 +2,8 @@
 //! Only the verus! regions carry machine-checked specifications.
 mod admission;
 mod attention_bounds;
+mod attention_reuse_bounds;
+mod recurrence_bounds;
 mod border_bounds;
 mod vocab_bounds;
 mod amd_vocab_bounds;
@@ -10,10 +12,19 @@ mod ggml_bounds;
 mod device_bounds;
 mod gpu_bounds;
 mod cuda_matrix_bounds;
+mod cuda_overlap;
+mod large_product_bounds;
 mod dma_bounds;
 mod hip_peer_bounds;
+mod hip_fence_bounds;
 mod remote_bounds;
 mod remote_frame_bounds;
+mod enrolment_bounds;
+mod session_bounds;
+mod class_bounds;
+mod peer_bounds;
+mod share_bounds;
+mod report_bounds;
 mod transport_bounds;
 mod exchange_bounds;
 mod upload_bounds;
@@ -482,6 +493,31 @@ fn check_uploads() {
 
 fn check_exchange() {
     use exchange_bounds::{draft_window, packet_span};
+    for n in 0usize..=1025 {
+        let cap = [16usize,64,128,256,512].into_iter().find(|&w| w>=n).unwrap_or(512);
+        assert_eq!(exchange_bounds::cuda_prompt_cap(n),cap);
+    }
+    for room in [0u64,1,1<<33,u64::MAX] {
+        for draft in [0u64,1,1<<32,u64::MAX] {
+            for target in [0u64,1,1<<32,u64::MAX] {
+                assert_eq!(exchange_bounds::shared_target_room(room,draft,target),
+                    u128::from(target)+u128::from(draft)<=u128::from(room));
+            }
+        }
+    }
+    for limit in [16u32,64,128,256,511,512,513,1024] {
+        for rows in [0u32,1,15,16,17,255,256,257,511,512,513,u32::MAX] {
+            for pos in [0u32,3576,3577,3584,4095,4096,u32::MAX] {
+                let valid = matches!(limit,16|64|128|256|512) && rows>0 && rows<=limit;
+                let end = u64::from(pos)+u64::from(rows);
+                assert_eq!(exchange_bounds::draft_commit(pos,rows,7,4096,limit),
+                    (valid && end+7<=4096).then_some(end as u32));
+                assert_eq!(exchange_bounds::dflash_commit(pos,rows,7,4096,limit),
+                    (valid && end+8<=4096).then_some(end as u32));
+                assert_eq!(exchange_bounds::commit_cut(rows),rows-rows%16);
+            }
+        }
+    }
     // Recompute the bounds with wider integers, including invalid edges.
     for jobs in [0u32,1,2,10,160,5120,40959,40960,40961,u32::MAX] {
         for active in [0,1,2,10,159,160,40960,jobs.saturating_sub(1),jobs,jobs.saturating_add(1),u32::MAX] {
@@ -607,6 +643,9 @@ fn check_cuda_bundle() {
     use cuda_matrix_bounds::{bundle, router_writer};
     let gpu = include_str!("device/bundle.rs").split_whitespace().collect::<String>();
     assert!(gpu.contains("piece!(8);piece!(12);piece!(16);piece!(20);piece!(24);piece!(28);"));
+    assert!(gpu.contains("letrow=batch*16+part*2;"));
+    assert!(gpu.contains("write(out,lower);write(out+8*stride,upper);"));
+    assert!(gpu.contains("letc=c+8*blocks*8;lets=s+8*blocks;"));
     let mut cells = 0;
     for (h,a) in [(24,4096),(40,8192)] {
         let recurrent = [h*128,h*384,h*192,h*64,h,h*3];
@@ -623,11 +662,18 @@ fn check_cuda_bundle() {
             }
             assert_eq!(bundle(ns,rank),None);
             assert_eq!(bundle(ns,u32::MAX),None);
-            for rows in (1..=16u32).chain([17,127,128,129,2048,4095,4096]) {
+            for rows in (1..=16u32).chain([17,32,127,128,129,256,512,1024,2048,4095,4096]) {
                 let grid = ns.iter().map(|&n|matrix_bounds::matrix_grid(n,rows,0,64,128).unwrap())
                     .sum::<u32>();
                 assert_eq!(grid,rank*rows.div_ceil(8));
-                if rows>16 {
+                let k=if h==24 {3072} else {5632};
+                let paired=vocab_bounds::mixer16(rows,k,grid);
+                assert_eq!(paired,(rows%16==0).then_some(rank*(rows/16)));
+                if let Some(groups)=paired {
+                    assert_eq!((groups-1)/rank,(rows-1)/16);
+                    assert_eq!((groups-1)%rank,(grid-1)%rank);
+                }
+                if rows>32 {
                     // Check first and last groups at prompt scale without
                     // allocating an entire output matrix for each case.
                     assert_eq!(bundle(ns,(grid-1)%rank),Some((ns.len()-1,(ns[ns.len()-1]-1)/64)));
@@ -647,6 +693,17 @@ fn check_cuda_bundle() {
                         let col=start+tid%32/4;
                         assert!(col<n);
                         let row=block/rank*8+tid%4*2;
+                        if let Some(groups)=paired {
+                            // Invert the paired grid for each original CTA.
+                            // Verify the descriptor, tile and writer row before
+                            // the ordinary output stride and uniqueness checks.
+                            let half=block/rank%2;
+                            let group=block/rank/2*rank+block%rank;
+                            assert!(group<groups);
+                            assert_eq!(bundle(ns,group%rank),Some((i,tile)));
+                            assert_eq!(row,group/rank*16+tid%4*2+half*8);
+                            assert!(row+1<rows);
+                        }
                         for r in [row,row+1].into_iter().filter(|&r|r<rows) {
                             for c in [col,col+8].into_iter().filter(|&c|c<n) {
                                 let index=(base+r*stride+c) as usize;
@@ -860,6 +917,34 @@ fn check_trace_tiles() {
 }
 
 fn check_device_bounds() {
+    for total in [1usize, 17, 2047, 2048, 2049, 2561, 4096, 4115, 131072, usize::MAX] {
+        for window in [0usize, 1, 2048, usize::MAX] {
+            for at in [0, total.saturating_sub(window), total - 1, total] {
+                for n in [0, 1, 512, total - at, usize::MAX] {
+                    let got = device_bounds::draft_tile(at,n,total,window);
+                    assert_eq!(got.is_some(), n > 0 && n <= total - at);
+                    if let Some(v) = got {
+                        let end = at + n;
+                        let keep = window != 0 && end > total.saturating_sub(window);
+                        assert_eq!(v.capture, keep);
+                        assert_eq!(v.enter, keep && window <= total - at);
+                        assert_eq!(v.feed, end < total && (window == 0 || keep));
+                    }
+                }
+            }
+        }
+    }
+    for free in [0, (8u64<<30)-1, 8<<30, (8<<30)+4095, (8<<30)+4096, 64<<30, u64::MAX] {
+        for commit in [0, 8<<30, (8<<30)+8191, 16<<30, u64::MAX] {
+            for limit in [0, 4095, 4096, 49152<<20, u64::MAX] {
+                for page in [0,1,4096,65536,u64::MAX] {
+                    let room = free.min(commit).saturating_sub(8<<30).min(limit);
+                    assert_eq!(device_bounds::pin_budget(free,commit,limit,page),
+                        room.checked_div(page).unwrap_or(0)*page);
+                }
+            }
+        }
+    }
     use device_bounds::{bank_chunk, history, proj_mx, reserve};
     // Word offsets include alignment slack. The oracle uses u128 to catch
     // even a maliciously large length that would wrap a u64 addition.
@@ -934,7 +1019,7 @@ fn check_device_bounds() {
 
 fn check_rnn_prepare() {
     let mut writes=0;
-    for heads in [24usize,40] {
+    for heads in [12usize,24,40] {
         for rows in [17usize,255,256,257,2048,4095,4096] {
             let stride=heads*704;
             let groups=rows*heads/2;
@@ -977,10 +1062,20 @@ fn check_rnn_prepare() {
 
 fn check_attention() {
     use attention_bounds::attention_window;
+    for heads in [24u32,40] {
+        for rows in 1..=4096 {
+            let prep=recurrence_bounds::prepare_grid(rows,heads).unwrap();
+            let scan=recurrence_bounds::recurrence_grid(rows,heads).unwrap();
+            assert_eq!(prep*512,rows*heads*704);
+            assert_eq!(scan*2,heads*64);
+        }
+        assert_eq!(recurrence_bounds::prepare_grid(4097,heads),None);
+        assert_eq!(recurrence_bounds::recurrence_grid(0,heads),None);
+    }
     let mut windows=0;
     let mut scores=0;
     let mut values=0;
-    for heads in [16u32,32] {
+    for heads in [8u32,16,32] {
         for rows in 1..=4096 {
             for pos in [0,4096-rows] {
                 let mut covered=0;
@@ -991,6 +1086,16 @@ fn check_attention() {
                     covered+=count;
                     assert_eq!(end,pos+covered);
                     assert_eq!(parts,end.min(2048).div_ceil(64));
+                    let reuse=attention_reuse_bounds::attention_reuse_grid(count,heads,end.min(2048));
+                    // The generic window supports eight heads, the CUDA reuse
+                    // dispatch deliberately leaves that shape on the original path.
+                    if heads==8 {
+                        assert_eq!(reuse,None);
+                    } else {
+                        let (score,value)=reuse.unwrap();
+                        assert_eq!(value*4,count*heads);
+                        assert_eq!(score,value*parts);
+                    }
                     windows+=1;
                 }
                 assert_eq!(covered,rows);
@@ -1047,7 +1152,7 @@ fn check_attention() {
         }
     }
     for (pos,rows,start,heads) in [(0,0,0,16),(0,4097,0,16),(1048576,1,0,32),(1048575,2,0,32),
-        (1,32,0,8),(0,1,0,64),(u32::MAX,2,1,16),(2,u32::MAX,0,32),(0,1,u32::MAX,16)] {
+        (1,32,0,4),(0,1,0,64),(u32::MAX,2,1,16),(2,u32::MAX,0,32),(0,1,u32::MAX,16)] {
         assert_eq!(attention_window(pos,rows,start,heads),None);
     }
     assert_eq!(attention_window(1,4095,17,16),Some((256,274,5)));
@@ -1375,6 +1480,34 @@ fn check_int8_replies() {
 
 fn check_fusion() {
     use fusion_bounds::{dual_read_groups, packed_blocks};
+    for (k,n) in [(768,4096), (768,2048), (1536,7168), (1536,3584)] {
+        for rows in 1..=4096 {
+            let (offset, blocks) = fusion_bounds::expert_pack(rows,k,n).unwrap();
+            assert_eq!(offset,rows*k/4);
+            assert_eq!(offset+rows*k/32,rows*(k/32)*9);
+            assert_eq!(blocks,rows*10*n/32);
+        }
+        for (r, a, b) in [(0,k,n),(4097,k,n),(1,k,n-1),(1,k+32,n),(1,n,k)] {
+            assert!(fusion_bounds::expert_pack(r,a,b).is_none());
+        }
+    }
+    for g in 1..=4096 {
+        assert_eq!(fusion_bounds::expert_grid(g,128), if (506..=512).contains(&g) {513} else {g});
+        assert_eq!(fusion_bounds::expert_grid(g,256), if (253..=256).contains(&g) {257} else {g});
+    }
+    for count in 1..=16 {
+        let mut visited = [false;1024];
+        for wave in 0..4 {
+            for half in (wave..count*2).step_by(4) {
+                for lane in 0..32 {
+                    let i = half*32+lane;
+                    assert!(!visited[i]);
+                    visited[i] = true;
+                }
+            }
+        }
+        assert!(visited.iter().enumerate().all(|(i,&v)| v==(i<count*64)));
+    }
     for rows in (0..=4097).chain([u32::MAX]) {
         let valid = (1..=4096).contains(&rows);
         for width in [0, 3071, 3072, 3073, 5631, 5632, 5633, u32::MAX] {
@@ -1505,9 +1638,16 @@ fn main() {
     check_cuda_bundle();
     check_dma();
     hip_peer_bounds::check();
+    hip_fence_bounds::check();
     amd_vocab_bounds::check();
     check_fusion();
     transport_bounds::check();
+    enrolment_bounds::check();
+    session_bounds::check();
+    class_bounds::check();
+    peer_bounds::check();
+    share_bounds::check();
+    report_bounds::check();
     remote_frame_bounds::check();
     check_int8_replies();
     check_exchange();
@@ -1586,5 +1726,5 @@ fn main() {
     check_frontiers();
     check_sets();
     check_experiment();
-    println!("Passed device arena, history, bank chunks, 65536 MXFP4 quartets, trace tiles, m16n8 coordinates, grouped spans, mapped views, page windows, wave widths, partitions, cursor, rollback, greedy prefix, 7533 small sets, 512-way fixtures, explicit maps, capacity and 15 helper cuts.");
+    println!("Passed enrolment and session rules, device arena, history, bank chunks, 65536 MXFP4 quartets, trace tiles, m16n8 coordinates, grouped spans, mapped views, page windows, wave widths, partitions, cursor, rollback, greedy prefix, 7533 small sets, 512-way fixtures, explicit maps, capacity and 15 helper cuts.");
 }

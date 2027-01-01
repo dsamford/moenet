@@ -70,6 +70,34 @@ export function checkPrior(prior,item,current,dir,bytes){
   assert(bytes.equals(readProducts(dir,item,previous)),'Same-card products differ for '+label);
 }
 
+// The worker counts the initial run plus every replay. Each fusion removes
+// one launch per run, even when the projections span multiple weight banks.
+export function projectionBanks(actual,stderr){
+  const {backend,architecture,selected,family,dtype,batch_rows:rows,dispatches,repeats,experts}=actual;
+  const matrix=selected==='matrix',coded=dtype!=='f16';
+  // Old unfused controls report neither field. Never accept a partial record.
+  const {group_pack:group,expert_pack:pack}=actual;
+  assert((group===undefined&&pack===undefined)||(typeof group==='boolean'&&typeof pack==='boolean'),
+    'Invalid Rust fusion fields');
+  assert(!group||(matrix&&coded&&rows<=16),'Invalid group_pack path');
+  const marker='rust_gfx1201_kernel,amd_expert_pack';
+  const lines=stderr.split(/\r?\n/);
+  assert.deepEqual(lines.filter(line=>line.startsWith(marker)),pack?[marker]:[],'Wrong expert_pack dispatch marker');
+  if(pack){
+    assert(backend==='hip'&&architecture==='gfx1201'&&matrix&&dtype==='mxfp4'
+      &&stderr.includes(' target=gfx1201 wave=32 '),'Invalid expert_pack path');
+  }
+  // Wide direct FP16 launches split at the 32-bit global-ID limit.
+  const jobs=rows*10;
+  const projections=coded?2:(family==='nano'?[4096,768]:[7168,1536])
+    .map(n=>Math.ceil(jobs/Math.floor(0xffffffff/256/(n/8)))).reduce((a,b)=>a+b);
+  const overhead=(matrix?(rows>16?3:1):0)+(coded?2:0)-(group?1:0)-(pack?1:0);
+  const banks=(dispatches/(repeats+1)-overhead)/projections;
+  assert(Number.isSafeInteger(dispatches)&&Number.isInteger(banks)&&banks>=1&&banks<=experts,
+    'Invalid Rust projection dispatch count');
+  return banks;
+}
+
 async function main(){
 const keys=['id','generator','runner','backend','path','device','dtype','family','rows','repeats','batch-rows',
   'mx-reference','same-card'];
@@ -144,7 +172,7 @@ function rustDispatch(item,stderr,digest,metrics){
   const ordinal=Number(device);
   const expected={backend,path,device:ordinal,family,dtype,rows,used,experts,repeats,
     slots:10,kernel,source,fixture,result:digest,expected:result,exact:digest===result};
-  if(width) Object.assign(expected,{batch_rows:width,copies:width/rows});
+  Object.assign(expected,{selected:matrix?'matrix':'direct',batch_rows:width||rows,copies:width?width/rows:1});
   for(const [key,value] of Object.entries(expected))
     assert.equal(actual[key],value,'Wrong Rust operator field '+key);
   if(metrics){
@@ -159,14 +187,7 @@ function rustDispatch(item,stderr,digest,metrics){
   assert.equal(typeof actual.product,'string');
   assert(actual.product.trim().length>0,'Missing GPU product');
   assert(actual.pci===null || pciPattern.test(actual.pci));
-  // Each projection bank covers all jobs. Wide direct FP16 launches
-  // split at the 32-bit global-ID limit. The up and down widths differ.
-  const jobs=(width||rows)*10;
-  const projections=coded?2:(family==='nano'?[4096,768]:[7168,1536])
-    .map(n=>Math.ceil(jobs/Math.floor(0xffffffff/256/(n/8)))).reduce((a,b)=>a+b);
-  const banks=(actual.dispatches/(repeats+1)-Number(matrix)*(width>16?3:1)-(coded?2:0))/projections;
-  assert(Number.isSafeInteger(actual.dispatches) && Number.isInteger(banks) &&
-    banks>=1 && banks<=experts,'Invalid Rust projection dispatch count');
+  const banks=projectionBanks(actual,stderr);
   if(backend==='cuda'){
     const card=/^cuda_device,(\d+),sm_(\d+),(.+)$/m.exec(stderr);
     assert(card && Number(card[1])===ordinal && Number(card[2])>=(matrix?80:61) &&

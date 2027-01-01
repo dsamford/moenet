@@ -74,6 +74,73 @@ fn pack_epilogue(x: f32, block: u32, codes: u32, scales: u32, limit: u32) -> u32
     return 0;
 }
 
+// Kinds 40 and 41 keep Radiance's int8 rows in Q8_0 blocks. Four of them
+// repeat the BF16 scale of their 128 columns. Every other kind has binary16.
+fn proj_scale(v: u32) -> f32 {
+    if param(7) >= 40 {
+        return as_f((v & 65535) << 16);
+    }
+    return float(v & 65535);
+}
+
+// The lower half of a butterfly keeps the sum, the upper half the
+// difference, in the order of the reference's FP32 additions.
+fn turn(x: f32, step: u32) -> f32 {
+    let y: f32 = xor(x, step);
+    if (id() & step) == 0 {
+        return x + y;
+    }
+    return y - x;
+}
+
+// One scale for 128 values, after an unnormalized Hadamard rotation if
+// param(4) is set. A lane owns four neighbors and writes their code word, so
+// strides 1 and 2 stay in the lane and no shared memory is needed.
+fn pack_rotated() {
+    let lane: u32 = id() & 31;
+    let unit: u32 = group() * (threads() >> 5) + (id() >> 5);
+    let at: u32 = param(0) + unit * 128 + lane * 4;
+    let mut a: f32 = 0.0;
+    let mut b: f32 = 0.0;
+    let mut c: f32 = 0.0;
+    let mut d: f32 = 0.0;
+    if unit < param(3) {
+        a = get(at);
+        b = get(at + 1);
+        c = get(at + 2);
+        d = get(at + 3);
+    }
+    if param(4) != 0 {
+        let e: f32 = a + b;
+        let f: f32 = a - b;
+        let g: f32 = c + d;
+        let h: f32 = c - d;
+        a = e + g;
+        b = f + h;
+        c = e - g;
+        d = f - h;
+        let mut step: u32 = 1;
+        while step < 32 {
+            a = turn(a, step);
+            b = turn(b, step);
+            c = turn(c, step);
+            d = turn(d, step);
+            step *= 2;
+        }
+    }
+    let scale: f32 = pack_scale(maxf(maxf(absf(a), absf(b)), maxf(absf(c), absf(d))));
+    let word: u32 = pack_byte(a, scale)
+        | (pack_byte(b, scale) << 8)
+        | (pack_byte(c, scale) << 16)
+        | (pack_byte(d, scale) << 24);
+    if unit < param(3) {
+        store(param(1) + unit * 32 + lane, word);
+        if (lane & 7) == 0 {
+            put(param(2) + unit * 4 + (lane >> 3), scale);
+        }
+    }
+}
+
 fn proj_word(offset: u32) -> u32 {
     let i: u32 = offset >> 2;
     let bit: u32 = (offset & 3) * 8;
@@ -143,7 +210,7 @@ fn quant_project() {
             }
         } else {
             let off: u32 = (index * blocks + b) * 34;
-            d = float(proj_word(off) & 65535);
+            d = proj_scale(proj_word(off));
             a = proj_word(off + 2 + lane * 4);
             c = proj_word(off + 18 + lane * 4);
         }

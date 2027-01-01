@@ -142,6 +142,10 @@ unsafe extern "C" fn query(stream: Ptr) -> i32 {
     })
 }
 
+unsafe extern "C" fn query_mark(_: Ptr) -> i32 {
+    TRACE.with_borrow(|t| t.fault.unwrap_or(0))
+}
+
 unsafe extern "C" fn release(_: Ptr) -> i32 {
     TRACE.with_borrow_mut(|t| t.seen.push("release"));
     0
@@ -165,16 +169,33 @@ unsafe extern "C" fn read_or_write(dst: Ptr, src: *const c_void, n: usize, kind:
     0
 }
 
-fn device(ordinal: i32) -> Device {
+unsafe extern "C" fn host_alloc(out: *mut Ptr, bytes: usize, flags: u32) -> i32 {
+    assert_eq!(flags, SHARED);
+    // Real memory, because the CPU reads and writes it directly.
+    let memory = Box::leak(vec![0xaau8; bytes].into_boxed_slice());
+    // SAFETY: the caller passes a valid output pointer.
+    unsafe { *out = memory.as_mut_ptr().cast() };
+    0
+}
+
+unsafe extern "C" fn host_free(_: Ptr) -> i32 {
+    TRACE.with_borrow_mut(|t| t.seen.push("release shared"));
+    0
+}
+
+fn host(ordinal: i32) -> (Host, usize) {
     let mut api = Api::stub();
     api.wait_event = wait;
     api.copy_peer = copy_peer;
     api.query = query;
+    api.query_event = query_mark;
     api.free = release;
     api.unload = release;
     api.destroy = release;
     api.copy = read_or_write;
     api.launch = launch;
+    api.host_alloc = host_alloc;
+    api.host_free = host_free;
     api.alloc = alloc;
     api.clear = clear;
     let mut watch = Watch::new().unwrap();
@@ -191,6 +212,9 @@ fn device(ordinal: i32) -> Device {
         ordinal,
         watch,
         queue: Queue::new(ordinal, handle),
+        side: null_mut(),
+        marks: VecDeque::new(),
+        marked: 0,
         module: handle,
         allocations: vec![std::ptr::without_provenance_mut(base)],
         arch: TARGETS[0],
@@ -202,7 +226,14 @@ fn device(ordinal: i32) -> Device {
         verifier: verify::Verifier::default(),
         peer_access: BTreeMap::from([(1 - ordinal, true)]),
         image: vec![],
+        shared: vec![],
+        bounce: bounce::Bounce::set(false),
     };
+    (host, size)
+}
+
+fn device(ordinal: i32) -> Device {
+    let (host, size) = host(ordinal);
     Device {
         driver: Box::new(host),
         sizes: vec![size],
@@ -235,9 +266,13 @@ fn run(
 }
 
 fn check_release(seen: &[&str]) {
+    check_releases(seen, 7);
+}
+
+fn check_releases(seen: &[&str], count: usize) {
     let first = seen.iter().position(|s| *s == "release").unwrap();
     assert!(seen[..first].contains(&"source") && seen[..first].contains(&"destination"));
-    assert_eq!(seen.iter().filter(|&&s| s == "release").count(), 7);
+    assert_eq!(seen.iter().filter(|&&s| s == "release").count(), count);
 }
 
 #[test]
@@ -317,6 +352,35 @@ fn delayed_fault_blocks_stale_read_and_every_free_in_both_drop_orders() {
             assert!(!seen.contains(&"host transfer"));
         }
     }
+}
+
+#[test]
+fn a_mark_that_fails_or_never_comes_blocks_every_read_and_free() {
+    for (fault, text) in [(700, "700"), (600, "timed out")] {
+        let trace = Trace {
+            fault: Some(fault),
+            ..Trace::default()
+        };
+        let seen = run(trace, false, |_, dst| {
+            let mark = dst.mark().unwrap();
+            assert!(dst.reach(mark).unwrap_err().contains(text));
+            let mut output = [0xaa; 64];
+            assert!(dst.read_beside(0, 0, &mut output).is_err());
+            assert_eq!(output, [0xaa; 64]);
+            assert!(dst.write_beside(0, 0, &[0; 64]).is_err());
+        });
+        // Only the other device, which had no work, lets go of its memory.
+        assert_eq!(seen.iter().filter(|&&s| s == "release").count(), 3);
+    }
+    run(Trace::default(), false, |_, dst| {
+        for want in 1..=3 {
+            assert_eq!(dst.mark().unwrap(), want);
+        }
+        dst.reach(2).unwrap();
+        dst.reach(1).unwrap();
+        dst.reach(3).unwrap();
+        assert!(dst.reach(4).unwrap_err().contains("unknown"));
+    });
 }
 
 #[test]
@@ -423,4 +487,233 @@ fn stale_or_missing_completion_can_never_pass_and_old_images_fail_before_dma() {
             .launch(verify::ENTRY, [1, 1, 1], 256, &[0, 0], &[0; 32])
             .is_err());
     });
+}
+
+unsafe extern "C" fn record(_: Ptr, _: Ptr) -> i32 {
+    TRACE.with_borrow_mut(|t| t.seen.push("record"));
+    0
+}
+
+#[test]
+fn fence_records_both_devices_before_either_waits() {
+    for source_first in [false, true] {
+        let seen = run(Trace::default(), source_first, |src, dst| {
+            for d in [&mut *src, &mut *dst] {
+                let host: &mut dyn std::any::Any = d.driver.as_mut();
+                host.downcast_mut::<Host>().unwrap().api.record_event = record;
+            }
+            for _ in 0..1000 {
+                assert!(dst.exchange_fence(src).unwrap());
+            }
+            TRACE.with_borrow_mut(|t| {
+                assert_eq!(t.seen.len(), 4000);
+                for fence in t.seen.chunks(4) {
+                    assert_eq!(fence, ["record", "record", "wait", "wait"]);
+                }
+                t.seen.clear();
+            });
+            // One drain covers both devices.
+            src.finish().unwrap();
+            TRACE.with_borrow(|t| assert_eq!(t.seen, ["source", "destination"]));
+        });
+        check_releases(&seen, 6);
+    }
+}
+
+#[test]
+fn fence_errors_stop_both_devices() {
+    for phase in 1..=2 {
+        let trace = Trace {
+            wait_error: phase,
+            ..Trace::default()
+        };
+        run(trace, false, |src, dst| {
+            assert!(dst
+                .exchange_fence(src)
+                .unwrap_err()
+                .contains("wait peer event"));
+            assert!(src.read(0, 0, &mut [0; 64]).is_err());
+            assert!(dst.write(0, 0, &[0; 64]).is_err());
+            assert!(src.exchange_fence(dst).is_err());
+        });
+    }
+}
+
+#[test]
+fn shared_host_is_cleared_checked_and_freed_once_by_its_last_user() {
+    for source_first in [false, true] {
+        let seen = run(Trace::default(), source_first, |src, dst| {
+            assert_eq!(dst.shared_host(src, 96).unwrap(), Some((1, 1)));
+            for d in [&mut *src, &mut *dst] {
+                let mut out = [1; 96];
+                d.read(1, 0, &mut out).unwrap();
+                assert_eq!(out, [0; 96]);
+                assert!(d.read(1, 1, &mut out).is_err());
+                assert!(d.write(1, 90, &[0; 7]).is_err());
+            }
+            TRACE.with_borrow_mut(|t| t.seen.clear());
+            src.write(1, 5, &[7, 8, 9]).unwrap();
+            let mut out = [0; 5];
+            dst.read(1, 4, &mut out).unwrap();
+            assert_eq!(out, [0, 7, 8, 9, 0]);
+            // Every CPU access first waits for both devices, each time.
+            TRACE.with_borrow(|t| {
+                assert_eq!(t.seen, ["source", "destination", "destination", "source"])
+            });
+            assert!(!dst.try_peer_copy(1, 0, src, 0, 0, 64).unwrap());
+            assert!(!dst.try_peer_copy(0, 0, src, 1, 0, 64).unwrap());
+            assert_eq!(dst.shared_host(src, 1).unwrap(), Some((2, 2)));
+            assert!(dst.shared_host(src, 0).is_err());
+        });
+        check_releases(&seen, 6);
+        assert_eq!(seen.iter().filter(|&&s| s == "release shared").count(), 2);
+        let first = seen.iter().position(|&s| s == "release shared").unwrap();
+        assert!(seen[..first].contains(&"source") && seen[..first].contains(&"destination"));
+    }
+}
+
+#[test]
+fn shared_host_survives_a_quarantined_user() {
+    for source_first in [false, true] {
+        let trace = Trace {
+            fault: Some(700),
+            ..Trace::default()
+        };
+        let seen = run(trace, source_first, |src, dst| {
+            assert!(dst.shared_host(src, 64).unwrap().is_some());
+            assert!(dst.exchange_fence(src).unwrap());
+            assert!(dst.finish().is_err());
+        });
+        assert!(!seen.contains(&"release shared"));
+    }
+}
+
+// Every copy the stub made: direction, host address and size.
+thread_local! {
+    static COPIES: std::cell::RefCell<Vec<(i32, usize, usize)>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+unsafe extern "C" fn moving(dst: Ptr, src: *const c_void, n: usize, kind: i32) -> i32 {
+    let host = if kind == 1 { src.addr() } else { dst.addr() };
+    COPIES.with_borrow_mut(|c| c.push((kind, host, n)));
+    // SAFETY: the test passes real memory on both sides.
+    unsafe { dst.cast::<u8>().copy_from_nonoverlapping(src.cast(), n) };
+    0
+}
+
+#[test]
+fn small_copies_use_the_locked_buffer_and_large_ones_do_not() {
+    for on in [false, true] {
+        COPIES.take();
+        let mut card = vec![0u8; bounce::ROOM + 64];
+        let (mut host, _) = host(0);
+        host.api.copy = moving;
+        host.bounce = bounce::Bounce::set(on);
+        let at: Ptr = card.as_mut_ptr().cast();
+        for n in [1, 4097, bounce::ROOM, bounce::ROOM + 1] {
+            let sent: Vec<u8> = (0..n).map(|i| (i * 7 + n) as u8).collect();
+            let mut back = vec![0u8; n];
+            host.upload(at.wrapping_byte_add(3), &sent).unwrap();
+            host.readback(at.wrapping_byte_add(3), &mut back).unwrap();
+            assert!(sent == back);
+            if !host.bounce.memory.is_null() {
+                // SAFETY: the stub's live, initialized buffer of this size.
+                let left = unsafe {
+                    std::slice::from_raw_parts(host.bounce.memory.cast::<u8>(), bounce::ROOM)
+                };
+                // The stub fills new memory with 0xaa.
+                let used = n.min(bounce::ROOM);
+                assert!(
+                    left[..used].iter().all(|b| *b == 0),
+                    "{n} bytes left behind"
+                );
+            }
+            let locked = host.bounce.memory.addr();
+            let made = COPIES.take();
+            assert_eq!(made.len(), 2);
+            for (kind, side, bytes) in made {
+                assert_eq!(bytes, n);
+                let direct = if kind == 1 {
+                    sent.as_ptr().addr()
+                } else {
+                    back.as_ptr().addr()
+                };
+                let expected = if on && n <= bounce::ROOM {
+                    locked
+                } else {
+                    direct
+                };
+                assert_eq!(side, expected);
+            }
+        }
+        assert_eq!(!host.bounce.memory.is_null(), on);
+        TRACE.with_borrow_mut(|t| t.seen.clear());
+        drop(host);
+        let freed =
+            TRACE.with_borrow(|t| t.seen.iter().filter(|s| **s == "release shared").count());
+        assert_eq!(freed, usize::from(on));
+    }
+}
+
+unsafe extern "C" fn broken(_: Ptr, _: *const c_void, _: usize, _: i32) -> i32 {
+    999
+}
+
+#[test]
+fn locked_buffer_is_neither_reused_nor_freed_after_a_failed_copy() {
+    for reading in [false, true] {
+        let mut card = vec![0u8; 8192];
+        let (mut host, _) = host(0);
+        host.bounce = bounce::Bounce::set(true);
+        host.api.copy = moving;
+        let at: Ptr = card.as_mut_ptr().cast();
+        let mut data = vec![7u8; 8192];
+        host.upload(at, &data).unwrap();
+        let locked = host.bounce.memory;
+        assert!(!locked.is_null());
+        host.api.copy = broken;
+        let failed = if reading {
+            host.readback(at, &mut data)
+        } else {
+            host.upload(at, &data)
+        };
+        assert!(failed.is_err());
+        assert!(host.bounce.memory.is_null());
+        // Later copies go directly, and the buffer is not freed.
+        COPIES.take();
+        host.api.copy = moving;
+        host.readback(at, &mut data).unwrap();
+        assert_eq!(COPIES.take(), [(2, data.as_ptr().addr(), 8192)]);
+        TRACE.with_borrow_mut(|t| t.seen.clear());
+        drop(host);
+        assert!(!TRACE.with_borrow(|t| t.seen.contains(&"release shared")));
+    }
+}
+
+#[test]
+fn idle_tells_running_from_complete_and_a_failed_query_ends_the_device() {
+    for (fault, want) in [
+        (None, Some(true)),
+        (Some(600), Some(false)),
+        (Some(700), None),
+    ] {
+        let trace = Trace {
+            fault,
+            ..Trace::default()
+        };
+        let seen = run(trace, false, |_, dst| {
+            assert_eq!(dst.idle().ok(), want);
+            // One query, no wait.
+            assert_eq!(TRACE.with_borrow(|t| t.seen.len()), 1);
+            if fault == Some(700) {
+                // A later good answer doesn't make the device safe again.
+                TRACE.with_borrow_mut(|t| t.fault = None);
+                assert!(dst.idle().is_err() && dst.finish().is_err());
+            }
+        });
+        // Only the other device, which had no work, lets go of its memory.
+        if fault == Some(700) {
+            assert_eq!(seen.iter().filter(|&&s| s == "release").count(), 3);
+        }
+    }
 }

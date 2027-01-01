@@ -34,7 +34,7 @@ float8 mn_tile(MN_CONTEXT, uint8 src, uint row, const uint m) {
             }
         } else {
             __global const uchar *block = bank + off * 34u;
-            scale = mn_widen((uint)as_ushort(vload2(0, block)));
+            scale = mn_scale(p[7], (uint)as_ushort(vload2(0, block)));
             weights.lo = as_int4(vload16(0, block + 2));
             weights.hi = as_int4(vload16(1, block + 2));
         }

@@ -38,6 +38,10 @@ impl Queue {
         Ok(())
     }
 
+    pub fn alone(&self) -> bool {
+        self.peers.borrow().is_empty()
+    }
+
     // Link BEFORE the first event. Even a failing driver call may already
     // have submitted work. Index by stream identity, never by PCI ordinal.
     pub fn link(self: &Rc<Self>, peer: &Rc<Self>) {
@@ -65,6 +69,13 @@ impl Queue {
     pub fn reject(self: &Rc<Self>) {
         for q in self.group() {
             q.failed.set(true);
+        }
+    }
+
+    /// After an ambiguous query nobody knows what the device still uses.
+    pub fn quarantine(self: &Rc<Self>) {
+        for q in self.group() {
+            q.complete(false);
         }
     }
 

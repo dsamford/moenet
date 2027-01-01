@@ -3,7 +3,14 @@
 use super::super::draft::speculate::Tap;
 use super::super::remote_wire::{self as wire, Contract, STRIDE};
 use super::*;
+use crate::driver::r9700::Attention;
 use serde_json::Value;
+use std::collections::VecDeque;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+use wire::control::{Control, Offer, MAX_TILE};
+#[path = "remote_line.rs"]
+pub(crate) mod line;
 #[path = "remote_pipe.rs"]
 mod pipe;
 
@@ -23,23 +30,110 @@ pub(crate) struct Peer {
     endpoint: pipe::Endpoint,
 }
 
+impl Peer {
+    /// Whether rows lose bits on this link.
+    pub(super) fn packed(&self) -> bool {
+        self.link_format.packed(self.network)
+    }
+}
+
+/// Bytes before the first frame: readiness, contract and offer.
+const READY: usize = 88 + Offer::BYTES;
+
+/// A state on a worker. It lives as long as somebody can still go back to it.
+pub(crate) struct Slot {
+    index: u32,
+    pos: usize,
+}
+
 pub(crate) struct Session {
     contract: Contract,
     io: pipe::Pipe,
     depth: usize,
+    offer: Offer,
     sequence: u32,
+    frames: u64,
+    /// End of the rows sent.
     end: usize,
     capacity: usize,
     rows: u64,
-    rewinds: u64,
+    rewinds: i64,
+    /// No answer has used this link yet.
+    fresh: bool,
+    /// Rows that came back with features.
+    featured: u64,
+    sent: u64,
+    received: u64,
+    /// What the worker holds. None was never used or is cleared there.
+    slots: Vec<Option<Weak<Slot>>>,
+    /// Sent with the next frame, so that an answer that ends before it costs
+    /// nothing.
+    resume: Option<Arc<Slot>>,
+    /// Frames whose replies are still to come, oldest first.
+    open: VecDeque<Ask>,
+    /// Rows of the named tile that haven't been sent yet.
+    left: usize,
+    plain: bool,
+    /// Since when a due reply has been missing.
+    quiet: Option<Instant>,
+    flight: Flight,
+}
+/// Rows that were sent and haven't come back.
+struct Flight {
+    rows: u32,
+    most: u32,
+    /// Rows times seconds since `start`, up to `at`.
+    sum: f64,
+    at: Instant,
+    start: Instant,
+}
+impl Flight {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            rows: 0,
+            most: 0,
+            sum: 0.,
+            at: now,
+            start: now,
+        }
+    }
+    fn change(&mut self, rows: u32) {
+        self.sum += f64::from(self.rows) * self.at.elapsed().as_secs_f64();
+        (self.at, self.rows, self.most) = (Instant::now(), rows, self.most.max(rows));
+    }
+    /// The most rows at once, and the average since the last call.
+    fn take(&mut self) -> (u32, f64) {
+        self.change(self.rows);
+        let time = self.at.duration_since(self.start).as_secs_f64();
+        let got = (self.most, self.sum / time.max(1e-9));
+        let rows = self.rows;
+        *self = Self::new();
+        (self.rows, self.most) = (rows, rows);
+        got
+    }
+}
+struct Ask {
+    seq: u32,
+    pos: u32,
+    rows: u32,
+    plain: bool,
 }
 
-fn admit(b: &[u8], c: Contract, capacity: usize, prompt: usize, depth: u32) -> Result<usize> {
-    if b.len() != 88 {
+/// `prompt` is None for a service, whose answers all have another length. The
+/// worker must then declare that it does not know it either.
+fn admit(
+    b: &[u8],
+    c: Contract,
+    capacity: usize,
+    prompt: Option<usize>,
+    depth: u32,
+) -> Result<(usize, Offer)> {
+    if b.len() != READY {
         return Err("invalid remote handshake length".into());
     }
     let [magic, count, cap, flags, lo, hi] = pipe::fields(b);
-    let [_, _, _, _, _, declared, window, _] = pipe::fields(&b[24..]);
+    let [_, _, _, _, _, declared, window, _] = pipe::fields(&b[24..56]);
     if magic != 0x33474452
         || count != c.layers()
         || cap as usize != capacity
@@ -47,12 +141,13 @@ fn admit(b: &[u8], c: Contract, capacity: usize, prompt: usize, depth: u32) -> R
         || (lo | hi) == 0
         || !(1..=128).contains(&window)
         || !(1..=128).contains(&depth)
-        || (declared != 0 && declared as usize != prompt)
-        || c.hello(declared, window) != b[24..]
+        || (declared != 0 && Some(declared as usize) != prompt)
+        || c.hello(declared, window) != b[24..88]
     {
         return Err("remote readiness, checkpoint, prompt or interval mismatch".into());
     }
-    Ok(window.min(depth) as usize)
+    let offer = Offer::parse(pipe::fields(&b[88..]))?;
+    Ok((window.min(depth) as usize, offer))
 }
 
 pub(super) fn place(plan: &mut Plan, family: Family, peers: &[Peer]) -> Result<()> {
@@ -60,12 +155,13 @@ pub(super) fn place(plan: &mut Plan, family: Family, peers: &[Peer]) -> Result<(
         return Ok(());
     }
     if family != Family::Nano
-        || plan.tile != 16
+        || !plan.tile.is_multiple_of(16)
+        || !(16..=MAX_TILE as usize).contains(&plan.tile)
         || !plan.capacity.is_power_of_two()
         || peers.len() > Family::Nano.routed().len()
     {
         return Err(
-            "remote generation requires Nano with 16-row frames and power-of-two capacity".into(),
+            "remote generation requires Nano, a tile of 16 to 1024 rows and a power-of-two capacity".into(),
         );
     }
     let mut last = 0;
@@ -80,6 +176,7 @@ pub(super) fn place(plan: &mut Plan, family: Family, peers: &[Peer]) -> Result<(
             .find(|s| s.first <= peer.first && s.end >= peer.end)
             .ok_or("remote interval crosses a local device boundary")?;
         stage.offloaded.push(peer.first..peer.end);
+        stage.keep_helpers(|b| !(peer.first..peer.end).contains(&b));
         last = peer.end;
     }
     for stage in &plan.stages {
@@ -90,104 +187,468 @@ pub(super) fn place(plan: &mut Plan, family: Family, peers: &[Peer]) -> Result<(
     Ok(())
 }
 
-pub(super) fn connect(
-    plan: &Plan,
-    stages: &mut [Segment],
-    peers: Vec<Peer>,
+/// The start of every error that ended the link to a worker. The cards here
+/// are fine, and a new connection makes the next answer possible.
+pub(crate) const LOST: &str = "a remote machine was lost: ";
+
+/// How long a request waits for a lost worker. Loading comes on top.
+const RETURN: Duration = Duration::from_secs(30);
+
+struct Link {
+    stage: usize,
+    /// Kind of attention that the local layers run.
+    precise: bool,
+    contract: Contract,
+    endpoint: pipe::Endpoint,
+}
+impl Link {
+    fn open(&self, capacity: usize, prompt: Option<usize>, depth: u32) -> Result<Session> {
+        let c = self.contract;
+        let io = self.endpoint.open(c)?;
+        let (depth, offer) = admit(&io.read()?, c, capacity, prompt, depth)?;
+        if offer.precise != self.precise {
+            let [there, here] = [offer.precise, self.precise].map(Attention::label);
+            return Err(format!(
+                "the worker runs {there} attention and the coordinator {here}"
+            ));
+        }
+        Ok(Session::new(c, io, depth, offer, capacity))
+    }
+}
+/// How to reach every remote interval, in layer order.
+pub(super) struct Links {
+    links: Vec<Link>,
+    capacity: usize,
     depth: u32,
-) -> Result<()> {
-    let dflash2 = stages.iter().any(|s| s.ctx.taps.is_some());
-    // Check every override and endpoint before opening any link.
-    let contracts = peers
-        .iter()
-        .map(|p| {
-            let c = Contract::new(p.first, p.end, &plan.shards[0].sha256)?
+}
+impl Links {
+    /// Check every override and endpoint, then open all links.
+    pub(super) fn open(
+        plan: &Plan,
+        stages: &mut [Segment],
+        peers: Vec<Peer>,
+        depth: u32,
+        prompt: Option<usize>,
+    ) -> Result<Self> {
+        let dflash2 = stages.iter().any(|s| s.ctx.taps.is_some());
+        let mut links = vec![];
+        let precise = match peers.is_empty() {
+            true => false,
+            false => one_kind(stages.iter().map(Segment::precise))?,
+        };
+        for p in peers {
+            let contract = Contract::new(p.first, p.end, &plan.shards[0].sha256)?
                 .with_mode(p.residual_only, dflash2)?
                 .formats(p.network, p.link_format, p.feature_format)?;
             p.endpoint.validate()?;
-            Ok(c)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    for (p, c) in peers.into_iter().zip(contracts) {
-        let idx = plan
-            .stages
-            .iter()
-            .position(|s| s.offloaded.contains(&(p.first..p.end)))
-            .ok_or("missing remote placement")?;
-        let io = p.endpoint.open(c)?;
-        let window = admit(&io.read()?, c, plan.capacity, plan.tokens.len(), depth)?;
-        stages[idx].remote.push(Session {
-            contract: c,
-            io,
-            depth: window,
-            sequence: 0,
-            end: 0,
+            links.push(Link {
+                stage: plan
+                    .stages
+                    .iter()
+                    .position(|s| s.offloaded.contains(&(p.first..p.end)))
+                    .ok_or("missing remote placement")?,
+                precise,
+                contract,
+                endpoint: p.endpoint,
+            });
+        }
+        for l in &links {
+            let session = l
+                .open(plan.capacity, prompt, depth)
+                .map_err(|e| lost(l.contract, &e))?;
+            stages[l.stage].remote.push(session);
+        }
+        Ok(Self {
+            links,
             capacity: plan.capacity,
-            rows: 0,
-            rewinds: 0,
-        });
+            depth,
+        })
     }
-    Ok(())
+    /// Before an answer: open again what ended since the last one. Nobody has
+    /// to fail for a link that was lost while the service was idle. Some(true):
+    /// a worker is new and holds no state, so the others have to forget the
+    /// chats that are `waiting`. None: the client left while a worker was away.
+    pub(super) fn ready(
+        &self,
+        stages: &mut [Segment],
+        waiting: &[u32],
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<Option<bool>> {
+        let mut lists: Vec<_> = stages.iter_mut().map(|s| &mut s.remote).collect();
+        let open = |l: &Link| l.open(self.capacity, None, self.depth);
+        self.reopen(&mut lists, waiting, open, cancelled, RETURN)
+    }
+    fn reopen(
+        &self,
+        lists: &mut [&mut Vec<Session>],
+        waiting: &[u32],
+        open: impl Fn(&Link) -> Result<Session>,
+        mut cancelled: impl FnMut() -> bool,
+        patience: Duration,
+    ) -> Result<Option<bool>> {
+        for list in lists.iter_mut() {
+            list.retain_mut(|r| r.io.idle());
+        }
+        for l in &self.links {
+            let list = &mut *lists[l.stage];
+            let first = l.contract.first;
+            let at = list.partition_point(|r| r.contract.first < first);
+            if list.get(at).is_some_and(|r| r.contract.first == first) {
+                continue;
+            }
+            // A worker needs a moment to connect again after a session.
+            let until = Instant::now() + patience;
+            let session = loop {
+                match open(l) {
+                    Ok(session) => break session,
+                    Err(e) if Instant::now() >= until || lifetime::cancelled() => {
+                        return Err(lost(l.contract, &e));
+                    }
+                    Err(_) if cancelled() => return Ok(None),
+                    Err(_) => std::thread::sleep(Duration::from_secs(1)),
+                }
+            };
+            list.insert(at, session);
+            eprintln!("remote_back,{first},{}", l.contract.end);
+        }
+        // A link that came back before another one failed is still new.
+        let all = lists.iter_mut().flat_map(|list| list.iter_mut());
+        let (fresh, kept): (Vec<_>, Vec<_>) = all.partition(|r| r.fresh);
+        if fresh.is_empty() {
+            return Ok(Some(false));
+        }
+        fresh.into_iter().for_each(|r| r.fresh = false);
+        let told = kept.into_iter().try_for_each(|r| {
+            let mut chats = waiting.iter();
+            chats.try_for_each(|&chat| r.control(Control::Forget { chat }))
+        });
+        if let Err(e) = told {
+            // Nobody knows now what each worker holds.
+            lists.iter_mut().for_each(|list| list.clear());
+            return Err(e);
+        }
+        Ok(Some(true))
+    }
+    /// Most rows of a tile that every worker computes at once. Without workers
+    /// only the plan limits a tile.
+    pub(super) fn tile(stages: &[Segment]) -> usize {
+        let all = stages.iter().flat_map(|s| &s.remote);
+        all.map(|r| r.offer.tile as usize)
+            .min()
+            .unwrap_or(usize::MAX)
+    }
+    /// Most chunks of waiting chats on every worker.
+    pub(super) fn chunks(stages: &[Segment]) -> usize {
+        let all = stages.iter().flat_map(|s| &s.remote);
+        all.map(|r| r.offer.chunks as usize)
+            .min()
+            .unwrap_or(usize::MAX)
+    }
+    /// Most saved states at a time. A worker needs free slots for the next ones.
+    pub(super) fn states(stages: &[Segment]) -> usize {
+        let all = stages.iter().flat_map(|s| &s.remote);
+        all.map(|r| r.offer.slots as usize)
+            .min()
+            .map_or(usize::MAX, |n| n.saturating_sub(if n > 2 { 2 } else { 1 }))
+    }
+    /// Whether both states of a prompt can be on their way at once. Otherwise
+    /// the line runs empty at each of them.
+    pub(super) fn keeps_ahead(stages: &[Segment]) -> bool {
+        let mut all = stages.iter().flat_map(|s| &s.remote);
+        all.all(|r| r.offer.slots > 2)
+    }
+    /// After an error a reply may still be on its way, so no link is used again.
+    pub(super) fn drop_all(stages: &mut [Segment]) {
+        for s in stages {
+            s.remote.clear();
+        }
+    }
+}
+/// The kind of attention of all local layers.
+pub(crate) fn one_kind(mut all: impl Iterator<Item = Result<bool>>) -> Result<bool> {
+    let first = all.next().ok_or("no local layers")??;
+    for kind in all {
+        if kind? != first {
+            return Err("the local cards run different kinds of attention".into());
+        }
+    }
+    Ok(first)
+}
+fn lost(c: Contract, e: &str) -> String {
+    eprintln!("remote_lost,{},{},{e}", c.first, c.end);
+    format!("{LOST}{e}")
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        let (c, (frames, rows, sent, received)) = (self.contract, self.totals());
+        eprintln!(
+            "remote_total,{},{},{frames},{rows},{},{sent},{received}",
+            c.first, c.end, self.rewinds
+        );
+    }
+}
 impl Session {
+    fn new(contract: Contract, io: pipe::Pipe, depth: usize, offer: Offer, room: usize) -> Self {
+        Self {
+            contract,
+            io,
+            depth,
+            offer,
+            sequence: 0,
+            frames: 0,
+            end: 0,
+            capacity: room,
+            rows: 0,
+            rewinds: 0,
+            fresh: true,
+            featured: 0,
+            sent: 0,
+            received: READY as u64,
+            slots: vec![None; offer.slots as usize],
+            resume: None,
+            open: VecDeque::new(),
+            left: 0,
+            plain: false,
+            quiet: None,
+            flight: Flight::new(),
+        }
+    }
+    /// Frames, rows, and the bytes of this stream in each direction.
+    pub(crate) fn totals(&self) -> (u64, u64, u64, u64) {
+        (self.frames, self.rows, self.sent, self.received)
+    }
+    fn send(&mut self, bytes: Vec<u8>) -> Result<()> {
+        let n = bytes.len() as u64;
+        self.io.send(bytes).map_err(|e| lost(self.contract, &e))?;
+        self.sent += n;
+        Ok(())
+    }
+    fn control(&mut self, c: Control) -> Result<()> {
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or("remote sequence exhausted")?;
+        self.send(c.bytes(self.sequence))
+    }
+    /// Clear the slots on the worker that nobody can use any more.
+    fn sweep(&mut self) -> Result<()> {
+        for index in 0..self.slots.len() {
+            if self.slots[index]
+                .as_ref()
+                .is_some_and(|w| w.strong_count() == 0)
+            {
+                self.slots[index] = None;
+                self.control(Control::Drop { slot: index as u32 })?;
+            }
+        }
+        Ok(())
+    }
+    /// Have the worker keep its state after the last row sent.
+    pub(crate) fn save(&mut self, pos: usize) -> Result<Arc<Slot>> {
+        if pos != self.end || self.left != 0 || self.resume.is_some() {
+            return Err("remote state is not at the end of a tile".into());
+        }
+        self.sweep()?;
+        let free = self.slots.iter().position(Option::is_none);
+        let index = free.ok_or("no room for a remote state")? as u32;
+        self.control(Control::Save {
+            slot: index,
+            pos: pos as u32,
+        })?;
+        let slot = Arc::new(Slot { index, pos });
+        self.slots[index as usize] = Some(Arc::downgrade(&slot));
+        Ok(slot)
+    }
+    /// The next frame starts an empty history.
+    pub(crate) fn clear(&mut self) {
+        self.rewinds += self.end as i64;
+        self.end = 0;
+        self.resume = None;
+    }
+    /// Continue at a kept state.
+    pub(crate) fn restore(&mut self, slot: &Arc<Slot>) -> Result<()> {
+        let known = self.slots.get(slot.index as usize).and_then(Option::as_ref);
+        if !known.is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(slot))) {
+            return Err("state of another connection".into());
+        }
+        self.rewinds += self.end as i64 - slot.pos as i64;
+        self.end = slot.pos;
+        self.resume = Some(slot.clone());
+        Ok(())
+    }
+    /// Whether the final position fits that of the cards here. A link that came
+    /// back may end before any answer used it.
+    fn ended_at(&self, retained: usize) -> bool {
+        self.frames == 0
+            || (retained..=retained + 7).contains(&self.end)
+                && self.rows as i64 == self.rewinds + self.end as i64
+    }
+    /// The three steps of `Cards` for the rows on this worker.
+    pub(crate) fn chat(&mut self, c: Control) -> Result<()> {
+        self.control(c)
+    }
+    /// Before the first frame of a tile or round.
+    fn begin(&mut self, pos: usize) -> Result<()> {
+        if let Some(slot) = self.resume.take() {
+            if pos == slot.pos {
+                self.control(Control::Restore {
+                    slot: slot.index,
+                    pos: pos as u32,
+                })?;
+            } else if pos != 0 {
+                return Err("remote state at another position".into());
+            }
+        }
+        self.sweep()
+    }
+    /// Name the next tile. Its frames follow with `push`. Only with no reply
+    /// outstanding can it lie before the end of the rows sent so far.
+    pub(crate) fn announce(&mut self, pos: usize, rows: usize, plain: bool) -> Result<()> {
+        if !(1..=self.offer.tile as usize).contains(&rows) {
+            return Err("bad rows of a remote tile".into());
+        }
+        self.seek(pos, rows)?;
+        self.control(Control::Tile {
+            rows: rows as u32,
+            plain,
+        })?;
+        self.left = rows;
+        self.plain = plain;
+        Ok(())
+    }
+    fn seek(&mut self, pos: usize, rows: usize) -> Result<()> {
+        if self.left != 0
+            || pos > self.end
+            || (pos != 0 && self.end - pos > 7)
+            || (pos != self.end && !self.open.is_empty())
+            || pos + rows > self.capacity
+        {
+            return Err("bad remote target cursor or rows".into());
+        }
+        self.begin(pos)?;
+        self.rewinds += (self.end - pos) as i64;
+        self.end = pos;
+        Ok(())
+    }
+    /// Send the next frame. The pipe takes its own copy and never waits.
+    pub(crate) fn push(&mut self, data: &[f32]) -> Result<()> {
+        let n = data.len() / STRIDE;
+        if !data.len().is_multiple_of(STRIDE)
+            || !(1..=16).contains(&n)
+            || self.left != 0 && n != self.left.min(16)
+            || !all_finite(data)
+        {
+            return Err("bad remote target frame".into());
+        }
+        let sequence = self.sequence.checked_add(1);
+        self.sequence = sequence.ok_or("remote sequence exhausted")?;
+        let mut encoded = Vec::with_capacity(self.contract.request_size(n as u32)?);
+        let (seq, pos) = (self.sequence, self.end as u32);
+        encoded.extend(self.contract.header(seq, pos, n as u32)?);
+        self.contract.write_residual(&mut encoded, data)?;
+        self.send(encoded)?;
+        self.open.push_back(Ask {
+            seq,
+            pos,
+            rows: n as u32,
+            plain: self.plain && self.left != 0,
+        });
+        self.flight.change(self.flight.rows + n as u32);
+        self.end += n;
+        self.left = self.left.saturating_sub(n);
+        self.quiet = None;
+        Ok(())
+    }
+    /// The oldest outstanding reply. False: `wait` is off and it isn't here yet.
+    pub(crate) fn pull(
+        &mut self,
+        out: &mut [f32],
+        taps: Option<&mut Vec<Tap>>,
+        wait: bool,
+    ) -> Result<bool> {
+        let ask = self.open.front().ok_or("no remote reply is due")?;
+        if out.len() != ask.rows as usize * STRIDE {
+            return Err("bad room for a remote reply".into());
+        }
+        let c = if ask.plain {
+            self.contract.plain()
+        } else {
+            self.contract
+        };
+        let reply = if wait {
+            self.io.read().map(Some)
+        } else {
+            self.io.poll()
+        };
+        let Some(b) = reply.map_err(|e| lost(self.contract, &e))? else {
+            let since = self.quiet.get_or_insert_with(Instant::now);
+            if since.elapsed() > self.io.timeout() {
+                return Err(lost(self.contract, "remote worker response timeout"));
+            }
+            return Ok(false);
+        };
+        self.quiet = None;
+        self.received += b.len() as u64;
+        let (next, features) = c
+            .parse(&b, ask.seq, ask.pos, ask.rows)
+            .map_err(|e| lost(self.contract, &e))?;
+        if let Some(taps) = taps {
+            taps.extend(features);
+        }
+        out.copy_from_slice(&next);
+        self.flight.change(self.flight.rows - ask.rows);
+        self.frames += 1;
+        self.rows += u64::from(ask.rows);
+        if c.mask != 0 {
+            self.featured += u64::from(ask.rows);
+        }
+        self.open.pop_front();
+        Ok(true)
+    }
+    /// Send rows and wait for all of them.
     fn exchange(
         &mut self,
         pos: usize,
         data: &mut [f32],
         mut taps: Option<&mut Vec<Tap>>,
+        whole: bool,
     ) -> Result<()> {
         let rows = data.len() / STRIDE;
+        // One computation there, like a tile on a local card. Otherwise each
+        // frame is one.
+        let plain = whole && taps.is_none() && self.contract.mask != 0;
+        let whole = plain || whole && rows > 16;
         if !data.len().is_multiple_of(STRIDE)
             || (taps.is_some() && self.contract.residual_only)
-            || !(1..=256).contains(&rows)
-            || pos > self.end
-            || self.end - pos > 7
-            || pos + rows > self.capacity
-            || !all_finite(data)
+            || !(1..=if whole { MAX_TILE } else { 256 } as usize).contains(&rows)
+            || !self.open.is_empty()
         {
-            return Err("bad remote target cursor, rows or input".into());
+            return Err("bad remote target rows or input".into());
+        }
+        if whole {
+            self.announce(pos, rows, plain)?;
+        } else {
+            self.seek(pos, rows)?;
         }
         // Only validated replies release a credit. The independent pipe
         // writer takes an owned frame before its input can be overwritten.
         let count = rows.div_ceil(16) as u32;
-        let final_sequence = self
-            .sequence
-            .checked_add(count)
-            .ok_or("remote sequence exhausted")?;
         let mut sent = 0;
-        let span = |i: u32| {
-            let first = i as usize * 16;
-            let n = 16.min(rows - first);
-            (
-                self.sequence + i + 1,
-                (pos + first) as u32,
-                n as u32,
-                first * STRIDE..(first + n) * STRIDE,
-            )
-        };
+        let span = |i: u32| i as usize * 16 * STRIDE..rows.min((i as usize + 1) * 16) * STRIDE;
         for retired in 0..count {
-            let limit = wire::window_end(count, retired, self.depth as u32)
-                .ok_or("invalid remote window")?;
+            let limit = if whole {
+                count
+            } else {
+                wire::window_end(count, retired, self.depth as u32)
+                    .ok_or("invalid remote window")?
+            };
             while sent < limit {
-                let (seq, at, n, range) = span(sent);
-                let mut encoded = Vec::with_capacity(self.contract.request_size(n)?);
-                encoded.extend(self.contract.header(seq, at, n)?);
-                self.contract.write_residual(&mut encoded, &data[range])?;
-                self.io.send(encoded)?;
+                self.push(&data[span(sent)])?;
                 sent += 1;
             }
-            let (seq, at, n, range) = span(retired);
-            let (next, features) = self.contract.parse(&self.io.read()?, seq, at, n)?;
-            if let Some(out) = taps.as_mut() {
-                out.extend(features);
-            }
-            data[range].copy_from_slice(&next);
+            self.pull(&mut data[span(retired)], taps.as_deref_mut(), true)?;
         }
-        self.sequence = final_sequence;
-        self.rewinds += (self.end - pos) as u64;
-        self.end = pos + rows;
-        self.rows += rows as u64;
         Ok(())
     }
 }
@@ -204,6 +665,8 @@ pub(crate) fn run(
     let base = s.ctx.s.residual;
     let d = s.family.config();
     let mut cursor = 0;
+    // Rows that a machine returned and the card doesn't have yet.
+    let mut away: Option<Vec<f32>> = None;
     // Each gap in the local arena corresponds to one admitted remote
     // interval. No remote weights or rollback state are allocated locally.
     for i in 0..=s.remote.len() {
@@ -220,11 +683,17 @@ pub(crate) fn run(
             if span.len() != cursor - start {
                 return Err("uncovered remote gap".into());
             }
+            if let Some(x) = away.take() {
+                let (buffer, offset) = s.residual();
+                s.ctx.gpu.write(buffer, offset, raw(&x))?;
+            }
             let mut run = |range: std::ops::Range<usize>, at: u32, n: u32| {
                 s.ctx.s.residual = base + (at - pos as u32) * STRIDE as u32;
-                for layer in &s.layers[start + range.start..start + range.end] {
+                let layers = &s.layers[start + range.start..start + range.end];
+                for (i, layer) in layers.iter().enumerate() {
                     lifetime::boundary()?;
-                    s.ctx.block(layer, &d, at, n, &mut s.helpers, None)?;
+                    let next = layers.get(i + 1);
+                    s.ctx.block(layer, next, &d, at, n, &mut s.helpers, None)?;
                 }
                 Ok(())
             };
@@ -236,11 +705,17 @@ pub(crate) fn run(
             result?;
         }
         if i < s.remote.len() {
-            let mut x = s.download(rows * STRIDE)?;
-            s.remote[i].exchange(pos, &mut x, s.ctx.taps.as_mut())?;
-            let (buffer, offset) = s.residual();
-            s.ctx.gpu.write(buffer, offset, raw(&x))?;
+            let mut x = match away.take() {
+                Some(x) => x,
+                None => s.download(rows * STRIDE)?,
+            };
+            s.remote[i].exchange(pos, &mut x, s.ctx.taps.as_mut(), batch.is_none())?;
+            away = Some(x);
         }
+    }
+    if let Some(x) = away {
+        let (buffer, offset) = s.residual();
+        s.ctx.gpu.write(buffer, offset, raw(&x))?;
     }
     Ok(())
 }
@@ -254,29 +729,108 @@ pub(super) fn close(stages: &mut [Segment]) -> Result<Vec<Value>> {
             // No final commit is needed for the rejected suffix of the last
             // speculative batch. It cannot be observed after the peer exits.
             let retained = s.window.end as usize;
-            if r.end < retained || r.end - retained > 7 || r.rows != r.rewinds + r.end as u64 {
+            if !r.ended_at(retained) {
                 return Err("remote final position mismatch".into());
             }
             output.push(
-                json!({"first":c.first,"end":c.end,"tap_mask":c.mask,"frames":r.sequence,
-                "rows":r.rows,"rewound":r.rewinds,"discarded":r.end-retained,"retained":retained,
-                "feature_bytes":r.rows*u64::from(c.mask.count_ones())*c.feature_format.bytes() as u64,
+                json!({"first":c.first,"end":c.end,"tap_mask":c.mask,"frames":r.frames,
+                "rows":r.rows,"rewound":r.rewinds,"discarded":r.end.saturating_sub(retained),"retained":retained,
+                "feature_bytes":r.featured*u64::from(c.mask.count_ones())*c.feature_format.bytes() as u64,
                 "feature_format":c.feature_format.label(),"link_format":c.link_format.label(),
                 "residual_bytes_each_way":r.rows*3*c.link_format.bytes() as u64,
-                "residual_only":c.residual_only,"depth":r.depth}),
+                "residual_only":c.residual_only,"depth":r.depth,"tile":r.offer.tile,"states":r.offer.slots}),
             );
         }
     }
     Ok(output)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "qualification"))]
 #[path = "remote_fixture.rs"]
 pub(crate) mod fixture;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    const OFFER: Offer = Offer {
+        tile: 512,
+        slots: 40,
+        chunks: 7,
+        precise: false,
+    };
+    /// A link to a program that only waits for the end of its input.
+    #[cfg(unix)]
+    fn idle(first: u32) -> Session {
+        let c = Contract::new(first as usize, first as usize + 1, &"ab".repeat(32)).unwrap();
+        let child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let io = pipe::Pipe::start(child, c, Duration::from_secs(5)).unwrap();
+        Session::new(c, io, 2, OFFER, 4096)
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_is_back_stays_new_until_all_are() {
+        let link = |first: u32| {
+            Link {
+            stage: 0,
+            precise: false,
+            contract: Contract::new(first as usize, first as usize + 1, &"ab".repeat(32)).unwrap(),
+            endpoint: serde_json::from_value(json!({
+                "transport":{"file":"/x","sha256":"ab"},"link":{"file":"/y","sha256":"cd"},"timeout_ms":5000
+            }))
+            .unwrap(),
+        }
+        };
+        let links = Links {
+            links: vec![link(4), link(8)],
+            capacity: 4096,
+            depth: 2,
+        };
+        let mut list = vec![];
+        let away = |l: &Link| match l.contract.first {
+            4 => Ok(idle(4)),
+            _ => Err("not connected".into()),
+        };
+        // The second one fails, then a client leaves while it is away.
+        let now = Duration::ZERO;
+        let got = links.reopen(&mut [&mut list], &[], away, || false, now);
+        assert!(got.unwrap_err().starts_with(LOST) && list.len() == 1);
+        let long = Duration::from_secs(9);
+        let got = links.reopen(&mut [&mut list], &[], away, || true, long);
+        assert!(got == Ok(None) && list.len() == 1);
+        assert!(list[0].ended_at(700), "unused, so its end doesn't matter");
+        // Both are here: the next answer must not reuse anything, later ones may.
+        let back = |l: &Link| Ok(idle(l.contract.first));
+        for new in [true, false] {
+            let got = links.reopen(&mut [&mut list], &[5], back, || false, now);
+            assert!(got == Ok(Some(new)) && list.len() == 2);
+        }
+        // Only a worker that stayed has chats to forget, and only once.
+        assert_eq!((list[0].sequence, list[1].sequence), (0, 0));
+        list.remove(1);
+        for new in [true, false] {
+            let got = links.reopen(&mut [&mut list], &[2, 9], back, || false, now);
+            assert!(got == Ok(Some(new)));
+            assert_eq!((list[0].sequence, list[1].sequence), (2, 0));
+        }
+        (list[0].frames, list[0].rows, list[0].end) = (1, 16, 16);
+        assert!(list[0].ended_at(12) && !list[0].ended_at(17) && !list[0].ended_at(8));
+    }
+    #[test]
+    fn without_workers_a_tile_keeps_the_width_of_the_plan() {
+        assert_eq!(2048.min(Links::tile(&[])), 2048);
+    }
+    #[test]
+    fn local_cards_have_one_kind_of_attention() {
+        let kind = |all: &[bool]| one_kind(all.iter().map(|&k| Ok(k)));
+        assert_eq!(kind(&[true, true]), Ok(true));
+        assert_eq!(kind(&[false]), Ok(false));
+        assert!(kind(&[]).is_err() && kind(&[false, true]).is_err());
+        assert!(one_kind([Ok(true), Err("x".into())].into_iter()).is_err());
+    }
     #[test]
     fn feature_suppression_is_pinned_even_for_intervals_without_taps() {
         for (first, end) in [(3, 38), (7, 12)] {
@@ -286,10 +840,14 @@ mod tests {
             assert_eq!(control.mask, 0);
             let mut bytes = wire::words([0x33474452, c.layers(), 4096, wire::READY, 1, 0]);
             bytes.extend(control.hello(64, 4));
-            assert!(admit(&bytes, c, 4096, 64, 2).is_err());
-            assert_eq!(admit(&bytes, control, 4096, 64, 2).unwrap(), 2);
-            bytes[24..].copy_from_slice(&c.hello(64, 4));
-            assert!(admit(&bytes, control, 4096, 64, 2).is_err());
+            bytes.extend(OFFER.bytes());
+            assert!(admit(&bytes, c, 4096, Some(64), 2).is_err());
+            assert_eq!(
+                admit(&bytes, control, 4096, Some(64), 2).unwrap(),
+                (2, OFFER)
+            );
+            bytes[24..88].copy_from_slice(&c.hello(64, 4));
+            assert!(admit(&bytes, control, 4096, Some(64), 2).is_err());
         }
     }
 
@@ -321,17 +879,21 @@ mod tests {
         let c = Contract::new(3, 38, &"af".repeat(32)).unwrap();
         let mut bytes = wire::words([0x33474452, c.layers(), 4096, wire::READY, 1, 0]);
         bytes.extend(c.hello(256, 16));
-        let check = |b: &[u8]| admit(b, c, 4096, 256, 8);
-        assert_eq!(check(&bytes).unwrap(), 8);
-        assert!(check(&bytes[..87]).is_err());
-        for index in [0, 4, 8, 12, 15, 16, 24, 28, 32, 36, 40, 44, 51, 52, 56, 87] {
+        assert!(admit(&bytes, c, 4096, Some(256), 8).is_err(), "version 1");
+        bytes.extend(OFFER.bytes());
+        let check = |b: &[u8]| admit(b, c, 4096, Some(256), 8);
+        assert_eq!(check(&bytes).unwrap(), (8, OFFER));
+        assert!(check(&bytes[..READY - 1]).is_err());
+        for index in [
+            0, 4, 8, 12, 15, 16, 24, 28, 32, 36, 40, 44, 51, 52, 56, 87, 88, 92, 103,
+        ] {
             bytes[index] ^= 1;
             assert!(check(&bytes).is_err(), "accepted modified byte {index}");
             bytes[index] ^= 1;
         }
-        assert!(admit(&bytes, c, 4096, 255, 8).is_err());
-        assert!(admit(&bytes, c, 4096, 256, 0).is_err());
-        assert!(admit(&bytes, c, 8192, 256, 4).is_err());
+        assert!(admit(&bytes, c, 4096, Some(255), 8).is_err());
+        assert!(admit(&bytes, c, 4096, Some(256), 0).is_err());
+        assert!(admit(&bytes, c, 8192, Some(256), 4).is_err());
     }
 
     #[test]
@@ -367,6 +929,7 @@ mod tests {
         };
         let stage = &p.stages[1];
         let local = layout_except(
+            0,
             12..22,
             Family::Nano,
             limits,
@@ -380,6 +943,17 @@ mod tests {
             (17..22).collect::<Vec<_>>()
         );
         assert!(local.words < original.words && local.state.len() < original.state.len());
+        let mut split = plan();
+        split.stages[1].helpers = serde_json::from_value(json!([
+            {"device":card,"blocks":{"12":[1],"13":[2,3],"18":[4]}}, {"device":card,"blocks":{"14":[5]}}
+        ]))
+        .unwrap();
+        place(&mut split, Family::Nano, &[peer(3, 12), peer(12, 17)]).unwrap();
+        assert_eq!(
+            split.stages[1].helpers.len(),
+            1,
+            "a card without work stays out"
+        );
         for cuts in [
             vec![peer(12, 22)],
             vec![peer(3, 17)],

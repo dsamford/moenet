@@ -35,6 +35,10 @@ pub use cpu_pool::CpuPool;
 mod experts;
 mod ggml_dot;
 pub mod gguf;
+#[cfg(all(feature = "mapped", windows, target_pointer_width = "64"))]
+pub use moenet_checkpoint_map::PinGuard;
+pub mod grammar;
+pub mod grouped;
 mod iq2;
 #[path = "../iqdot.rs"]
 mod iqdot;
@@ -47,19 +51,23 @@ pub mod manifest;
 mod packed;
 #[cfg(feature = "mapped")]
 mod paging;
+/// Page size, physical and free bytes of this computer, where known.
+#[cfg(feature = "mapped")]
+pub use moenet_checkpoint_map::memory;
 #[path = "../pipeline.rs"]
 mod pipeline;
 pub use pipeline::{verified_block, verified_rows, Window};
 pub mod placement;
+mod prefetch;
+pub mod prefill;
 #[path = "../prefill_bounds.rs"]
 mod prefill_bounds;
-pub mod prefill;
-mod prefetch;
 pub mod pricing;
 mod profile;
 pub use profile::DecodeProfile;
 #[path = "../quant.rs"]
 mod quant;
+pub mod rad;
 mod residency;
 #[path = "../resident.rs"]
 mod resident;

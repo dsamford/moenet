@@ -164,6 +164,9 @@ impl Split {
     fn place(helpers: &[Helper], allowed: impl Fn(usize) -> bool) -> Result<BTreeMap<usize, Self>> {
         let mut splits = BTreeMap::new();
         for (i, h) in helpers.iter().enumerate() {
+            if h.half_width {
+                return Err("half_width is not available here".into());
+            }
             if h.blocks.is_empty() && !h.tensor_parallel {
                 return Err("empty helper plan".into());
             }
@@ -608,6 +611,7 @@ mod tests {
             if gpu.free_bytes().unwrap_or(0) < 3 << 30 {
                 return Err("insufficient headroom".into());
             }
+            crate::arena_map::publish(plan.words)?;
             let arena = gpu.alloc(plan.words as usize * 4)?;
             let dummy = gpu.alloc(4)?;
             Ok(Engine {
@@ -615,11 +619,14 @@ mod tests {
                 arena,
                 dummy,
                 s: plan.s,
-                #[cfg(feature = "qualification")]
                 taps: None,
                 ggml: false,
                 dispatches: 0,
                 fusion: Default::default(),
+                chain: None,
+                carry: Default::default(),
+                fed: None,
+                pool: None,
                 matrix: false,
             })
         };
