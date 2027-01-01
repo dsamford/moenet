@@ -16,6 +16,7 @@ pub fn needs_exact(flash: bool, residual_int8: bool, features_int8: bool) -> (ex
 
 /// A worker cannot return a named tile before receiving all its frames.
 /// Grant exactly the larger of the negotiated window and a single tile.
+#[allow(clippy::manual_div_ceil)]
 pub fn tile_credits(depth: u32, tile: u32) -> (out: Option<u32>)
     ensures
         out.is_some() <==> (1 <= depth <= 128 && 1 <= tile <= 1024),
@@ -237,6 +238,7 @@ pub fn flash_request_bytes(rows: u32, packed: bool) -> (n: Option<u32>)
 /// The same frame returns with a fixed state header and no feature plane.
 /// Blocks 0..3 and 50..52 must remain on the coordinator.
 #[inline]
+#[allow(clippy::manual_map)]
 pub fn flash_reply_bytes(first: u32, end: u32, rows: u32, packed: bool) -> (n: Option<u32>)
     ensures
         n.is_some() == (3 <= first < end <= 50 && 1 <= rows <= 16),
