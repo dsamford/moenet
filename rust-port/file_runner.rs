@@ -228,7 +228,7 @@ fn run_loaded(p: &Plan, f: Family, files: &mut [Gguf], out: &Path, start: Instan
         let start = Instant::now();
         Segment::overlap(
             &mut segments,
-            || Ok(tiles.next().map(|(i, x)| (i * p.tile, x.to_vec()))),
+            |_| Ok(tiles.next().map(|(i, x)| (i * p.tile, x.to_vec()))),
             |_, pos, rows| {
                 let mut sha = Sha256::new();
                 for v in &rows {
@@ -238,7 +238,7 @@ fn run_loaded(p: &Plan, f: Family, files: &mut [Gguf], out: &Path, start: Instan
                     return Err(format!("overlap changed output at {pos}"));
                 }
                 checked += 1;
-                Ok(())
+                Ok(rows)
             },
         )?;
         if checked != expected.len() {
