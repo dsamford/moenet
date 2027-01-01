@@ -40,7 +40,7 @@ const RESERVE: usize = 2 << 30;
 pub struct Device {
     driver: Box<dyn Driver>,
     sizes: Vec<usize>,
-    /// Bytes of each page-locked block behind `store`.
+    /// Bytes of each block behind `store` and `store_beside`.
     blocks: Vec<usize>,
     // A partially initialized weight bank has no entry in sizes and
     // therefore cannot pass validation for a read or kernel launch.
@@ -117,6 +117,11 @@ trait Driver: std::any::Any {
     /// False if the backend has no store or the system locks no more memory.
     /// That is no device error.
     fn store(&mut self, _bytes: usize) -> Result<bool> {
+        Ok(false)
+    }
+    /// Like `store`, but in the memory of `other`. This driver owns it.
+    /// False if the pair cannot copy directly or `other` has no room.
+    fn store_beside(&mut self, _other: &mut dyn Driver, _bytes: usize) -> Result<bool> {
         Ok(false)
     }
     /// Copy finished weights from the card to block bytes `at..`. Waits for
@@ -421,6 +426,24 @@ impl Device {
         }
         let id = u32::try_from(self.blocks.len()).map_err(|_| "too many host blocks")?;
         if !self.execute(|d| d.store(bytes))? {
+            return Ok(None);
+        }
+        self.blocks.push(bytes);
+        Ok(Some(id))
+    }
+    /// A block for the same two calls in the free memory of another card,
+    /// whose own work never uses it. Copies then run from card to card. None
+    /// if this pair has no direct way or the other card has no room. A
+    /// failure of either device during a copy ends both.
+    pub fn store_beside(&mut self, other: &mut Self, bytes: usize) -> Result<Option<u32>> {
+        if self.pending.is_some() || other.pending.is_some() {
+            return Err("incomplete device weight bank".into());
+        }
+        if bytes == 0 || bytes > isize::MAX as usize {
+            return Err("invalid allocation size".into());
+        }
+        let id = u32::try_from(self.blocks.len()).map_err(|_| "too many weight blocks")?;
+        if !self.both(other, |a, b| a.store_beside(b, bytes))? {
             return Ok(None);
         }
         self.blocks.push(bytes);

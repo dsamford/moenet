@@ -236,10 +236,17 @@ pub(super) struct Host {
     verifier: verify::Verifier,
     shared: Vec<Shared>,
     bounce: bounce::Bounce,
-    /// Page-locked weights, only read by copies on this device's stream.
-    blocks: Vec<Ptr>,
+    /// Kept weights, only used by copies on this device's stream.
+    blocks: Vec<Block>,
     // Keep an aligned backing image alive for lazy module initialization.
     image: Vec<u64>,
+}
+
+// Page-locked host memory, or memory of another card, whose queue is here.
+// This device owns and frees both.
+struct Block {
+    at: Ptr,
+    beside: Option<Rc<Queue>>,
 }
 
 // hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent. HIP
@@ -476,9 +483,19 @@ impl Host {
                     }
                 }
             }
-            for block in self.blocks.drain(..) {
+            for Block { at, beside } in self.blocks.drain(..) {
+                let Some(card) = beside else {
+                    self.api
+                        .check("free weight store", (self.api.host_free)(at))?;
+                    continue;
+                };
+                if card.broken() {
+                    return Err(format!("weights stay on failed device {}", card.ordinal));
+                }
+                self.api.check("select", (self.api.set)(card.ordinal))?;
                 self.api
-                    .check("free weight store", (self.api.host_free)(block))?;
+                    .check("free weights on a card", (self.api.free)(at))?;
+                self.api.check("select", (self.api.set)(self.ordinal))?;
             }
             if !self.bounce.memory.is_null() {
                 self.api.check(
@@ -503,6 +520,7 @@ impl Host {
                     .check("destroy side stream", (self.api.destroy)(self.side))?;
             }
             if !self.queue.stream.is_null() {
+                self.queue.close();
                 self.api
                     .check("destroy stream", (self.api.destroy)(self.queue.stream))?;
             }
@@ -539,6 +557,30 @@ impl Host {
         let enabled = enable_access(access, || unsafe { (api.enable_peer)(source, 0) })?;
         self.peer_access.insert(source, enabled);
         Ok(enabled)
+    }
+    /// Queue a copy between this card and a block on another one. From here
+    /// until the next drain the two fail together, and neither frees memory
+    /// while the other may still copy.
+    fn copy_cards(
+        &mut self,
+        card: &Rc<Queue>,
+        (dst, to): (Ptr, i32),
+        (src, from): (Ptr, i32),
+        len: usize,
+    ) -> Result<()> {
+        if card.broken() {
+            self.queue.reject();
+            return Err(format!("device {} with kept weights failed", card.ordinal));
+        }
+        self.select()?;
+        self.queue.link(card);
+        // SAFETY: both ranges are checked. This stream orders the copy with
+        // this device's launches. The other device never uses the block, and
+        // it lives until `release` has drained both.
+        let status = unsafe { (self.api.copy_peer)(dst, to, src, from, len, self.queue.stream) };
+        self.api
+            .check("copy weights between cards", status)
+            .inspect_err(|_| self.queue.reject())
     }
     /// Zeroed, page-locked pages without an owner yet.
     fn host_memory(&self, bytes: usize) -> Result<Ptr> {
@@ -874,7 +916,38 @@ impl Driver for Host {
             return Ok(false);
         }
         self.api.check("allocate weight store", status)?;
-        self.blocks.push(memory);
+        self.blocks.push(Block {
+            at: memory,
+            beside: None,
+        });
+        Ok(true)
+    }
+    fn store_beside(&mut self, other: &mut dyn Driver, bytes: usize) -> Result<bool> {
+        let Some(other) = (other as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return Ok(false);
+        };
+        let _guard = self.watch.arm();
+        self.queue.ready()?;
+        other.select()?;
+        let free = other.free_bytes().ok_or("no HIP memory report")?;
+        if bytes.saturating_add(RESERVE) > free as usize
+            || bytes > other.limit
+            || !self.allow_peer(other.ordinal)?
+        {
+            return Ok(false);
+        }
+        other.select()?;
+        let mut memory = null_mut();
+        // SAFETY: a valid output pointer. `other` is the selected device.
+        let status = unsafe { (self.api.alloc)(&mut memory, bytes) };
+        if status == 2 || status == 0 && memory.is_null() {
+            return Ok(false);
+        }
+        self.api.check("allocate weights on a card", status)?;
+        self.blocks.push(Block {
+            at: memory,
+            beside: Some(Rc::clone(&other.queue)),
+        });
         Ok(true)
     }
     fn store_save(
@@ -889,14 +962,21 @@ impl Driver for Host {
             return Err("shared memory cannot enter the weight store".into());
         }
         self.finish()?;
+        let from = self.allocations[id].wrapping_byte_add(region.start);
+        let Block { at: to, beside } = &self.blocks[block];
+        let to = to.wrapping_byte_add(at);
+        if let Some(card) = beside.clone() {
+            self.copy_cards(
+                &card,
+                (to, card.ordinal),
+                (from, self.ordinal),
+                region.len(),
+            )?;
+            return self.finish();
+        }
         // SAFETY: both ranges are checked and idle. The copy blocks.
         self.api.check("keep weights", unsafe {
-            (self.api.copy)(
-                self.blocks[block].wrapping_byte_add(at),
-                self.allocations[id].wrapping_byte_add(region.start),
-                region.len(),
-                2,
-            )
+            (self.api.copy)(to, from, region.len(), 2)
         })
     }
     fn store_load(
@@ -910,18 +990,23 @@ impl Driver for Host {
         if self.is_shared(id) {
             return Err("lent weights cannot change".into());
         }
+        let to = self.allocations[id].wrapping_byte_add(region.start);
+        let Block { at: from, beside } = &self.blocks[block];
+        let from = from.wrapping_byte_add(at);
+        if let Some(card) = beside.clone() {
+            return self.copy_cards(
+                &card,
+                (to, self.ordinal),
+                (from, card.ordinal),
+                region.len(),
+            );
+        }
         self.select()?;
         // SAFETY: both ranges are checked. The stream orders the copy with
         // this device's launches. Blocks only change in `store_save`, after
         // the stream is idle, and live until `release` has drained it.
         self.api.check("load kept weights", unsafe {
-            (self.api.copy_async)(
-                self.allocations[id].wrapping_byte_add(region.start),
-                self.blocks[block].wrapping_byte_add(at),
-                region.len(),
-                1,
-                self.queue.stream,
-            )
+            (self.api.copy_async)(to, from, region.len(), 1, self.queue.stream)
         })
     }
     fn transfers_beside(&self) -> bool {
