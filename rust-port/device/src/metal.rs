@@ -444,8 +444,9 @@ pub(super) fn tune(
     Ok(())
 }
 
-/// From how many rows `apple_rnn` replaces three launches. Not measured: one
-/// group per head leaves part of a large GPU idle, as with few rows.
+/// From how many rows `apple_rnn` replaces three launches. This is a guess, not
+/// a measurement: one group per head leaves part of a large GPU idle, as with
+/// few rows. The first session on a Mac has to check it.
 #[cfg_attr(not(feature = "metal"), allow(dead_code))]
 pub(crate) const SCAN_ROWS: u32 = 64;
 
