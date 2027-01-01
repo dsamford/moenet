@@ -33,6 +33,10 @@ With `halves` in `MOENET_GFX1201` each card also keeps its own half in its arena
 
 `fold`, also in `MOENET_GFX1201` and off by default, saves launches in batches of up to 16 rows. A kernel that produces the next product's input packs it itself, with the bits of `pack_codes`. It helps whole blocks per card as well.
 
+`online,precise` computes attention in one launch here too, if it is asked for. Its usual kernel needs a multiple of 16 heads, and a card has 8 of Nano's 16. So `amd_attn_half` takes one row per group, and each matrix instruction carries the large and the small parts of 8 heads side by side. Batches of more than 512 rows keep the older kernels, because larger ones haven't run on the CPU stand-in yet. It changes the last bits, so it stays off by default.
+
+An earlier build passed 840 questions with two seeds each: the split with `fold`, `halves` and `online,precise` got 90.42% right, whole blocks per card with the default kernels 90.71%. The difference is −0.30 points, 95% interval −1.31 to +0.71, limit −2. The prompts were short, about 120 tokens. Long documents haven't been tested in this layout.
+
 Both together, switched from batch to batch in one process on blocks 3–9, with equal output:
 
 | Rows per batch | Without, ms | Difference, ms | 95 % interval |
