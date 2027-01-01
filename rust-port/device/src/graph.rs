@@ -246,7 +246,12 @@ impl Engine {
                 && (rows > 8 || (rows >= 5 && m.k >= 2048 && m.k.is_multiple_of(512))));
         if coded && src.needs_pack(input_rows, m.k | (u32::from(mmq) << 31)) {
             let blocks = input_rows * (m.k / 32);
-            if self.matrix && !self.ggml && self.gpu.intel(crate::driver::intel::DENSE) {
+            // Its launch takes longer and only pays off for larger inputs.
+            if self.matrix
+                && !self.ggml
+                && blocks >= 2048
+                && self.gpu.intel(crate::driver::intel::DENSE)
+            {
                 let threads = crate::driver::intel::THREADS;
                 let p = [input, s.codes, s.scales, blocks];
                 self.launch(
