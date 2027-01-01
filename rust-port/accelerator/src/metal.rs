@@ -1,6 +1,7 @@
 //! Apple Silicon GPU command encoding. The system Objective-C runtime and
 //! Metal framework are the only native interfaces. All Objective-C return
 //! types here are for 64-bit Darwin. No CPU or discrete GPU substitution.
+use super::apple_memory;
 use super::apple_queue::{Command, Line};
 use super::{Driver, Launch, BYTES, WORDS};
 use std::{
@@ -255,14 +256,19 @@ impl Device {
         Ok((info, pipeline))
     }
 
-    fn admit(&self, bytes: usize) -> Result<()> {
+    /// Bytes that this process has allocated on the GPU, and Metal's limit.
+    fn taken(&self) -> (usize, usize) {
         // SAFETY: NSUInteger and uint64_t use the same ABI on Apple Silicon.
-        let (used, cap) = unsafe {
+        unsafe {
             (
                 msg!(self.raw,"currentAllocatedSize";usize),
                 msg!(self.raw,"recommendedMaxWorkingSetSize";usize),
             )
-        };
+        }
+    }
+
+    fn admit(&self, bytes: usize) -> Result<()> {
+        let (used, cap) = self.taken();
         if bytes > self.limit || bytes.saturating_add(2 * FENCE) > cap.saturating_sub(used) {
             return Err(
                 "Metal allocation exceeds the buffer limit or recommended working set".into(),
@@ -463,6 +469,16 @@ impl Driver for Host {
     }
     fn matrix_info(&self) -> Option<Matrix> {
         self.matrix
+    }
+    fn free_bytes(&self) -> Option<u64> {
+        let (available, total) = apple_memory::system()?;
+        let (allocated, recommended) = self.device.taken();
+        Some(apple_memory::budget(
+            recommended as u64,
+            allocated as u64,
+            available,
+            total,
+        ))
     }
     fn max_allocation(&self) -> usize {
         self.device.limit
