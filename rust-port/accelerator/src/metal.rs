@@ -120,6 +120,7 @@ unsafe fn failure(error: Id, what: &str) -> String {
 struct Device {
     _devices: Owned,
     raw: Id,
+    index: usize,
     queue: Owned,
     library: Owned,
     apple10: bool,
@@ -158,6 +159,7 @@ impl Device {
             Ok(Self {
                 _devices: devices,
                 raw,
+                index,
                 queue,
                 library,
                 apple10,
@@ -469,6 +471,12 @@ impl Driver for Host {
     }
     fn matrix_info(&self) -> Option<Matrix> {
         self.matrix
+    }
+    /// Apple GPUs have no PCI address. A Mac with Apple Silicon has one GPU,
+    /// so a fixed name binds a plan to it, also after a restart. registryID
+    /// is only promised to be the same for all processes.
+    fn pci(&self) -> Option<String> {
+        (self.device.index == 0).then(|| "metal:0".into())
     }
     fn free_bytes(&self) -> Option<u64> {
         let (available, total) = apple_memory::system()?;
