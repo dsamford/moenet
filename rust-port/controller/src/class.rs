@@ -28,7 +28,7 @@ pub const NAME: &str = "class";
 const PINGS: u32 = 3;
 /// Entries in one list of the owner.
 const PEERS: usize = 256;
-const MBPS: std::ops::RangeInclusive<u32> = 1..=100_000;
+pub const MBPS: std::ops::RangeInclusive<u32> = 1..=100_000;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "kebab-case")]

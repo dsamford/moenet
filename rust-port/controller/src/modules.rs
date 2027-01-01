@@ -8,7 +8,7 @@
 use crate::{
     class::{self, Ends, Line, Links},
     client::{login, refused},
-    crypto, farewell, peers, report,
+    crypto, farewell, peers, report, share,
     rules::{pause, Digest},
     server::ticker,
     state::Credentials,
@@ -45,6 +45,7 @@ pub struct Desk {
     pub ends: RefCell<HashMap<u128, farewell::Last>>,
     pub links: Links,
     pub peers: peers::Broker,
+    pub files: share::Shelf,
     pub reports: RefCell<report::Book>,
 }
 
@@ -54,6 +55,7 @@ fn receive(desk: &Desk, code: u128, note: Note) -> Result<()> {
         farewell::NAME => farewell::receive(desk, code, note.body),
         class::NAME => class::receive(desk, code, note.body),
         peers::NAME => peers::receive(desk, code, note.body),
+        share::NAME => share::receive(desk, code, note.body),
         report::NAME => report::receive(desk, code, note.body),
         _ => Err("a note for an unknown module".into()),
     }
@@ -65,6 +67,7 @@ pub fn command(desk: &Rc<Desk>, module: &str, body: Value) -> Result<Value> {
         farewell::NAME => farewell::command(desk, body),
         class::NAME => class::command(desk, body),
         peers::NAME => peers::command(desk, body),
+        share::NAME => share::command(desk, body),
         report::NAME => report::command(desk, body),
         _ => Err("unknown module".into()),
     }
@@ -76,6 +79,7 @@ pub struct Here {
     send: mpsc::WeakSender<Note>,
     pub line: Arc<Line>,
     pub peers: Arc<peers::Peers>,
+    pub files: share::Files,
     pub reports: report::Outbox,
 }
 
@@ -93,6 +97,7 @@ fn answer(here: &Arc<Here>, note: Note) -> Result<()> {
     match note.module.as_str() {
         class::NAME => class::answer(here, note.body),
         peers::NAME => peers::answer(here, note.body),
+        share::NAME => share::answer(here, note.body),
         report::NAME => report::answer(here, note.body),
         _ => Err("a note for an unknown module".into()),
     }
@@ -112,11 +117,13 @@ impl Desk {
     /// Ends this worker's connection for notes.
     pub fn end(&self, code: u128) {
         peers::gone(self, code);
+        share::gone(self, code);
         self.places.borrow_mut().remove(&code);
     }
 
     pub fn end_all(&self) {
         peers::stop(self);
+        share::stop(self);
         self.places.borrow_mut().clear();
     }
 
@@ -225,13 +232,19 @@ impl Notes {
 }
 
 /// Keeps the connection for notes until `close`.
-pub fn worker(state: PathBuf, server: Address, pin: Digest, direct: peers::Options) -> Result<Notes> {
+pub fn worker(state: PathBuf, server: Address, pin: Digest, direct: peers::Options, shared: Option<Arc<share::Shared>>) -> Result<Notes> {
     let (send, mut out) = mpsc::channel(QUEUE);
     // The coordinator's code is the first half of its pin, like a worker's.
     let line = Links::open(&state)?.line(pin.hi);
     direct.notice(&state);
     let peers = Arc::new(peers::Peers::new(direct, state.clone(), server.clone(), pin));
-    let here = Arc::new(Here { send: send.downgrade(), line, peers, reports: report::Outbox::new(state.clone()) });
+    let here = Arc::new(Here {
+        send: send.downgrade(),
+        line,
+        peers,
+        files: share::Files::new(shared, state.clone(), server.clone(), pin),
+        reports: report::Outbox::new(state.clone()),
+    });
     let repeat = tokio::spawn(report::repeat(here.clone()));
     let mine = here.clone();
     let task = tokio::spawn(async move {
