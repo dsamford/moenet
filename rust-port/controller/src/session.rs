@@ -221,6 +221,7 @@ fn file_digest(path: &Path) -> Result<String> {
 
 pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) -> Result<()> {
     let s = Session::open(path)?;
+    platform::one_engine(&folder)?;
     let mut failures = 0;
     let mut next = None;
     loop {

@@ -256,6 +256,44 @@ pub use system::*;
 mod tests {
     use super::private_sddl;
 
+    /// The last write before a pipe is closed can get lost. It may only be
+    /// the end marker.
+    #[cfg(windows)]
+    #[test]
+    fn all_data_arrives_before_the_pipe_closes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let name = format!("moenet-test-{}", std::process::id());
+            let mut l = super::Listener::bind(std::path::Path::new(""), &name).unwrap();
+            let path = l.path().to_string();
+            for (n, slow) in [(1, false), (70_000, false), (3_000_000, false), (1, true), (70_000, true), (3_000_000, true)] {
+                let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+                for from_client in [true, false] {
+                    let (client, server) = tokio::join!(super::connect(&path), l.accept());
+                    let (mut a, mut b) = (client.unwrap(), server.unwrap());
+                    if !from_client {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    let write = async {
+                        a.write_all(&data).await.unwrap();
+                        a.shutdown().await.unwrap();
+                        drop(a);
+                    };
+                    let read = async {
+                        if slow {
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        }
+                        let mut got = vec![];
+                        b.read_to_end(&mut got).await.unwrap();
+                        assert!(got == data, "{} of {n} bytes", got.len());
+                    };
+                    tokio::join!(write, read);
+                }
+            }
+        });
+    }
+
     #[test]
     fn only_this_user_may_open_the_folder() {
         const ME: &str = "S-1-5-21-1-2-3-1001";

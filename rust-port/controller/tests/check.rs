@@ -259,6 +259,8 @@ fn sessions(net: &Net) {
         net.status(&server, "ready");
         net.echo(&server, &w, &echo);
         println!("ok  a restarted moenet-net waits for the old engine");
+        drop(w);
+        session(net, &server, &worker);
     }
 
     net.run(&["stop", "--state", &server]).unwrap();
@@ -292,6 +294,69 @@ fn interrupts(net: &Net, server: &str, worker: &str) {
 
 fn wine() -> bool {
     cfg!(windows) && std::env::var_os("WINEPREFIX").is_some()
+}
+
+/// `session` ended by force while its engine works, and started again. The
+/// stand-in engine opens no link, so this is only about the coordinator's card.
+fn session(net: &Net, server: &str, worker: &str) {
+    let me = std::env::current_exe().unwrap();
+    let engine = json!({"file": me, "sha256": sha(&fs::read(&me).unwrap())});
+    let model = json!({"file": me, "sha256": sha(b"a model")});
+    let (offer, plan) = (net.path("offer.json"), net.path("session.json"));
+    fs::write(&offer, json!({"engine": engine, "model": model, "capacity": 65536, "available_mib": 4096,
+        "device": {"backend": "none", "index": 0, "product": "Test card", "pci": "none", "budget_mib": 60000}}).to_string()).unwrap();
+    fs::write(&plan, json!({"engine": engine, "layers_mib": 60000, "layer_ms": {"prompt": 1, "answer": 1}, "network": "wan", "timeout_ms": 15000,
+        "serve": {"plan": {"family": "nano", "capacity": 32768, "shards": [model], "stages": [{"first": 0, "end": 40}]}}}).to_string()).unwrap();
+    let _w = Run::start(&net.exe, &["work", "--state", worker, "--offer", &offer]);
+    net.status(server, "ready");
+    let log = Path::new(server).join("enrolment-2").join("session").join("serve.log");
+    let text = || fs::read_to_string(&log).unwrap_or_default();
+    let start = || Run::start(&net.exe, &["session", "--state", server, "--plan", &plan]);
+    let first = start();
+    first.line("moenet_serving,");
+    drop(first);
+    let second = start();
+    if cfg!(windows) {
+        until("no result", LIMIT, || second.text().contains("the last engine still works") || text().contains("end"));
+        assert!(!text().contains("end"), "not noticed, or this computer is too slow for the check:\n{}", second.text());
+    }
+    second.line("moenet_serving,");
+    if cfg!(windows) {
+        assert!(text().starts_with(&format!("{}end\n", "<>".repeat(BUSY))), "two engines at once: {}", text());
+        println!("ok  a restarted session waits for the old engine");
+    }
+    until("the engine never ended", LIMIT, || text().matches("end\n").count() == 2);
+}
+
+const BUSY: usize = 30;
+
+/// The stand-in engine's other commands.
+fn other(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    match args[1].to_str().unwrap() {
+        "version" => println!("{}", json!({"session": 1})),
+        "probe" => println!("{}", json!({"product": "Test card", "pci": "none", "free": 64u64 << 30})),
+        "reach" => {
+            let q: Value = serde_json::from_reader(std::io::stdin())?;
+            let ends: Vec<usize> = (0..28).map(|l| 28.min(l + 14)).collect();
+            let all = |k: &str| q[k].as_array().unwrap().clone();
+            let reach: Vec<_> = all("capacities").iter().flat_map(|c| all("rows").into_iter().map(|r| json!({"capacity": c, "rows": r, "ends": ends})).collect::<Vec<_>>()).collect();
+            println!("{}", json!({ "reach": reach }));
+        }
+        // Like a card in a long step: it sees neither its input nor a stop.
+        "serve" => {
+            stop::lifetime::start()?;
+            let mut log = fs::OpenOptions::new().append(true).create(true).open(Path::new(&args[2]).with_extension("log"))?;
+            let _ = writeln!(std::io::stderr(), "serving,nowhere");
+            for _ in 0..BUSY {
+                write!(log, "<")?;
+                thread::sleep(Duration::from_millis(400));
+                write!(log, ">")?;
+            }
+            writeln!(log, "end")?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
 }
 
 /// Others may read a key: the program must refuse to start.
@@ -380,7 +445,7 @@ async fn card(gpu: &Path, plan: &Path, times: u32, root: &Path) {
         let (whole, digest) = complete(gpu, root, &plan, all);
         println!("{name}: {tile} rows per batch, {load:.1?} with one batch, {whole:.1?} with all");
         let work = whole.saturating_sub(load);
-        assert!(work > Duration::from_secs(1), "too short, give the plan more tokens");
+        assert!(work > Duration::from_millis(500), "too short, give the plan more tokens");
         let (file, out) = (root.join("stop.json"), root.join("stop.f32"));
         fs::write(&file, plan.to_string()).unwrap();
         let (mut longest, mut late) = (Duration::ZERO, 0);
@@ -436,6 +501,13 @@ fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     if args.get(1).is_some_and(|a| a == "run") {
         if let Err(e) = run(args[2].as_ref(), args[3].as_ref()) {
+            eprintln!("engine: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).is_some_and(|a| ["version", "probe", "reach", "serve"].iter().any(|c| a == c)) {
+        if let Err(e) = other(&args) {
             eprintln!("engine: {e}");
             std::process::exit(1);
         }

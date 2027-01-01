@@ -56,7 +56,10 @@ impl<T: AsyncRead + Unpin> AsyncRead for Framed<T> {
             let mut head = ReadBuf::new(&mut s.head[s.have..]);
             ready!(Pin::new(&mut s.inner).poll_read(c, &mut head))?;
             match head.filled().len() {
-                // The other program has ended.
+                // The other program has closed the pipe. This must not become
+                // an error: Windows cancels a write that is still waiting when
+                // its program closes the pipe. Only the end marker can get lost
+                // that way, since it is sent after all data has left.
                 0 if s.have == 0 => s.ended = true,
                 0 => return Poll::Ready(Err(ErrorKind::UnexpectedEof.into())),
                 n => s.have += n,
