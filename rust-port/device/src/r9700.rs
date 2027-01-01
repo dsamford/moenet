@@ -16,38 +16,53 @@ pub(crate) const EXPERTS: u16 = 256;
 pub(crate) const SHORT: u16 = 512;
 // One packed matrix for the six products of a recurrent mixer. Same bits, opt-in until qualified.
 pub(crate) const JOINED: u16 = 1024;
+// Attention in one launch per row with a running softmax. Other last bits, opt-in until qualified.
+pub(crate) const ONLINE: u16 = 8192;
+// The same with about 22 instead of 11 bits for the query and the shares.
+pub(crate) const PRECISE: u16 = 16384;
 const ALL: u16 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
+
+#[cfg(any(feature = "hip", test))]
+fn items(value: &str) -> Option<u16> {
+    value.split(',').try_fold(0, |flags, item| {
+        let bit = match item {
+            "experts" => EXPERTS,
+            "matrix" => MATRIX,
+            "attention" => ATTENTION,
+            "index" => INDEX,
+            "recurrent" => RECURRENT,
+            "router" => ROUTER,
+            "dense" => DENSE,
+            "vocab" => VOCAB,
+            "reuse" => REUSE,
+            "short" => SHORT,
+            "joined" => JOINED,
+            "online" => ONLINE,
+            "precise" => PRECISE,
+            _ => return None,
+        };
+        (flags & bit == 0).then_some(flags | bit)
+    })
+}
 
 #[cfg(any(feature = "hip", test))]
 fn parse(value: &str) -> Option<u16> {
     match value {
         "off" => Some(0),
         "all" => Some(ALL),
-        "all,short" => Some(ALL | SHORT),
-        "all,joined" => Some(ALL | JOINED),
-        "all,short,joined" => Some(ALL | SHORT | JOINED),
-        _ => value
-            .split(',')
-            .try_fold(0, |flags, item| {
-                let bit = match item {
-                    "experts" => EXPERTS,
-                    "matrix" => MATRIX,
-                    "attention" => ATTENTION,
-                    "index" => INDEX,
-                    "recurrent" => RECURRENT,
-                    "router" => ROUTER,
-                    "dense" => DENSE,
-                    "vocab" => VOCAB,
-                    "reuse" => REUSE,
-                    "short" => SHORT,
-                    "joined" => JOINED,
-                    _ => return None,
-                };
-                (flags & bit == 0).then_some(flags | bit)
-            })
+        // Everything qualified plus any of the opt-in items.
+        _ if value.starts_with("all,") => {
+            let extra = items(&value[4..])?;
+            (extra & !(SHORT | JOINED | ONLINE | PRECISE) == 0)
+                .then_some(ALL | extra)
+                .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0)
+        }
+        _ => items(value)
             .filter(|bits| bits & REUSE == 0 || bits & (DENSE | VOCAB) != 0)
             .filter(|bits| bits & SHORT == 0 || bits & VOCAB != 0)
-            .filter(|bits| bits & JOINED == 0 || bits & DENSE != 0),
+            .filter(|bits| bits & JOINED == 0 || bits & DENSE != 0)
+            .filter(|bits| bits & ONLINE == 0 || bits & ATTENTION != 0)
+            .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0),
     }
 }
 
@@ -103,7 +118,18 @@ mod tests {
         assert_eq!(parse("all,joined"), Some(ALL | JOINED));
         assert_eq!(parse("all,short,joined"), Some(ALL | SHORT | JOINED));
         assert_eq!(parse("dense,joined"), Some(DENSE | JOINED));
-        assert_eq!(ALL & (SHORT | JOINED), 0);
+        assert_eq!(parse("all,joined,online"), Some(ALL | JOINED | ONLINE));
+        assert_eq!(parse("attention,online"), Some(ATTENTION | ONLINE));
+        for invalid in [
+            "online",
+            "dense,online",
+            "all,",
+            "all,all",
+            "all,online,online",
+        ] {
+            assert_eq!(parse(invalid), None);
+        }
+        assert_eq!(ALL & (SHORT | JOINED | ONLINE | PRECISE), 0);
         for invalid in [
             "",
             "all,index",

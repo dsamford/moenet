@@ -775,6 +775,13 @@ impl Engine {
                 self.launch("ggml_attention", groups(256), threads, self.dummy, &a)?;
                 continue;
             }
+            if self.gpu.gfx1201(r9700::ONLINE) && h.is_multiple_of(16) {
+                let mut p = [0u32; 22];
+                p[..21].copy_from_slice(&tile);
+                p[21] = u32::from(self.gpu.gfx1201(r9700::PRECISE));
+                self.op("amd_attn_online", count * h / 16, &p)?;
+                continue;
+            }
             if self.gpu.gfx1201(r9700::ATTENTION) && count >= 8 {
                 // 8 heads reuse each key. Four heads share the 64-key
                 // value chains. The final ordered gather stays in registers.

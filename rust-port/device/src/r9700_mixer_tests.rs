@@ -213,3 +213,147 @@ fn gfx1201_attention_index_and_recurrence() -> Result<()> {
     }
     q.gpu.finish()
 }
+
+fn floats(bytes: &[u8]) -> Vec<f64> {
+    let value = |b: &[u8]| f64::from(f32::from_le_bytes(b.try_into().unwrap()));
+    bytes.chunks_exact(4).map(value).collect()
+}
+
+// Relative RMS error of each head's output, the largest over all heads.
+fn worst(x: &[f64], exact: &[f64]) -> f64 {
+    let head = |(x, y): (&[f64], &[f64])| {
+        let (d, n) = x.iter().zip(y).fold((0.0, 0.0), |(d, n), (x, y)| {
+            (d + (x - y) * (x - y), n + y * y)
+        });
+        (d / n).sqrt()
+    };
+    let heads = x.chunks_exact(256).zip(exact.chunks_exact(256)).map(head);
+    heads.fold(0.0, f64::max)
+}
+
+// Both paths against a double precision sum, and one batch against single rows.
+fn online(q: &mut Queue, heads: u32, pos: u32, rows: u32, gain: f32, precise: bool) -> Result<()> {
+    let end = pos + rows;
+    let (keys, units) = (end.min(TOP), rows * heads);
+    let chunks = keys.div_ceil(64);
+    let mut p = [0u32; 22];
+    p[6] = units * 256;
+    p[7] = p[6] + end * 128;
+    p[10] = p[7] + end * 128;
+    p[11] = p[10] + rows * TOP;
+    p[12] = p[11] + units * TOP;
+    p[13] = p[12] + units * chunks * 256;
+    p[21] = u32::from(precise);
+    p[14..21].copy_from_slice(&[heads, 0, pos, rows, end, TOP, chunks]);
+    let mut data = inputs(p[10], p[6]);
+    for b in data[..p[6] as usize * 4].chunks_exact_mut(4) {
+        let x = f32::from_le_bytes((&*b).try_into().unwrap()) * gain;
+        b.copy_from_slice(&x.to_le_bytes());
+    }
+    // Different ascending picks per row: leave out a run of its own length.
+    let pick = |row: u32, i: u32| {
+        let held = pos + row + 1;
+        let cut = (row * 389 + 7) % TOP;
+        if held <= TOP || i < cut {
+            i
+        } else {
+            held - TOP + i
+        }
+    };
+    for row in 0..rows {
+        data.extend((0..TOP).flat_map(|i| pick(row, i).to_le_bytes()));
+    }
+    q.write(0, &data)?;
+    let word = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+    let half = |base: u32, i: usize| {
+        let x = word(base as usize + i / 2) >> (i % 2 * 16) & 0xffff;
+        let (e, m) = (x >> 10 & 31, f64::from(x & 1023));
+        let size = if e == 0 {
+            m / 1024.0 * 2f64.powi(-14)
+        } else {
+            (1.0 + m / 1024.0) * 2f64.powi(e as i32 - 15)
+        };
+        if x >> 15 == 1 {
+            -size
+        } else {
+            size
+        }
+    };
+    let mut exact = Vec::new();
+    for unit in 0..units {
+        let row = unit / heads;
+        let count = (pos + row + 1).min(TOP);
+        let query = |i: usize| f64::from(f32::from_bits(word(unit as usize * 256 + i)));
+        let score: Vec<f64> = (0..count)
+            .map(|i| {
+                let key = pick(row, i) as usize * 256;
+                let dot: f64 = (0..256).map(|j| query(j) * half(p[6], key + j)).sum();
+                dot / 16.0
+            })
+            .collect();
+        let peak = score.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = score.iter().map(|x| (x - peak).exp()).sum();
+        let mut out = vec![0.0; 256];
+        for (i, x) in score.iter().enumerate() {
+            let key = pick(row, i as u32) as usize * 256;
+            let share = (x - peak).exp() / total;
+            for (j, y) in out.iter_mut().enumerate() {
+                *y += share * half(p[7], key + j);
+            }
+        }
+        exact.extend(out);
+    }
+    q.launch("attn_score", units * keys.div_ceil(8), &p)?;
+    q.launch("attn_softmax", units, &p)?;
+    q.launch("attn_value", units * chunks, &p)?;
+    if chunks > 1 {
+        q.launch("attn_gather", units, &p)?;
+    }
+    let before = worst(&floats(&q.read(p[13], units * 256)?), &exact);
+    q.write(p[13], &vec![0xa5; units as usize * 1024])?;
+    q.launch("amd_attn_online", units / 16, &p)?;
+    let batch = q.read(p[13], units * 256)?;
+    let after = worst(&floats(&batch), &exact);
+    eprintln!("online {heads} heads, {rows} rows at {pos}, gain {gain}, precise {precise}: before {before:.2e}, now {after:.2e}");
+    let limit = if precise { 5e-6 } else { 2e-3 };
+    assert!(after < limit, "attention error {after}");
+    for row in 0..rows {
+        let mut one = p;
+        one[0] += row * heads * 256;
+        one[10] += row * TOP;
+        one[13] += row * heads * 256;
+        one[16] += row;
+        one[17] = 1;
+        q.write(one[13], &vec![0xa5; heads as usize * 1024])?;
+        q.launch("amd_attn_online", heads / 16, &one)?;
+    }
+    assert!(
+        batch == q.read(p[13], units * 256)?,
+        "the batch size changes the result"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an available gfx1201 HIP GPU"]
+fn gfx1201_online_attention() -> Result<()> {
+    let ordinal = std::env::var("MOENET_TEST_DEVICE").unwrap_or_else(|_| "0".into());
+    let mut gpu = Gpu::open("hip", ordinal.parse().map_err(|_| "invalid HIP ordinal")?)?;
+    let arena = gpu.alloc(32 << 20)?;
+    let dummy = gpu.alloc(4)?;
+    let mut q = Queue { gpu, arena, dummy };
+    for (heads, pos, rows) in [
+        (16, 0, 1),
+        (16, 0, 19),
+        (32, 61, 5),
+        (16, 2044, 9),
+        (32, 4088, 3),
+    ] {
+        for gain in [1.0, 300.0, 1.0e-12] {
+            for precise in [false, true] {
+                online(&mut q, heads, pos, rows, gain, precise)?;
+            }
+        }
+    }
+    q.gpu.finish()
+}
