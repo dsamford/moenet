@@ -25,7 +25,7 @@ const integer=(n,min=0,max=Number.MAX_SAFE_INTEGER)=>{
 
 // Mirror device/src/r9700.rs. 'all' only includes the base profile.
 const base=['matrix','attention','index','recurrent','router','dense','vocab','reuse','experts'];
-const extras=['short','joined','ahead','scan','pack'];
+const extras=['short','joined','ahead','scan','pack','many'];
 function validProfile(profile){
   if(profile==='off')return true;
   const flags=profile.split(',');
@@ -38,7 +38,7 @@ function validProfile(profile){
     &&(!has('joined')||has('dense'))
     &&(!has('ahead')||has('dense')||has('experts'))
     &&(!has('scan')||has('recurrent'))
-    &&(!has('pack')||has('experts'));
+    &&(!(has('pack')||has('many'))||has('experts'));
 }
 const packs=profile=>profile.split(',').includes('pack');
 

@@ -144,6 +144,9 @@ impl Engine {
     pub(super) fn group(&mut self, rows: u32) -> Result<()> {
         self.group_ids(rows, self.s.ids)
     }
+    fn many(&self, rows: u32) -> bool {
+        rows >= r9700::MANY_ROWS && self.gpu.gfx1201(r9700::MANY)
+    }
     fn group_ids(&mut self, rows: u32, ids: u32) -> Result<()> {
         if self.matrix {
             let mut p = [0; 19];
@@ -446,6 +449,20 @@ impl Engine {
                         crate::matrix_bounds::matrix_grid(m.n, jobs, mode, columns, threads)
                     }
                     .ok_or("invalid WMMA dispatch")?;
+                    if src.expert_pack.is_some() && mode != 0 && self.many(rows) {
+                        let (tiles, groups) =
+                            bounds::expert_many(rows, m.n).ok_or("invalid expert tiles")?;
+                        let mut params = [0; 23];
+                        params[..18].copy_from_slice(&wide[..18]);
+                        params[16] = params[17] - jobs.div_ceil(128) * 512;
+                        params[18] = tiles;
+                        if let Some((_, _, blocks)) = src.expert_pack.filter(|_| mode == 1) {
+                            let arena = s.expert.ok_or("missing expert output pack")?;
+                            params[20..].copy_from_slice(&[arena.codes, arena.scales, blocks]);
+                        }
+                        self.launch("amd_expert_many", groups, 256, bank.buffer, &params)?;
+                        continue;
+                    }
                     if let Some((_, _, output_blocks)) = src.expert_pack.filter(|_| mode == 1) {
                         if (columns, threads) != (64, 128) {
                             return Err("expert packing needs four wave32 groups".into());
@@ -891,7 +908,7 @@ impl Engine {
         down: &Matrix,
         rows: u32,
     ) -> Option<(u32, u32, u32)> {
-        if !self.gpu.gfx1201(r9700::PACK)
+        if !(self.gpu.gfx1201(r9700::PACK) || self.many(rows))
             || !self.matrix
             || self.ggml
             || !up.amd_packed
@@ -938,6 +955,16 @@ impl Engine {
             input.packed = Some((rows, up.k));
         } else {
             self.group_ids(rows, ids)?;
+        }
+        if input.expert_pack.is_some() && self.many(rows) {
+            let (hist, _, records) = crate::matrix_bounds::grouped_layout(rows * 10)
+                .ok_or("invalid histogram geometry")?;
+            let (tiles, _) = bounds::expert_many(rows, up.n).ok_or("invalid expert tiles")?;
+            let mut p = [0; 19];
+            p[16] = s.groups + records;
+            p[17] = p[16] + hist;
+            p[18] = tiles;
+            self.op("amd_expert_list", 1, &p)?;
         }
         self.project_input(up, &mut input, s.hidden, up.n, 1, true)?;
         let mut hidden = ProjectionInput::new(s.hidden, rows);

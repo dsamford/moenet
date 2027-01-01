@@ -3,29 +3,32 @@
 #[path = "../../amd_vocab_bounds.rs"]
 pub(crate) mod vocab_bounds;
 
-pub(crate) const MATRIX: u16 = 1;
-pub(crate) const ATTENTION: u16 = 2;
-pub(crate) const INDEX: u16 = 4;
-pub(crate) const RECURRENT: u16 = 8;
-pub(crate) const ROUTER: u16 = 16;
-pub(crate) const DENSE: u16 = 32;
-pub(crate) const VOCAB: u16 = 64;
-pub(crate) const REUSE: u16 = 128;
-pub(crate) const EXPERTS: u16 = 256;
+pub(crate) const MATRIX: u32 = 1;
+pub(crate) const ATTENTION: u32 = 2;
+pub(crate) const INDEX: u32 = 4;
+pub(crate) const RECURRENT: u32 = 8;
+pub(crate) const ROUTER: u32 = 16;
+pub(crate) const DENSE: u32 = 32;
+pub(crate) const VOCAB: u32 = 64;
+pub(crate) const REUSE: u32 = 128;
+pub(crate) const EXPERTS: u32 = 256;
 // Experimental output head. Keep existing A/B profiles stable during qualification.
-pub(crate) const SHORT: u16 = 512;
+pub(crate) const SHORT: u32 = 512;
 // One packed matrix for the six products of a recurrent mixer. Same bits, opt-in until qualified.
-pub(crate) const JOINED: u16 = 1024;
+pub(crate) const JOINED: u32 = 1024;
 // Load eight K32 blocks at a time in batches of up to 16 rows. Same bits, opt-in until qualified.
-pub(crate) const AHEAD: u16 = 2048;
+pub(crate) const AHEAD: u32 = 2048;
 // Read the recurrent vectors eight rows ahead into shared memory. Same bits, opt-in until qualified.
-pub(crate) const SCAN: u16 = 4096;
+pub(crate) const SCAN: u32 = 4096;
 // Pack activated MXFP4 expert outputs directly into down-projection inputs.
-pub(crate) const PACK: u16 = 8192;
-const ALL: u16 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
+pub(crate) const PACK: u32 = 8192;
+// Experts in tiles of 64 jobs for wide batches. Same bits, opt-in until qualified.
+pub(crate) const MANY: u32 = 1 << 18;
+pub(crate) const MANY_ROWS: u32 = 64;
+const ALL: u32 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
 #[cfg(any(feature = "hip", test))]
-fn items(value: &str) -> Option<u16> {
+fn items(value: &str) -> Option<u32> {
     value.split(',').try_fold(0, |flags, item| {
         let bit = match item {
             "experts" => EXPERTS,
@@ -42,6 +45,7 @@ fn items(value: &str) -> Option<u16> {
             "ahead" => AHEAD,
             "scan" => SCAN,
             "pack" => PACK,
+            "many" => MANY,
             _ => return None,
         };
         (flags & bit == 0).then_some(flags | bit)
@@ -49,27 +53,27 @@ fn items(value: &str) -> Option<u16> {
 }
 
 #[cfg(any(feature = "hip", test))]
-fn parse(value: &str) -> Option<u16> {
+fn parse(value: &str) -> Option<u32> {
     match value {
         "off" => Some(0),
         "all" => Some(ALL),
         // Everything qualified plus any of the opt-in items.
         _ if value.starts_with("all,") => {
             let extra = items(&value[4..])?;
-            (extra & !(SHORT | JOINED | AHEAD | SCAN | PACK) == 0).then_some(ALL | extra)
+            (extra & !(SHORT | JOINED | AHEAD | SCAN | PACK | MANY) == 0).then_some(ALL | extra)
         }
         _ => items(value)
             .filter(|bits| bits & REUSE == 0 || bits & (DENSE | VOCAB) != 0)
             .filter(|bits| bits & SHORT == 0 || bits & VOCAB != 0)
             .filter(|bits| bits & JOINED == 0 || bits & DENSE != 0)
             .filter(|bits| bits & AHEAD == 0 || bits & (DENSE | EXPERTS) != 0)
-            .filter(|bits| bits & PACK == 0 || bits & EXPERTS != 0)
+            .filter(|bits| bits & (PACK | MANY) == 0 || bits & EXPERTS != 0)
             .filter(|bits| bits & SCAN == 0 || bits & RECURRENT != 0),
     }
 }
 
 #[cfg(feature = "hip")]
-static PROFILE: std::sync::OnceLock<Result<u16, String>> = std::sync::OnceLock::new();
+static PROFILE: std::sync::OnceLock<Result<u32, String>> = std::sync::OnceLock::new();
 
 // Price the same optional buffers during admission and allocation, even
 // when a dry-run layout is constructed before the first device opens.
@@ -77,7 +81,7 @@ pub(crate) fn pack_requested() -> Result<bool, String> {
     #[cfg(feature = "hip")]
     {
         initialize()?;
-        Ok(matches!(PROFILE.get(),Some(Ok(flags)) if flags & PACK != 0))
+        Ok(matches!(PROFILE.get(),Some(Ok(flags)) if flags & (PACK | MANY) != 0))
     }
     #[cfg(not(feature = "hip"))]
     Ok(false)
@@ -103,7 +107,7 @@ pub(super) fn initialize() -> Result<(), String> {
 
 impl super::Gpu {
     #[inline]
-    pub(crate) fn gfx1201(&self, bit: u16) -> bool {
+    pub(crate) fn gfx1201(&self, bit: u32) -> bool {
         #[cfg(feature = "hip")]
         if let Some(Ok(flags)) = PROFILE.get() {
             return flags & bit != 0
@@ -145,8 +149,11 @@ mod tests {
         assert_eq!(parse("experts,pack"), Some(EXPERTS | PACK));
         assert_eq!(parse("all,pack,pack"), None);
         assert_eq!(parse("pack"), None);
+        assert_eq!(parse("all,many"), Some(ALL | MANY));
+        assert_eq!(parse("all,pack,many"), Some(ALL | PACK | MANY));
+        assert_eq!(parse("many"), None);
         assert_eq!(parse("dense,pack"), None);
-        assert_eq!(ALL & (SHORT | JOINED | AHEAD | SCAN | PACK), 0);
+        assert_eq!(ALL & (SHORT | JOINED | AHEAD | SCAN | PACK | MANY), 0);
         for invalid in [
             "",
             "all,index",

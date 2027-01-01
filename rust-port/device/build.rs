@@ -293,6 +293,7 @@ fn main() {
                     "amd_attention.cl",
                     "amd_index.cl",
                     "amd_recurrent.cl",
+                    "amd_expert.cl",
                     "amd_router.cl",
                     "amd_verify.cl",
                 ] {
