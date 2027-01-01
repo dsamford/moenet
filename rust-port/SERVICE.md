@@ -20,7 +20,7 @@
 | `origins` | none | Web origins that may use the service from a browser, such as `http://localhost:3000` |
 | `queue` | 8 | Requests that may wait behind the running one. Further ones get status 503 |
 | `max_output` | the context | Most tokens of one answer |
-| `body_mib` | 16 | Largest request |
+| `body_mib` | 16 | Largest request. Lists and objects may be 64 deep |
 | `timeout_ms` | 30000 | To receive a request, and for a write to a slow client |
 | `state_mib` | 1024 | Host memory for conversation states. 0 reads every prompt in full |
 
