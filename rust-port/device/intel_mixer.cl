@@ -316,4 +316,89 @@ void intel_find(__global uint *a, __global const uint *w, mn_parameters params) 
     if (p[15] == 4u) mn_find(a, p, 4u);
     else if (p[15] == 8u) mn_find(a, p, 8u);
 }
+
+// A score as an integer that orders like it, as attn_ordered.
+static inline uint mn_order(uint x) { return x >> 31 ? ~x : x | 0x80000000u; }
+
+// The picks of attn_pick, one group per row, from eight bits of the scores per
+// pass instead of one. Sixteen subgroups with their own counts and a
+// contiguous range of positions each, so equal scores keep the earliest ones.
+__attribute__((reqd_work_group_size(256,1,1)))
+__kernel __attribute__((intel_reqd_sub_group_size(16)))
+void intel_pick(__global uint *a, __global const uint *w, mn_parameters params) {
+    __private const uint *p = params.words;
+    const uint row = (uint)get_group_id(0), held = p[16] + row + 1u, top = p[19];
+    if (held <= top) return;
+    const uint lane = (uint)get_sub_group_local_id(), sub = (uint)get_sub_group_id(), tid = sub * 16u + lane;
+    const uint span = (held + 255u) / 256u * 16u, start = min(sub * span, held), end = min(start + span, held);
+    __global const uint *from = a + p[9] + row * p[18];
+    __local uint bins[16][256];
+    __local uint totals[32];
+    __local uint chosen[2];
+    uint cutoff = 0u, mask = 0u, needed = top, above = 0u;
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        const uint shift = 24u - pass * 8u;
+        #pragma unroll
+        for (uint i = 0u; i < 16u; ++i) bins[i][tid] = 0u;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint base = start; base < end; base += 16u) {
+            const uint col = base + lane, key = mn_order(from[min(col, end - 1u)]);
+            const uint digit = col < end && (key & mask) == cutoff ? key >> shift & 255u : 256u;
+            // Most scores share a few digits: one vote for all lanes with the first lane's.
+            const uint lead = sub_group_broadcast_first(digit);
+            const uint peers = (uint)sub_group_reduce_add(digit == lead ? 1 : 0);
+            if (digit < 256u && (lane == 0u || digit != lead))
+                atomic_add(&bins[sub][digit], lane == 0u ? peers : 1u);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        // Exactly one digit, counted from the highest, contains the wanted rank.
+        const uint bin = 255u - tid;
+        uint count = 0u;
+        #pragma unroll
+        for (uint i = 0u; i < 16u; ++i) count += bins[i][bin];
+        uint prefix = sub_group_scan_inclusive_add(count);
+        if (lane == 15u) totals[sub] = prefix;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (uint i = 0u; i < 16u; ++i)
+            if (i < sub) prefix += totals[i];
+        if (prefix - count < needed && needed <= prefix) {
+            chosen[0] = bin;
+            chosen[1] = needed - (prefix - count);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const uint digit = chosen[0];
+        needed = chosen[1];
+        cutoff |= digit << shift;
+        mask |= 255u << shift;
+        for (uint b = digit + 1u + lane; b < 256u; b += 16u) above += bins[sub][b];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    // The last counts hold the scores equal to the cutoff in this range.
+    above = sub_group_reduce_add(above);
+    if (lane == 0u) {
+        totals[sub] = above;
+        totals[16u + sub] = bins[sub][cutoff & 255u];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint greater = 0u, equal = 0u;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i)
+        if (i < sub) {
+            greater += totals[i];
+            equal += totals[16u + i];
+        }
+    __global uint *to = a + p[10] + row * top;
+    for (uint base = start; base < end; base += 16u) {
+        const uint col = base + lane, key = mn_order(from[min(col, end - 1u)]);
+        const uint high = col < end && key > cutoff ? 1u : 0u, tied = col < end && key == cutoff ? 1u : 0u;
+        const uint prior = equal + sub_group_scan_exclusive_add(tied);
+        const uint keep = high | (tied != 0u && prior < needed ? 1u : 0u);
+        const uint at = greater + min(equal, needed) + sub_group_scan_exclusive_add(keep);
+        if (keep != 0u) to[at] = col;
+        const uint ties = sub_group_reduce_add(tied), kept = sub_group_reduce_add(keep);
+        greater += kept - (min(equal + ties, needed) - min(equal, needed));
+        equal += ties;
+    }
+}
 #endif

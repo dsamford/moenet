@@ -358,6 +358,9 @@ fn valid_tile(label: &str, columns: u32, threads: u32) -> bool {
     native_tile(kind, columns, threads)
 }
 
+#[cfg(all(test, feature = "intel"))]
+#[path = "intel_index_tests.rs"]
+mod intel_index_tests;
 #[cfg(all(test, feature = "hip"))]
 #[path = "r9700_dense_tests.rs"]
 mod r9700_dense_tests;
