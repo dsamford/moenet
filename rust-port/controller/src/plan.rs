@@ -141,7 +141,7 @@ pub fn choose(local: &[Card], remotes: &[Remote], rows: u32) -> Result<Plan> {
 /// Why there is no chain, in numbers that the owner can change.
 fn misfit(local: &[Card], remotes: &[Remote]) -> String {
     // One card goes on where the one before ends.
-    let end = |cards: &[Card], first| cards.iter().fold(first, |l, c| c.ends.get(l).copied().unwrap_or(l).max(l));
+    let end = |cards: &[Card], first: usize| cards.iter().fold(first, |l, c| c.ends.get(l).copied().unwrap_or(l).max(l));
     let longest = |cards: &[Card]| (0..Family::Nano.routed().len()).map(|l| end(cards, l) - l).max().unwrap_or(0);
     let others: Vec<_> = remotes.iter().map(|r| longest(&r.cards).to_string()).collect();
     format!(
