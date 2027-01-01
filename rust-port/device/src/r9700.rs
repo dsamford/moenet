@@ -158,10 +158,7 @@ mod tests {
             parse("all,short,joined,online,precise,wide,beside"),
             Some(ALL | SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE)
         );
-        assert_eq!(
-            ALL & (SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE),
-            0
-        );
+        assert_eq!(ALL & (SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE), 0);
         for invalid in [
             "",
             "all,index",
