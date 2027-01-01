@@ -128,6 +128,7 @@ fn cuda(files: &[syn::File], out: &Path) {
                 src.push_str(include_str!("ggml_mx120.rs"));
             }
             src.push_str(include_str!("bundle.rs"));
+            src.push_str(include_str!("matrix_wide.rs"));
         }
         fs::write(dir.join("lib.rs"), src).unwrap();
         let cache = env::var_os("MOENET_PTX_CACHE")
@@ -257,6 +258,7 @@ fn main() {
         "ggml_gate.rs",
         "ggml_mx120.rs",
         "bundle.rs",
+        "matrix_wide.rs",
         "portable.rs",
     ] {
         println!("cargo:rerun-if-changed={f}");

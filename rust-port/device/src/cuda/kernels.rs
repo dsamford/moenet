@@ -6,8 +6,13 @@ use std::sync::OnceLock;
 
 pub(crate) const ATTENTION: u8 = 1;
 pub(crate) const RECURRENT: u8 = 2;
-const ALL: u8 = ATTENTION | RECURRENT;
-const NAMES: [(&str, u8); 2] = [("attention", ATTENTION), ("recurrent", RECURRENT)];
+pub(crate) const DENSE: u8 = 4;
+const ALL: u8 = ATTENTION | RECURRENT | DENSE;
+const NAMES: [(&str, u8); 3] = [
+    ("attention", ATTENTION),
+    ("recurrent", RECURRENT),
+    ("dense", DENSE),
+];
 
 fn parse(value: &str) -> Option<u8> {
     match value {
@@ -39,6 +44,14 @@ pub(super) fn initialize() -> Result<(), String> {
 
 pub(crate) fn selected(bit: u8) -> bool {
     matches!(SELECTED.get(), Some(Ok(flags)) if flags & bit != 0)
+}
+
+/// Groups of a sixteen-row dense launch, or None for the eight-row kernel.
+/// The wider tile is faster only once its groups fill the card: on 128
+/// multiprocessors it lost below two groups each and won from there on.
+pub(crate) fn sixteen(tiles: u32, rows: u32) -> Option<u32> {
+    let groups = tiles * rows.div_ceil(16);
+    (selected(DENSE) && groups >= 256).then_some(groups)
 }
 
 #[cfg(test)]

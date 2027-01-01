@@ -456,6 +456,10 @@ impl Device {
         if buffers.is_empty() || buffers.len() > 6 {
             return Err("invalid mixer bundle length".into());
         }
+        let (name, groups) = match kernels::sixteen(p[0], p[5]) {
+            Some(groups) => ("matrix_bundle_sixteen", groups),
+            None => ("matrix_bundle", groups),
+        };
         for (i, &b) in buffers.iter().enumerate() {
             let base = 8 + i * 4;
             let bytes = p[base] as u64 * (p[4] / 32) as u64 * 34;
@@ -466,13 +470,7 @@ impl Device {
             p[base + 2] = buffer.ptr as u32;
             p[base + 3] = (buffer.ptr >> 32) as u32;
         }
-        self.launch(
-            "matrix_bundle",
-            [groups, 1, 1],
-            128,
-            &[arena, buffers[0]],
-            &p,
-        )
+        self.launch(name, [groups, 1, 1], 128, &[arena, buffers[0]], &p)
     }
 
     pub fn launch(
@@ -542,7 +540,12 @@ impl Device {
                     1,
                     if matches!(
                         name,
-                        "matrix_project" | "matrix_pack" | "matrix_bundle" | "matrix_vocab16"
+                        "matrix_project"
+                            | "matrix_project_sixteen"
+                            | "matrix_pack"
+                            | "matrix_bundle"
+                            | "matrix_bundle_sixteen"
+                            | "matrix_vocab16"
                     ) {
                         0
                     } else {
@@ -601,14 +604,14 @@ impl Drop for Device {
     }
 }
 
+#[cfg(test)]
+#[path = "cuda/index_tests.rs"]
+mod index_tests;
 #[path = "cuda/kernels.rs"]
 pub(crate) mod kernels;
 #[cfg(test)]
 #[path = "cuda/mixer_tests.rs"]
 mod mixer_tests;
-#[cfg(test)]
-#[path = "cuda/index_tests.rs"]
-mod index_tests;
 
 #[cfg(test)]
 mod tests {

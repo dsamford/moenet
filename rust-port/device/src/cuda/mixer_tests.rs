@@ -139,6 +139,34 @@ fn recurrent(q: &mut Queue, h: u32, rows: u32, pos: u32, slots: u32) -> Result<(
     })
 }
 
+// Both dense kernels read the same device tiles, so random words will do.
+// Every half word is a finite FP16 value, so the scales are finite as well.
+fn dense(q: &mut Queue, rows: u32, k: u32, n: u32) -> Result<()> {
+    let blocks = k / 32;
+    let bank = inputs(n * blocks * 17 / 2, 0);
+    let weights = q.gpu.alloc(bank.len())?;
+    q.gpu.write(weights, 0, &bank)?;
+    let mut p = [0u32; 32];
+    p[1] = rows * blocks * 9;
+    p[3] = rows * blocks * 8;
+    p[4..8].copy_from_slice(&[k, n, n, 8]);
+    p[11] = 1;
+    p[13] = rows;
+    q.write(0, &inputs(p[1], p[1]))?;
+    compare(&format!("dense {rows} {k} {n}"), |wide| {
+        q.write(p[1], &vec![0xa5; (rows * n * 4) as usize])?;
+        let (name, batches) = if wide {
+            ("matrix_project_sixteen", rows.div_ceil(16))
+        } else {
+            ("matrix_project", rows.div_ceil(8))
+        };
+        let buffers = [q.buffers[0], weights];
+        q.gpu
+            .launch(name, [n.div_ceil(64) * batches, 1, 1], 128, &buffers, &p)?;
+        q.read(p[1], rows * n)
+    })
+}
+
 #[test]
 #[ignore = "requires an available CUDA GPU"]
 fn cuda_wide_mixer_kernels() -> Result<()> {
@@ -170,6 +198,14 @@ fn cuda_wide_mixer_kernels() -> Result<()> {
         (24, 130, 3, 8),
     ] {
         recurrent(&mut q, heads, rows, pos, slots)?;
+    }
+    for (rows, k, n) in [
+        (9, 3072, 1536),
+        (16, 768, 3072),
+        (37, 1536, 72),
+        (64, 5632, 512),
+    ] {
+        dense(&mut q, rows, k, n)?;
     }
     q.gpu.finish()
 }

@@ -239,6 +239,35 @@ pub proof fn router_stripe(width:int, col:int, lane:int, step:int, rows:int, fir
     if width == 3072 {} else {}
 }
 
+/// The sixteen-row dense kernels: 64 columns and sixteen rows a group. Each
+/// warp leader quad writes the lower and the upper eight rows of its tile.
+pub proof fn sixteen_owner(n:int,rows:int,row:int,col:int)
+    requires 8 <= n <= 262144, n%8 == 0, 1 <= rows <= 4096,
+        0 <= row < rows, 0 <= col < n,
+    ensures ({
+        let batch = row/16;
+        let tile = col/64;
+        let tid = col%64/16*32 + col%8*4 + row%8/2;
+        let start = tile*64 + tid/32*16;
+        let part = tid%4;
+        &&& 0 <= batch < (rows+15)/16 && 0 <= tile < (n+63)/64
+        &&& 0 <= tid < 128 && start < n
+        &&& start + tid%32/4 + col%16/8*8 == col
+        &&& batch*16 + part*2 + row%2 + row%16/8*8 == row
+    }),
+{
+    let warp = col%64/16;
+    let g = col%8;
+    let part = row%8/2;
+    let tid = warp*32 + g*4 + part;
+    assert(0<=warp<4 && 0<=g<8 && 0<=part<4);
+    assert(tid/32==warp && tid%32/4==g && tid%4==part);
+    assert(col/64*64 + warp*16 + col%16==col);
+    assert(col%16 == col%16/8*8 + g);
+    assert(row/16*16 + row%16==row);
+    assert(row%16 == row%16/8*8 + part*2 + row%2);
+}
+
 /// Bit-level model of stage::all_finite, including the empty input. An
 /// exponent of 255 catches both infinities and all NaNs of either sign.
 pub fn all_finite(bits:&[u32]) -> (ok:bool)

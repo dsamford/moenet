@@ -138,6 +138,11 @@ impl Engine {
         }
         self.launch(name, g, 256, self.dummy, p)
     }
+    // Whether this CUDA engine uses the wider of two equal kernels.
+    #[cfg(feature = "cuda")]
+    fn wide(&self, bit: u8) -> bool {
+        matches!(&self.gpu, Gpu::Cuda(_)) && crate::cuda::kernels::selected(bit)
+    }
     pub(super) fn group(&mut self, rows: u32) -> Result<()> {
         if self.matrix {
             let mut p = [0; 19];
@@ -377,6 +382,21 @@ impl Engine {
                         continue;
                     }
                 }
+                #[cfg(feature = "cuda")]
+                if mode == 0
+                    && m.kind == 8
+                    && m.n.is_multiple_of(8)
+                    && bank.first == 0
+                    && bank.end == 1
+                    && matches!(&self.gpu, Gpu::Cuda(_))
+                {
+                    if let Some(groups) = crate::cuda::kernels::sixteen(m.n.div_ceil(64), rows) {
+                        crate::matrix_bounds::wmma16_grid(m.n, rows)
+                            .ok_or("invalid dense dispatch")?;
+                        self.launch("matrix_project_sixteen", groups, 128, bank.buffer, &p)?;
+                        continue;
+                    }
+                }
                 let compact = mode != 0 && rows > 16;
                 let batches = if compact {
                     crate::matrix_bounds::grouped_limit(jobs, 512)
@@ -549,8 +569,7 @@ impl Engine {
         self.op("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
         let paired = self.gpu.gfx1201(r9700::RECURRENT);
         #[cfg(feature = "cuda")]
-        let eight = matches!(&self.gpu, Gpu::Cuda(_))
-            && crate::cuda::kernels::selected(crate::cuda::kernels::RECURRENT);
+        let eight = self.wide(crate::cuda::kernels::RECURRENT);
         #[cfg(not(feature = "cuda"))]
         let eight = false;
         if paired || eight || rows > 16 {
@@ -762,9 +781,7 @@ impl Engine {
                 continue;
             }
             #[cfg(feature = "cuda")]
-            if matches!(&self.gpu, Gpu::Cuda(_))
-                && crate::cuda::kernels::selected(crate::cuda::kernels::ATTENTION)
-            {
+            if self.wide(crate::cuda::kernels::ATTENTION) {
                 let (score, value) =
                     attention_bounds::wide_grid(count, h, end).ok_or("invalid attention grid")?;
                 self.op("attn_score_eight", score, &tile)?;
