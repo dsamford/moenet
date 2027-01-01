@@ -116,10 +116,12 @@ fn rough_head() {
         i += 8;
     }
     barrier();
-    let c0: u32 = group() * 512 + lane;
+    // param(4) is the first token of this card's part of the matrix.
+    let column: u32 = group() * 512 + lane;
+    let s0: f32 = rough_score(column);
+    let s1: f32 = rough_score(column + 256);
+    let c0: u32 = param(4) + column;
     let c1: u32 = c0 + 256;
-    let s0: f32 = rough_score(c0);
-    let s1: f32 = rough_score(c1);
     barrier();
     let mut top: f32 = as_f(2139095040);
     let mut last: u32 = 0;
@@ -146,7 +148,8 @@ fn rough_head() {
     }
 }
 
-// The ten best of all groups' pairs, in one group.
+// The ten best of all groups' pairs, in one group: tokens, and their scores
+// 20 words behind them.
 fn rough_merge() {
     let lane: u32 = id();
     let mut top: f32 = as_f(2139095040);
@@ -169,6 +172,7 @@ fn rough_merge() {
         top = rough_top();
         if lane == 0 {
             store(param(2) + r, last);
+            put(param(2) + 20 + r, top);
         }
         barrier();
         r += 1;
@@ -179,8 +183,9 @@ fn rough_merge() {
 // of quant_project, so the score has the bits of the full product.
 fn rough_exact() {
     let lane: u32 = id();
-    let column: u32 = bits(param(2) + group());
-    if column >= 262144 {
+    let token: u32 = bits(param(2) + group());
+    let column: u32 = token - param(6);
+    if token >= 262144 {
         if lane == 0 {
             store(param(3) + group(), 2143289344);
         }
@@ -257,6 +262,55 @@ fn rough_pick() {
             token = t;
         } else {
             second = maxf(second, x);
+        }
+        i += 1;
+    }
+    if invalid != 0 {
+        token = 262144;
+    }
+    store(param(2), token);
+    put(param(2) + 1, top);
+    put(param(2) + 2, second);
+    store(param(3), token);
+}
+
+// `rough_pick` for two lists, each from one half of the tokens: ten tokens,
+// their exact scores, their rough ones. Only the ten best by rough score
+// count, as if one card had ranked all tokens.
+fn rough_join() {
+    if id() != 0 {
+        return;
+    }
+    let mut top: f32 = as_f(4286578688);
+    let mut second: f32 = top;
+    let mut token: u32 = 262144;
+    let mut invalid: u32 = 0;
+    let mut i: u32 = 0;
+    while i < 20 {
+        let at: u32 = param(i / 10) + i % 10;
+        let t: u32 = bits(at);
+        let x: f32 = get(at + 10);
+        let rough: f32 = get(at + 20);
+        let mut before: u32 = 0;
+        let mut j: u32 = 0;
+        while j < 20 {
+            let other: u32 = param(j / 10) + j % 10;
+            if rough_after(rough, t, get(other + 20), bits(other)) != 0 {
+                before += 1;
+            }
+            j += 1;
+        }
+        if before < 10 {
+            if (as_u(x) & 2139095040) == 2139095040 {
+                invalid = 1;
+            }
+            if x > top || (x == top && t < token) {
+                second = maxf(top, second);
+                top = x;
+                token = t;
+            } else {
+                second = maxf(second, x);
+            }
         }
         i += 1;
     }

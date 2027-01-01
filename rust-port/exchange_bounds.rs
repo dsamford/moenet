@@ -166,6 +166,27 @@ pub proof fn pick_coverage(rows:int, word:int)
     }),
 {}
 
+/// The same two passes for one half of the vocabulary on each of two cards:
+/// 128 groups and 131072 words per row. Every token has one producer, on the
+/// card `side` that holds its matrix row.
+pub proof fn half_pick(rows:int, side:int, row:int, token:int)
+    requires 1 <= rows <= 8, 0 <= side < 2, 0 <= row < rows,
+        side * 131072 <= token < (side + 1) * 131072,
+    ensures ({
+        let local = token - side * 131072;
+        let word = row * 131072 + local;
+        let group = word / 1024;
+        let step = (word % 1024) / 256;
+        let lane = word % 256;
+        &&& 0 <= word < rows * 131072
+        &&& 0 <= group < rows * 128 && group / 128 == row
+        &&& (group / 128) * 131072 + (group % 128) * 1024 + lane + step * 256 == word
+        &&& side * 131072 + (group % 128) * 1024 + lane + step * 256 == token
+        &&& row * 128 + group % 128 == group
+        &&& 0 <= group * 3 && group * 3 + 3 <= rows * 384
+    }),
+{}
+
 /// A local CUDA prompt never needs a tile larger than the smallest supported
 /// width covering the input. Longer prompts are split by the generator.
 pub fn cuda_prompt_cap(tokens:usize) -> (width:usize)

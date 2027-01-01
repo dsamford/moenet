@@ -76,6 +76,9 @@ struct Plan {
     /// Use the target's output matrix. Only for a drafter inside `generate`.
     #[serde(skip)]
     target_head: bool,
+    /// The target's output matrix and the 2-bit one lie in halves on two cards.
+    #[serde(skip)]
+    split_head: bool,
     device: Card,
     #[serde(default)]
     helpers: Vec<Helper>,
@@ -326,6 +329,7 @@ struct Session {
     totals: u32,
     logits: u32,
     rough: Option<RoughHead>,
+    far: Option<rough_head::Far>,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -370,14 +374,15 @@ impl Session {
         file: &mut Gguf,
         open: impl FnMut(&Card, &Layout, bool, &mut BTreeSet<Pci>) -> Result<Engine>,
     ) -> Result<Self> {
-        Self::load_beside(f, p, file, None, open)
+        Self::load_beside(f, p, file, vec![], open)
     }
-    /// `lent` is the target's output matrix on its card, for `target_head`.
+    /// `lent` is the target's output matrix on its card, for `target_head`, or
+    /// its two halves. The first one is on the draft's card.
     fn load_beside(
         f: Family,
         p: &Plan,
         file: &mut Gguf,
-        mut lent: Option<(&mut Engine, &Matrix)>,
+        mut lent: Vec<(&mut Engine, &Matrix)>,
         mut open: impl FnMut(&Card, &Layout, bool, &mut BTreeSet<Pci>) -> Result<Engine>,
     ) -> Result<Self> {
         if !(4096..=1048576).contains(&p.capacity) {
@@ -474,7 +479,10 @@ impl Session {
         // A published file brings this matrix with its drafter.
         let inside = rough.is_none() && file.has_mtp();
         if rough.is_some() || inside {
-            sizes[0] += rough_head::bytes(VOCAB as usize, config.width);
+            let near = VOCAB as usize >> u32::from(p.split_head);
+            sizes[0] += rough_head::bytes(near, config.width);
+        } else if p.split_head {
+            return Err("a split output matrix needs the 2-bit draft matrix".into());
         }
         let cards = std::iter::once(&p.device).chain(p.helpers.iter().map(|h| &h.device));
         for (size, card) in sizes.iter().zip(cards.clone()) {
@@ -510,8 +518,12 @@ impl Session {
         for t in &shapes {
             lifetime::boundary()?;
             if p.target_head && t.name == "output.weight" {
-                let (owner, full) = lent.take().ok_or("no target matrix to share")?;
-                let m = engines[0].borrow(owner, full, t)?;
+                let (owner, full) = lent.first_mut().ok_or("no target matrix to share")?;
+                let part = Shape {
+                    n: t.n >> u32::from(p.split_head),
+                    ..*t
+                };
+                let m = engines[0].borrow(owner, full, &part)?;
                 layer.matrices.insert(t.name, m);
                 continue;
             }
@@ -566,9 +578,22 @@ impl Session {
             }
             rough => rough,
         };
-        let rough = rough
-            .map(|w| RoughHead::new(&mut ctx, &layer.matrices["output.weight"], &w))
-            .transpose()?;
+        if lent.len() != usize::from(p.target_head) + usize::from(p.split_head) {
+            return Err("the target's output matrix has other parts".into());
+        }
+        let full = &layer.matrices["output.weight"];
+        let mut far = None;
+        let rough = match (rough, lent.pop().filter(|_| p.split_head)) {
+            (Some(w), Some((other, upper))) => {
+                let (low, high) = w.split_at(w.len() / 2);
+                let near = RoughHead::new(&mut ctx, full, low, 0)?;
+                let high = RoughHead::new(other, upper, high, full.n)?;
+                far = Some(rough_head::Far::new(&mut ctx, other, upper, high)?);
+                Some(near)
+            }
+            (Some(w), None) => Some(RoughHead::new(&mut ctx, full, &w, 0)?),
+            (None, _) => None,
+        };
         eprintln!(
             "draft_output,{},{}",
             if p.target_head { "target" } else { "own" },
@@ -613,6 +638,7 @@ impl Session {
             totals,
             logits,
             rough,
+            far,
         })
     }
     /// The last confirmed hidden state is the only thing that later rows
@@ -779,10 +805,18 @@ impl Session {
             ],
         )
     }
-    fn head(&mut self, rows: u32, input: u32, dst: u32) -> Result<()> {
+    fn head(&mut self, rows: u32, input: u32, dst: u32, other: Option<&mut Engine>) -> Result<()> {
         if let (1, Some(r)) = (rows, &self.rough) {
             let m = &self.layer.matrices["output.weight"];
+            if let Some(far) = &self.far {
+                let other = other.ok_or("the second half of the output matrix is missing")?;
+                let at = [input, self.logits, dst, self.tokens];
+                return far.pick(&mut self.ctx, other, r, m, at);
+            }
             return r.pick(&mut self.ctx, m, input, self.logits, dst, self.tokens);
+        }
+        if self.far.is_some() {
+            return Err("a split output matrix scores single rows".into());
         }
         let tmp = self.ctx.s.hidden;
         self.ctx
@@ -795,6 +829,9 @@ impl Session {
         self.ctx.op("draft_pick", rows, &[tmp, dst, 1, self.tokens])
     }
     fn round(&mut self, r: &Round) -> Result<Value> {
+        self.round_with(r, None)
+    }
+    fn round_with(&mut self, r: &Round, mut other: Option<&mut Engine>) -> Result<Value> {
         let (pos, limit) = r.advance(
             self.pos,
             self.config.width,
@@ -835,7 +872,8 @@ impl Session {
             lifetime::boundary()?;
             let output = self.hidden + i * width;
             self.step(1, pos + i, src, output)?;
-            self.projection(|session| session.head(1, output, session.totals + i * 3))?;
+            let other = other.as_deref_mut();
+            self.projection(|session| session.head(1, output, session.totals + i * 3, other))?;
             src = output;
         }
         self.ctx.gpu.finish()?;
@@ -1038,7 +1076,7 @@ pub(crate) fn check(path: &Path, input: &Path, out: &Path, repeats: &str) -> Res
             if name == "input" {
                 s.pair(rows, s.carry)
             } else {
-                s.head(rows, s.hidden, s.totals)
+                s.head(rows, s.hidden, s.totals, None)
             }
         };
         for _ in 0..8 {

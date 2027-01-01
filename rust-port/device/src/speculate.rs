@@ -85,6 +85,15 @@ impl Options {
         }
     }
 
+    /// Bytes on the second card if it ranks half of the guesses' tokens.
+    pub(crate) fn far_bytes(&self, width: usize) -> u64 {
+        if self.target_head {
+            rough_head::bytes(VOCAB as usize / 2, width)
+        } else {
+            0
+        }
+    }
+
     fn plan(&self, family: Family, files: &[Gguf], capacity: usize, tile: u32) -> Result<Plan> {
         let named = self.dflash2.is_some() || !self.checkpoint.as_os_str().is_empty();
         // The generator also checks the target placement. Validate the draft
@@ -103,6 +112,7 @@ impl Options {
             draft_head: self.draft_head.clone(),
             host_embeddings: self.host_embeddings,
             target_head: self.target_head,
+            split_head: self.target_head && generate::answer::head_split()?,
             dflash2: self.dflash2.clone().map(|checkpoint| dflash::Model {
                 checkpoint,
                 target: vec![],
@@ -187,7 +197,7 @@ impl Coordinator {
         family: Family,
         files: &mut [Gguf],
         stages: &mut [Segment],
-        head: &Matrix,
+        heads: &[Matrix],
         capacity: usize,
         tile: u32,
     ) -> Result<Self> {
@@ -203,10 +213,11 @@ impl Coordinator {
                 Some(file) => file,
                 None => mtp(family, &p, &p.checkpoint, files)?,
             };
-            let lent = match (p.target_head, stages.last_mut()) {
-                (false, _) => None,
-                (true, Some(s)) => Some((&mut s.ctx, head)),
-                (true, None) => return Err("target_head needs a local last stage".into()),
+            let lent = if p.target_head {
+                let cards = generate::answer::head_cards(stages, heads.len())?;
+                cards.into_iter().zip(heads).collect()
+            } else {
+                vec![]
             };
             let session = Session::load_beside(family, &p, &mut file, lent, Engine::open)?;
             eprintln!(
@@ -372,9 +383,13 @@ impl Coordinator {
             last
         };
         let depth = self.depth.min(remaining.saturating_sub(1) as u32);
+        let mut far = None;
+        if depth > 0 && matches!(&self.active, Active::Mtp(s) if s.far.is_some()) {
+            far = generate::answer::head_cards(stages, 2)?.pop();
+        }
         self.nanos += self
             .active
-            .feed(tokens, &states, self.width, pending, depth)?;
+            .feed(tokens, &states, self.width, pending, depth, far)?;
         let proposal = self.active.cursor().2.ok_or("missing proposal")?;
         if proposal.tokens.len() != depth as usize {
             return Err("incorrect proposal depth".into());
@@ -419,7 +434,8 @@ impl Coordinator {
 
 impl Active {
     /// Commit confirmed rows in strips of the current limit. Only the last
-    /// strip proposes. Returns the time in nanoseconds.
+    /// strip proposes. Returns the time in nanoseconds. `far` is the card
+    /// with the other half of a split output matrix.
     pub(super) fn feed(
         &mut self,
         tokens: &[u32],
@@ -427,6 +443,7 @@ impl Active {
         width: usize,
         pending: u32,
         depth: u32,
+        mut far: Option<&mut Engine>,
     ) -> Result<u64> {
         let strip = self.cursor().1 as usize;
         if states.len() != tokens.len() * width {
@@ -440,12 +457,16 @@ impl Active {
             .enumerate()
         {
             let last = i + 1 == count;
-            let result = self.round(&Round {
+            let round = Round {
                 tokens: t.to_vec(),
                 states: x.to_vec(),
                 pending: if last { pending } else { 0 },
                 depth: if last { depth } else { 0 },
-            })?;
+            };
+            let result = match self {
+                Self::Mtp(s) => s.round_with(&round, far.as_deref_mut())?,
+                Self::Dflash(s) => s.round(&round)?,
+            };
             nanos += result["timing_ns"].as_u64().ok_or("invalid draft timing")?;
         }
         Ok(nanos)
