@@ -236,6 +236,218 @@ MN_ENTRY void amd_attn_online(__global uint *a, __global const uint *w, mn_param
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
+
+// The same for a card that holds 8 of the 16 heads, one group per row. Slots
+// 0..7 hold the heads' large parts and slots 8..15 their small parts. So one
+// matrix instruction takes both, and the halves of a wave add their results.
+// Always with both parts of every number. The sums start from zero in every
+// tile, and the largest share is 2^15 instead of 1.
+#define ONLINE_SHARE(x, i) as_float(__builtin_amdgcn_update_dpp(0, as_int(x), 0x150 + (i), 15, 15, true))
+#define ONLINE_ACROSS(x) as_float(__builtin_amdgcn_permlanex16(0, as_uint(x), 0x76543210u, 0xfedcba98u, false, false))
+// Keeps the additions in this order. Without it the compiler holds all sixteen
+// products at once and runs out of registers.
+#ifndef ONLINE_KEEP
+#define ONLINE_KEEP(x) __asm__ volatile("" : "+v"(x))
+#endif
+
+MN_ENTRY void amd_attn_half(__global uint *a, __global const uint *w, mn_parameters params) {
+    __private const uint *p = params.words;
+    __local uint query[2048] __attribute__((aligned(16)));   // [32][slot][4], pairs of binary16
+    __local float back[16];                                  // undoes the query's scale
+    __local ushort share[2048] __attribute__((aligned(16))); // [wave][slot][position]
+    __local uint area[4096] __attribute__((aligned(16)));    // values [wave][8][position][4] pairs, later sums [wave][slot][32]
+    __local float peaks[128];                                // [wave][slot]
+    __local float sums[128];
+    uint tid = MN_LANE, lane = tid & 31u, wave = tid >> 5, c = lane & 15u, half_ = lane >> 4;
+    uint unit = (uint)get_group_id(0) * 8u, row = unit / p[14];
+    if (row >= p[17]) return; // the launch may have idle groups
+    uint held = p[16] + row + 1u, top = p[19], count = min(held, top);
+
+    // A power of two per head brings its largest value just below 2^15, so
+    // that no value overflows and small ones keep all bits of binary16.
+    {
+        uint slot = tid >> 4, from = p[0] + (unit + (slot & 7u)) * 256u + c * 16u;
+        float4 x[4];
+        float most = 0.0f;
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            x[i] = as_float4(vload4(i, a + from));
+            most = fmax(most, fmax(fmax(fabs(x[i].s0), fabs(x[i].s1)), fmax(fabs(x[i].s2), fabs(x[i].s3))));
+        }
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) most = fmax(most, online_lane(most, i));
+        uint e = clamp(as_uint(most) >> 23, 15u, 254u);
+        float scale = as_float((268u - e) << 23);
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            float4 y = x[i] * scale;
+            uint2 near = (uint2)(online_pair(y.s0, y.s1), online_pair(y.s2, y.s3));
+            if (slot >= 8u) {
+                y -= (float4)(mn_widen(near.x & 65535u), mn_widen(near.x >> 16), mn_widen(near.y & 65535u), mn_widen(near.y >> 16));
+                near = (uint2)(online_pair(y.s0, y.s1), online_pair(y.s2, y.s3));
+            }
+            uint to = ((c * 2u + (i >> 1)) * 16u + slot) * 4u + (i & 1u) * 2u;
+            vstore2(near, 0, query + to);
+        }
+        if (c == 0u) back[tid >> 4] = as_float((e - 14u) << 23) * 0.0625f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // A lane has heads 8*half_ .. +7. In the scores its column is a position,
+    // in the sums 16 pairs of value columns.
+    float peak[8], total[8], crest = -INFINITY; // crest: the peak of slot c % 8
+    float8 acc[16];
+#pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        peak[i] = -INFINITY;
+        total[i] = 0.0f;
+    }
+#pragma unroll
+    for (uint i = 0u; i < 16u; ++i) acc[i] = (float8)(0.0f);
+
+    for (uint first = wave * 16u; first < count; first += 128u) {
+        // Past the end a lane repeats the last position with a share of zero.
+        uint at = first + c, near = min(at, count - 1u);
+        uint position = held <= top ? near : a[p[10] + row * top + near];
+        uint word = position * 128u + half_ * 4u;
+        __global const uint *keys = a + (p[6] + word), *values = a + (p[7] + word);
+        __local const uint4 *ask = (__local const uint4 *)query + half_ * 16u + c;
+        uint4 k[16], v[16];
+#pragma unroll
+        for (uint j = 0u; j < 16u; ++j) k[j] = vload4(0, keys + j * 8);
+        // Four sums of four steps each: one long chain of additions loses more.
+        float8 score = (float8)(0.0f);
+#pragma unroll
+        for (uint g = 0u; g < 16u; g += 4u) {
+            float8 sum = (float8)(0.0f);
+#pragma unroll
+            for (uint j = g; j < g + 4u; ++j) {
+                sum = ONLINE_WMMA(as_half8(ask[j * 32u]), as_half8(k[j]), sum);
+            }
+            score += sum;
+        }
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) score[i] += ONLINE_ACROSS(score[i]);
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) score[i] = at < count ? score[i] * back[half_ * 8u + i] : -INFINITY;
+        // The largest score of all 8 heads in one tree. Each step halves the
+        // heads that a lane works on, and lane c ends with head c % 8.
+        float four[4], two[2];
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            bool odd = (c & 1u) != 0u;
+            four[i] = fmax(odd ? score[i * 2u + 1u] : score[i * 2u], online_lane(odd ? score[i * 2u] : score[i * 2u + 1u], 0u));
+        }
+#pragma unroll
+        for (uint i = 0u; i < 2u; ++i) {
+            bool odd = (c & 2u) != 0u;
+            two[i] = fmax(odd ? four[i * 2u + 1u] : four[i * 2u], online_lane(odd ? four[i * 2u] : four[i * 2u + 1u], 1u));
+        }
+        bool odd = (c & 4u) != 0u;
+        float high = fmax(odd ? two[1] : two[0], online_lane(odd ? two[0] : two[1], 2u));
+        high = fmax(high, online_lane(high, 3u));
+        if (online_any(high > crest, lane)) {
+            crest = fmax(crest, high);
+            float most[8] = {ONLINE_SHARE(crest, 0), ONLINE_SHARE(crest, 1), ONLINE_SHARE(crest, 2), ONLINE_SHARE(crest, 3),
+                             ONLINE_SHARE(crest, 4), ONLINE_SHARE(crest, 5), ONLINE_SHARE(crest, 6), ONLINE_SHARE(crest, 7)};
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                float next = most[i], r = native_exp(peak[i] - next);
+                peak[i] = next;
+                total[i] *= r;
+#pragma unroll
+                for (uint j = 0u; j < 16u; ++j) acc[j][i] *= r;
+            }
+        }
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            // The largest share is 2^15, so that the rest keeps its bits.
+            float x = native_exp(score[i] - peak[i]) * 0x1p15f;
+            total[i] += x;
+            uint to = wave * 256u + (half_ * 8u + i) * 16u + c;
+            ushort near = as_ushort(convert_half_rte(x));
+            if (half_ != 0u) near = as_ushort(convert_half_rte(x - mn_widen(near)));
+            share[to] = near;
+        }
+#pragma unroll
+        for (uint j = 0u; j < 16u; ++j) v[j] = vload4(0, values + j * 8u);
+        ONLINE_ORDER();
+        half8 part = as_half8(vload8(0, share + wave * 256u + c * 16u + half_ * 8u));
+#pragma unroll
+        for (uint b = 0u; b < 4u; ++b) {
+            __local uint *mine = area + wave * 512u;
+            __local uint4 *to = (__local uint4 *)mine + half_ * 16u;
+            __local const uint *from = mine + (c >> 2) * 64u + half_ * 32u + (c & 3u);
+#pragma unroll
+            for (uint j = 0u; j < 4u; ++j) to[j * 32u + online_swap(j * 2u + half_, c)] = v[b * 4u + j];
+            ONLINE_ORDER();
+#pragma unroll
+            for (uint g = 0u; g < 2u; ++g) {
+                uint u[8];
+#pragma unroll
+                for (uint j = 0u; j < 8u; ++j) u[j] = from[g * 256u + online_swap(c >> 2, j & 6u) * 4u + (j & 1u) * 4u];
+                uint4 even = (uint4)(ONLINE_LOW(u[0], u[1]), ONLINE_LOW(u[2], u[3]), ONLINE_LOW(u[4], u[5]), ONLINE_LOW(u[6], u[7]));
+                uint4 odd = (uint4)(ONLINE_HIGH(u[0], u[1]), ONLINE_HIGH(u[2], u[3]), ONLINE_HIGH(u[4], u[5]), ONLINE_HIGH(u[6], u[7]));
+                // From zero, small shares first: only one rounding per tile at
+                // the size of the whole sum.
+                float8 x = (float8)(0.0f);
+                x = ONLINE_WMMA(part, as_half8(even), x);
+                acc[b * 4u + g * 2u] += x;
+                ONLINE_KEEP(acc[b * 4u + g * 2u]);
+                ONLINE_KEEP(odd);
+                x = (float8)(0.0f);
+                x = ONLINE_WMMA(part, as_half8(odd), x);
+                acc[b * 4u + g * 2u + 1u] += x;
+                ONLINE_KEEP(acc[b * 4u + g * 2u + 1u]);
+            }
+            ONLINE_ORDER();
+        }
+    }
+
+    // Put the waves together in order, each with the weight of its peak.
+#pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+#pragma unroll
+        for (uint s = 0u; s < 4u; ++s) total[i] += online_lane(total[i], s);
+        if (c == 0u) {
+            peaks[wave * 16u + half_ * 8u + i] = peak[i];
+            sums[wave * 16u + half_ * 8u + i] = total[i];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float weight[8];
+#pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        float most = -INFINITY;
+#pragma unroll
+        for (uint j = 0u; j < 8u; ++j) most = fmax(most, peaks[j * 16u + half_ * 8u + i]);
+        weight[i] = exp(peak[i] - most);
+    }
+    float most = -INFINITY, divide = 0.0f;
+#pragma unroll
+    for (uint j = 0u; j < 8u; ++j) most = fmax(most, peaks[j * 16u + (tid >> 4)]);
+#pragma unroll
+    for (uint j = 0u; j < 8u; ++j) divide += sums[j * 16u + (tid >> 4)] * exp(peaks[j * 16u + (tid >> 4)] - most);
+    divide = 1.0f / divide;
+#pragma unroll
+    for (uint b = 0u; b < 8u; ++b) { // 32 value columns each
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            float2 x = (float2)(acc[b * 2u][i], acc[b * 2u + 1u][i]) * weight[i];
+            vstore2(as_uint2(x), 0, area + wave * 512u + (half_ * 8u + i) * 32u + c * 2u);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float2 y = (float2)(0.0f);
+#pragma unroll
+        for (uint j = 0u; j < 8u; ++j) y += as_float2(vload2(0, area + j * 512u + tid * 2u));
+#pragma unroll
+        for (uint j = 0u; j < 8u; ++j) y += as_float2(vload2(0, area + j * 512u + (tid & 127u) * 2u + 256u));
+        if (tid < 128u) vstore2(as_uint2(y * divide), 0, a + p[13] + (unit + (tid >> 4)) * 256u + b * 32u + c * 2u);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
 #undef ONLINE_ORDER
+#undef ONLINE_SHARE
+#undef ONLINE_ACROSS
 #undef ONLINE_WMMA
 #endif
