@@ -47,13 +47,16 @@ impl Vocabulary for Small {
 }
 
 /// Whether the grammar accepts exactly this text.
-fn fits(g: &Grammar, text: &str) -> bool {
+fn follow(g: &Grammar, text: &str) -> Result<bool, Error> {
     let (mut m, mut at) = (g.matcher.clone(), g.start);
     for &b in text.as_bytes() {
         m.left = POSITION_WORK;
-        at = m.step(at, b).unwrap();
+        at = m.step(at, b)?;
     }
-    m.ends(at)
+    Ok(m.ends(at))
+}
+fn fits(g: &Grammar, text: &str) -> bool {
+    follow(g, text).unwrap()
 }
 fn gbnf(text: &str) -> Grammar {
     Grammar::gbnf(text, &Small::new()).unwrap()
@@ -215,7 +218,12 @@ fn named_tokens() {
     assert!(c.must_end() && c.complete());
     let mut c = r.answer(&[]);
     c.accept(b'<' as u32).unwrap();
-    assert!(!c.fits(THINK).unwrap() && c.fits(ANSWER).unwrap() && !c.fits(END).unwrap());
+    assert!(
+        !c.fits(THINK).unwrap()
+            && !c.fits(ANSWER).unwrap()
+            && !c.fits(END).unwrap()
+            && c.fits(A).unwrap()
+    );
 }
 #[test]
 fn the_best_allowed_token() {
@@ -1280,6 +1288,125 @@ fn recorded_answers_pass_unchanged() {
             at(0.5),
             at(0.99),
             at(1.)
+        );
+    }
+}
+
+/// A folder of JSON files with a `schema` and `tests` (`data`, `valid`), as in
+/// JSONSchemaBench. An invalid example must never fit. Counts per group.
+#[test]
+#[ignore = "needs GRAMMAR_BENCH"]
+fn schemas_of_a_benchmark() {
+    use json::Json;
+    use std::collections::BTreeMap;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+    #[derive(serde::Deserialize)]
+    struct Example {
+        valid: bool,
+        data: Json,
+    }
+    #[derive(serde::Deserialize)]
+    struct Case {
+        schema: Json,
+        tests: Vec<Example>,
+    }
+    let dir = std::env::var("GRAMMAR_BENCH").unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .collect();
+    files.sort();
+    let v = Small::new();
+    for standard in [true, false] {
+        let next = AtomicUsize::new(0);
+        // Schemas, accepted, those with every valid example, valid, fitting.
+        let groups = Mutex::new(BTreeMap::<String, [usize; 5]>::new());
+        let why = Mutex::new(BTreeMap::<String, usize>::new());
+        let loose = Mutex::new(vec![]);
+        let slow = Mutex::new((0f64, String::new()));
+        std::thread::scope(|s| {
+            for _ in 0..5 {
+                s.spawn(|| {
+                    while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let name = file.file_stem().unwrap().to_str().unwrap();
+                        let group = match name.split_once("---") {
+                            Some((g, _)) => g,
+                            None => name.split('_').next().unwrap(),
+                        };
+                        let mut n = [1, 0, 0, 0, 0];
+                        let text = std::fs::read_to_string(file).unwrap();
+                        let options = Schema {
+                            standard,
+                            ..Schema::default()
+                        };
+                        let began = std::time::Instant::now();
+                        let made = serde_json::from_str::<Case>(&text)
+                            .map_err(|_| Error::Grammar("unreadable".into()))
+                            .and_then(|c| Ok((Grammar::json(&c.schema, options, &v)?.0, c.tests)));
+                        let took = began.elapsed().as_secs_f64();
+                        if took > slow.lock().unwrap().0 {
+                            *slow.lock().unwrap() = (took, name.into());
+                        }
+                        match made {
+                            Err(e) => *why.lock().unwrap().entry(String::from(e)).or_default() += 1,
+                            Ok((g, tests)) => {
+                                n[1] = 1;
+                                for t in &tests {
+                                    let text = schema::text(&t.data);
+                                    let Ok(fit) = follow(&g, &text) else {
+                                        *why.lock()
+                                            .unwrap()
+                                            .entry("LIMIT while following".into())
+                                            .or_default() += 1;
+                                        eprintln!("limit {name}");
+                                        n[3] += t.valid as usize;
+                                        continue;
+                                    };
+                                    n[3] += t.valid as usize;
+                                    n[4] += (t.valid && fit) as usize;
+                                    // Numbers are read by value: 1.0 counts as 1 here, which
+                                    // old drafts do not take for an integer.
+                                    if !t.valid && fit {
+                                        loose.lock().unwrap().push(name.to_string());
+                                    }
+                                    if t.valid && !fit && standard {
+                                        *why.lock()
+                                            .unwrap()
+                                            .entry("valid example does not fit".into())
+                                            .or_default() += 1;
+                                        if std::env::var_os("GRAMMAR_SHOW").is_some() {
+                                            eprintln!("unfit {name}");
+                                        }
+                                    }
+                                }
+                                n[2] = (n[3] == n[4]) as usize;
+                            }
+                        }
+                        let mut all = groups.lock().unwrap();
+                        let sum = all.entry(group.into()).or_default();
+                        (0..5).for_each(|i| sum[i] += n[i]);
+                    }
+                });
+            }
+        });
+        eprintln!("standard defaults {standard}: schemas, accepted, with all valid examples; valid examples, fitting");
+        for (g, n) in groups.into_inner().unwrap() {
+            eprintln!("  {g}: {n:?} {:.1}%", 100. * n[2] as f64 / n[0] as f64);
+        }
+        let mut why: Vec<_> = why.into_inner().unwrap().into_iter().collect();
+        why.sort_by_key(|w| std::cmp::Reverse(w.1));
+        why.iter()
+            .take(45)
+            .for_each(|(w, n)| eprintln!("  {n} {w}"));
+        let (slow, loose) = (slow.into_inner().unwrap(), loose.into_inner().unwrap());
+        eprintln!(
+            "  slowest {:.3} s {}; too loose: {} {loose:?}",
+            slow.0,
+            slow.1,
+            loose.len()
         );
     }
 }

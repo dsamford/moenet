@@ -306,13 +306,15 @@ impl Matcher {
         self.steps.insert((set, byte), to);
         Ok(to)
     }
-    /// The states after a token the grammar names.
-    fn named(&mut self, set: u32, token: u32) -> Result<u32, Error> {
+    /// The states after a token the grammar names. "Any token but these" does
+    /// not name a control token.
+    fn named(&mut self, set: u32, token: u32, control: bool) -> Result<u32, Error> {
         let program = self.program.clone();
         let mut todo = vec![];
         for &(node, frame) in &self.sets[set as usize] {
             if let Node::Token { ids, not, next } = &program.nodes[node as usize] {
-                if ids.iter().any(|r| r.0 <= token && token <= r.1) != *not {
+                let inside = ids.iter().any(|r| r.0 <= token && token <= r.1);
+                if inside != *not && !(*not && control) {
                     todo.push((*next, frame, 0));
                 }
             }
@@ -334,7 +336,7 @@ impl Matcher {
             self.spend(1)?;
             return Ok(to);
         }
-        let named = self.named(set, token)?;
+        let named = self.named(set, token, text.is_none())?;
         let mut spelled = DEAD;
         if let Some(text) = text.filter(|t| !t.is_empty()) {
             spelled = set;

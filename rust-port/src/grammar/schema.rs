@@ -147,7 +147,7 @@ fn format(name: &str) -> Option<String> {
             let hex = "%[0-9A-Fa-f]{2}";
             let p = format!("(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|{hex})");
             let q = format!("(?:[A-Za-z0-9._~!$&'()*+,;=:@/?-]|{hex})");
-            format!("^[A-Za-z][A-Za-z0-9+.-]{{0,30}}:(?://{HOST}(?::[0-9]{{1,5}})?(?:/{p}*)*|/?{p}+(?:/{p}*)*)(?:\\?{q}*)?(?:#{q}*)?$")
+            format!("^[A-Za-z][A-Za-z0-9+.-]{{0,30}}:(?://(?:{HOST}(?::[0-9]{{1,5}})?)?(?:/{p}*)*|/?{p}+(?:/{p}*)*)(?:\\?{q}*)?(?:#{q}*)?$")
         }
         _ => return None,
     })
@@ -253,7 +253,7 @@ fn equal(a: &Json, b: &Json) -> bool {
         _ => a == b,
     }
 }
-fn text(v: &Json) -> String {
+pub(super) fn text(v: &Json) -> String {
     match v {
         Json::Null => "null".into(),
         Json::Bool(b) => b.to_string(),
@@ -619,7 +619,8 @@ impl<'a> Builder<'a> {
         let Json::Object(all) = s else { return Ok(()) };
         for (key, value) in all {
             let key = &key[..];
-            if NOTES.contains(&key) || RULE.contains(&key) {
+            // Extensions begin with x-.
+            if NOTES.contains(&key) || RULE.contains(&key) || key.starts_with("x-") {
                 continue;
             }
             match OTHER.iter().find(|k| **k == key) {
