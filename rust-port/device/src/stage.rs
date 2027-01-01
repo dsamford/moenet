@@ -258,8 +258,8 @@ impl Stage {
         let mut live = None;
         if probe {
             let gpu = self.device.open(false, &mut BTreeSet::new())?;
-            let free = gpu.free_bytes().ok_or("the driver gives no free memory")?;
-            budget = budget.min(free.saturating_sub(2 << 30));
+            // Intel's driver reports nothing. 0 bytes then keep batches at 16 rows.
+            budget = budget.min(gpu.free_bytes().unwrap_or(0).saturating_sub(2 << 30));
             live = Some(Probe {
                 backend: self.device.backend.clone(),
                 index: self.device.index,
