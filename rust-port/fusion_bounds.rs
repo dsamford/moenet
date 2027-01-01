@@ -122,7 +122,32 @@ pub fn expert_pack(rows:u32, k:u32, n:u32) -> (out:Option<(u32,u32)>)
     Some((rows * (k / 32) * 8, rows * (n / 32) * 10))
 }
 
+/// Tiles of up to 64 jobs of one expert and 128 columns. At most
+/// jobs/64 tiles are full and 512 are not. Their list reuses the
+/// histogram of the counting sort, 512 words for each 128 jobs.
+#[allow(clippy::manual_range_contains, clippy::manual_is_multiple_of)]
+pub fn expert_many(rows:u32, n:u32) -> (out:Option<(u32,u32)>)
+    ensures
+        out.is_some() == (32 <= rows <= 4096 && 128 <= n <= 7168 && n % 128 == 0),
+        out.is_some() ==> ({
+            let (tiles, groups) = out.unwrap();
+            &&& tiles == rows * 10 / 64 + 512
+            &&& tiles <= (rows * 10 + 127) / 128 * 512
+            &&& groups == tiles * (n / 128) && 0 < groups * 256 <= u32::MAX
+        }),
+{
+    if rows < 32 || rows > 4096 || n < 128 || n > 7168 || n % 128 != 0 { return None; }
+    let tiles = rows * 10 / 64 + 512;
+    proof {
+        assert(1 <= n / 128 <= 56 && 512 <= tiles <= 1152);
+        assert(512 <= tiles * (n / 128) <= 1152 * 56) by(nonlinear_arith)
+            requires 1 <= n / 128 <= 56, 512 <= tiles <= 1152;
+    }
+    Some((tiles, tiles * (n / 128)))
+}
+
 /// Only for kernels with an explicit upper bound before any memory access.
+#[allow(clippy::manual_range_contains)]
 pub fn expert_grid(groups:u32, threads:u32) -> (grid:u32)
     ensures
         groups <= grid <= groups + 7,

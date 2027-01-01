@@ -31,6 +31,9 @@ pub(crate) const AHEAD: u32 = 65536;
 pub(crate) const SCAN: u32 = 4096;
 // Pack activated MXFP4 expert outputs directly into down-projection inputs.
 pub(crate) const PACK: u32 = 131072;
+// Experts in tiles of 64 jobs for wide batches. Same bits, opt-in until qualified.
+pub(crate) const MANY: u32 = 1 << 18;
+pub(crate) const MANY_ROWS: u32 = 64;
 const ALL: u32 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
 #[cfg(any(feature = "hip", test))]
@@ -55,6 +58,7 @@ fn items(value: &str) -> Option<u32> {
             "ahead" => AHEAD,
             "scan" => SCAN,
             "pack" => PACK,
+            "many" => MANY,
             _ => return None,
         };
         (flags & bit == 0).then_some(flags | bit)
@@ -69,7 +73,8 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
         // Everything qualified plus any of the opt-in items.
         _ if value.starts_with("all,") => {
             let extra = items(&value[4..])?;
-            (extra & !(SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE | AHEAD | SCAN | PACK)
+            (extra
+                & !(SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE | AHEAD | SCAN | PACK | MANY)
                 == 0)
                 .then_some(ALL | extra)
                 .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0)
@@ -82,7 +87,7 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
             .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0)
             .filter(|bits| bits & WIDE == 0 || bits & (DENSE | ROUTER) != 0)
             .filter(|bits| bits & AHEAD == 0 || bits & (DENSE | EXPERTS) != 0)
-            .filter(|bits| bits & PACK == 0 || bits & EXPERTS != 0)
+            .filter(|bits| bits & (PACK | MANY) == 0 || bits & EXPERTS != 0)
             .filter(|bits| bits & SCAN == 0 || bits & RECURRENT != 0),
     }
 }
@@ -96,7 +101,7 @@ pub(crate) fn pack_requested() -> Result<bool, String> {
     #[cfg(feature = "hip")]
     {
         initialize()?;
-        Ok(matches!(PROFILE.get(),Some(Ok((flags, _))) if flags & PACK != 0))
+        Ok(matches!(PROFILE.get(),Some(Ok((flags, _))) if flags & (PACK | MANY) != 0))
     }
     #[cfg(not(feature = "hip"))]
     Ok(false)
@@ -221,9 +226,12 @@ mod tests {
         assert_eq!(parse_profile("experts,pack"), Some(EXPERTS | PACK));
         assert_eq!(parse_profile("all,pack,pack"), None);
         assert_eq!(parse_profile("pack"), None);
+        assert_eq!(parse_profile("all,many"), Some(ALL | MANY));
+        assert_eq!(parse_profile("all,pack,many"), Some(ALL | PACK | MANY));
+        assert_eq!(parse_profile("many"), None);
         assert_eq!(parse_profile("dense,pack"), None);
         assert_eq!(
-            ALL & (SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE | AHEAD | SCAN | PACK),
+            ALL & (SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE | AHEAD | SCAN | PACK | MANY),
             0
         );
         for invalid in [

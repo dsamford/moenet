@@ -72,7 +72,7 @@ mod tests {
     fn the_gfx1201_default_keeps_the_bits() {
         use crate::driver::r9700::*;
         let flags = parse_profile(GFX1201).unwrap();
-        assert_eq!(flags & (ONLINE | PRECISE | SHORT | PACK | SCAN), 0);
+        assert_eq!(flags & (ONLINE | PRECISE | SHORT | PACK | SCAN | MANY), 0);
         assert_ne!(flags & BESIDE, 0);
     }
 }
