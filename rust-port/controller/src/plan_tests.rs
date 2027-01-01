@@ -19,7 +19,7 @@ fn layers(p: &Plan) -> Vec<(usize, usize, usize)> {
 fn every_layer_has_one_card() {
     for gib in [14, 20, 30] {
         let remotes = [remote(30, FAST, 42.), remote(30, FAST, 42.), remote(14, SLOW, 10.)];
-        let p = choose(&card(gib, FAST), &remotes, true).unwrap();
+        let p = choose(&card(gib, FAST), &remotes, true, 512).unwrap();
         // The ranges follow each other up to the last routed block.
         let ends: Vec<_> = p.ranges.iter().map(|r| r.end).collect();
         assert_eq!(ends.last(), Some(&38));
@@ -29,7 +29,7 @@ fn every_layer_has_one_card() {
             assert!(at(r.end) <= remotes[r.worker].card.ends[at(r.first)]);
         }
         assert!(p.round_ms > 42.);
-        assert_eq!(layers(&p), layers(&choose(&card(gib, FAST), &remotes, true).unwrap()));
+        assert_eq!(layers(&p), layers(&choose(&card(gib, FAST), &remotes, true, 512).unwrap()));
     }
 }
 
@@ -37,19 +37,29 @@ fn every_layer_has_one_card() {
 fn a_worker_without_use_stays_out_unless_required() {
     let mut remotes = [remote(30, FAST, 42.), remote(30, FAST, 400.)];
     let used = |p: &Plan, w| p.ranges.iter().any(|r| r.worker == w);
-    let p = choose(&card(30, FAST), &remotes, true).unwrap();
+    let p = choose(&card(30, FAST), &remotes, true, 512).unwrap();
     assert!(used(&p, 0) && !used(&p, 1));
     remotes[1].required = true;
-    assert!(used(&choose(&card(30, FAST), &remotes, true).unwrap(), 1));
+    assert!(used(&choose(&card(30, FAST), &remotes, true, 512).unwrap(), 1));
 }
 
 #[test]
 fn too_little_memory_is_an_error() {
-    assert!(choose(&card(10, FAST), &[remote(10, FAST, 42.)], true).is_err());
-    assert!(choose(&card(30, FAST), &[remote(1, FAST, 42.)], true).is_err());
-    assert!(choose(&card(30, FAST), &[], true).is_err());
+    assert!(choose(&card(10, FAST), &[remote(10, FAST, 42.)], true, 512).is_err());
+    assert!(choose(&card(30, FAST), &[remote(1, FAST, 42.)], true, 512).is_err());
+    assert!(choose(&card(30, FAST), &[], true, 512).is_err());
     let none = Remote { card: Card { ends: vec![], speed: FAST }, ..remote(30, FAST, 42.) };
-    assert!(choose(&card(30, FAST), &[none], true).is_err());
+    assert!(choose(&card(30, FAST), &[none], true, 512).is_err());
     let broken = Remote { link: Link { rtt_ms: f64::NAN, up_mbps: 1., down_mbps: 1. }, ..remote(30, FAST, 1.) };
-    assert!(choose(&card(30, FAST), &[broken], true).is_err());
+    assert!(choose(&card(30, FAST), &[broken], true, 512).is_err());
+}
+
+#[test]
+fn a_larger_tile_hides_the_way_there_and_back() {
+    let time = |rows| choose(&card(30, FAST), &[remote(30, FAST, 42.)], true, rows).unwrap();
+    // With 16 rows at once, every 16 rows wait for the whole way.
+    assert!(time(16).batch_ms > 42. + 28. * FAST.prompt);
+    let big = time(512).batch_ms;
+    assert!(big > 28. * FAST.prompt && big < time(16).batch_ms - 30.);
+    assert_eq!(time(16).round_ms, time(512).round_ms);
 }

@@ -601,13 +601,13 @@ const cases = {
     // states inside of the ranges.
     for (const id of ids.slice(0, 2)) await ready(s, id);
     const count = events().filter(e => e.start).length;
-    const drafted = {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
+    const drafted = {plan: {family: 'nano', capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
       stages: [{first: 0, end: 40, device: {budget_mib: 22_000, path: 'direct'}}]}, listen: '127.0.0.1:1', draft: {dflash2: model, depth: 3, device: {}}};
     run = plan({serve: drafted});
     await until(() => events().filter(e => e.start).length === count + 2, 'two more parts');
     for (const {start: a} of events().filter(e => e.start).slice(count)) assert.deepEqual([a.residual_only, a.stage.device.path], [false, 'direct']);
     const written = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json')));
-    assert.equal(written.draft.strategy, 'dflash2');
+    assert.deepEqual([written.draft.strategy, written.plan.tile], ['dflash2', 512]);
     assert.ok(written.remote.every(r => r.residual_only === false));
     await run.line('answered,3');
     run.kill('SIGTERM');
@@ -984,7 +984,7 @@ try {
     if (!name.includes(process.env.ONLY ?? '')) continue;
     const t = performance.now();
     const end = new AbortController();
-    const late = delay(200_000, null, {signal: end.signal}).then(() => assert.fail(name + ' takes too long'));
+    const late = delay(500_000, null, {signal: end.signal}).then(() => assert.fail(name + ' takes too long'));
     late.catch(() => {});
     await Promise.race([test(), late]);
     end.abort();

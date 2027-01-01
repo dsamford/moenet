@@ -105,12 +105,18 @@ impl Session {
         if p.is_null() { "auto" } else { p.as_str().unwrap_or_default() }
     }
 
+    /// Most prompt rows at once. The engine would choose them as if all layers
+    /// were here, so this program does.
+    fn rows(&self) -> u32 {
+        let rows = self.serve["plan"]["tile"].as_u64().and_then(|n| n.try_into().ok());
+        rows.filter(|n| *n > 0).unwrap_or_else(offer::rows)
+    }
+
     /// Which layers fit beside the rest on this machine's card.
     async fn ends(&self) -> Result<Vec<usize>> {
         let p = &self.serve["plan"];
-        let rows = p["tile"].as_u64().and_then(|n| n.try_into().ok()).filter(|n| *n > 0).unwrap_or_else(offer::rows);
         let model = p["shards"][0]["file"].as_str().ok_or("`serve.plan` names no model")?;
-        let mut all = offer::reach(&self.engine.file, Path::new(model), p["stages"][0].clone(), &[self.capacity()?], rows, true).await?;
+        let mut all = offer::reach(&self.engine.file, Path::new(model), p["stages"][0].clone(), &[self.capacity()?], self.rows(), true).await?;
         all.pop().ok_or_else(|| "no answer from the engine".into())
     }
 
@@ -280,6 +286,7 @@ fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<
     }
     let mut config = s.serve.clone();
     config["remote"] = remote.into();
+    config["plan"]["tile"] = s.rows().into();
     // A signal would also cut its links, and it would report a failure.
     config["stop_with_stdin"] = true.into();
     let file = dir.join("serve.json");
@@ -472,7 +479,7 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
             let speed = c.offer.layer_ms.unwrap_or(s.layer_ms);
             Remote { card: Card { ends: ends.cloned().unwrap_or_default(), speed }, link: c.link, required }
         });
-        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.network == "wan")
+        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.network == "wan", s.rows())
     };
     let plan = choose(true).or_else(|_| choose(false))?;
     for c in all.iter().filter(|c| doubts.about(&c.id)) {
