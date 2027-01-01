@@ -407,7 +407,7 @@ mod tests {
             for end in [newest, prompt.len()] {
                 if end > self.line.rows.len() {
                     let from = self.line.rows.len();
-                    self.line.rows.extend(&prompt[from..end]);
+                    self.line.rows.extend_from_slice(&prompt[from..end]);
                     for (row, &id) in self.cards.rows[from..end]
                         .iter_mut()
                         .zip(&prompt[from..end])
