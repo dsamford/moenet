@@ -118,12 +118,21 @@ pub(crate) struct Guard {
     begun: bool,
     plain: bool,
     copies: u32,
+    /// Attention rows copied since the last frame, and their limit.
+    copied: u64,
+    most: u64,
 }
 impl Guard {
     /// Copies of a state between two frames. An honest coordinator needs two.
     const COPIES: u32 = 4;
-    pub fn new(offer: Offer) -> Self {
+    /// Rows of a full chunk, the most that one `Keep` copies.
+    const CHUNK: u64 = 1024;
+    /// `capacity`: rows of a whole context. Between two frames an honest
+    /// coordinator stores one chat and loads one, each at most that long.
+    pub fn new(offer: Offer, capacity: u32) -> Self {
         Self {
+            copied: 0,
+            most: 2 * u64::from(capacity) + 8 * Self::CHUNK,
             offer,
             states: vec![None; offer.slots as usize],
             chats: vec![None; MAX_CHATS as usize],
@@ -146,6 +155,14 @@ impl Guard {
             if self.copies > Self::COPIES {
                 return bad();
             }
+        }
+        self.copied += match c {
+            Control::Keep { .. } => Self::CHUNK,
+            Control::Load { rows, .. } => rows.into(),
+            _ => 0,
+        };
+        if self.copied > self.most {
+            return bad();
         }
         match c {
             Control::Tile { rows, plain } => {
@@ -191,7 +208,7 @@ impl Guard {
     /// One frame arrived. Inside a tile: the rows that still miss after it, and
     /// whether the tile is plain.
     pub fn frame(&mut self, rows: u32, first: bool, follows: bool) -> Result<Option<(u32, bool)>> {
-        self.copies = 0;
+        (self.copies, self.copied) = (0, 0);
         if self.loaded.take().is_some() && !first {
             return Err("frame without the state of its chat".into());
         }
@@ -266,7 +283,7 @@ mod tests {
     #[test]
     fn a_hostile_coordinator_stays_inside_the_offer() {
         let ok = |list: &[Control], end| {
-            let mut g = Guard::new(OFFER);
+            let mut g = Guard::new(OFFER, 4096);
             list.iter().try_for_each(|&c| g.control(c, end)).is_ok()
         };
         let save = |slot, pos| Control::Save { slot, pos };
@@ -333,8 +350,27 @@ mod tests {
     }
 
     #[test]
+    fn rows_are_copied_for_one_switch_between_two_frames() {
+        let mut g = Guard::new(OFFER, 4096);
+        let (keep, load) = (
+            Control::Keep { chat: 0, rows: 9 },
+            Control::Load { chat: 0, rows: 9 },
+        );
+        for _ in 0..3 {
+            for _ in 0..8 + 7 {
+                g.control(keep, Some(9)).unwrap();
+            }
+            for _ in 0..1024 / 9 {
+                g.control(load, Some(9)).unwrap();
+            }
+            assert!(g.control(keep, Some(9)).is_err() && g.control(load, Some(9)).is_err());
+            g.frame(1, true, false).unwrap();
+        }
+    }
+
+    #[test]
     fn frames_fill_a_tile_exactly() {
-        let mut g = Guard::new(OFFER);
+        let mut g = Guard::new(OFFER, 4096);
         assert_eq!(g.frame(16, false, true), Ok(None));
         g.control(tile(37), Some(16)).unwrap();
         assert_eq!(g.frame(16, false, false), Ok(Some((21, false))));

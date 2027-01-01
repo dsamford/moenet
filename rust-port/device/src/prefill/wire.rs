@@ -109,7 +109,7 @@ impl<R: Read> Reader<R> {
             marked: false,
             require_reset: true,
             prefill: false,
-            guard: settings.offer.map(Guard::new),
+            guard: settings.offer.map(|o| Guard::new(o, settings.capacity)),
         }
     }
 
