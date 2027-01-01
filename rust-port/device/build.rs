@@ -236,6 +236,7 @@ fn main() {
         "ggml_project",
         "group",
         "draft_kernels",
+        "rough_kernels",
         "dflash_ops",
         "dflash_mix",
         "dflash_project",

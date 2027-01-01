@@ -75,7 +75,7 @@ fn device_rows_repeat_the_scale_and_keep_every_code() {
     assert!(dtype(DType::Uint2Group).is_err());
 }
 
-fn engine(max_rows: usize) -> Result<Engine> {
+pub(super) fn engine(max_rows: usize) -> Result<Engine> {
     let backend = std::env::var("MOENET_TEST_BACKEND").map_err(|_| "set MOENET_TEST_BACKEND")?;
     let index = std::env::var("MOENET_TEST_DEVICE")
         .unwrap_or_else(|_| "0".into())

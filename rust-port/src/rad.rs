@@ -667,6 +667,16 @@ impl<R: Read + Seek> Rad<R> {
     }
 
     /// All rows of a tensor, each as one run of this crate's blocks.
+    /// The 2-bit output matrix for the MTP drafter. Token rows, lowest code
+    /// bits first, see `grouped`.
+    pub fn draft_head(&mut self, n: usize, k: usize) -> Result<Weight> {
+        let rows = self.matrix("mtp.draft_head.weight", n, k)?;
+        if rows.kind != DType::Uint2Group {
+            return Err("the draft matrix is not 2-bit".into());
+        }
+        Weight::new(rows.kind, k, n, 1, rows.data)
+    }
+
     fn matrix(&mut self, name: &str, n: usize, k: usize) -> Result<Rows> {
         let e = self
             .tensors
