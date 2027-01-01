@@ -659,12 +659,12 @@ const cases = {
     for (const {start: a} of events()) {
       assert.equal(a.capacity, 32768);
       assert.equal(a.residual_only, true); // no DFlash2 drafter
-      assert.equal(a.network, 'lan'); // 32-bit values, although this is an internet plan
+      assert.equal(a.network, 'wan'); // 8-bit values, because this is an internet plan
       assert.equal(a.stage.device.budget_mib, 24_000);
       assert.deepEqual(a.shards, [{file: model, sha256: target}]);
     }
     // Nothing that one owner set reaches another: no paths, no addresses.
-    assert.ok(run.log.includes('moenet_format,float32'));
+    assert.match(run.log.join('\n'), /moenet_format,int8,not yet proven/);
     const list = JSON.stringify(await s.list());
     for (const secret of [model, cards.cards[0].pci]) assert.ok(!list.includes(secret) && !run.log.join().includes(secret));
     run.kill('SIGTERM');
@@ -685,7 +685,7 @@ const cases = {
       assert.deepEqual([part.first, part.end, part.reason, part.links, part.frames, part.rows, part.load_us], [r.first, r.end, 'done', 1, frames, rows, 5000]);
       assert.deepEqual([r.links, r.lost, r.stream.frames], [1, 0, frames]);
       // Everything of the stream, and a little more for its frames.
-      const bytes = rows * 3 * 4 * 3072 + frames * 16;
+      const bytes = rows * 3 * (3072 + 384) + frames * 16;
       for (const n of [part.sent_bytes, part.received_bytes]) assert.ok(n > bytes && n < bytes + 5000, n + ' of ' + bytes);
     }
     for (const state of [s.state, states[0]]) assert.match(await tool('report', '--state', state), /^Session [0-9a-f]{32}: stopped[^]*Prompt 112 tokens[^]*Worker 2: /);
@@ -696,7 +696,7 @@ const cases = {
     const kinds = async (expected, change = {}) => {
       for (const id of ids.slice(0, 2)) await ready(s, id);
       const before = events().filter(e => e.start).length;
-      const run = plan({device: here, ...change});
+      const run = plan({device: here, link_format: 'float32', ...change});
       await run.line('answered,3');
       assert.ok(run.log.some(l => l.startsWith('moenet_attention,' + expected)), run.log.filter(l => /attention/.test(l)).join());
       const kind = expected.split(',')[0], used = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json'))).attention;
@@ -716,7 +716,8 @@ const cases = {
     set();
     running[1].kill('SIGTERM'); await running[1].done; running[1] = work(states[1], {args: allow(1)});
     assert.deepEqual(await kinds('precise'), ['precise', 'precise', ['precise', 'precise']]);
-    assert.deepEqual(await kinds("exact,not yet proven with this link's format", {link_format: 'int8'}), ['exact', 'exact', ['exact', 'exact']]);
+    assert.deepEqual(events().filter(e => e.start).slice(-2).map(e => e.start.network), ['lan', 'lan']);
+    assert.deepEqual(await kinds("exact,not yet proven with this link's format", {link_format: undefined}), ['exact', 'exact', ['exact', 'exact']]);
     for (const change of [{attention: 'exact'}, {device: {...here, path: 'direct'}}])
       assert.deepEqual(await kinds("exact,this machine's card, owner", change), ['exact', 'exact', ['exact', 'exact']]);
     const q8 = readFileSync(model);
@@ -744,8 +745,8 @@ const cases = {
     const count = events().filter(e => e.start).length;
     const drafted = {plan: {family: 'nano', capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
       stages: [{first: 0, end: 40, device: {budget_mib: 22_000, path: 'direct'}}]}, listen: '127.0.0.1:1', draft: {dflash2: model, depth: 3, device: {}}};
-    // 8-bit values only if the owner asks for them. Then they go both ways.
-    run = plan({serve: drafted, link_format: 'int8'});
+    // The 8-bit values go both ways, and the drafter's states have them too.
+    run = plan({serve: drafted});
     await until(() => events().filter(e => e.start).length === count + 2, 'two more parts');
     for (const {start: a} of events().filter(e => e.start).slice(count)) assert.deepEqual([a.residual_only, a.stage.device.path, a.network], [false, 'direct', 'wan']);
     const written = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json')));
@@ -782,7 +783,7 @@ const cases = {
     for (const id of ids.slice(0, 2)) await ready(s, id);
     run = plan({required: [ids[0]], network: undefined});
     await run.line('answered,3');
-    assert.deepEqual(run.log.filter(l => l.startsWith('moenet_way,')).map(l => l.split(',').slice(2).join()).sort(), ['internet,Float32', 'local,Float32']);
+    assert.deepEqual(run.log.filter(l => l.startsWith('moenet_way,')).map(l => l.split(',').slice(2).join()).sort(), ['internet,Int8', 'local,Float32']);
     running[1].kill('SIGKILL');
     await running[1].done;
     // The first one starts again, but its connection for notes never lasts.
