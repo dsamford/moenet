@@ -429,6 +429,7 @@ impl Lock {
             .truncate(false)
             .open(dir.join("lock"))?;
         f.try_lock().map_err(|_| "another moenet program uses this state folder. End it first")?;
+        platform::one_engine(state)?;
         Ok(Self(f))
     }
 }

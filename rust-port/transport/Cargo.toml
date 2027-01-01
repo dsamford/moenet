@@ -29,5 +29,18 @@ x509-parser = { version = "=0.18.1", default-features = false }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.7", features = ["process"] }
 
+[target.'cfg(windows)'.dependencies]
+getrandom = "=0.4.4"
+moenet-windows = { path = "../windows" }
+
+[dev-dependencies]
+libc = "=0.2.192"
+moenet-reference = { path = ".." }
+
+# The test program also plays the engine.
+[[test]]
+name = "stop"
+harness = false
+
 [profile.release]
 overflow-checks = true

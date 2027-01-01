@@ -4,7 +4,7 @@ Joins computers for the Rust engine. The coordinator has one open port. Workers 
 
 **Fit for the internet on Linux, for a small group of machines that you know.** That is the result of a second AI agent, which reviewed the state of commit `f788679` in four rounds, with attacks. Its last round found no way in, but three faults: a worker whose certificate ended during a connection could still get work, and two ways in which a lost worker stopped a session for good. It has checked the fixes for these since then. It also attacked the [upgrade of older enrolments](#from-the-older-moenet-program): no stranger got in, but somebody who was revoked could come back with an old approval. It has checked the fix. One case was left, two old approvals of the same person, and that is fixed and tested since then. `serve --upgrade no` switches that off.
 
-What nobody has done yet: a human cryptographer hasn't looked at it, it has never run on Windows, and no session has crossed the internet. It has carried real sessions of the whole Nano model between two Radeon AI PRO R9700 cards in one computer, over loopback, with the same tokens as a local run with 32-bit links. That worked with a simulated delay of 42 ms too.
+What nobody has done yet: a human cryptographer hasn't looked at it, it has never run on a real Windows, and no session has crossed the internet. It has carried real sessions of the whole Nano model between two Radeon AI PRO R9700 cards in one computer, over loopback, with the same tokens as a local run with 32-bit links. That worked with a simulated delay of 42 ms too.
 
 The review's conditions:
 
@@ -112,16 +112,20 @@ If several people use one session, set `"share_beginnings":false` in `serve` and
 
 Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because a card may be working.
 
-**What has run with the real engine.** This needs a `moenet-gpu` whose `serve` accepts `remote`. On 1 January 2027 it ran the whole Nano model on two R9700 cards in one computer, one of them as the worker:
+**What has run with the real engine.** On 1 January 2027 it ran the whole Nano model on two R9700 cards in one computer, over encrypted loopback with 32-bit links and a context of 16,384:
 
-- Over loopback with 32-bit links, a first answer and a continued chat had the same tokens as a local run.
-- The worker stopped between two answers and came back. The engine on the coordinator kept its layers, and the next answer had the same tokens again.
-- With a simulated delay of 42 ms, the tokens were the same with 32-bit links. 8-bit links worked too, where small differences are normal.
-- The first runs ended the engine with a signal and got an error at the end of each session. Since then the engine ends through its input. Two more sessions ended in order, one of them during an answer.
+- The program's own split, once with one worker and once with two. Every answer had the same tokens as one machine with the same kernels.
+- Without a drafter, with MTP and with DFlash2.
+- Chats went on without reading everything again. They did so after other chats in between, too.
+- A worker stopped between two answers and came back. The coordinator and the other worker kept their layers. The next answer took 72-86 s to its first token, because the returned worker checks its files and loads them again.
+- A member of the older program moved over without a new approval.
+- An earlier version also ran with a simulated delay of 42 ms. The tokens were the same with 32-bit links. 8-bit links worked too, where small differences are normal.
 
-Two limits showed up. Answers over loopback took 22-24 ms per token instead of 16 ms. And with a worker, each request reads its whole prompt again: a continued chat of 6,000 tokens took 28 s to its first new token instead of 4 s.
+One machine with only AMD cards uses a faster kind of attention for Nano with Q8_0 weights. A session with a worker doesn't use it yet, on either side. Its sums are rounded in another order, so a close choice can fall the other way: the same question can get another wording over a link than on one machine. To compare the two, give both the same list of kernels in `MOENET_GFX1201`.
 
-Not tried yet: a real internet connection, a limited bandwidth, more than one real worker, other cards than the R9700, and a card that fails in the middle of an answer. Two workers, lost connections and refusals are tested with [a stand-in](tests/engine.cjs) without model and card.
+Answers over loopback took 17-24 ms per token, against 16 ms on one machine without a link.
+
+Not tried yet: a real internet connection, a limited bandwidth, other cards than the R9700, and a card that fails in the middle of an answer. Refusals and such failures are tested with [a stand-in](tests/engine.cjs) without model and card.
 
 ## What protects a connection
 
@@ -204,7 +208,8 @@ Each worker keeps a second connection for small messages, also during a session.
 - About 16 or more attacking addresses can keep out a member **whose address has just changed**. Members at their last address have places of their own. An attacker in the same home or behind the same provider's shared address also gets them.
 - All limits need the real addresses. Behind a proxy or a router that replaces them, everybody shares one address.
 - Strangers can't end a session in use, and the program's own limits keep handshakes from slowing it. They can still fill your internet connection, or the system's queue for new connections. Only a firewall helps against that. Allow just the homes you know.
-- Windows: the code passes the compiler's checks for `x86_64-pc-windows-msvc`. **It has never been linked or run there, so don't use it there yet.** That covers the rights of the state folder, which are now checked at every start, the local control channel and stopping. Crash files are left to the Windows settings.
+- Windows: built with MinGW and tested with Wine. **Nobody has run it on a real Windows yet.** Wine can't show the rights of the state folder on NTFS, Ctrl-C and Ctrl-Break, or what a display driver does. [`moenet-check`](tests/check.rs) tests the first two on the owner's computer, and the third with the real engine. [The steps for that test](WINDOWS.md) start from the source.
+- Windows: an engine is never killed. If it still works 5 s after its input has closed, it gets a request to stop between two batches. If that takes too long too, `moenet-net` reports an error and leaves it alone. It starts no other engine for the same state folder while that one lives, also after a restart. Two state folders don't know of each other. The Task Manager, a logoff or a shutdown can still end an engine while the card works.
 - Live plans: Nano with the MXFP4 file, one card per worker and at most 8 workers in a chain. A computer with several cards runs one `work` per card, each with its own enrolment.
 - The coordinator and the workers need engines with the same message version (`moenet-gpu version`). Engines without this command have to be the same file.
 - If `moenet-net session` is killed, its engine ends by itself. If it is still loading, it finishes that first. Wait for its end before the next start.
@@ -222,3 +227,7 @@ node rust-port/controller/tests/upgrade.mjs PATH/moenet-net      # also OpenSSL 
 ```
 
 The first script contains a second worker, written with OpenSSL, that follows the description above. It also tries wrong secrets, reflected and recorded proofs, older algorithms, and a flood of handshakes during a session. The second one lets the older program make its own state, moves its workers, and then runs the older program again on the same files.
+
+`cargo test` also runs `moenet-check`. It needs no Node, model or card: joining, sessions, a killed coordinator, stops, and rights of files, with real processes. [`package/build.sh`](../package/build.sh) builds one folder per system with the programs, the licences and their SHA-256 values. The same commit gives the same files.
+
+On Windows, all calls of the system for rights, pipes and the stop request are in [`moenet-windows`](../windows/src/lib.rs). `moenet-net` itself has no unsafe code.
