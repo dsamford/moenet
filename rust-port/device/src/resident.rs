@@ -99,9 +99,7 @@ impl Upload {
             && t.n > 0
             && t.n.is_multiple_of(32);
         let intel = intel_q8 || intel_mx;
-        // `rough_exact` reads the output matrix in the file's layout.
         let apple = engine.matrix
-            && t.name != "output.weight"
             && (kind != 39 || matches!(t.name, UP | DOWN))
             && (kind == 39 || t.m == 1)
             && crate::driver::metal::packs(engine.gpu.apple(), kind, t.k, t.n, paging);

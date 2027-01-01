@@ -178,3 +178,78 @@ AP_KERNEL(apple_pack_mx) {
         a[to + 256u + tid / 4u] = word;
     }
 }
+
+// Up to 32 rows from one pass over the weights, for wide batches. `place`
+// gives each row's first code word, first scale and first output word.
+template <int FORM>
+static inline void ap_wide(device uint *a, device const uint *w, constant const uint *p,
+                           thread const uint3 *place, uint live, uint base, uint tid, uint col, uint lane) {
+    uint blocks = p[4] / 32u, word = lane % 8u;
+    float sum[32];
+    for (uint r = 0; r < 32u; ++r) sum[r] = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        float4 c[8];
+        float scale = ap_block<FORM>(w, base, tid, p[7], b, c);
+        for (uint first = 0; first < live; first += 4u) {
+            uint most = min(live - first, 4u);
+            float4 mine = ap_float(a[place[first + lane / 8u % most].x + b * 8u + word]);
+            #pragma unroll
+            for (uint r = 0; r < 4u; ++r) {
+                if (r >= most) break;
+                float s = 0.0f;
+                for (uint j = 0; j < 8u; ++j) s += dot(c[j], simd_broadcast(mine, ushort(r * 8u + j)));
+                sum[first + r] = fma(s, scale * as_type<float>(a[place[first + r].y + b]), sum[first + r]);
+            }
+        }
+    }
+    for (uint r = 0; r < live; ++r)
+        a[place[r].z + col] = as_type<uint>(p[12] != 0u ? mn_act(sum[r]) : sum[r]);
+}
+
+// 32 rows of a dense product by 64 outputs.
+AP_KERNEL(apple_dense_wide) {
+    uint blocks = p[4] / 32u, tiles = p[5] / 64u;
+    uint first = grid.x / tiles * 32u, tile = grid.x % tiles;
+    if (first >= p[13]) return;
+    uint live = min(p[13] - first, 32u);
+    uint3 place[32];
+    for (uint r = 0; r < live; ++r) {
+        uint row = first + r;
+        place[r] = uint3(p[2] + row * blocks * 8u, p[3] + row * blocks, p[1] + row * p[6]);
+    }
+    ap_wide<0>(a, w, p, place, live, tile * blocks * AP_Q8, tid, tile * 64u + tid, lane);
+}
+
+// Jobs of one expert lie in consecutive records of eight. p[17] has each
+// expert's first record and, 512 words on, its jobs. Every fourth record
+// answers for four, the others return at once.
+struct ap_jobs {
+    uint expert, live, first; // no jobs: nothing to do for this group
+};
+
+static inline ap_jobs ap_find(device const uint *a, constant const uint *p, uint record) {
+    ap_jobs j = {0u, 0u, p[14] + record * 10u};
+    if (a[j.first + 1u] == 0u) return j;
+    j.expert = a[j.first];
+    if (j.expert < p[10] || j.expert >= p[11]) return j;
+    uint rank = record - a[p[17] + j.expert];
+    if (rank % 4u == 0u) j.live = min(a[p[17] + 512u + j.expert] - rank * 8u, 32u);
+    return j;
+}
+
+static inline uint3 ap_place(device const uint *a, constant const uint *p, ap_jobs j, uint r) {
+    uint job = a[j.first + r / 8u * 10u + 2u + r % 8u], blocks = p[4] / 32u;
+    uint row = (p[8] == 1u ? job / 10u : job) * blocks;
+    return uint3(p[2] + row * 8u, p[3] + row, p[1] + job * p[6]);
+}
+
+// Up to 32 jobs of one expert by 64 outputs.
+AP_KERNEL(apple_expert_wide) {
+    uint blocks = p[4] / 32u, tiles = p[5] / 64u, tile = grid.x % tiles;
+    ap_jobs j = ap_find(a, p, grid.x / tiles);
+    if (j.live == 0u) return;
+    uint3 place[32];
+    for (uint r = 0; r < j.live; ++r) place[r] = ap_place(a, p, j, r);
+    uint base = ((j.expert - p[10]) * tiles + tile) * blocks * AP_MX;
+    ap_wide<1>(a, w, p, place, j.live, base, tid, tile * 64u + tid, lane);
+}

@@ -271,6 +271,56 @@ pub proof fn wide_score_owner(count:int,heads:int,chunks:int,row:int,head:int,ke
     assert(set*8+head%8==row*heads+head);
 }
 
+/// Groups of apple_find. Each of the eight 32-thread units of a group scores
+/// 16 index heads, which are `most` rows, against 64 keys.
+#[allow(clippy::manual_div_ceil)]
+#[allow(dead_code)]
+pub fn find_grid(count:u32,heads:u32,end:u32) -> (out:Option<u32>)
+    ensures
+        out.is_some() == (1<=count<=256 && (heads==4 || heads==8) && 1<=end<=1048576),
+        out.is_some() ==> {
+            let most=16int/(heads as int);
+            &&& out.unwrap()==(count+most-1)/most*((end+511)/512)
+            &&& 1<=out.unwrap()<=262144
+        },
+{
+    if count==0 || count>256 || (heads!=4 && heads!=8) || end==0 || end>1048576 {
+        return None;
+    }
+    let most=if heads==4 {4} else {2};
+    let sets=(count+most-1)/most;
+    let spans=(end+511)/512;
+    assert(1<=sets<=128 && 1<=spans<=2048);
+    assert(1<=sets*spans<=262144) by (nonlinear_arith) requires 1<=sets<=128, 1<=spans<=2048;
+    Some(sets*spans)
+}
+
+/// Each score of apple_find has one writer: the group of its rows and of its
+/// 512 keys, the unit of its 64 keys and one thread for each of 8 keys.
+pub proof fn find_owner(count:int,most:int,end:int,row:int,key:int)
+    requires 1<=count<=256, most==4 || most==2, 1<=end<=1048576,
+        0<=row<count, 0<=key<end,
+    ensures ({
+        let sets=(count+most-1)/most;
+        let group=key/512*sets+row/most;
+        let unit=key%512/64;
+        &&& group%sets==row/most && group/sets==key/512
+        &&& 0<=group<sets*((end+511)/512)
+        &&& 0<=unit<8 && (key/512*8+unit)*64+key%64==key
+        &&& row/most*most+row%most==row && row%most<most
+    }),
+{
+    let sets=(count+most-1)/most;
+    let set=row/most;
+    let span=key/512;
+    let spans=(end+511)/512;
+    assert(0<=set<sets && 0<=span<spans);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
+        span*sets+set,sets,span,set);
+    assert(0<=span*sets+set<sets*spans) by (nonlinear_arith)
+        requires 0<=set<sets, 0<=span<spans;
+}
+
 /// Sixteen weights of a key lie side by side and fill the shared memory.
 pub proof fn wide_value_shared(i:int,head:int)
     requires 0<=i<64, 0<=head<16,

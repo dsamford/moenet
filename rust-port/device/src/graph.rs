@@ -1,6 +1,6 @@
 //! All attention, convolution, state, routing and reductions stay on device.
 use super::*;
-use crate::driver::r9700;
+use crate::driver::{metal, r9700};
 
 #[path = "../../fusion_bounds.rs"]
 pub(super) mod bounds;
@@ -114,7 +114,7 @@ impl Engine {
             "layernorm" => dump("idx", p[3], groups * p[4]),
             "ggml_attention" if p[21] == 1 => dump("value", p[13], p[14] * p[17] * 256),
             "attn_softmax" => dump("prob", p[11], groups * p[19]),
-            "route" => {
+            "route" | "apple_route" => {
                 dump("ids", p[2], groups * 10)?;
                 dump("weights", p[3], groups * 10)
             }
@@ -212,15 +212,14 @@ impl Engine {
     }
     /// Kernel, groups and threads of a product on an Apple device.
     fn apple(&self, m: &Matrix, p: &[u32], rows: u32) -> Option<(&'static str, u32, u32)> {
-        use crate::driver::metal;
         let bits = self.gpu.apple();
         if bits == 0 || !self.matrix || self.ggml {
             return None;
         }
-        let tensor = bits & metal::TENSOR != 0;
-        let form = metal::choose(rows, p[8] != 0, tensor, tensor, None);
+        let form = self.gpu.apple_form(rows, p[8] != 0);
         if p[8] != 0 {
-            return m.apple_packed.then(|| metal::expert(p, form)).flatten();
+            let table = p[17] != 0;
+            return (m.apple_packed.then(|| metal::expert(p, bits, table, form))).flatten();
         }
         // Absent rows of a tensor tile are read from the regions that follow
         // the codes. `partials` is behind all of them.
@@ -430,8 +429,15 @@ impl Engine {
                 s.groups,
                 0,
             ];
-            if let Some((name, groups, threads)) = self.apple(m, &p, rows) {
-                self.launch(name, groups, threads, bank.buffer, &p)?;
+            let mut params = [0; 20];
+            params[..16].copy_from_slice(&p);
+            if m.apple_packed && mode != 0 && rows > 16 {
+                let (hist, _, records) = crate::matrix_bounds::grouped_layout(jobs)
+                    .ok_or("invalid Apple expert records")?;
+                params[17] = s.groups + records + hist;
+            }
+            if let Some((name, groups, threads)) = self.apple(m, &params, rows) {
+                self.launch(name, groups, threads, bank.buffer, &params)?;
                 continue;
             }
             if m.apple_packed {
@@ -941,6 +947,8 @@ impl Engine {
         ];
         let paired = self.gpu.gfx1201(r9700::RECURRENT);
         let scan = paired && rows >= r9700::SCAN_ROWS && self.gpu.gfx1201(r9700::SCAN);
+        let apple =
+            rows >= metal::SCAN_ROWS && !self.ggml && self.gpu.apple() & metal::RECURRENCE != 0;
         #[cfg(feature = "cuda")]
         let cuda_scan = self.matrix
             && !self.ggml
@@ -949,19 +957,21 @@ impl Engine {
         #[cfg(not(feature = "cuda"))]
         let cuda_scan = false;
         // Both scan paths own convolution and Q/K preparation.
-        if !scan && !cuda_scan {
+        if !scan && !apple && !cuda_scan {
             self.op("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
         }
         #[cfg(feature = "cuda")]
         let eight = self.wide(crate::cuda::kernels::RECURRENT, rows);
         #[cfg(not(feature = "cuda"))]
         let eight = false;
-        if !scan && !cuda_scan && (paired || eight || rows > 16) {
+        if !scan && !apple && !cuda_scan && (paired || eight || rows > 16) {
             self.op("rnn_prepare", rows * h / 2, &p)?;
         }
         if scan {
             // One group a head, which also does the convolution.
             self.op("amd_rnn_scan", h, &p)?;
+        } else if apple {
+            self.op("apple_rnn", h, &p)?;
         } else if cuda_scan {
             #[cfg(feature = "cuda")]
             {
@@ -1164,6 +1174,11 @@ impl Engine {
                 let groups = count.div_ceil(warps * 32 / g) * end.div_ceil(4096 / warps);
                 self.op("attn_near", groups, &p)?;
                 self.op("attn_take", count, &p)?;
+            } else if end > top && !self.ggml && self.gpu.apple() & metal::INDEX != 0 {
+                let groups =
+                    attention_bounds::find_grid(count, g, end).ok_or("invalid index grid")?;
+                self.op("apple_find", groups, &tile)?;
+                self.op("apple_pick", count, &tile)?;
             } else if end > top {
                 #[cfg(feature = "cuda")]
                 let wide = matches!(&self.gpu, Gpu::Cuda(_))
@@ -1282,6 +1297,20 @@ impl Engine {
                 self.op("attn_value_sixteen", value, &tile)?;
                 if parts > 1 {
                     self.op("attn_gather_eight", count * h, &tile)?;
+                }
+                continue;
+            }
+            if self.gpu.apple() & metal::ATTENTION != 0 && matches!(h, 16 | 32) {
+                let (score, value) =
+                    attention_bounds::wide_grid(count, h, end).ok_or("invalid attention grid")?;
+                self.op("apple_score", score, &tile)?;
+                self.op("apple_softmax", count * h, &tile)?;
+                let mut p = [0u32; 22];
+                p[..21].copy_from_slice(&tile);
+                p[21] = metal::value_span(count, parts);
+                self.op("apple_value", value / parts * parts.div_ceil(p[21]), &p)?;
+                if p[21] < parts {
+                    self.op("attn_gather", count * h, &tile)?;
                 }
                 continue;
             }
@@ -1467,11 +1496,17 @@ impl Engine {
     /// The ten best experts of every row from all 512 sums.
     fn route(&mut self, l: &Layer, d: &Config, rows: u32) -> Result<()> {
         let s = self.s;
-        let fast = self.gpu.gfx1201(r9700::ROUTER);
+        let (name, threads) = if self.gpu.gfx1201(r9700::ROUTER) {
+            ("amd_route", 32)
+        } else if !self.ggml && self.gpu.apple() & metal::ROUTE != 0 {
+            ("apple_route", 32)
+        } else {
+            ("route", 256)
+        };
         self.launch(
-            if fast { "amd_route" } else { "route" },
+            name,
             rows,
-            if fast { 32 } else { 256 },
+            threads,
             self.dummy,
             &[
                 s.logits,

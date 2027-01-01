@@ -117,8 +117,13 @@ impl RoughHead {
             self.groups.div_ceil(8),
             &[input, s.codes, s.scales, self.groups, 0],
         )?;
+        let head = if ctx.gpu.apple() & crate::driver::metal::HEAD != 0 {
+            "apple_rough_head"
+        } else {
+            "rough_head"
+        };
         ctx.launch(
-            "rough_head",
+            head,
             self.launches,
             256,
             self.buffer,
@@ -127,10 +132,11 @@ impl RoughHead {
         ctx.op("rough_merge", 1, &[tmp, pairs, ids])?;
         // The full matrix has its own input step.
         ctx.pack_input(full, input, 1)?;
+        let (exact, threads) = crate::driver::metal::candidate(full.apple_packed);
         ctx.launch(
-            "rough_exact",
+            exact,
             CANDIDATES,
-            256,
+            threads,
             full.banks[0].buffer,
             &[
                 s.codes,

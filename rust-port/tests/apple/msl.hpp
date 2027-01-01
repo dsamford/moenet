@@ -3,6 +3,7 @@
 // bounds, never Apple's compiler, its math library, memory order or speed.
 // apple.cpp rewrites the kernels' heads and threadgroup variables.
 #pragma once
+#include <type_traits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -170,14 +171,15 @@ inline bool first_lane(emulated::Site s) { const char none = 0; emulated::gather
 
 namespace msl {
 enum memory_order { memory_order_relaxed };
-template <class T> struct Atomic { T v; };
-typedef Atomic<uint> atomic_uint;
-typedef Atomic<int> atomic_int;
+// Enums, as clang allows no variables of a class in an address space.
+enum atomic_uint : uint {};
+enum atomic_int : int {};
+template <class A> using Atomic = std::enable_if_t<std::is_enum_v<A>, std::underlying_type_t<A>>;
 #define MN_ATOMIC(space) \
-    template <class T> inline T atomic_load_explicit(const space Atomic<T> *a, memory_order) { return __atomic_load_n((const T *) &a->v, 0); } \
-    template <class T, class U> inline void atomic_store_explicit(space Atomic<T> *a, U v, memory_order) { __atomic_store_n((T *) &a->v, T(v), 0); } \
-    template <class T, class U> inline T atomic_fetch_add_explicit(space Atomic<T> *a, U v, memory_order) { return __atomic_fetch_add((T *) &a->v, T(v), 0); } \
-    template <class T, class U> inline T atomic_fetch_or_explicit(space Atomic<T> *a, U v, memory_order) { return __atomic_fetch_or((T *) &a->v, T(v), 0); }
+    template <class A, class T = Atomic<A>> inline T atomic_load_explicit(const space A *a, memory_order) { return __atomic_load_n((const T *) a, 0); } \
+    template <class A, class U, class T = Atomic<A>> inline void atomic_store_explicit(space A *a, U v, memory_order) { __atomic_store_n((T *) a, T(v), 0); } \
+    template <class A, class U, class T = Atomic<A>> inline T atomic_fetch_add_explicit(space A *a, U v, memory_order) { return __atomic_fetch_add((T *) a, T(v), 0); } \
+    template <class A, class U, class T = Atomic<A>> inline T atomic_fetch_or_explicit(space A *a, U v, memory_order) { return __atomic_fetch_or((T *) a, T(v), 0); }
 MN_ATOMIC(device)
 #ifdef MN_SPACES
 MN_ATOMIC(threadgroup)

@@ -202,11 +202,13 @@ impl Gpu {
                 include_bytes!(concat!(env!("OUT_DIR"), "/intel.cl")),
             )?)),
             #[cfg(feature = "metal")]
-            "metal" => Ok(Self::Other(moenet_accelerator::Device::open(
-                backend,
-                ordinal,
-                include_bytes!(concat!(env!("OUT_DIR"), "/segment.metal")),
-            )?)),
+            "metal" => {
+                let source = include_bytes!(concat!(env!("OUT_DIR"), "/segment.metal"));
+                let open = || moenet_accelerator::Device::open(backend, ordinal, source);
+                let gpu = Self::Other(open()?);
+                metal::tune(&gpu, open)?;
+                Ok(gpu)
+            }
             _ => Err(format!("backend {backend} was not built")),
         }
     }
