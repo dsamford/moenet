@@ -467,6 +467,7 @@ fn file_digest(path: &Path) -> Result<String> {
 pub async fn run(folder: PathBuf, path: &Path, stop: watch::Receiver<bool>) -> Result<()> {
     let mut s = Session::open(path)?;
     platform::one_engine(&folder)?;
+    let _awake = platform::awake();
     // The engine's own default may be the portable kernels.
     if let Some(d) = s.serve.pointer_mut("/plan/stages/0/device").and_then(Value::as_object_mut) {
         d.entry("path").or_insert("auto".into());

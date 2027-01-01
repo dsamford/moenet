@@ -5,4 +5,4 @@ edition = "2021"
 publish = false
 license = "MIT"
 
-# Empty on other systems.
+# Empty on other systems, and without dependencies: it needs five calls.

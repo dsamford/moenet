@@ -261,6 +261,7 @@ async fn examine(dir: &Path, s: &Subject<'_>, kinds: &[Option<&str>], mut stop: 
             let _ = std::fs::remove_dir_all(old);
         }
     }
+    let _awake = platform::awake();
     let dir = dir.join(format!("run-{}", report::session()?));
     std::fs::create_dir(&dir)?;
     let result = async {
