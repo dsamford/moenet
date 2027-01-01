@@ -15,6 +15,9 @@ use tokio::{
 
 /// Longest part of a log line that is passed on at once.
 const LINE: u64 = 4096;
+/// How long the last lines of a log may take. On Windows, an engine that still
+/// works is left alone and keeps its log open.
+const DRAIN: Duration = Duration::from_secs(if cfg!(windows) { 1 } else { 5 });
 
 /// The worker's log goes to ours, and each line to `line` as well. Only its end
 /// stops this, because a worker that can't write its log stands still.
@@ -56,7 +59,7 @@ pub async fn run(
     let result = session(child, socket, timing, grace, &stop).await;
     if let Some(log) = log {
         // A process that the worker left behind could hold it open.
-        let _ = timeout(Duration::from_secs(5), log).await;
+        let _ = timeout(DRAIN, log).await;
     }
     result
 }
