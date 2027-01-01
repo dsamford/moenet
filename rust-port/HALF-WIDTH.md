@@ -82,10 +82,16 @@ Nano blocks 3–9, calibrated Q8_0 trunk, MXFP4 experts, 4,096 recorded rows. Tw
 
 On a CPU stand-in for the cards that reports every access outside a buffer, the split passed with 1, 4, 16 and 128 rows, with and without rejected MTP guesses. Overlapped prompts passed there with one split stage.
 
+Run with commit 374bbe1 on two R9700s, which has the same split code except for IQ8R files:
+
+* blocks 3-9 with 1, 4 and 16 rows per batch, two starts each, with and without `fold,halves`: one output
+* 1,003 and 4,096 rows with a reset, a rollback in every batch and overlap: the same bytes as without overlap. Both cards held equal residuals after every block
+* a reset, a second prompt, save and restore, serial and overlapped: the same bytes as new stages
+* whole Nano with MTP through `serve`, 32 chat prompts, with and without overlap: all answers equal those of an earlier version
+
 Not run yet in this version:
 
-* the split on real cards. All card results on this page are from earlier versions
-* overlapped prompts on real cards, and on the stand-in with two split stages or with a split stage next to whole blocks
+* two split stages, or a split stage next to whole blocks, on real cards. Both pass on the stand-in
 * more than 128 rows per batch and DFlash2, which are both refused
 * IQ8R files on real cards. On the CPU stand-in, blocks 3 and 4 of such a file pass: a reset, a second prompt, save and restore, and overlap all give the bytes of new stages. Compared with whole layers, 22 rows differ by a median of 0.06% (worst 0.33%). Changing the last bit of the input moves whole layers by 0.35%
 
