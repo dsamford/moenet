@@ -224,11 +224,20 @@ part_2() {
                         sort -n | awk '{ t[NR] = $1 } END { print t[int((NR + 1) / 2)] }')
                     printf '%-5s %-7s %5s %5s %10s\n' "$apple" "$path" "$block" "$tile" "$ms" >> "$work/table"
                     must 'compared with the processor' 1 "$bin/block_check" judge "$work/x" "$work/y" "$work/z"
+                    # The limits miss some errors, so the settings of one GPU
+                    # also have to give the same bytes.
+                    [ "$path" = matrix ] || continue
+                    if [ "$apple" = off ]; then
+                        mv "$work/z" "$work/same-$tile"
+                    else
+                        cmp "$work/same-$tile" "$work/z" > "$work/out" 2>&1 || { show 1; fail "$apple gives other bytes than off"; }
+                        say 'ok  the same bytes as with off'
+                    fi
                 done
             done
         done
     done
-    rm -f "$work/x" "$work/y" "$work/z"
+    rm -f "$work/x" "$work/y" "$work/z" "$work"/same-*
 
     # The controller's own test, as before a Mac joins a coordinator.
     cat > "$work/offer.json" << OFFER
