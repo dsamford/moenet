@@ -5,20 +5,56 @@ use super::*;
 use moenet_reference::prefill::{coordinator_rows, CoordinatorBatch, MAX_DEPTH};
 use std::ops::Range;
 
-/// Prompt rows for a plan without a tile. Every block of a local AMD target
-/// then runs at the widest tile that fits all device budgets. Remote stages,
-/// an explicit pipeline or coordinator width, Flash and other backends keep
-/// the 16-row frame. The caller checks that one itself, and its error reaches
-/// the user.
-pub(super) fn choose(candidate: bool, mut fits: impl FnMut(usize) -> bool) -> usize {
-    const FRAME: usize = 16;
-    if !candidate {
-        return FRAME;
+/// Only homogeneous, local Nano requests can change the rows seen by
+/// every layer. The coordinator and wire protocols have separate limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Local {
+    Frame,
+    Hip,
+    Cuda,
+}
+
+impl Local {
+    pub(super) fn policy(
+        family: Family,
+        standalone: bool,
+        stages: &[Stage],
+        draft: Option<&str>,
+    ) -> Self {
+        if !standalone || family != Family::Nano || stages.is_empty() {
+            return Self::Frame;
+        }
+        let backend = stages[0].device.backend.as_str();
+        if draft.is_some_and(|b| b != backend)
+            || !stages
+                .iter()
+                .flat_map(Stage::cards)
+                .all(|c| c.backend == backend)
+        {
+            return Self::Frame;
+        }
+        match backend {
+            "cuda" => Self::Cuda,
+            "hip" => Self::Hip,
+            _ => Self::Frame,
+        }
     }
-    [256, 128, 64]
+
+    pub(super) fn ceiling(self, tokens: usize) -> usize {
+        match self {
+            Self::Cuda => exchange_bounds::cuda_prompt_cap(tokens),
+            Self::Hip => 256,
+            Self::Frame => 16,
+        }
+    }
+}
+
+/// The caller checks the last candidate so its error reaches the user.
+pub(super) fn choose(ceiling: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    [512, 256, 128, 64]
         .into_iter()
-        .find(|&rows| fits(rows))
-        .unwrap_or(FRAME)
+        .find(|&rows| rows <= ceiling && fits(rows))
+        .unwrap_or(16)
 }
 
 #[derive(Clone, Copy)]
@@ -249,9 +285,86 @@ mod tests {
     #[test]
     fn automatic_rows_take_the_widest_tile_that_fits() {
         for (largest, want) in [(4096, 256), (255, 128), (64, 64), (63, 16), (0, 16)] {
-            assert_eq!(choose(true, |rows| rows <= largest), want);
+            assert_eq!(choose(256, |rows| rows <= largest), want);
         }
-        assert_eq!(choose(false, |_| unreachable!()), 16);
+        assert_eq!(choose(16, |_| unreachable!()), 16);
+    }
+
+    #[test]
+    fn local_cuda_width_is_bounded_by_prompt_and_budgets() {
+        for (tokens, want) in [
+            (1, 16),
+            (16, 16),
+            (17, 64),
+            (64, 64),
+            (65, 128),
+            (129, 256),
+            (256, 256),
+            (257, 512),
+            (512, 512),
+            (4097, 512),
+        ] {
+            assert_eq!(Local::Cuda.ceiling(tokens), want);
+            assert_eq!(Local::Hip.ceiling(tokens), 256);
+            assert_eq!(Local::Frame.ceiling(tokens), 16);
+        }
+        for (budget, want) in [(512, 512), (511, 256), (255, 128), (127, 64), (63, 16)] {
+            let mut checks = vec![];
+            assert_eq!(
+                choose(512, |n| {
+                    checks.push(n);
+                    n <= budget
+                }),
+                want
+            );
+            assert_eq!(
+                checks,
+                [512, 256, 128, 64]
+                    .into_iter()
+                    .filter(|&n| n >= want)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn cuda_automatic_width_requires_local_nano_on_one_backend() {
+        let card =
+            |backend: &str| json!({"backend":backend,"index":0,"product":"gpu","budget_mib":16000});
+        let stage = |owner: &str, helper: &str| -> Stage {
+            serde_json::from_value(json!({"first":0,"end":40,"device":card(owner),
+                "helpers":[{"device":card(helper),"blocks":{}}]}))
+            .unwrap()
+        };
+        let policy = |family, standalone, target: Stage, draft: Option<&str>| {
+            Local::policy(family, standalone, &[target], draft)
+        };
+        let cuda = || stage("cuda", "cuda");
+        for draft in [None, Some("cuda")] {
+            assert_eq!(policy(Family::Nano, true, cuda(), draft), Local::Cuda);
+            assert_eq!(policy(Family::Nano, false, cuda(), draft), Local::Frame);
+            assert_eq!(policy(Family::Flash, true, cuda(), draft), Local::Frame);
+            assert_eq!(
+                policy(Family::Nano, true, stage("cuda", "hip"), draft),
+                Local::Frame
+            );
+        }
+        assert_eq!(
+            policy(Family::Nano, true, cuda(), Some("hip")),
+            Local::Frame
+        );
+        assert_eq!(
+            policy(Family::Nano, true, stage("hip", "hip"), Some("hip")),
+            Local::Hip
+        );
+        assert_eq!(
+            policy(Family::Nano, true, stage("intel", "intel"), None),
+            Local::Frame
+        );
+        assert_eq!(
+            Local::policy(Family::Nano, true, &[cuda(), stage("hip", "hip")], None),
+            Local::Frame
+        );
     }
 
     #[test]
@@ -269,7 +382,7 @@ mod tests {
         // The helper needs 20 GiB at 128 rows and 24 GiB at 256. 28 are free.
         let target = |rows: usize| vec![vec![gib(1), gib(if rows == 256 { 24 } else { 20 })]];
         let choose = |d: &crate::stage::draft::speculate::Options| {
-            choose(true, |rows| {
+            choose(256, |rows| {
                 d.beside(&stages, &target(rows), gib(28)).is_ok()
             })
         };

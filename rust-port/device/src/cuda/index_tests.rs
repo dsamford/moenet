@@ -1,6 +1,55 @@
 use super::*;
 
 #[test]
+fn mixer16_pairs_only_complete_nano_and_flash_grids() {
+    use vocab_bounds::mixer16;
+    for k in [3072, 5632] {
+        for rows in 0..=4097u32 {
+            // Each piece rounds to a separate tile. Even a batch with
+            // an even group count can contain a partial 16-row tail.
+            let rank = 74; // Nano attention (64 + 4 + 4 + 2).
+            let groups = rank * rows.div_ceil(8);
+            let paired = rows != 0 && rows.is_multiple_of(16);
+            assert_eq!(
+                mixer16(rows, k, groups),
+                paired.then_some(rank * (rows / 16))
+            );
+        }
+    }
+    for k in [0, 768, 3040, 3104, 4096, 5600, 5664, u32::MAX] {
+        assert_eq!(mixer16(16, k, 2), None);
+    }
+    for groups in [0, 1, 3, 12_582_914, u32::MAX] {
+        assert_eq!(mixer16(16, 3072, groups), None);
+    }
+}
+
+#[test]
+fn mixer16_activation_indices_match_the_two_original_batches() {
+    for blocks in [96usize, 176] {
+        for batch in [0usize, 1, 31, 255] {
+            for lane in 0..32 {
+                let g = lane / 4;
+                let part = lane % 4;
+                let code = (batch * 16 + g) * blocks * 8 + part;
+                let scale = (batch * 16 + part * 2) * blocks;
+                for half in 0..2 {
+                    let old_batch = batch * 2 + half;
+                    for b in 0..blocks {
+                        let c = code + b * 8 + half * 64 * blocks;
+                        let s = scale + b + half * 8 * blocks;
+                        assert_eq!(c, ((old_batch * 8 + g) * blocks + b) * 8 + part);
+                        assert_eq!(s, (old_batch * 8 + part * 2) * blocks + b);
+                        assert!(c + 4 < (batch + 1) * 16 * blocks * 8);
+                        assert!(s + blocks < (batch + 1) * 16 * blocks);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn vocab16_grid_is_exact_and_each_output_has_one_writer() {
     let mut p = [0u32; 16];
     p[4..8].copy_from_slice(&[3072, 262144, 262144, 8]);

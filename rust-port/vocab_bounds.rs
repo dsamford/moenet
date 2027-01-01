@@ -1,8 +1,44 @@
-//! CUDA Q8 vocabulary head for exactly 16 dense rows. The executable guard
-//! is shared with the host dispatch. Address lemmas model matrix_vocab16.
+//! CUDA Q8 vocabulary and mixer fragments shared across 16 dense rows.
+//! Executable guards are shared with the host dispatch.
 use vstd::prelude::*;
 
 verus! {
+
+/// Pair consecutive eight-row grids. Only Nano and Flash mixer K values
+/// are supported. The caller computes groups by summing per-piece grids.
+pub fn mixer16(rows:u32,k:u32,groups:u32) -> (out:Option<u32>)
+    ensures
+        out.is_some() == (16<=rows<=4096 && rows%16==0 && (k==3072 || k==5632)
+            && 2<=groups<=12582912 && groups%2==0),
+        out.is_some() ==> ({
+            &&& 1<=out.unwrap()<=6291456
+            &&& 2*out.unwrap()==groups
+            &&& rows/16*2==(rows+7)/8
+            &&& k/32==96 || k/32==176
+            &&& (k/32)%4==0
+        }),
+{
+    if rows<16 || rows>4096 || rows%16!=0 || (k!=3072 && k!=5632)
+        || groups<2 || groups>12582912 || groups%2!=0 {
+        return None;
+    }
+    Some(groups/2)
+}
+
+/// Each half is one original mixer batch. Every old batch has a unique
+/// new batch and half. Column and descriptor ownership stay unchanged.
+pub proof fn paired_mixer_batch(rows:int,old:int,part:int,reg:int)
+    requires 16<=rows<=4096, rows%16==0, 0<=old<(rows+7)/8,
+        0<=part<4, 0<=reg<4,
+    ensures ({
+        let batch=old/2;
+        let half=old%2;
+        let row=batch*16+half*8+part*2+reg%2;
+        &&& 0<=batch<rows/16 && 0<=half<2
+        &&& row==old*8+part*2+reg%2 && 0<=row<rows
+        &&& row/16==batch && row%16/8==half
+    }),
+{}
 
 /// The packed weight bank is [16384, K/32, 136] in u32 words. Both
 /// supported K values permit a four-block loop with no padding.

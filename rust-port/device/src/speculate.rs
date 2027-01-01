@@ -32,6 +32,14 @@ pub(crate) struct Coordinator {
 
 impl Options {
     fn plan(&self, family: Family, capacity: usize, tile: u32) -> Result<Plan> {
+        // The generator also checks the target placement. Validate the draft
+        // here so pricing and loading agree before either graph is allocated.
+        let wide = tile == 512 && family == Family::Nano && self.backend() == "cuda";
+        if !(1..=7).contains(&self.depth) || !(wide || matches!(tile, 16 | 64 | 128 | 256)) {
+            return Err(
+                "use depth 1..7 and 16/64/128/256 target rows (512 on local CUDA Nano)".into(),
+            );
+        }
         let mut p = Plan {
             family: String::new(),
             strategy: self.strategy,
@@ -116,9 +124,6 @@ impl Coordinator {
         capacity: usize,
         tile: u32,
     ) -> Result<Self> {
-        if !(1..=7).contains(&o.depth) || !matches!(tile, 16 | 64 | 128 | 256) {
-            return Err("use depth 1..7 and 16/64/128/256 target rows".into());
-        }
         let p = o.plan(family, capacity, tile)?;
         let active = if p.strategy == Strategy::Dflash2 {
             for s in stages {
@@ -187,7 +192,10 @@ impl Coordinator {
         pending: u32,
         remaining: usize,
     ) -> Result<Vec<u32>> {
-        let (pos, _, _) = self.active.cursor();
+        let (pos, limit, _) = self.active.cursor();
+        if tokens.is_empty() || tokens.len() > limit as usize {
+            return Err("draft exceeds current commit limit".into());
+        }
         if stages
             .iter()
             .any(|s| s.window.end as usize != pos as usize + tokens.len())
@@ -257,7 +265,7 @@ pub(crate) fn combine(
     n: usize,
     last: &[f32],
 ) -> Result<Vec<f32>> {
-    if n == 0 || n > 256 || last.len() != n * 3072 {
+    if n == 0 || n > 512 || last.len() != n * 3072 {
         return Err("invalid final readout".into());
     }
     let mut states = vec![f32::NAN; n * dflash::FEATURES];
@@ -332,15 +340,84 @@ fn assemble_taps_across_stages_and_discard_rejected_rows() {
 }
 
 #[test]
+fn only_nano_cuda_drafts_price_512_prompt_rows() -> Result<()> {
+    for backend in ["cuda", "hip", "intel", "metal"] {
+        let mut options: Options = serde_json::from_value(json!({
+            "device":{"backend":backend,"index":0,"budget_mib":6144,"product":"test"},
+            "depth":3,"checkpoint":"mtp","dflash2":"dflash"
+        }))
+        .unwrap();
+        for strategy in [Strategy::Dflash2, Strategy::Mtp] {
+            options.strategy = strategy;
+            let p = options.plan(Family::Nano, 8192, 256)?;
+            assert_eq!(p.strategy, strategy);
+            assert_eq!(p.prompt_rows, 256);
+            let wide = options.plan(Family::Nano, 8192, 512);
+            assert_eq!(wide.is_ok(), backend == "cuda");
+            if let Ok(p) = wide {
+                assert_eq!(p.strategy, strategy);
+                assert_eq!(p.prompt_rows, 512);
+                assert_eq!(p.pipeline, None);
+            }
+            assert!(options.plan(Family::Flash, 8192, 512).is_err());
+            for n in [257, 511, 513, 1024] {
+                assert!(options.plan(Family::Nano, 8192, n).is_err());
+            }
+        }
+        for depth in [0, 8] {
+            options.depth = depth;
+            assert!(options.plan(Family::Nano, 8192, 512).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn local_dflash_commit_spans_32_frames_then_closes_on_proposal() -> Result<()> {
+    // Cross the 2048-position cache wrap. Check the four taps and terminal
+    // readout on both sides of the old 256-row boundary, in reversed tap order.
+    let pos = 1792;
+    let taps = BLOCKS.into_iter().rev().map(|b| {
+        let mut data = Vec::with_capacity(512 * 3072);
+        for i in 0..512 {
+            data.extend(std::iter::repeat_n((b * 512 + i) as f32, 3072));
+        }
+        (b, pos, data)
+    });
+    let last = vec![-1.; 512 * 3072];
+    let states = combine(taps, pos, 512, &last)?;
+    assert_eq!(states.len(), 512 * dflash::FEATURES);
+    for (i, row) in states.chunks_exact(dflash::FEATURES).enumerate() {
+        for (j, b) in BLOCKS.into_iter().enumerate() {
+            assert_eq!(row[j * 3072], (b * 512 + i) as f32);
+        }
+        assert_eq!(row.last(), Some(&-1.));
+    }
+    let mut r = Round {
+        tokens: vec![42; 512],
+        states,
+        pending: 17,
+        depth: 0,
+    };
+    assert_eq!(r.advance(1792, dflash::FEATURES, 4096, 512)?, (2304, 512));
+    r.depth = 7;
+    assert_eq!(r.advance(3576, dflash::FEATURES, 4096, 512)?, (4088, ROWS));
+    assert!(r.advance(3577, dflash::FEATURES, 4096, 512).is_err());
+    assert!(r.advance(0, dflash::FEATURES, 4096, 256).is_err());
+    assert!(r.end(0, dflash::FEATURES, 4096).is_err());
+    Ok(())
+}
+
+#[test]
 fn a_checkpoint_is_authenticated_once_for_all_widths() -> Result<()> {
     let (mut slot, mut reads) = (None, 0);
-    for _width in [256, 128, 64, 16] {
+    for _width in [512, 256, 128, 64, 16] {
         *once(&mut slot, || {
             reads += 1;
             Ok(0)
         })? += 1;
     }
-    assert_eq!((slot.take(), reads), (Some(4), 1));
+    assert_eq!((slot.take(), reads), (Some(5), 1));
     // A refused file is not kept.
     assert!(once(&mut slot, || Err("untrusted".into())).is_err());
     assert!(slot.is_none());

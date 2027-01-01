@@ -483,6 +483,31 @@ fn check_uploads() {
 
 fn check_exchange() {
     use exchange_bounds::{draft_window, packet_span};
+    for n in 0usize..=1025 {
+        let cap = [16usize,64,128,256,512].into_iter().find(|&w| w>=n).unwrap_or(512);
+        assert_eq!(exchange_bounds::cuda_prompt_cap(n),cap);
+    }
+    for room in [0u64,1,1<<33,u64::MAX] {
+        for draft in [0u64,1,1<<32,u64::MAX] {
+            for target in [0u64,1,1<<32,u64::MAX] {
+                assert_eq!(exchange_bounds::shared_target_room(room,draft,target),
+                    u128::from(target)+u128::from(draft)<=u128::from(room));
+            }
+        }
+    }
+    for limit in [16u32,64,128,256,511,512,513,1024] {
+        for rows in [0u32,1,15,16,17,255,256,257,511,512,513,u32::MAX] {
+            for pos in [0u32,3576,3577,3584,4095,4096,u32::MAX] {
+                let valid = matches!(limit,16|64|128|256|512) && rows>0 && rows<=limit;
+                let end = u64::from(pos)+u64::from(rows);
+                assert_eq!(exchange_bounds::draft_commit(pos,rows,7,4096,limit),
+                    (valid && end+7<=4096).then_some(end as u32));
+                assert_eq!(exchange_bounds::dflash_commit(pos,rows,7,4096,limit),
+                    (valid && end+8<=4096).then_some(end as u32));
+                assert_eq!(exchange_bounds::commit_cut(rows),rows-rows%16);
+            }
+        }
+    }
     // Recompute the bounds with wider integers, including invalid edges.
     for jobs in [0u32,1,2,10,160,5120,40959,40960,40961,u32::MAX] {
         for active in [0,1,2,10,159,160,40960,jobs.saturating_sub(1),jobs,jobs.saturating_add(1),u32::MAX] {
@@ -608,6 +633,9 @@ fn check_cuda_bundle() {
     use cuda_matrix_bounds::{bundle, router_writer};
     let gpu = include_str!("device/bundle.rs").split_whitespace().collect::<String>();
     assert!(gpu.contains("piece!(8);piece!(12);piece!(16);piece!(20);piece!(24);piece!(28);"));
+    assert!(gpu.contains("letrow=batch*16+part*2;"));
+    assert!(gpu.contains("write(out,lower);write(out+8*stride,upper);"));
+    assert!(gpu.contains("letc=c+8*blocks*8;lets=s+8*blocks;"));
     let mut cells = 0;
     for (h,a) in [(24,4096),(40,8192)] {
         let recurrent = [h*128,h*384,h*192,h*64,h,h*3];
@@ -624,11 +652,18 @@ fn check_cuda_bundle() {
             }
             assert_eq!(bundle(ns,rank),None);
             assert_eq!(bundle(ns,u32::MAX),None);
-            for rows in (1..=16u32).chain([17,127,128,129,2048,4095,4096]) {
+            for rows in (1..=16u32).chain([17,32,127,128,129,256,512,1024,2048,4095,4096]) {
                 let grid = ns.iter().map(|&n|matrix_bounds::matrix_grid(n,rows,0,64,128).unwrap())
                     .sum::<u32>();
                 assert_eq!(grid,rank*rows.div_ceil(8));
-                if rows>16 {
+                let k=if h==24 {3072} else {5632};
+                let paired=vocab_bounds::mixer16(rows,k,grid);
+                assert_eq!(paired,(rows%16==0).then_some(rank*(rows/16)));
+                if let Some(groups)=paired {
+                    assert_eq!((groups-1)/rank,(rows-1)/16);
+                    assert_eq!((groups-1)%rank,(grid-1)%rank);
+                }
+                if rows>32 {
                     // Check first and last groups at prompt scale without
                     // allocating an entire output matrix for each case.
                     assert_eq!(bundle(ns,(grid-1)%rank),Some((ns.len()-1,(ns[ns.len()-1]-1)/64)));
@@ -648,6 +683,17 @@ fn check_cuda_bundle() {
                         let col=start+tid%32/4;
                         assert!(col<n);
                         let row=block/rank*8+tid%4*2;
+                        if let Some(groups)=paired {
+                            // Invert the paired grid for each original CTA.
+                            // Verify the descriptor, tile and writer row before
+                            // the ordinary output stride and uniqueness checks.
+                            let half=block/rank%2;
+                            let group=block/rank/2*rank+block%rank;
+                            assert!(group<groups);
+                            assert_eq!(bundle(ns,group%rank),Some((i,tile)));
+                            assert_eq!(row,group/rank*16+tid%4*2+half*8);
+                            assert!(row+1<rows);
+                        }
                         for r in [row,row+1].into_iter().filter(|&r|r<rows) {
                             for c in [col,col+8].into_iter().filter(|&c|c<n) {
                                 let index=(base+r*stride+c) as usize;

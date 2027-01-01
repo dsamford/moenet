@@ -166,6 +166,30 @@ pub proof fn pick_coverage(rows:int, word:int)
     }),
 {}
 
+/// A local CUDA prompt never needs a tile larger than the smallest supported
+/// width covering the input. Longer prompts are split by the generator.
+pub fn cuda_prompt_cap(tokens:usize) -> (width:usize)
+    ensures
+        width==16 || width==64 || width==128 || width==256 || width==512,
+        tokens<=512 ==> tokens<=width,
+        tokens>512 ==> width==512,
+        width>16 ==> tokens>16,
+        width>64 ==> tokens>64,
+        width>128 ==> tokens>128,
+        width>256 ==> tokens>256,
+{
+    if tokens<=16 {16} else if tokens<=64 {64} else if tokens<=128 {128}
+    else if tokens<=256 {256} else {512}
+}
+
+/// Price the target and the draft together without adding two u64 sizes.
+/// The caller has already removed the device headroom from room.
+pub fn shared_target_room(room:u64, draft:u64, target:u64) -> (fits:bool)
+    ensures fits == (target + draft <= room),
+{
+    draft <= room && target <= room-draft
+}
+
 /// The committed end excludes every speculative row. Check pos before
 /// subtraction so even a hostile u32 position cannot wrap.
 #[inline]
@@ -184,11 +208,11 @@ pub fn draft_window(pos:u32, rows:u32, depth:u32, capacity:u32) -> (out:Option<u
 #[allow(clippy::manual_range_contains)]
 pub fn draft_commit(pos:u32, rows:u32, depth:u32, capacity:u32, limit:u32) -> (out:Option<u32>)
     ensures
-        out.is_some() == ((limit==16 || limit==64 || limit==128 || limit==256) &&
+        out.is_some() == ((limit==16 || limit==64 || limit==128 || limit==256 || limit==512) &&
             4096 <= capacity <= 1048576 && 1 <= rows <= limit && depth <= 7 && pos + rows + depth <= capacity),
         out.is_some() ==> pos < out.unwrap() == pos + rows <= capacity - depth,
 {
-    if limit!=16 && limit!=64 && limit!=128 && limit!=256 {return None;}
+    if limit!=16 && limit!=64 && limit!=128 && limit!=256 && limit!=512 {return None;}
     if capacity < 4096 || capacity > 1048576 || rows == 0 || rows > limit || depth > 7 || pos > capacity || rows + depth > capacity - pos {
         return None;
     }
@@ -258,7 +282,7 @@ pub proof fn column_copy<T>(a:Seq<T>, b:Seq<T>, i:int)
 #[allow(clippy::manual_range_contains)]
 pub fn dflash_commit(pos:u32, rows:u32, depth:u32, capacity:u32, limit:u32) -> (out:Option<u32>)
     ensures
-        out.is_some() == ((limit==16 || limit==64 || limit==128 || limit==256) &&
+        out.is_some() == ((limit==16 || limit==64 || limit==128 || limit==256 || limit==512) &&
             4096 <= capacity <= 1048576 && 1 <= rows <= limit && depth <= 15 &&
             pos + rows + depth + (if depth>0 {1int} else {0int}) <= capacity),
         out.is_some() ==> pos < out.unwrap() == pos + rows <= capacity,
@@ -293,6 +317,7 @@ pub fn commit_cut(rows:u32) -> (full:u32)
         full%16==0,
         rows-full==rows%16,
         rows<=256 ==> full<=256,
+        rows<=512 ==> full<=512 && full/16<=32,
 {
     rows/16*16
 }
@@ -302,7 +327,7 @@ pub fn commit_cut(rows:u32) -> (full:u32)
 /// every later input consumes the preceding target state in the same batch.
 pub proof fn carry<T>(history:Seq<T>, target:Seq<T>, seed:T, row:int)
     requires
-        0 <= row < target.len() <= 256, history.len() + target.len() <= 1048576,
+        0 <= row < target.len() <= 512, history.len() + target.len() <= 1048576,
     ensures ({
         let pos = history.len() as int;
         let all = history + target;

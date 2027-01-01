@@ -1,6 +1,6 @@
 # Wide Nano prompts and Flash border replay
 
-Keep **16 rows per network frame**. Coordinator width, worker join limit, frame credits, expert residency and speculative depth are independent controls. The wider Nano paths and Flash border worker are opt-in. This report covers the local Rust changes against the integrated CUDA fork at `03ee533955bb55d32d9f379b634e161b61318377`, including #74 and #31. The unpatched Rust tree is identical there, on merged main at `da5ac22` and on `ae7f8fd`. Use [the R9700 handoff](R9700-HANDOFF.md) for separate AMD test requirements.
+Keep **16 rows per network frame**. Coordinator width, worker join limit, frame credits, expert residency and speculative depth are independent controls. Wide coordinator frames and the Flash border worker are opt-in. The historical coordinator comparisons below used the integrated CUDA fork at `03ee533955bb55d32d9f379b634e161b61318377`, including #74 and #31. Use [the R9700 handoff](R9700-HANDOFF.md) for separate AMD test requirements.
 
 ## Widths and state
 
@@ -11,7 +11,25 @@ Keep **16 rows per network frame**. Coordinator width, worker join limit, frame 
 | 128 | `128` | 8 |
 | 256 | `256` | 16 |
 
-**Local prompts without a tile.** Leave out `plan.tile`, `pipeline` and `MOENET_COORDINATOR_ROWS` in a `generate` request, and the target picks its own prompt width. If all blocks are on local HIP devices, every block runs 256 rows at a time, or 128, 64 or 16 if the device budgets don't admit more. If 16 rows don't fit either, the request ends before anything is loaded. The draft model is priced at the same width, DFlash2 with its copies of the target's embedding and head. If the draft shares a card with the target or one of its helpers, its whole budget must stay free after the target has loaded. The log names every refused width and its reason (`prompt_rows_refused,N,...`) and the choice (`prompt_rows,N,automatic`). The report has `batchRows` and `batchRowsAutomatic`. Remote stages, Flash and other backends get 16. An explicit `tile` is never changed: `256` selects the same path on any backend. This differs from the setting below, which widens only blocks 0–2 and 38–39.
+### Automatic local Nano prefill
+
+Omit `plan.tile`, `pipeline` and `MOENET_COORDINATOR_ROWS` in a local `generate` request. All target blocks, helpers and any drafter must use the same backend. The selected width applies to all 40 target blocks.
+
+| Placement | Widths tried in order |
+|---|---|
+| All CUDA | 512, 256, 128, 64, 16 |
+| All HIP | 256, 128, 64, 16 |
+| Other or mixed backends, Flash, remote or explicitly pipelined | 16-row base frame |
+
+CUDA starts at the smallest supported width covering a short prompt. For example, 65 tokens start at 128. Each CUDA owner and helper is limited to its declared budget and current free memory less 2 GiB. An unavailable CUDA memory reading fails admission. The engine checks the card again when it opens. The estimates include the vocabulary head, expert residency and helper assignments. On a shared card the entire draft budget must remain available after the target loads. The draft must also fit that budget. DFlash2 includes its embedding and head copies and processes the confirmed readouts in 16-row steps. MTP prices its prompt scratch at the candidate width. A first proposal closes wide commits even after rollback.
+
+Rejected candidates emit `prompt_rows_refused,N,reason`. If 16 fails, the request ends before model upload. A successful selection emits `prompt_rows,N,automatic` and reports `batchRows`, `batchRowsAutomatic` and `coordinatorRows`. An explicit positive tile is honored or rejected. Only local CUDA Nano accepts 512-row draft commits. Never use 512 as a coordinator override.
+
+For a parity audit, set `MOENET_PREFIX_CHECK` to the exact prompt length and request `return_completion:true`. Run the same checkpoint, prompt and stage on one card with no draft, DFlash2 and MTP. For each strategy collect explicit 16, 256, 512 and automatic 512. Check the 12 request, result and stderr triples with `node rust-port/tests/native/cuda-prefill.mjs REQUEST RESULT LOG ...`. The verifier compares checkpoint and retained-logit hashes, completion IDs, actual target widths and speculative accounting. It accepts explicit controls from before automatic selection.
+
+Time separate requests without the prefix audit. Optional `MOENET_GPU_TIMING=1` adds `prefill_tiles_ns` entries of the form `[position, rows, start_ns, duration_ns]`. Start times are relative to request setup. Durations include the target and any draft commit made in the prompt loop. The first decode round commits the last prompt tile, so compare total prefill plus decode time as well as prompt rate.
+
+### Coordinator overrides
 
 **Overlapped local prompts.** `MOENET_LOCAL_OVERLAP=1` lets every card work on its own prompt tile at the same time. Without it the cards take turns. It needs at least two local stages, `"transfer":"staged"`, and the same width in the coordinator and the target (no `MOENET_COORDINATOR_ROWS`). Each stage starts its next tile as soon as its own result has left the card, so it can be at most one tile ahead of the next stage. Tile boundaries stay the same, and so do the bits. DFlash2 is supported: the last 2,048 prompt rows, which fill its window, go through the usual path. MTP needs every prompt row and refuses the setting. The log has `overlap_ms,total,T,waited_per_stage,[...]`, the milliseconds the coordinator waited for each card. A much longer wait for one card means that it is the slowest, so move a block away from it. `prompt_ids` in a `generate` request takes exact token IDs instead of `prompt`.
 

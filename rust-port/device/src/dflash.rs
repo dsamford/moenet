@@ -358,7 +358,7 @@ impl Session {
             return Err("unsupported target encoding for Nano DFlash2".into());
         }
 
-        // Bound the scratch by a single frame even for 256-wide commits
+        // Bound the scratch by a single frame even for 512-wide commits
         // and million-position histories. Reuse transient MTP buffers.
         let Memory {
             arena,
@@ -443,7 +443,7 @@ impl Session {
         let ctx = &mut self.ctx;
         let s = ctx.s;
         let mut pos = self.pos;
-        for chunk in states.chunks(16 * FEATURES) {
+        for chunk in states.chunks(ROWS as usize * FEATURES) {
             lifetime::boundary()?;
             let rows = (chunk.len() / FEATURES) as u32;
             ctx.gpu
