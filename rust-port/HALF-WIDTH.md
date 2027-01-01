@@ -1,6 +1,6 @@
 # Two HIP cards, half of every Nano block each
 
-`half_width` is an opt-in layout for two R9700s. Both cards run every block of a stage together. It halves the weight memory per card. On seven blocks it took 4% less time than one card at one row, 12% less at four and about 20% less at 16. It changes the rounding of some sums, and **no quality test has been run yet**. Without the option, nothing changes.
+`half_width` is an opt-in layout for two R9700s. Both cards run every block of a stage together. It halves the weight memory per card. On seven blocks it took 4% less time than one card at one row, 12% less at four and about 20% less at 16. It changes the rounding of some sums. Together with `fold`, `halves` and `online,precise` it passed 840 questions ([below](#layout)). **Other combinations and long documents haven't been tested.** Without the option, nothing changes.
 
 ## Use
 
@@ -35,7 +35,7 @@ With `halves` in `MOENET_GFX1201` each card also keeps its own half in its arena
 
 `online,precise` computes attention in one launch here too, if it is asked for. Its usual kernel needs a multiple of 16 heads, and a card has 8 of Nano's 16. So `amd_attn_half` takes one row per group, and each matrix instruction carries the large and the small parts of 8 heads side by side. Batches of up to 1,024 rows have run on the CPU stand-in, with every access inside its buffer and the same bytes as batches of 16; larger ones keep the older kernels. It changes the last bits, so it stays off by default.
 
-An earlier build passed 840 questions with two seeds each: the split with `fold`, `halves` and `online,precise` got 90.42% right, whole blocks per card with the default kernels 90.71%. The difference is −0.30 points, 95% interval −1.31 to +0.71, limit −2. The prompts were short, about 120 tokens. Long documents haven't been tested in this layout.
+An earlier build passed 840 questions with two seeds each: the split with `fold`, `halves` and `online,precise` got 90.42% right, whole blocks per card with the default kernels 90.71%. The difference is −0.30 points, 95% interval −1.31 to +0.71, limit −2. The prompts were short, about 120 tokens. `amd_attn_half` has been rewritten since. The new one isn't the same machine code, but its output was equal in all tests: on cards, blocks 3–9 with 4,096 rows in batches of 1, 4 and 16, and 32 chat prompts with MTP; on the stand-in, batches of 128, 256 and 512 rows. Long documents haven't been tested in this layout.
 
 Both together, switched from batch to batch in one process on blocks 3–9, with equal output:
 
@@ -79,7 +79,7 @@ Nano blocks 3–9, calibrated Q8_0 trunk, MXFP4 experts, 4,096 recorded rows. Tw
 ## Before any wider use
 
 1. Time it with `wide`, `ahead` and `many`.
-2. Run the paired 840-question comparison that the [handoff](R9700-HANDOFF.md) requires. The lower 95% bound must be above −2 percentage points.
+2. Run long documents. The paired 840-question comparison that the [handoff](R9700-HANDOFF.md) requires has passed for `fold`, `halves` and `online,precise` together.
 3. Keep the exact layouts selectable.
 
 ## Checked so far
