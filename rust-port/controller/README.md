@@ -99,7 +99,7 @@ Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is th
  "required":["CODE"]}
 ```
 
-`serve` is the engine's own configuration, with one stage for all 40 blocks and without `remote`. `layers_mib` is the memory on this card for routed layers. `network` is `wan` (8-bit values between machines) or `lan` (32-bit values). Workers in `required` have to take part. Others are used if that helps.
+`serve` is the engine's own configuration, with one stage for all 40 blocks and without `remote`. `layers_mib` is the memory on this card for routed layers. `network` is `wan` (8-bit values between machines) or `lan` (32-bit values). Workers in `required` have to take part. Others are used if that helps. If `serve.draft` names no `strategy`, a DFlash2 file is used before an MTP checkpoint, on both sides of each link.
 
 1. The program asks each waiting worker for its offer, and measures round trip and speed with about 4 MB in each direction.
 2. It looks for the chain with the best mix of prompt and answer speed. Which layers fit is calculated, not estimated: each engine says so for its own card, for every context and every first layer. `moenet-gpu reach` reads only the header of the model file for that.

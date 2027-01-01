@@ -62,8 +62,12 @@ const DOUBT: Duration = Duration::from_secs(10 * 60);
 
 impl Session {
     fn open(path: &Path) -> Result<Self> {
-        let s: Self = state::load(path)?;
+        let mut s: Self = state::load(path)?;
         s.engine.check()?;
+        if let Some(name) = drafter(&s.serve["draft"])? {
+            // The engine and the workers' links have to agree on it.
+            s.serve["draft"]["strategy"] = name.into();
+        }
         s.layer_ms.check()?;
         offer::check_timeout(s.timeout_ms)?;
         for id in &s.required {
@@ -112,6 +116,27 @@ impl Session {
         let c = self.serve["plan"]["capacity"].as_u64().and_then(|c| c.try_into().ok());
         c.ok_or_else(|| "`serve.plan` has no capacity".into())
     }
+}
+
+/// The engine's rule for its drafter, applied once. Without a strategy, a
+/// DFlash2 file counts before the MTP checkpoint.
+fn drafter(draft: &Value) -> Result<Option<&'static str>> {
+    if draft.is_null() {
+        return Ok(None);
+    }
+    let named = |key: &str| draft[key].as_str().map(Path::new);
+    let name = match draft.get("strategy").map_or(Some("auto"), Value::as_str) {
+        Some("auto") if draft["dflash2"].is_null() => "mtp",
+        Some("auto" | "dflash2") => "dflash2",
+        Some("mtp") => "mtp",
+        _ => return Err("`serve.draft` needs the strategy auto, dflash2 or mtp".into()),
+    };
+    let file = named(if name == "mtp" { "checkpoint" } else { "dflash2" });
+    // Without a file, the drafter is a part of the target's own file.
+    if file.is_some_and(|f| !f.is_file()) {
+        return Err(format!("the file of the {name} drafter is missing").into());
+    }
+    Ok(Some(name))
 }
 
 #[derive(Clone)]
@@ -509,4 +534,27 @@ fn a_worker_is_doubted_after_two_failures() {
     d.add("a", 1);
     d.add("b", 2);
     assert!(d.about("a") && d.about("b"));
+}
+
+#[test]
+fn the_drafter_is_resolved_once() {
+    let here = std::env::current_exe().unwrap();
+    let name = |v: Value| drafter(&v).map_err(|e| e.to_string());
+    assert_eq!(name(Value::Null), Ok(None));
+    for strategy in [None, Some("auto"), Some("dflash2"), Some("mtp")] {
+        for file in [false, true] {
+            let mut v = json!({"checkpoint": here});
+            if let Some(s) = strategy {
+                v["strategy"] = s.into();
+            }
+            if file {
+                v["dflash2"] = json!(here);
+            }
+            let dflash2 = strategy == Some("dflash2") || file && strategy != Some("mtp");
+            assert_eq!(name(v), Ok(Some(if dflash2 { "dflash2" } else { "mtp" })));
+        }
+    }
+    for bad in [json!({"strategy": "x"}), json!({"strategy": 1}), json!({"dflash2": "/missing"}), json!({"checkpoint": "/missing"})] {
+        assert!(name(bad).is_err());
+    }
 }
