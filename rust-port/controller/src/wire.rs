@@ -11,6 +11,8 @@ use tokio::{
 
 pub const ENROL: &[u8] = b"moenet-enrol/2";
 pub const PEER: &[u8] = b"moenet-peer/1";
+/// Takes a member of an older enrolment over, see former.rs.
+pub const UPGRADE: &[u8] = b"moenet-upgrade/1";
 pub const TUNNEL: &[u8] = b"moenet-tunnel/3";
 
 /// Version of messages and files. The algorithms are `crypto::SUITE`.
@@ -176,6 +178,30 @@ pub struct Answer {
 pub struct Granted {
     pub ca: String,
     pub certificate: String,
+}
+
+/// The answer to a member of an older enrolment: a new certificate and the
+/// coordinator's new pin, or a reason.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Move {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted: Option<Granted>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<NoMove>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum NoMove {
+    Revoked,
+    /// Another key has this member's place already.
+    Taken,
+    /// The owner has to say yes first.
+    Approval,
+    Failed,
 }
 
 /// "I have saved my files", first from the worker, then from the coordinator.

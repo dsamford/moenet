@@ -41,6 +41,9 @@ pub struct Link {
 pub const BUSY: &str = "this worker already runs a session";
 pub const AWAY: &str = "this worker isn't connected";
 pub const RENEWING: &str = "this worker has to renew its certificate first";
+/// Before the code of a worker whose part failed. `session` reads it in the
+/// engine's log, because engines differ in what they say themselves.
+pub const PART: &str = "moenet_part_failed,";
 /// A worker connects again after each session. All links of a chain have to
 /// meet, so each waits instead of failing at once.
 const WAIT: Duration = Duration::from_secs(30);
@@ -99,9 +102,10 @@ pub async fn run(path: &Path) -> Result<()> {
         }
     };
     let socket = tokio::select! {
-        s = open => s?,
+        s = open => s,
         _ = gone => return Err("the engine has ended".into()),
     };
     let timing = relay::Timing { idle, heartbeat: Some(heartbeat(idle)) };
-    relay::run(socket, stdin, io::stdout(), timing, None).await
+    let part = async { relay::run(socket?, stdin, io::stdout(), timing, None).await };
+    part.await.inspect_err(|e| eprintln!("{PART}{},{e}", link.worker))
 }

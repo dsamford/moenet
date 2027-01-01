@@ -1,5 +1,5 @@
 // A stand-in for the GPU engine, without model or card. It follows the
-// interface in README.md: probe, version, prefill and serve.
+// interface in README.md: probe, reach, version, prefill and serve.
 'use strict';
 const {createHash} = require('node:crypto');
 const {spawn} = require('node:child_process');
@@ -37,9 +37,13 @@ async function prefill(file) {
   if (a.mode) return require('./mock.cjs');
   appendFileSync('events', JSON.stringify({start: a}) + '\n');
   const {first, end, device} = a.stage;
+  // Like a damaged model file.
+  if (json('cards.json').broken === device.index) throw Error('invalid tensor');
+  assert.ok(a.tile_rows >= 16);
   assert.equal(a.prompt_tokens, 0);
   assert.equal(a.rows, 16);
   assert.ok(device.budget_mib > 0);
+  assert.equal(device.path, 'auto'); // without it, the engine takes its slow portable kernels
   process.stdout.write(Buffer.concat([words(0x33474452, count(first, end), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
     words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0), Buffer.from(a.dflash2_target_sha256, 'hex')]));
   const read = reader(process.stdin);
@@ -77,12 +81,12 @@ async function serve(file) {
     return {...r, p, ended, read: reader(p.stdout), seq: 0};
   });
   /** False if a worker isn't there. Nothing is sent twice. */
-  let up = false;
+  let up = false, served = false;
   const open = async () => {
     links = connect();
     for (const l of links) {
     const b = await l.read(88);
-    if (!b) { lost = l; return false; }
+    if (!b) { lost = l; if (!served) gone(l, 'no link'); return false; }
     assert.equal(b.readUInt32LE(4), count(l.first, l.end));
     assert.equal(b.readUInt32LE(8), plan.capacity);
     assert.equal(b.subarray(56).toString('hex'), plan.shards[0].sha256);
@@ -91,6 +95,7 @@ async function serve(file) {
   };
   const close = () => { up = false; for (const l of links) l.p.stdin.end(); return Promise.all(links.map(l => l.ended)); };
   if (!await open()) return fail('no worker');
+  served = true;
   console.error('serving,' + config.listen);
   const once = async rows => {
     for (let pos = 0; pos < 64; pos += rows) for (const l of links) {
@@ -142,6 +147,12 @@ if (command === 'probe') {
   const card = json('cards.json').cards[args[1]];
   if (!card || card.backend !== args[0]) process.exit(1);
   console.log(JSON.stringify({...card, architecture: 'none'}));
+} else if (command === 'reach') {
+  const q = JSON.parse(readFileSync(0, 'utf8'));
+  assert.ok(q.shards.every(isAbsolute) && q.rollback === 7);
+  const most = Math.max(Math.floor((q.stage.device.budget_mib - 1024) / 1700), 0);
+  const ends = ROUTED.map((_, l) => Math.min(l + most, 28));
+  console.log(JSON.stringify({reach: q.capacities.flatMap(capacity => q.rows.map(rows => ({capacity, rows, ends})))}));
 } else if (command === 'version') {
   const {session} = json('cards.json');
   if (!session) process.exit(1);

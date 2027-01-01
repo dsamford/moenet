@@ -2,7 +2,7 @@
 
 Joins computers for the Rust engine. The coordinator has one open port. Workers connect to it, so they need none. The owner of the coordinator approves every worker.
 
-**Fit for the internet on Linux, for a small group of machines that you know.** That is the result of a second AI agent, which reviewed the state of commit `f788679` in four rounds, with attacks. Its last round found no way in, but three faults: a worker whose certificate ended during a connection could still get work, and two ways in which a lost worker stopped a session for good. They are fixed since then, and it has checked the fixes.
+**Fit for the internet on Linux, for a small group of machines that you know.** That is the result of a second AI agent, which reviewed the state of commit `f788679` in four rounds, with attacks. Its last round found no way in, but three faults: a worker whose certificate ended during a connection could still get work, and two ways in which a lost worker stopped a session for good. It has checked the fixes for these since then. It also attacked the [upgrade of older enrolments](#from-the-older-moenet-program): no stranger got in, but somebody who was revoked could come back with an old approval. It has checked the fix. One case was left, two old approvals of the same person, and that is fixed and tested since then. `serve --upgrade no` switches that off.
 
 What nobody has done yet: a human cryptographer hasn't looked at it, it has never run on Windows, and no session has crossed the internet. It has carried real sessions of the whole Nano model between two Radeon AI PRO R9700 cards in one computer, over loopback, with the same tokens as a local run with 32-bit links. That worked with a simulated delay of 42 ms too.
 
@@ -57,6 +57,22 @@ The engine starts `moenet-net LINK.json` for a remote part, and uses its standar
  "state":"DIR","worker":"CODE","timeout_ms":60000}
 ```
 
+### From the older moenet program
+
+Workers that joined the Node program don't have to join again. Both sides use the folder that they used before:
+
+1. The coordinator's owner ends the older program, and starts `moenet-net serve` with the same `--state`, address and port. It says how many workers can move.
+2. Each worker's owner starts `moenet-net work` with the same `--state` as before. Usually nobody has to approve anything, and there is no pin to copy.
+
+Each worker gets new keys and a new code. `list` shows where it came from, with its old code and the day. The older files are only read, so the older program still works with them. Both can't run on one port at the same time.
+
+- This works until the old certificates end, 30 days after the older enrolment. Later, use `join`.
+- **It works once per worker.** If another computer already used the old key, the worker stops and says so, and so does the coordinator's log. If you didn't reinstall that worker, somebody has a copy of its old key. Revoke the new code, and let the worker join again in a new folder.
+- **Who was revoked or denied here doesn't come back with an old approval.** The program can't know which older approvals belong to the same person. So after the first `revoke` or `deny`, no older worker moves without your yes: `list` shows them under `older`, and `approve --worker OLD-CODE` lets one in. The same holds for an older worker with the name of one that joined here. `approve` counts until you revoke or deny somebody, or restart the program.
+- `revoke --worker OLD-CODE` shuts out an older worker that hasn't moved yet, for good. This is saved in the new folder. `revoke` and `deny` list who could still come that way.
+- A worker that was revoked in the older program can't move. If you revoke it there later, that counts here too, at its next login, before its next session and within a minute while it is connected. Revoking it here doesn't change the older files.
+- If you have no older workers left, start with `--upgrade no`.
+
 `peer_sha256` is the worker's `fingerprint` in `list`. Further commands are `deny`, `revoke`, `stop` and `why`, which says how a worker's last session ended. Revoking ends a running session at once, and the engine worker still finishes its current batch.
 
 ## Live plans
@@ -72,7 +88,7 @@ Instead of one fixed plan, a worker's owner can set limits, and the coordinator 
  "capacity":65536,"available_mib":8192,"layer_ms":{"prompt":0.8,"answer":0.6}}
 ```
 
-Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is the largest context that this worker accepts. `layer_ms` is optional: the time of one layer for 16 prompt rows, and for a short batch of an answer. The coordinator learns the product name, the usable memory, the context, these times and the SHA-256 values. It never learns paths or the PCI address.
+Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is the largest context that this worker accepts. `layer_ms` is optional: the time of one layer for 16 prompt rows, and for a short batch of an answer. Three more limits are optional and go to the engine, see [SERVICE.md](../SERVICE.md): `tile_rows` (512 here), `states_mib` and `chats_mib`. With `"chats_mib":0`, this worker keeps no waiting chats, and then no machine of the session does. The coordinator learns the product name, the usable memory, the context, these times, which layers fit, and the SHA-256 values. It never learns paths or the PCI address.
 
 **On the coordinator,** with `serve` running, `moenet-net session --state DIR --plan SESSION.json`:
 
@@ -86,10 +102,13 @@ Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is th
 `serve` is the engine's own configuration, with one stage for all 40 blocks and without `remote`. `layers_mib` is the memory on this card for routed layers. `network` is `wan` (8-bit values between machines) or `lan` (32-bit values). Workers in `required` have to take part. Others are used if that helps.
 
 1. The program asks each waiting worker for its offer, and measures round trip and speed with about 4 MB in each direction.
-2. It looks for the chain with the best mix of prompt and answer speed. Memory needs are estimates here. Each engine checks its own exactly, before it loads anything.
+2. It looks for the chain with the best mix of prompt and answer speed. Which layers fit is calculated, not estimated: each engine says so for its own card, for every context and every first layer. `moenet-gpu reach` reads only the header of the model file for that.
 3. It writes the engine's configuration and one link file per worker, and starts `moenet-gpu serve`. `moenet_serving,ADDRESS` means that all machines are ready.
-4. Each worker checks its part against the offer: same model, whole layers, a context that it allows, enough free memory now. Only then does it write the engine's start file.
-5. If a worker is lost, the running answer fails, and the engine keeps its own layers. For the next request it starts all links again. The program makes a new plan if the worker stays away for 30 s, or if it is back but the engine couldn't open its link for 30 s. That happens if its owner allows less now, or its card is full. If the new plan is a different one, the program ends the engine and starts it again. Otherwise it waits. An error of the old engine at that point is only a warning. Five failed starts in a row end it. No batch is sent twice.
+4. Each worker checks its part against the offer: same model, whole layers, a context that it allows, and layers that fit into the free memory now. Only then does it write the engine's start file.
+5. If a worker is lost, the running answer fails, and the engine keeps its own layers. For the next request it starts all links again. The program makes a new plan if the worker stays away for 30 s, or if it is back but the engine couldn't open its link for 30 s. That happens if its owner allows less now, or its card is full. If the new plan is a different one, the program ends the engine and starts it again. Otherwise it waits. An error of the old engine at that point is only a warning. Five failed starts in a row end it, and the message names the worker whose part failed. No batch is sent twice.
+6. A worker whose part failed twice within 10 minutes, for example because of a damaged file, is left out if the others can hold all layers. `moenet_doubt` in the log names it.
+
+If several people use one session, set `"share_beginnings":false` in `serve` and give each an `Authorization` header of its own. Otherwise the speed of an answer can show that somebody has sent the same text before.
 
 Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because a card may be working.
 
@@ -114,7 +133,7 @@ Not tried yet: a real internet connection, a limited bandwidth, more than one re
 | Cipher | AES-256-GCM with SHA-384 |
 | Codes, fingerprints, second proof | SHA-256 and HMAC-SHA-256 |
 
-There is no fallback. All of this is in [`src/crypto.rs`](src/crypto.rs). The enrolment record names the algorithms, and the protocol name and the folder `enrolment-2` carry the version. So other algorithms later mean a new enrolment, not a new program. Members of moenet's Node build have P-256 keys. Today this program can't take their enrolment over. That comes as the next change, without a new approval.
+There is no fallback, and one exception: the upgrade below accepts an old P-256 certificate once, to get a new one. All of this is in [`src/crypto.rs`](src/crypto.rs). The enrolment record names the algorithms, and the protocol name and the folder `enrolment-2` carry the version. So other algorithms later mean a new enrolment, not a new program.
 
 ### Enrolment and login, exactly
 
@@ -136,6 +155,16 @@ Two refusals are proven too: `connected` with `H(secret, "moenet-login/2 connect
 
 Proofs are compared in constant time. A proof from another connection, the other side or another step doesn't match. Revoking deletes the secret, and the same key can't enrol again.
 
+Upgrade, protocol `moenet-upgrade/1`, with the **old** P-256 certificates on both sides. Each side accepts only the exact certificate that it knows from the older enrolment, by its SHA-256 value, and only while it is valid. Key exchange and cipher are the same as everywhere. `c` and `w` are the SHA-256 values of these two certificates.
+
+1. Worker: a request as in an enrolment with its new key, the old name and cards, and an ML-DSA-65 signature with context `moenet-upgrade/1` over `X("EXPORTER-moenet-upgrade-request/1", c | w) | SHA-256(request)`.
+2. Coordinator: the new certificate, its authority and its new pin `C`, or a reason why not. It reads the older record again for this.
+3. From here on as in an enrolment from step 3, with `C` and the new `W`. Before the coordinator saves, it checks everything again.
+
+If the connection breaks, the worker starts again with the same new key. The coordinator only saves after the worker has, so a lost connection never uses up the one time.
+
+This connection can do nothing else. An old certificate never reaches a login, a session or an enrolment (tested), and the coordinator stops offering it when nobody can move any more. **What it can't protect from:** somebody who copied an old key, or who can break P-256 within these 30 days, can take that worker's place before the worker does. The worker notices it then.
+
 ### Renewal
 
 Certificates last 30 days and are renewed by themselves after 15. **The keys stay, only the dates change.** What people compared is the public key, so the pin, the worker's code and the shared secret stay valid. A new key would prove nothing more, because only the old one could vouch for it. To change a key, enrol again in a new folder.
@@ -143,7 +172,7 @@ Certificates last 30 days and are renewed by themselves after 15. **The keys sta
 - A worker gets its new certificate on its waiting connection, where both sides have already proven their key and the secret. It accepts it only for its own key, from the same authority key, and if it ends no earlier. Until it is saved, the old one stays in use.
 - The coordinator renews its own certificates at the start and every minute if it is time, also if they have expired. Running sessions go on.
 - A worker may come back up to 180 days after its certificate ended. It still has to prove its key and the secret, and it gets nothing but a new certificate until it has saved that. Meanwhile `list` shows it as `renewing`. After 180 days, or if it is revoked, only a new enrolment in a new folder helps.
-- **After you restore the coordinator's folder from a backup, revoke again.** A worker that was revoked after the backup is a member again. The program can't notice that, because everything it knows is in this folder.
+- **After you restore the coordinator's folder from a backup, revoke again.** A worker that was revoked after the backup is a member again. The program can't notice that, because everything it knows is in this folder. A worker that had moved here after the backup can move again then, if it isn't revoked in the older files.
 - A stolen worker folder also renews itself. It works until you revoke the worker.
 - A wrong clock on either side only delays this. Both programs keep trying, and check their certificates every minute.
 
@@ -217,14 +246,15 @@ Links are not used by sessions yet. [`src/peers.rs`](src/peers.rs) offers them t
 
 ## Checks
 
-The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. So are those in [`peer_bounds.rs`](../peer_bounds.rs): at most two neighbours and a few attempts each, a refusal is final, a link can be used once and only after both sides confirmed the same values, and which addresses a worker may dial. Memory estimates, TLS, files, JSON and timing are outside the proofs.
+The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, move here from an older enrolment (valid, not revoked, with its exact certificate, once, and only with the owner's yes after any worker was revoked), connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. So are those in [`peer_bounds.rs`](../peer_bounds.rs): at most two neighbours and a few attempts each, a refusal is final, a link can be used once and only after both sides confirmed the same values, and which addresses a worker may dial. What fits on a card comes from the engine's own memory plan. That plan, TLS, files, JSON and timing are outside the proofs.
 
 ```
 cargo +1.97.1 test --locked --manifest-path rust-port/controller/Cargo.toml
 cargo +1.97.1 build --release --locked --manifest-path rust-port/controller/Cargo.toml
 node rust-port/controller/tests/loopback.mjs PATH/moenet-net     # Node 24.8 or later
+node rust-port/controller/tests/upgrade.mjs PATH/moenet-net      # also OpenSSL 3
 ```
 
-The last one contains a second worker, written with OpenSSL, that follows the description above. It also tries wrong secrets, reflected and recorded proofs, older algorithms, and a flood of handshakes during a session.
+The first script contains a second worker, written with OpenSSL, that follows the description above. It also tries wrong secrets, reflected and recorded proofs, older algorithms, and a flood of handshakes during a session. The second one lets the older program make its own state, moves its workers, and then runs the older program again on the same files.
 
 [`tests/peers.py`](tests/peers.py) runs the program in homes behind simulated routers, in a container without a network. Its first lines say how.

@@ -1,6 +1,7 @@
 //! Native DFlash2 and MTP sessions. A caller supplies only target-confirmed
 //! tokens and states. Draft KV writes after the cursor are never committed.
 use super::*;
+use crate::private::Private;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,7 +22,6 @@ use rough_head::RoughHead;
 #[cfg(unix)]
 #[path = "draft_pipe.rs"]
 mod draft_pipe;
-#[cfg(feature = "qualification")]
 #[path = "speculate.rs"]
 pub(crate) mod speculate;
 
@@ -38,6 +38,8 @@ const VOCAB: u32 = 262144;
 // Verification, projection qualification and the wire frame stay at 16.
 // Only confirmed prompt input can use the wider native graph.
 const ROWS: u32 = 16;
+/// Width that `draft_far` is written for.
+const FAR_WIDTH: u32 = 3072;
 const PLAN_BYTES: u64 = 512 << 20;
 
 #[derive(Deserialize)]
@@ -67,6 +69,13 @@ struct Plan {
     /// Radiance file with a 2-bit output matrix for the MTP drafter.
     #[serde(default)]
     draft_head: Option<PathBuf>,
+    /// Keep the token embeddings in page-locked system memory. A guess reads
+    /// one row of them.
+    #[serde(default)]
+    host_embeddings: bool,
+    /// Use the target's output matrix. Only for a drafter inside `generate`.
+    #[serde(skip)]
+    target_head: bool,
     device: Card,
     #[serde(default)]
     helpers: Vec<Helper>,
@@ -159,13 +168,24 @@ impl Plan {
         if !enabled && !self.inside && self.checkpoint.as_os_str().is_empty() {
             return Err("supply an MTP checkpoint for this target".into());
         }
+        if (self.host_embeddings || self.target_head)
+            && (enabled || self.ggml || self.device.backend != "hip")
+        {
+            return Err(
+                "host_embeddings and target_head need the native MTP drafter on HIP".into(),
+            );
+        }
         self.strategy = if enabled {
             Strategy::Dflash2
         } else {
             Strategy::Mtp
         };
-        if self.device.path.is_none() && !self.ggml && !self.fork_native_q8 {
-            self.device.path = Some("auto".into());
+        if self.ggml {
+            // This profile repeats GGML's own arithmetic.
+            let cards = self.helpers.iter_mut().map(|h| &mut h.device);
+            for card in std::iter::once(&mut self.device).chain(cards) {
+                card.path.get_or_insert_with(|| "direct".into());
+            }
         }
         Ok(())
     }
@@ -284,11 +304,12 @@ impl Verification {
 }
 
 struct Session {
-    #[cfg(feature = "qualification")]
     device_bytes: u64,
     proposal: Option<Proposal>,
     fork_native_q8: bool,
     commit_limit: u32,
+    /// Widest commit of a prompt. A proposal narrows `commit_limit`.
+    prompt_rows: u32,
     state_digest: bool,
     ctx: Engine,
     helpers: Vec<Engine>,
@@ -297,6 +318,8 @@ struct Session {
     pos: u32,
     embeddings: u32,
     bf16_embedding: bool,
+    /// Entry that reads an embedding row and prepares both inputs.
+    pair: &'static str,
     tokens: u32,
     carry: u32,
     hidden: u32,
@@ -345,6 +368,16 @@ impl Session {
         f: Family,
         p: &Plan,
         file: &mut Gguf,
+        open: impl FnMut(&Card, &Layout, bool, &mut BTreeSet<Pci>) -> Result<Engine>,
+    ) -> Result<Self> {
+        Self::load_beside(f, p, file, None, open)
+    }
+    /// `lent` is the target's output matrix on its card, for `target_head`.
+    fn load_beside(
+        f: Family,
+        p: &Plan,
+        file: &mut Gguf,
+        mut lent: Option<(&mut Engine, &Matrix)>,
         mut open: impl FnMut(&Card, &Layout, bool, &mut BTreeSet<Pci>) -> Result<Engine>,
     ) -> Result<Self> {
         if !(4096..=1048576).contains(&p.capacity) {
@@ -371,7 +404,7 @@ impl Session {
         };
         let mut alloc = |n: u32| -> Result<u32> {
             let (start, end) = reserve(plan.words, n as u64).ok_or("draft arena overflow")?;
-            plan.words = end;
+            plan.words = crate::arena_map::after(plan.words, start, end);
             Ok(start)
         };
         let tokens = alloc(p.prompt_rows)?;
@@ -410,6 +443,11 @@ impl Session {
                 let name = draft_weights::name(f, t.name);
                 let size = file.tensor_bytes(&name)?;
                 max_tensor = max_tensor.max(size);
+                if p.host_embeddings && t.name == "token_embd.weight"
+                    || p.target_head && t.name == "output.weight"
+                {
+                    continue;
+                }
                 let size = device_bytes(file.tensor_shape(&name)?.0, size);
                 if let Some(q) = &layer.parallel {
                     if q.charge(t, size, &mut sizes)? {
@@ -471,6 +509,12 @@ impl Session {
         let mut embeddings = None;
         for t in &shapes {
             lifetime::boundary()?;
+            if p.target_head && t.name == "output.weight" {
+                let (owner, full) = lent.take().ok_or("no target matrix to share")?;
+                let m = engines[0].borrow(owner, full, t)?;
+                layer.matrices.insert(t.name, m);
+                continue;
+            }
             let w = file.load_tensor(&draft_weights::name(f, t.name), max_tensor)?;
             let (kind, rows) = device_rows(&w)?;
             if t.m == 512 {
@@ -496,7 +540,14 @@ impl Session {
                 )?;
             } else if t.name == "token_embd.weight" {
                 let data = w.encoded();
-                let b = ctx.gpu.alloc_weight(data.len())?;
+                let b = if p.host_embeddings {
+                    eprintln!("draft_embeddings,host_bytes,{}", data.len());
+                    ctx.gpu
+                        .host_buffer(data.len())?
+                        .ok_or("this device has no page-locked buffers")?
+                } else {
+                    ctx.gpu.alloc_weight(data.len())?
+                };
                 // Embeddings are addressed by token, never by MMA tile.
                 for (i, chunk) in data.chunks(16 << 20).enumerate() {
                     ctx.gpu.write(b, i * (16 << 20), chunk)?;
@@ -529,11 +580,11 @@ impl Session {
             eprintln!("draft_prefill,rows,{},frame,{ROWS}", p.prompt_rows);
         }
         Ok(Self {
-            #[cfg(feature = "qualification")]
             device_bytes: bytes,
             proposal: None,
             fork_native_q8: p.fork_native_q8,
             commit_limit: p.prompt_rows,
+            prompt_rows: p.prompt_rows,
             state_digest: p.state_digest,
             ctx,
             helpers: engines,
@@ -541,6 +592,11 @@ impl Session {
             config,
             pos: 0,
             bf16_embedding,
+            pair: if p.host_embeddings && bf16_embedding && width == FAR_WIDTH {
+                "draft_far"
+            } else {
+                "draft_pair"
+            },
             embeddings: embeddings.ok_or("missing embedding")?,
             tokens,
             carry,
@@ -549,6 +605,42 @@ impl Session {
             logits,
             rough,
         })
+    }
+    /// The last confirmed hidden state is the only thing that later rows
+    /// overwrite. The draft's K/V rows are addressed by absolute position.
+    fn save(&mut self) -> Result<Vec<u8>> {
+        self.read(self.carry, self.config.width as u32)
+    }
+    /// Continue at `pos`, or start anew at zero. Wide commits are allowed
+    /// again until the next proposal.
+    fn restore(&mut self, pos: u32, carry: &[u8]) -> Result<()> {
+        if carry.len() != self.config.width * 4 {
+            return Err("saved draft state of another plan".into());
+        }
+        self.ctx.settle()?;
+        for h in &mut self.helpers {
+            h.settle()?;
+        }
+        self.write(self.carry, carry)?;
+        (self.pos, self.proposal, self.commit_limit) = (pos, None, self.prompt_rows);
+        Ok(())
+    }
+    /// The K/V rows of confirmed positions, between answers only.
+    fn rows(&self, at: usize, rows: usize) -> Result<[(usize, usize); 3]> {
+        if at + rows > self.ctx.s.capacity as usize {
+            return Err("draft rows outside the context".into());
+        }
+        Ok(checkpoint::cached(self.layer.persistent, at, rows))
+    }
+    fn read_rows(&mut self, at: usize, rows: usize) -> Result<Private<u8>> {
+        let ranges = self.rows(at, rows)?;
+        self.ctx.settle()?;
+        self.ctx.read_ranges(&ranges)
+    }
+    fn write_rows(&mut self, at: usize, rows: usize, data: &[u8]) -> Result<()> {
+        let ranges = self.rows(at, rows)?;
+        self.ctx.settle()?;
+        self.ctx.write_ranges(&ranges, data)
     }
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<()> {
         self.ctx
@@ -581,7 +673,7 @@ impl Session {
         let s = self.ctx.s;
         let v = &self.layer.vectors;
         self.ctx.launch(
-            "draft_pair",
+            self.pair,
             rows * 2,
             256,
             self.embeddings,
@@ -1017,10 +1109,13 @@ mod tests {
         .unwrap();
         p.select(Family::Nano).unwrap();
         assert_eq!(p.strategy, Strategy::Dflash2);
-        assert_eq!(p.device.path.as_deref(), Some("auto"));
+        assert_eq!(p.device.path(), "auto");
         assert_eq!(p.width(Family::Nano), 15360);
         p.ggml = true;
         assert!(p.select(Family::Nano).is_err());
+        (p.dflash2, p.strategy) = (None, Strategy::Mtp);
+        p.select(Family::Nano).unwrap();
+        assert_eq!(p.device.path(), "direct");
     }
 
     #[test]
