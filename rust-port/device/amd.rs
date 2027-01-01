@@ -119,7 +119,7 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
     let symbols = if !arch.has_matrix() {
         "--disassemble-symbols=quant_project"
     } else if target == "gfx1201" {
-        "--disassemble-symbols=quant_project,matrix_project,amd_dense,amd_dense_joined,amd_vocab_short"
+        "--disassemble-symbols=quant_project,matrix_project,amd_dense,amd_dense_joined,amd_vocab_short,amd_dense_ahead,amd_joined_ahead,amd_expert_ahead"
     } else {
         "--disassemble-symbols=quant_project,matrix_project"
     };
@@ -157,7 +157,14 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
         Isa::Wmma3 | Isa::Wmma4 => ("v_wmma_i32_16x16x16_iu8", 2),
     };
     if target == "gfx1201" {
-        for name in ["amd_dense", "amd_dense_joined", "amd_vocab_short"] {
+        for name in [
+            "amd_dense",
+            "amd_dense_joined",
+            "amd_vocab_short",
+            "amd_dense_ahead",
+            "amd_joined_ahead",
+            "amd_expert_ahead",
+        ] {
             let mut dense = body(name)
                 .lines()
                 .map(str::trim_start)

@@ -306,7 +306,12 @@ impl Engine {
                 let mut params = [0; 20];
                 params[..16].copy_from_slice(&p);
                 params[19] = if reuse { 32 } else { 16 };
-                self.launch("amd_dense", groups, 128, bank.buffer, &params)?;
+                let name = if rows <= 16 && self.gpu.gfx1201(r9700::AHEAD) {
+                    "amd_dense_ahead"
+                } else {
+                    "amd_dense"
+                };
+                self.launch(name, groups, 128, bank.buffer, &params)?;
                 continue;
             }
             if mx120 {
@@ -406,7 +411,18 @@ impl Engine {
                         crate::matrix_bounds::matrix_grid(m.n, jobs, mode, columns, threads)
                     }
                     .ok_or("invalid WMMA dispatch")?;
-                    self.launch("matrix_project", grid, threads, bank.buffer, &wide)?;
+                    let ahead = m.kind == 39
+                        && m.amd_packed
+                        && mode != 0
+                        && !compact
+                        && (columns, threads) == (64, 128)
+                        && self.gpu.gfx1201(r9700::AHEAD);
+                    let name = if ahead {
+                        "amd_expert_ahead"
+                    } else {
+                        "matrix_project"
+                    };
+                    self.launch(name, grid, threads, bank.buffer, &wide)?;
                     continue;
                 }
                 let groups = if compact {
@@ -524,7 +540,12 @@ impl Engine {
         p[19] = if reuse { 32 } else { 16 };
         p[20..24].copy_from_slice(&ends);
         p[24..].copy_from_slice(&dst);
-        self.launch("amd_dense_joined", groups, 128, m.banks[0].buffer, &p)
+        let name = if rows <= 16 && self.gpu.gfx1201(r9700::AHEAD) {
+            "amd_joined_ahead"
+        } else {
+            "amd_dense_joined"
+        };
+        self.launch(name, groups, 128, m.banks[0].buffer, &p)
     }
     fn recurrent(
         &mut self,

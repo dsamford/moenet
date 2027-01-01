@@ -16,6 +16,8 @@ pub(crate) const EXPERTS: u16 = 256;
 pub(crate) const SHORT: u16 = 512;
 // One packed matrix for the six products of a recurrent mixer. Same bits, opt-in until qualified.
 pub(crate) const JOINED: u16 = 1024;
+// Load eight K32 blocks at a time in batches of up to 16 rows. Same bits, opt-in until qualified.
+pub(crate) const AHEAD: u16 = 2048;
 const ALL: u16 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
 #[cfg(any(feature = "hip", test))]
@@ -26,6 +28,9 @@ fn parse(value: &str) -> Option<u16> {
         "all,short" => Some(ALL | SHORT),
         "all,joined" => Some(ALL | JOINED),
         "all,short,joined" => Some(ALL | SHORT | JOINED),
+        "all,ahead" => Some(ALL | AHEAD),
+        "all,joined,ahead" => Some(ALL | JOINED | AHEAD),
+        "all,short,joined,ahead" => Some(ALL | SHORT | JOINED | AHEAD),
         _ => value
             .split(',')
             .try_fold(0, |flags, item| {
@@ -41,13 +46,15 @@ fn parse(value: &str) -> Option<u16> {
                     "reuse" => REUSE,
                     "short" => SHORT,
                     "joined" => JOINED,
+                    "ahead" => AHEAD,
                     _ => return None,
                 };
                 (flags & bit == 0).then_some(flags | bit)
             })
             .filter(|bits| bits & REUSE == 0 || bits & (DENSE | VOCAB) != 0)
             .filter(|bits| bits & SHORT == 0 || bits & VOCAB != 0)
-            .filter(|bits| bits & JOINED == 0 || bits & DENSE != 0),
+            .filter(|bits| bits & JOINED == 0 || bits & DENSE != 0)
+            .filter(|bits| bits & AHEAD == 0 || bits & (DENSE | EXPERTS) != 0),
     }
 }
 
@@ -103,7 +110,11 @@ mod tests {
         assert_eq!(parse("all,joined"), Some(ALL | JOINED));
         assert_eq!(parse("all,short,joined"), Some(ALL | SHORT | JOINED));
         assert_eq!(parse("dense,joined"), Some(DENSE | JOINED));
-        assert_eq!(ALL & (SHORT | JOINED), 0);
+        assert_eq!(parse("all,ahead"), Some(ALL | AHEAD));
+        assert_eq!(parse("all,joined,ahead"), Some(ALL | JOINED | AHEAD));
+        assert_eq!(parse("experts,ahead"), Some(EXPERTS | AHEAD));
+        assert_eq!(parse("router,ahead"), None);
+        assert_eq!(ALL & (SHORT | JOINED | AHEAD), 0);
         for invalid in [
             "",
             "all,index",
