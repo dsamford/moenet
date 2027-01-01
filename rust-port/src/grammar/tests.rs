@@ -1684,3 +1684,21 @@ fn an_end_is_chosen_but_never_guessed() {
     let lazy = rules(r#"{"grammar":"root ::= \"ab\"","grammar_triggers":["ab"]}"#).unwrap();
     assert_eq!(lazy.answer(&[]).keep(&[X, END, X]).unwrap(), 1);
 }
+#[test]
+fn spaces_between_parts_have_a_limit() {
+    let fits = |spaces: Option<u32>, n: usize| {
+        let more = spaces.map_or(String::new(), |s| format!(",\"json_spaces\":{s}"));
+        let r = rules(&format!(
+            r#"{{"json_schema":{{"items":{{"type":"null"}}}}{more}}}"#
+        ))
+        .unwrap();
+        let mut c = r.answer(&[]);
+        let text = format!("[{}null]", " ".repeat(n));
+        text.bytes().all(|b| c.accept(b as u32).is_ok())
+    };
+    assert!(fits(None, 64) && !fits(None, 65));
+    assert!(fits(Some(0), 0) && !fits(Some(0), 1));
+    assert!(fits(Some(256), 256) && !fits(Some(256), 257));
+    assert!(rules(r#"{"json_schema":{},"json_spaces":257}"#).is_err());
+    assert!(rules(r#"{"grammar":"root ::= \"a\"","json_spaces":1}"#).is_err());
+}

@@ -16,7 +16,6 @@ use std::sync::Arc;
 const RULES: usize = 1 << 16;
 /// Ways through the anyOf, oneOf and $ref of one place.
 const WAYS: usize = 1024;
-const SPACE: u32 = 256;
 /// Ignored keywords that are returned by name.
 const NAMES: usize = 32;
 /// Values of multipleOf that are tracked digit by digit.
@@ -412,9 +411,10 @@ impl<'a> Builder<'a> {
     // Text
 
     fn space(&mut self) -> Result<Expr, Error> {
+        let most = self.options.spaces;
         self.class_rule(vec![], |_| {
             let blank = vec![(9, 10), (13, 13), (32, 32)];
-            some(Expr::Chars(blank), 0, SPACE)
+            some(Expr::Chars(blank), 0, most)
         })
     }
     fn class_rule(&mut self, key: Class, make: impl Fn(&Class) -> Expr) -> Result<Expr, Error> {
