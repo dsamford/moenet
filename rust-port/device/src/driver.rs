@@ -1,5 +1,7 @@
 //! Private dispatch surface. Never accept a library or shader path in a plan.
 use moenet_reference::Result;
+#[path = "intel.rs"]
+pub(crate) mod intel;
 #[path = "../../isa_bounds.rs"]
 mod isa_bounds;
 #[path = "r9700.rs"]
@@ -92,6 +94,10 @@ impl Gpu {
         #[cfg(feature = "hip")]
         if backend == "hip" {
             r9700::initialize()?;
+        }
+        #[cfg(feature = "intel")]
+        if backend == "intel" {
+            intel::initialize()?;
         }
         match backend {
             #[cfg(feature = "cuda")]

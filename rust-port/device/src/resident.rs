@@ -67,7 +67,25 @@ impl Upload {
             && t.n > 0
             && t.n.is_multiple_of(16);
         let amd = amd_q8 || amd_mx;
-        if !packed && !amd {
+        let intel_q8 = engine.matrix
+            && engine.gpu.intel(crate::driver::intel::DENSE)
+            && kind == 8
+            && !paging
+            && t.m == 1
+            && t.k > 0
+            && t.k.is_multiple_of(64)
+            && t.n > 0
+            && t.n.is_multiple_of(64);
+        let intel_mx = engine.matrix
+            && engine.gpu.intel(crate::driver::intel::EXPERTS)
+            && matches!(t.name, UP | DOWN)
+            && kind == 39
+            && t.k > 0
+            && t.k.is_multiple_of(64)
+            && t.n > 0
+            && t.n.is_multiple_of(32);
+        let intel = intel_q8 || intel_mx;
+        if !packed && !amd && !intel {
             return Ok(Self {
                 group: 1,
                 available: 32 << 20,
@@ -110,7 +128,7 @@ impl Upload {
         p[3] = kind;
         p[4] = tile_rows as u32;
         p[5] = base;
-        p[6] = u32::from(amd);
+        p[6] = if intel { 2 } else { u32::from(amd) };
         Ok(Self {
             group,
             available,
@@ -121,6 +139,10 @@ impl Upload {
 
     pub(super) fn amd_packed(&self) -> bool {
         self.pack.as_ref().is_some_and(|p| p[6] == 1)
+    }
+
+    pub(super) fn intel_packed(&self) -> bool {
+        self.pack.as_ref().is_some_and(|p| p[6] == 2)
     }
 
     pub(super) fn write(
@@ -146,7 +168,19 @@ impl Upload {
                 p[0] = tiles;
                 p[2] = base;
                 engine.gpu.write(engine.arena, p[5] as usize * 4, chunk)?;
-                let (name, groups) = if self.amd_packed() && p[3] == 39 {
+                let mut threads = 256;
+                let (name, groups) = if self.intel_packed() {
+                    if !tiles.is_multiple_of(2) {
+                        return Err("misaligned packed Intel upload".into());
+                    }
+                    threads = crate::driver::intel::THREADS;
+                    let name = if p[3] == 39 {
+                        "intel_pack_mx"
+                    } else {
+                        "intel_pack_q8"
+                    };
+                    (name, tiles / 2)
+                } else if self.amd_packed() && p[3] == 39 {
                     if !tiles.is_multiple_of(8) || !base.is_multiple_of(8) {
                         return Err("misaligned packed MXFP4 upload".into());
                     }
@@ -166,7 +200,7 @@ impl Upload {
                 };
                 engine
                     .gpu
-                    .launch(name, groups, 256, buffer, engine.arena, &p)?;
+                    .launch(name, groups, threads, buffer, engine.arena, &p)?;
             } else {
                 engine.gpu.write(buffer, offset + pos, chunk)?;
             }
@@ -350,6 +384,7 @@ impl Resident {
             k: k as u32,
             n: n as u32,
             amd_packed: upload.amd_packed(),
+            intel_packed: upload.intel_packed(),
             kind,
             banks: vec![],
         };

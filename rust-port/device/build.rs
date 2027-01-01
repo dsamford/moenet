@@ -288,6 +288,12 @@ fn main() {
         if enabled {
             source.push('\n');
             source.push_str(&fs::read_to_string(shader).expect("native matrix shader"));
+            if target == "intel" {
+                for kernel in ["intel_packed.cl", "intel_mixer.cl"] {
+                    println!("cargo:rerun-if-changed={kernel}");
+                    source.push_str(&fs::read_to_string(kernel).expect("Intel shader"));
+                }
+            }
             if target == "hip" {
                 for kernel in [
                     "amd_pack.cl",

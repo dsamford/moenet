@@ -351,6 +351,49 @@ impl Engine {
                 s.groups,
                 0,
             ];
+            if m.intel_packed && m.kind == 8 {
+                if !self.matrix || self.ggml || mode != 0 || (bank.first, bank.end) != (0, 1) {
+                    return Err("invalid packed Intel projection".into());
+                }
+                let groups = crate::driver::intel::dense_grid(m.n, rows)
+                    .ok_or("invalid packed Intel extent")?;
+                let threads = crate::driver::intel::THREADS;
+                self.launch("intel_dense", groups, threads, bank.buffer, &p)?;
+                continue;
+            }
+            if m.intel_packed && m.kind == 39 {
+                if !self.matrix || self.ggml || mode == 0 {
+                    return Err("invalid packed Intel expert projection".into());
+                }
+                let mut params = [0; 20];
+                params[..16].copy_from_slice(&p);
+                let records = if rows > 16 {
+                    let (hist, _, records) = crate::matrix_bounds::grouped_layout(jobs)
+                        .ok_or("invalid Intel expert records")?;
+                    params[17] = s.groups + records + hist;
+                    records / 10
+                } else {
+                    jobs
+                };
+                let groups = crate::driver::intel::expert_grid(m.n, records)
+                    .ok_or("invalid packed Intel expert extent")?;
+                let threads = crate::driver::intel::THREADS;
+                self.launch("intel_expert", groups, threads, bank.buffer, &params)?;
+                continue;
+            }
+            if self.matrix
+                && !coded
+                && mode == 0
+                && !self.ggml
+                && (bank.first, bank.end) == (0, 1)
+                && self.gpu.intel(crate::driver::intel::FLOAT)
+            {
+                if let Some(groups) = crate::driver::intel::float_grid(m.k, m.n, rows) {
+                    let threads = crate::driver::intel::THREADS;
+                    self.launch("intel_float", groups, threads, bank.buffer, &p)?;
+                    continue;
+                }
+            }
             if m.amd_packed && m.kind == 8 {
                 if !self.matrix
                     || self.ggml
@@ -747,6 +790,9 @@ impl Engine {
         } else if eight {
             // Two warps a group, so that even 24 heads spread over the card.
             self.launch("rnn_update_eight", h * 4, 64, self.dummy, &p)?;
+        } else if self.matrix && self.gpu.intel(crate::driver::intel::RECURRENT) {
+            let threads = crate::driver::intel::THREADS;
+            self.launch("intel_rnn_update", h * 8, threads, self.dummy, &p)?;
         } else {
             self.op("rnn_update", h * 8, &p)?;
         }
@@ -982,6 +1028,27 @@ impl Engine {
                 self.op("attn_value_sixteen", value, &tile)?;
                 if parts > 1 {
                     self.op("attn_gather_eight", count * h, &tile)?;
+                }
+                continue;
+            }
+            if self.matrix
+                && self.gpu.intel(crate::driver::intel::ATTENTION)
+                && h.is_multiple_of(16)
+            {
+                // 16 heads share each key.
+                let sets = count * h / 16;
+                let spans = end.min(top).div_ceil(256);
+                self.launch("intel_score", sets * spans, 128, self.dummy, &tile)?;
+                self.op("attn_softmax", count * h, &tile)?;
+                if count >= 16 {
+                    // The ordered sum over the chains of 64 keys stays in
+                    // registers. Fewer rows leave most of the GPU idle there.
+                    self.op("intel_value", sets, &tile)?;
+                } else {
+                    self.op("attn_value", count * h * parts, &tile)?;
+                    if parts > 1 {
+                        self.op("attn_gather", count * h, &tile)?;
+                    }
                 }
                 continue;
             }
