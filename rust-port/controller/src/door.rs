@@ -13,7 +13,7 @@ use rustls::{server::Acceptor, ServerConfig};
 use std::{
     cell::RefCell,
     collections::HashMap,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     rc::Rc,
     sync::{
@@ -71,6 +71,11 @@ impl Sock {
     /// For a member that proved everything.
     pub fn unlimited(&mut self) {
         self.left = usize::MAX;
+    }
+
+    /// This machine's address on this connection.
+    pub fn here(&self) -> Option<IpAddr> {
+        Some(self.tcp.as_ref()?.local_addr().ok()?.ip())
     }
 
     pub fn move_here(&mut self) -> Result<()> {
@@ -291,7 +296,7 @@ impl Drop for Seat {
     }
 }
 
-async fn accept(door: Here, listener: TcpListener, arrivals: mpsc::Sender<(Arrival, IpAddr)>) {
+async fn accept(door: Here, listener: TcpListener, arrivals: mpsc::Sender<(Arrival, SocketAddr)>) {
     loop {
         // One broken connection or a full file table must not end the service.
         let Ok((tcp, from)) = listener.accept().await else {
@@ -311,10 +316,10 @@ async fn accept(door: Here, listener: TcpListener, arrivals: mpsc::Sender<(Arriv
             // What waits from here on has other limits.
             drop(seat);
             match greeted {
-                Ok(Greeted::Member(a)) => drop(arrivals.send((a, ip)).await),
+                Ok(Greeted::Member(a)) => drop(arrivals.send((a, from)).await),
                 Ok(Greeted::Enrol { request, spki, tls }) => {
                     let (go, decision) = oneshot::channel();
-                    if arrivals.send((Arrival::Enrol { request, spki, go }, ip)).await.is_ok() {
+                    if arrivals.send((Arrival::Enrol { request, spki, go }, from)).await.is_ok() {
                         let _ = wait(tls, decision).await;
                     }
                 }
@@ -411,7 +416,7 @@ fn choose(o: &Orders, enrols: bool, moves: bool) -> Result<Arc<ServerConfig>> {
 
 /// The running thread. It ends with this value.
 pub struct Opened {
-    pub arrivals: mpsc::Receiver<(Arrival, IpAddr)>,
+    pub arrivals: mpsc::Receiver<(Arrival, SocketAddr)>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }

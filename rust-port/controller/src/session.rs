@@ -2,11 +2,13 @@
 //! the layers, and keeps one engine running with that plan. The interface
 //! between this program and the engine is described in README.md.
 use crate::{
+    class::{self, Format, Way},
     crypto,
     link::{self, call},
     offer::{self, Assignment, File, Offer, Place, Speed},
     plan::{self, Card, Link, Remote},
     platform,
+    report::{self, Own, Reason, Shared, Teller, Tested},
     rules::pause,
     state, Final, Result,
 };
@@ -39,12 +41,16 @@ struct Session {
     /// The engine's own configuration for `serve`, without `remote`.
     serve: Value,
     layer_ms: Speed,
-    /// "wan" sends 8-bit values, "lan" sends 32-bit values.
-    network: String,
+    /// Without it, each link uses what its two sides agreed on, see class.rs.
+    /// "wan" sends 8-bit values on all links, "lan" sends 32-bit values.
+    network: Option<String>,
     timeout_ms: u64,
     /// Codes of workers that have to take part. Others may.
     #[serde(default)]
     required: Vec<String>,
+    /// From older files, only to refuse it with a reason.
+    #[serde(default)]
+    layers_mib: Value,
 }
 
 const FAMILY: &str = "nano";
@@ -62,6 +68,9 @@ const DOUBT: Duration = Duration::from_secs(10 * 60);
 impl Session {
     fn open(path: &Path) -> Result<Self> {
         let mut s: Self = state::load(path)?;
+        if !s.layers_mib.is_null() {
+            return Err("remove `layers_mib` from the session file. `budget_mib` of the stage's device now limits everything on this card except a drafter".into());
+        }
         s.engine.check()?;
         if let Some(name) = drafter(&s.serve["draft"])? {
             // The engine and the workers' links have to agree on it.
@@ -72,7 +81,7 @@ impl Session {
         for id in &s.required {
             crypto::parse_code(id)?;
         }
-        if !["lan", "wan"].contains(&s.network.as_str()) {
+        if !matches!(s.network.as_deref(), None | Some("lan" | "wan")) {
             return Err("invalid network in the session file".into());
         }
         if s.serve.get("remote").is_some() {
@@ -173,6 +182,17 @@ struct Candidate {
     fingerprint: String,
     offer: Offer,
     link: Link,
+    way: Way,
+}
+
+impl Candidate {
+    /// The engine's word for a format.
+    fn network(&self) -> &'static str {
+        match self.way.format {
+            Format::Int8 => "wan",
+            Format::Float32 => "lan",
+        }
+    }
 }
 
 /// A chosen chain. Its files are written only when no engine uses the old ones.
@@ -256,18 +276,45 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
         } else if !offer.paths.iter().any(|p| p == kernels) {
             "its owner doesn't allow these kernels"
         } else {
+            let way = way(folder, s, &id, old).await?;
             if !quiet {
+                let kind = if way.local { "local" } else { "internet" };
+                eprintln!("moenet_way,{id},{kind},{:?}", way.format);
                 eprintln!(
                     "moenet_offer,{id},{},{} MiB,{:.1} ms,{:.0} Mbit/s to it,{:.0} Mbit/s back",
                     offer.products(), offer.cards.iter().map(|c| c.budget_mib).sum::<u64>(), link.rtt_ms, link.up_mbps, link.down_mbps
                 );
             }
-            all.push(Candidate { id, fingerprint, offer, link });
+            all.push(Candidate { id, fingerprint, offer, link, way });
             continue;
         };
         skipped(quiet, &id, why);
     }
     Ok(all)
+}
+
+/// The two sides agree within a few round trips after they connect. If the
+/// connection for notes is lost again and again, the last result counts.
+async fn way(folder: &Path, s: &Session, id: &str, old: &[Candidate]) -> Result<Way> {
+    match s.network.as_deref() {
+        Some("lan") => return Ok(Way { local: true, format: Format::Float32 }),
+        Some(_) => return Ok(Way { local: false, format: Format::Int8 }),
+        None => (),
+    }
+    let asked = json!({"command": "module", "module": class::NAME, "body": {"id": id}});
+    for _ in 0..20 {
+        if let Ok((_, v)) = call(folder, asked.clone()).await {
+            if let Some(w) = Way::read(&v)? {
+                return Ok(w);
+            }
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    if let Some(c) = old.iter().find(|c| c.id == id) {
+        return Ok(c.way);
+    }
+    eprintln!("moenet_warning,{id} hasn't agreed on its kind of link. It counts as internet");
+    Ok(Way { local: false, format: Format::Int8 })
 }
 
 fn skipped(quiet: bool, id: &str, why: &str) {
@@ -277,7 +324,7 @@ fn skipped(quiet: bool, id: &str, why: &str) {
 }
 
 /// Writes the files of one session and returns the engine's configuration.
-fn write(folder: &Path, s: &Session, Chosen { all, cuts, ranges }: &Chosen) -> Result<PathBuf> {
+fn write(folder: &Path, s: &Session, Chosen { all, cuts, ranges }: &Chosen, session: &str) -> Result<PathBuf> {
     let dir = std::path::absolute(state::folder(folder))?.join("session");
     platform::private_dir(&dir)?;
     let transport = std::env::current_exe()?;
@@ -294,9 +341,10 @@ fn write(folder: &Path, s: &Session, Chosen { all, cuts, ranges }: &Chosen) -> R
             end: r.end,
             cuts: r.cuts.clone(),
             capacity: s.capacity()?,
-            network: s.network.clone(),
+            network: w.network().into(),
             readouts,
             path: s.kernels()?.into(),
+            session: Some(session.into()),
         };
         let text = serde_json::to_string(&a)?;
         let link = json!({
@@ -307,7 +355,7 @@ fn write(folder: &Path, s: &Session, Chosen { all, cuts, ranges }: &Chosen) -> R
         let file = dir.join(format!("link-{i}.json"));
         state::save(&file, &link)?;
         let link = json!({"file": file, "sha256": file_digest(&file)?});
-        remote.push(json!({"first": r.first, "end": r.end, "network": s.network, "residual_only": !readouts,
+        remote.push(json!({"first": r.first, "end": r.end, "network": w.network(), "residual_only": !readouts,
             "endpoint": {"transport": transport, "link": link, "timeout_ms": s.timeout_ms}}));
     }
     let mut config = s.serve.clone();
@@ -329,15 +377,25 @@ fn file_digest(path: &Path) -> Result<String> {
     Ok(crypto::text(crypto::sha(&std::fs::read(path)?)))
 }
 
-pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) -> Result<()> {
+pub async fn run(folder: PathBuf, path: &Path, stop: watch::Receiver<bool>) -> Result<()> {
     let s = Session::open(path)?;
     platform::one_engine(&folder)?;
+    let mut last = None;
+    let result = engines(&folder, &s, stop, &mut last).await;
+    if let Some(session) = last {
+        report::wait(&folder, &session).await;
+    }
+    result
+}
+
+/// `last` is the number of the newest session.
+async fn engines(folder: &Path, s: &Session, mut stop: watch::Receiver<bool>, last: &mut Option<String>) -> Result<()> {
     let mut failures = 0;
     let mut next = None;
     let doubts = Doubts::default();
     loop {
         let began = Instant::now();
-        match once(&folder, &s, next.take(), &doubts, &mut stop).await {
+        match once(folder, s, next.take(), &doubts, &mut stop, last).await {
             Ok(None) => return Ok(()),
             Ok(chosen) => {
                 next = chosen;
@@ -369,6 +427,7 @@ async fn once(
     next: Option<Chosen>,
     doubts: &Doubts,
     stop: &mut watch::Receiver<bool>,
+    last: &mut Option<String>,
 ) -> Result<Option<Chosen>> {
     let chosen = match next {
         Some(c) => c,
@@ -377,13 +436,56 @@ async fn once(
             _ = stop.wait_for(|s| *s) => return Ok(None),
         },
     };
-    let config = write(folder, s, &chosen)?;
+    let session = report::session()?;
+    let config = write(folder, s, &chosen, &session)?;
+    let teller = teller(folder, s, &chosen, session);
+    *last = Some(teller.session.clone());
+    let result = engine(folder, s, &chosen, &config, doubts, teller.own.clone(), stop).await;
+    let reason = match &result {
+        Ok(None) => Reason::Stopped,
+        Ok(Some(_)) => Reason::Changed,
+        Err(_) => Reason::Failed,
+    };
+    teller.end(reason).await;
+    result
+}
+
+fn teller(folder: &Path, s: &Session, chosen: &Chosen, session: String) -> Teller {
+    let whole = |x: f64| x.clamp(0., 1e12) as u64;
+    let range = |r: &plan::Range| {
+        let Candidate { link, way, .. } = &chosen.all[r.worker];
+        let network = match way.format {
+            Format::Int8 => report::Network::Wan,
+            Format::Float32 => report::Network::Lan,
+        };
+        report::Range {
+            first: r.first as u32, end: r.end as u32, network, rtt_us: whole(link.rtt_ms * 1000.), there_kbit: whole(link.up_mbps * 1000.),
+            back_kbit: whole(link.down_mbps * 1000.), links: 0, lost: 0, stream: None,
+        }
+    };
+    let product = offer::products(s.stages().iter().filter_map(|s| s["device"]["product"].as_str()));
+    let capacity = s.capacity().unwrap_or_default();
+    let own = report::own(&product, Tested::Unknown, capacity, chosen.ranges.iter().map(range).collect());
+    let workers = chosen.ranges.iter().map(|r| chosen.all[r.worker].id.clone()).collect();
+    Teller::start(folder, session, workers, own)
+}
+
+/// Runs one engine until the owner's stop, its own end or a better chain.
+async fn engine(
+    folder: &Path,
+    s: &Session,
+    chosen: &Chosen,
+    config: &Path,
+    doubts: &Doubts,
+    own: Shared<Own>,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Option<Chosen>> {
     let mut engine = Command::new(&s.engine.file);
     // Ctrl-C in a terminal is for this program only.
     let ask = platform::engine(&mut engine)?;
     let mut child = engine
         .arg("serve")
-        .arg(&config)
+        .arg(config)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -395,7 +497,7 @@ async fn once(
     let broken = Arc::new(Broken::default());
     let serving = Arc::new(AtomicBool::new(false));
     let failed = Arc::new(Mutex::new(None));
-    let log = tokio::spawn(follow(log, broken.clone(), failed.clone(), serving.clone()));
+    let log = tokio::spawn(follow(log, broken.clone(), failed.clone(), serving.clone(), own));
     let next = tokio::select! {
         r = child.wait() => {
             let _ = timeout(Duration::from_secs(5), log).await;
@@ -409,7 +511,7 @@ async fn once(
             return Err(why.into());
         }
         _ = stop.wait_for(|s| *s) => None,
-        c = replacement(folder, s, &chosen, &broken, doubts) => Some(c),
+        c = replacement(folder, s, chosen, &broken, doubts) => Some(c),
     };
     let serving = serving.load(Ordering::Relaxed);
     if !finish(&mut child, stdin, &ask, serving).await? {
@@ -509,9 +611,9 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
                 let ends = ends.get(i).map(|e| e.to_vec()).unwrap_or_default();
                 Card { ends, speed: card.layer_ms.unwrap_or(s.layer_ms) }
             };
-            Remote { cards: c.offer.cards.iter().enumerate().map(card).collect(), link: c.link, required }
+            Remote { cards: c.offer.cards.iter().enumerate().map(card).collect(), link: c.link, way: c.way, required }
         });
-        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.network == "wan", s.rows())
+        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.rows())
     };
     let plan = choose(true).or_else(|_| choose(false))?;
     for c in all.iter().filter(|c| doubts.about(&c.id)) {
@@ -547,12 +649,14 @@ async fn follow(
     broken: Arc<Broken>,
     failed: Arc<Mutex<Option<String>>>,
     serving: Arc<AtomicBool>,
+    own: Shared<Own>,
 ) {
     let mut log = BufReader::new(log);
     let mut line = vec![];
     while let Ok(1..) = (&mut log).take(4096).read_until(b'\n', &mut line).await {
         let text = String::from_utf8_lossy(&line);
         eprintln!("{}", text.trim_end());
+        report::lock(&own).line(text.trim_end());
         if let Some(address) = text.strip_prefix("serving,") {
             serving.store(true, Ordering::Relaxed);
             eprintln!("moenet_serving,{}", address.trim_end());
@@ -587,6 +691,7 @@ fn only_a_range_that_failed_twice_counts() {
         fingerprint: String::new(),
         offer: serde_json::from_value(json!({"engine_sha256": "", "session": 1, "model_sha256": "", "cards": [], "capacity": 4096, "paths": []})).unwrap(),
         link: Link { rtt_ms: 1., up_mbps: 100., down_mbps: 100. },
+        way: Way { local: true, format: Format::Float32 },
     };
     let ranges = vec![plan::Range { worker: 1, first: 3, end: 17, cuts: vec![] }, plan::Range { worker: 0, first: 17, end: 38, cuts: vec![] }];
     let chosen = Chosen { all: vec![worker("a"), worker("b")], ranges, cuts: vec![] };

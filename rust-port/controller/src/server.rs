@@ -5,10 +5,15 @@
 //! on one thread. A change to the registry and its file is one step between
 //! two awaits, so nothing can come between check and use.
 use crate::{
+    class::{Ends, Links},
     crypto::{self, Channel, Role, Says, Secret},
     door::{self, network, source, Arrival, Go, Noise, Sock},
-    former, link, modules::{self, Desk},
+    former,
+    limit::Limited,
+    link, modules::{self, Desk},
+    report,
     offer::Offer,
+    peers,
     plan::Link,
     platform,
     rules::{same, Digest, Gate, Registry, Word},
@@ -23,7 +28,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     future::Future,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     rc::Rc,
     sync::{atomic::Ordering, Arc},
@@ -477,6 +482,7 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
     let _lock = Lock::take(&options.state)?;
     let file = Control::path(&options.state);
     let id = Identity::open(&options.state)?;
+    let desk = Rc::new(Desk::new(Links::open(&options.state)?));
     let shared = door::Shared::new(&id)?;
     let listener = TcpListener::bind((ip, options.listen.port)).await.map_err(|e| match e.kind() {
         io::ErrorKind::AddrInUse => "this port is in use. If the older moenet program still runs, end it first".into(),
@@ -514,7 +520,7 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
         requests: Noise::default(),
         noise: Noise::default(),
         stop,
-        desk: Rc::default(),
+        desk,
     };
     hub.restore()?;
     state::save(&file, &Control { pipe: admin.path().into(), token })?;
@@ -535,6 +541,8 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
         .run_until(async {
             spawn_local(control_loop(hub.clone(), admin));
             spawn_local(refresh(hub.clone()));
+            let (desk, state) = (hub.borrow().desk.clone(), hub.borrow().state.clone());
+            spawn_local(report::collect(desk, state));
             tokio::select! {
                 r = receive(&hub, &mut door.arrivals) => r,
                 _ = stopping.wait_for(|s| *s) => Ok(()),
@@ -577,17 +585,18 @@ impl Drop for Seat {
 
 /// Everything here has passed the door: a signed request, or a certificate
 /// of this authority.
-async fn receive(hub: &Shared, arrivals: &mut mpsc::Receiver<(Arrival, IpAddr)>) -> Result<()> {
+async fn receive(hub: &Shared, arrivals: &mut mpsc::Receiver<(Arrival, SocketAddr)>) -> Result<()> {
     loop {
-        let (a, ip) = arrivals.recv().await.ok_or("the thread of the open port ended")?;
-        let hub = hub.clone();
+        let (a, from) = arrivals.recv().await.ok_or("the thread of the open port ended")?;
+        let (hub, ip) = (hub.clone(), from.ip());
         spawn_local(async move {
             let result = async {
                 match a {
                     Arrival::Enrol { request, spki, go } => enrol(&hub, go, request, spki, ip).await,
                     Arrival::Login { code, identity, hello, tls } => match hello.purpose {
                         Purpose::Work => worker(&hub, tls, code, identity, &hello.proof, ip).await,
-                        Purpose::Notes => notes(&hub, tls, code, identity, &hello.proof).await,
+                        Purpose::Notes => notes(&hub, tls, code, identity, &hello.proof, ip, None).await,
+                        Purpose::Observe => notes(&hub, tls, code, identity, &hello.proof, ip, Some(from)).await,
                     },
                     Arrival::Move { shown, request, spki, tls } => move_in(&hub, tls, shown, request, spki, ip).await,
                 }
@@ -826,7 +835,7 @@ async fn worker(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proo
 
 /// The same checks as for work, apart from the registry: it counts sessions.
 /// A new connection replaces an old one, which may be dead already.
-async fn notes(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proof: &str) -> Result<()> {
+async fn notes(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proof: &str, ip: IpAddr, observe: Option<SocketAddr>) -> Result<()> {
     tls.get_mut().0.move_here()?;
     let (desk, proof) = {
         let h = hub.borrow();
@@ -844,8 +853,15 @@ async fn notes(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proof
         let _ = timeout(STEP, tls.shutdown()).await;
         return Ok(());
     };
+    if let Some(from) = observe {
+        put(&mut tls, &Welcome { accepted: true, proof: Some(proof), reason: None }).await?;
+        timeout(STEP, peers::tell(&desk, &mut tls, code, from)).await.map_err(|_| "silent")??;
+        let _ = timeout(STEP, tls.shutdown()).await;
+        return Ok(());
+    }
     // Before any wait, so that `revoke` finds it.
-    let place = desk.enter(code);
+    let ends = Ends { here: tls.get_ref().0.here(), there: Some(ip) };
+    let place = desk.enter(code, ends)?;
     put(&mut tls, &Welcome { accepted: true, proof: Some(proof), reason: None }).await?;
     tls.get_mut().0.unlimited();
     place.attend(tls).await
@@ -957,7 +973,9 @@ pub async fn collect<R: AsyncRead + Unpin>(mut r: R) -> Result<(R, f64)> {
 async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>) -> Result<()> {
     let shown = tls.get_ref().1.peer_certificates().and_then(|c| c.first());
     let mut shown = shown.ok_or("no certificate")?.to_vec();
-    let (r, mut w) = io::split(tls);
+    let (r, w) = io::split(tls);
+    let line = online.hub.borrow().desk.links.line(online.code);
+    let mut w = Limited::new(w, line);
     let mut incoming = Box::pin(message(r));
     let mut beat = ticker();
     let mut job: Option<(Job, Instant)> = None;
@@ -1038,7 +1056,7 @@ fn left(cert: &[u8]) -> Result<Duration> {
 
 /// The local program and the worker check every byte themselves. This only
 /// carries them. Both sides send signs of life, so silence means a fault.
-async fn bridge(job: Job, r: ReadHalf<TlsStream>, w: WriteHalf<TlsStream>) -> Result<()> {
+async fn bridge(job: Job, r: ReadHalf<TlsStream>, w: Limited<WriteHalf<TlsStream>>) -> Result<()> {
     let idle = Duration::from_millis(job.timeout_ms) + STEP;
     let (local_r, local_w) = io::split(job.local);
     tokio::try_join!(carry(local_r, w, idle), carry(r, local_w, idle))?;

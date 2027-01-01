@@ -1,6 +1,6 @@
 //! What a worker's owner allows, and how a coordinator's request becomes the
 //! engine's start file. Only the owner names programs, files and cards.
-use crate::{crypto, session_rules, state, wire::LIMITS, Result};
+use crate::{crypto, report, session_rules, state, wire::LIMITS, Result};
 use moenet_reference::Family;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -145,6 +145,21 @@ pub struct Card {
     pub reach: Vec<Vec<usize>>,
 }
 
+/// One text for all cards of a computer, with "2x" for equal ones.
+pub fn products<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let mut all: Vec<(&str, u32)> = vec![];
+    for name in names {
+        match all.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, count)) => *count += 1,
+            None => all.push((name, 1)),
+        }
+    }
+    let text = |(name, count): &(&str, u32)| if *count == 1 { name.to_string() } else { format!("{count}x {name}") };
+    let all = all.iter().map(text).collect::<Vec<_>>().join(" + ");
+    // The report allows no longer one.
+    all.chars().take(128).collect()
+}
+
 /// Contexts of `reach`.
 fn contexts(capacity: u32) -> Vec<u32> {
     (12..32).map(|b| 1 << b).take_while(|c| *c <= capacity).collect()
@@ -159,7 +174,7 @@ impl Offer {
     }
 
     pub fn products(&self) -> String {
-        self.cards.iter().map(|c| c.product.as_str()).collect::<Vec<_>>().join(" + ")
+        products(self.cards.iter().map(|c| c.product.as_str()))
     }
 
     /// A member wrote this, but it still gets into logs and sums.
@@ -207,6 +222,9 @@ pub struct Assignment {
     pub readouts: bool,
     /// One of the kernels that the owner allows.
     pub path: String,
+    /// The session's random number, for its report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// Cuts between routed layers as model blocks.
@@ -321,6 +339,7 @@ impl Allowed {
         if a.version != 1 || a.family != "nano" || !["lan", "wan"].contains(&a.network.as_str()) {
             return Err("unsupported assignment".into());
         }
+        a.session.as_deref().map(report::check_session).transpose()?;
         if a.target_sha256 != self.model.sha256 {
             return Err("the assignment is for another model".into());
         }

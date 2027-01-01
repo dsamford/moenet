@@ -81,7 +81,7 @@ async fn session(case: &Case, link: Duration, grace: Duration) -> (String, Durat
         tokio::time::sleep(link).await;
         drop(far);
     };
-    let (r, ()) = tokio::join!(worker::run(&w, near, timing, grace), lost);
+    let (r, ()) = tokio::join!(worker::run(&w, near, timing, grace, |_| ()), lost);
     (r.expect_err("a lost link is an error").to_string(), at.elapsed())
 }
 
