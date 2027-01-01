@@ -6,6 +6,10 @@ pub fn xor(x: u32, d: u32) -> u32 {
     let me = block().lane % WARP;
     across("shfl.bfly", [x, 0, 0, 0, 0, 0])[(me ^ d) as usize][0]
 }
+/// Full-warp indexed shuffle with clamp 31. PTX uses the low five bits.
+pub fn idx(x: u32, lane: u32) -> u32 {
+    across("shfl.idx", [x, 0, 0, 0, 0, 0])[(lane & (WARP - 1)) as usize][0]
+}
 pub fn up(x: u32, d: u32) -> u32 {
     let me = block().lane % WARP;
     let all = across("shfl.up", [x, 0, 0, 0, 0, 0]);
@@ -133,6 +137,8 @@ macro_rules! asm {
     ("red.shared.add.u32 [{0}], {1};", in($r:ident) $i:expr, in($q:ident) $x:expr $(,)?) => {
         crate::lanes::share($i, crate::lanes::shared($i) + $x) };
     ("bar.sync 0;") => { crate::lanes::barrier() };
+    ("shfl.sync.idx.b32 {0}, {1}, {2}, 31, 0xffffffff;", out($r:ident) $z:ident, in($p:ident) $x:expr, in($q:ident) $lane:expr, $($o:tt)*) => {
+        $z = crate::asm::idx($x, $lane) };
     ("shfl.sync.bfly.b32 {0}, {1}, {2}, 31, 0xffffffff;", out($r:ident) $z:ident, in($p:ident) $x:expr, in($q:ident) $d:expr) => {
         $z = f32::from_bits(crate::asm::xor(f32::to_bits($x), $d)) };
     ("shfl.sync.up.b32 {0}, {1}, {2}, 0, 0xffffffff;", out($r:ident) $z:ident, in($p:ident) $x:expr, in($q:ident) $d:expr, $($o:tt)*) => {

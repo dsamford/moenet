@@ -98,7 +98,7 @@ fn cuda_sparse_index() -> Result<()> {
     )?;
     assert!(gpu.capability().0 >= 8);
     eprintln!("sparse index on {} {:?}", gpu.name(), gpu.capability());
-    let buf = gpu.alloc(8 << 20)?;
+    let buf = gpu.alloc(48 << 20)?;
     let buffers = [buf, gpu.alloc(4)?];
     let mut seed = 17u32;
     let mut random = || {
@@ -107,7 +107,7 @@ fn cuda_sparse_index() -> Result<()> {
     };
     const TOP: u32 = 2048;
     for heads in [4, 8] {
-        for (pos, rows) in [(2044, 11), (4085, 11), (8193, 16)] {
+        for (pos, rows) in [(2044, 11), (4085, 11), (8193, 16), (131055, 17)] {
             let end: u32 = pos + rows;
             let mut p = [0u32; 32];
             p[5] = rows * heads * 128;
@@ -128,8 +128,15 @@ fn cuda_sparse_index() -> Result<()> {
             let poison = vec![0xa5; bytes];
             let mut reference = vec![0; bytes];
             let mut candidate = vec![0; bytes];
+            let mut reuse = vec![0; bytes];
             for (find, pick, tiles, output) in [
                 ("attn_find", "attn_pick", rows, &mut reference),
+                (
+                    "attn_find_reuse",
+                    "attn_pick_radix",
+                    rows.div_ceil(8),
+                    &mut reuse,
+                ),
                 (
                     "attn_find_eight",
                     "attn_pick_radix",
@@ -144,6 +151,7 @@ fn cuda_sparse_index() -> Result<()> {
                 gpu.read(buf, input.len(), output)?;
             }
             check_same(&candidate, &reference);
+            check_same(&reuse, &reference);
         }
     }
     // Independent stable total-order oracle including signed zero, all-equal

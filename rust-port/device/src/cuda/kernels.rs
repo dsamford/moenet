@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 // Its own copy, because the peer test builds this file without the driver.
 #[allow(clippy::duplicate_mod)]
 #[path = "../selection.rs"]
-mod selection;
+pub(super) mod selection;
 
 pub(crate) const ATTENTION: u8 = 1;
 pub(crate) const RECURRENT: u8 = 2;

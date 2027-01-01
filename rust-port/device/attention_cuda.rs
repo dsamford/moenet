@@ -238,3 +238,259 @@ pub unsafe extern "ptx-kernel" fn attn_pick_radix(
         i += 32;
     }
 }
+
+// CUDA prompt attention. Four warps in a block cover 64 selected keys
+// for four query heads. Each lane keeps its query coordinates in registers
+// for up to sixteen keys. The score and value kernels use the existing
+// attention ABI, including rebased row pointers and absolute cache indices.
+impl Thread {
+    #[inline(always)]
+    fn query_strip(&self, base: u32) -> [f32; 8] {
+        [
+            self.get(base),
+            self.get(base + 32),
+            self.get(base + 64),
+            self.get(base + 96),
+            self.get(base + 128),
+            self.get(base + 160),
+            self.get(base + 192),
+            self.get(base + 224),
+        ]
+    }
+
+    // Select half of the live heads per XOR step. At offset one the
+    // even lane keeps heads 0,1 and its neighbor keeps 2,3. At offset
+    // two the lower pair keeps 0,2 and the upper pair keeps 1,3. Send
+    // the discarded half to the peer. Preserve the order of the two
+    // operands from the original lane-zero tree at each step.
+    #[inline(always)]
+    fn score_pair(&self, a: f32, b: f32, bit: u32, lane: u32) -> f32 {
+        let upper = lane & bit != 0;
+        let peer = self.xor(if upper { a } else { b }, bit);
+        if upper {
+            peer + b
+        } else {
+            a + peer
+        }
+    }
+
+    #[inline(always)]
+    fn score_quartet(&self, z: [f32; 4], lane: u32) -> f32 {
+        let a = self.score_pair(z[0], z[2], 1, lane);
+        let b = self.score_pair(z[1], z[3], 1, lane);
+        let v = self.score_pair(a, b, 2, lane);
+        let v = v + self.xor(v, 4);
+        let v = v + self.xor(v, 8);
+        v + self.xor(v, 16)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn attn_score_reuse(
+    arena: *mut u32,
+    weights: *const u32,
+    args: Args,
+) {
+    let t = Thread {
+        arena,
+        weights,
+        args,
+    };
+    let top = t.param(19);
+    let chunks = t.param(20).max(1);
+    let unit = t.group() / chunks * 4;
+    let row = unit / t.param(14).max(1);
+    let count = (t.param(16) + row + 1).min(top);
+    let first = t.group() % chunks * 64 + (t.id() >> 5) * 16;
+    if first >= count {
+        return;
+    }
+    let lane = t.id() & 31;
+    let query = t.param(0) + unit * 256 + lane;
+    let q0 = t.query_strip(query);
+    let q1 = t.query_strip(query + 256);
+    let q2 = t.query_strip(query + 512);
+    let q3 = t.query_strip(query + 768);
+    let head = unit + (lane & 1) * 2 + ((lane >> 1) & 1);
+    let dst = t.param(11) + head * top;
+    for col in first..(first + 16).min(count) {
+        let key = t.attn_key(row, col) * 256 + lane;
+        let mut z = [0.0; 4];
+        // Fixed length and offsets let the device compiler keep all
+        // four query strips and the accumulators in scalar registers.
+        for i in 0..8 {
+            let k = t.attn_load(t.param(6), key + i as u32 * 32);
+            z[0] = t.fma(q0[i], k, z[0]);
+            z[1] = t.fma(q1[i], k, z[1]);
+            z[2] = t.fma(q2[i], k, z[2]);
+            z[3] = t.fma(q3[i], k, z[3]);
+        }
+        let score = t.score_quartet(z, lane) * 0.0625;
+        if lane < 4 {
+            t.put(dst + col, score);
+        }
+    }
+}
+
+// Use the same quartet reduction across query rows as across heads.
+// The two quartets share one key, and have independent causal masks.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn attn_find_reuse(
+    arena: *mut u32,
+    weights: *const u32,
+    args: Args,
+) {
+    let t = Thread {
+        arena,
+        weights,
+        args,
+    };
+    let tiles = ((t.param(17) + 7) / 8).max(1);
+    let first = (t.group() % tiles) * 8;
+    let stop = (first + 8).min(t.param(17));
+    let col = t.group() / tiles * 8 + (t.id() >> 5);
+    if col >= t.param(16) + stop || t.param(16) + stop <= t.param(19) {
+        return;
+    }
+    let lane = t.id() & 31;
+    let key = col * 128 + lane;
+    let k0 = t.attn_load(t.param(8), key);
+    let k1 = t.attn_load(t.param(8), key + 32);
+    let k2 = t.attn_load(t.param(8), key + 64);
+    let k3 = t.attn_load(t.param(8), key + 96);
+    let heads = t.param(15);
+    let slot = (lane & 1) * 2 + ((lane >> 1) & 1);
+    let mut acc = [0.0; 2];
+    for h in 0..heads {
+        for part in 0..2 {
+            let base = first + part as u32 * 4;
+            let mut z = [0.0; 4];
+            for i in 0..4 {
+                let row = (base + i as u32).min(stop - 1);
+                let q = t.param(4) + (row * heads + h) * 128 + lane;
+                let x = t.fma(t.get(q), k0, 0.0);
+                let x = t.fma(t.get(q + 32), k1, x);
+                let x = t.fma(t.get(q + 64), k2, x);
+                z[i] = t.fma(t.get(q + 96), k3, x);
+            }
+            let positive = t.maxf(t.score_quartet(z, lane), 0.0);
+            let head = (base + slot).min(stop - 1) * heads + h;
+            acc[part] = t.fma(t.get(t.param(5) + head), positive, acc[part]);
+        }
+    }
+    let norm = t.sqrt((heads * 128) as f32);
+    for part in 0..2 {
+        let row = first + part as u32 * 4 + slot;
+        let held = t.param(16) + row + 1;
+        if lane < 4 && row < stop && held > t.param(19) && col < held {
+            t.put(t.param(9) + row * t.param(18) + col, acc[part] / norm + 0.0);
+        }
+    }
+}
+
+// Each lane owns two consecutive output coordinates of four heads. Each
+// warp preloads 32 selected V offsets and four strips of coefficients.
+// A broadcast delivers the same column to all lanes without a CTA barrier.
+#[inline(always)]
+unsafe fn attn_broadcast(x: u32, lane: u32) -> u32 {
+    let y: u32;
+    asm!(
+        "shfl.sync.idx.b32 {0}, {1}, {2}, 31, 0xffffffff;",
+        out(reg32) y, in(reg32) x, in(reg32) lane, options(nomem, nostack),
+    );
+    y
+}
+
+struct ValueStripe {
+    offset: u32,
+    coeff: [u32; 4],
+}
+
+impl ValueStripe {
+    #[inline(always)]
+    unsafe fn packed(&self, t: &Thread, lane: u32) -> u32 {
+        t.bits(attn_broadcast(self.offset, lane) + t.id())
+    }
+
+    #[inline(always)]
+    unsafe fn accumulate(&self, t: &Thread, lane: u32, packed: u32, partial: &mut [f32; 8]) {
+        let lo = t.float(packed);
+        let hi = t.float(packed >> 16);
+        for h in 0..4 {
+            let p = f32::from_bits(attn_broadcast(self.coeff[h], lane));
+            partial[2 * h] = t.fma(p, lo, partial[2 * h]);
+            partial[2 * h + 1] = t.fma(p, hi, partial[2 * h + 1]);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn attn_value_reuse(
+    arena: *mut u32,
+    weights: *const u32,
+    args: Args,
+) {
+    let t = Thread {
+        arena,
+        weights,
+        args,
+    };
+    let top = t.param(19);
+    let unit = t.group() * 4;
+    let row = unit / t.param(14).max(1);
+    let count = (t.param(16) + row + 1).min(top);
+    let mut total = [0.0; 8];
+    for chunk in 0..t.param(20) {
+        let mut partial = [0.0; 8];
+        for half in 0..2 {
+            let first = chunk * 64 + half * 32;
+            if first >= count {
+                break;
+            }
+            let live = (count - first).min(32);
+            // Inactive lanes load a valid column in the same stripe.
+            // Every warp then shuffles only lanes strictly below live.
+            let col = first + (t.id() & 31).min(live - 1);
+            let src = t.param(11) + unit * top + col;
+            let strip = ValueStripe {
+                offset: t.param(7) + t.attn_key(row, col) * 128,
+                coeff: [
+                    t.bits(src),
+                    t.bits(src + top),
+                    t.bits(src + 2 * top),
+                    t.bits(src + 3 * top),
+                ],
+            };
+            let mut j = 0;
+            while j + 4 <= live {
+                // Issue four independent cache reads before their uses.
+                // The four FMA steps still run in increasing key order.
+                let a = strip.packed(&t, j);
+                let b = strip.packed(&t, j + 1);
+                let c = strip.packed(&t, j + 2);
+                let d = strip.packed(&t, j + 3);
+                strip.accumulate(&t, j, a, &mut partial);
+                strip.accumulate(&t, j + 1, b, &mut partial);
+                strip.accumulate(&t, j + 2, c, &mut partial);
+                strip.accumulate(&t, j + 3, d, &mut partial);
+                j += 4;
+            }
+            while j < live {
+                let x = strip.packed(&t, j);
+                strip.accumulate(&t, j, x, &mut partial);
+                j += 1;
+            }
+        }
+        // Fuse the gather without changing any reduction boundaries.
+        // Empty trailing chunks must contribute positive zero too.
+        for i in 0..8 {
+            total[i] += partial[i];
+        }
+    }
+    let dst = t.param(13) + unit * 256 + 2 * t.id();
+    for h in 0..4 {
+        let at = dst + h as u32 * 256;
+        t.put(at, total[2 * h]);
+        t.put(at + 1, total[2 * h + 1]);
+    }
+}

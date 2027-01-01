@@ -2,6 +2,8 @@
 //! One context per device. A method borrows the calling thread's context
 //! stack only for the duration of its driver calls, even on errors.
 
+#[path = "../../attention_reuse_bounds.rs"]
+pub(crate) mod attention_reuse_bounds;
 // The Verus proof uses explicit Option branches for the range check.
 #[allow(clippy::question_mark)]
 #[path = "../../dma_bounds.rs"]
@@ -12,6 +14,8 @@ mod peer;
 mod pinned;
 #[path = "cuda/step.rs"]
 pub(crate) mod step;
+#[path = "../../recurrence_bounds.rs"]
+pub(crate) mod recurrence_bounds;
 #[path = "../../cuda-driver/src/sys.rs"]
 mod sys;
 #[cfg(feature = "bounds")]
@@ -171,6 +175,34 @@ impl Buffer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Experiments {
+    pub attention: bool,
+    pub recurrence: bool,
+}
+
+impl Experiments {
+    fn flag(name: &str, value: Option<&std::ffi::OsStr>, baseline: bool) -> Result<bool> {
+        if baseline && value.is_some() {
+            return Err(format!("MOENET_KERNELS=baseline excludes {name}"));
+        }
+        match value.map(std::ffi::OsStr::to_str) {
+            None | Some(Some("0")) => Ok(false),
+            Some(Some("1")) => Ok(true),
+            _ => Err(format!("{name} must be 0 or 1")),
+        }
+    }
+    fn from_env() -> Result<(Self, bool)> {
+        let baseline = kernels::selection::baseline()?;
+        let read = |key| Self::flag(key, std::env::var_os(key).as_deref(), baseline);
+        let profile = Self {
+            attention: read("MOENET_CUDA_ATTENTION")?,
+            recurrence: read("MOENET_CUDA_RECURRENCE")?,
+        };
+        Ok((profile, read("MOENET_CUDA_MIXER16")?))
+    }
+}
+
 pub struct Device {
     ctx: Context,
     name: String,
@@ -186,6 +218,7 @@ pub struct Device {
     multiprocessors: i32,
     tuning: Option<Box<Occupancy>>,
     mixer16: bool,
+    pub(crate) experiments: Experiments,
     peer: Box<peer::Endpoint>,
     steps: Option<Box<step::Steps>>,
 }
@@ -256,13 +289,8 @@ fn load_image(api: &Driver, arch: (i32, i32), direct: &[u8], grouped: &[u8]) -> 
 impl Device {
     pub fn open(ordinal: usize, direct: &[u8], grouped: &[u8]) -> Result<Self> {
         kernels::initialize()?;
+        let (experiments, mixer16) = Experiments::from_env()?;
         let ordinal = i32::try_from(ordinal).map_err(|_| "invalid CUDA ordinal")?;
-        let mixer16 = match std::env::var_os("MOENET_CUDA_MIXER16") {
-            None => false,
-            Some(v) if v == "0" => false,
-            Some(v) if v == "1" => true,
-            _ => return Err("MOENET_CUDA_MIXER16 must be 0 or 1".into()),
-        };
 
         let api = Driver::get()?;
         let (library, clear) = zero_api()?;
@@ -315,6 +343,11 @@ impl Device {
             multiprocessors: sms,
             tuning: None,
             mixer16: mixer16 && major >= 8,
+            experiments: if major >= 8 {
+                experiments
+            } else {
+                Experiments::default()
+            },
             peer: Box::new(peer::Endpoint::new(gpu)),
             steps,
         })
@@ -547,7 +580,19 @@ impl Device {
                     (api.function)(&mut k, module, symbol.as_ptr())
                 })?;
                 kernels.insert(name.into(), k);
-                if matches!(name, "matrix_vocab16" | "matrix_vocab16_bf16") {
+                if matches!(
+                    name,
+                    "attn_score_reuse"
+                        | "attn_find_reuse"
+                        | "attn_value_reuse"
+                        | "cuda_rnn_conv"
+                        | "cuda_rnn_update"
+                ) {
+                    eprintln!(
+                        "cuda_experiment,{name},groups,{},threads,{threads}",
+                        groups[0]
+                    );
+                } else if matches!(name, "matrix_vocab16" | "matrix_vocab16_bf16") {
                     eprintln!(
                         "cuda_vocab16,blocks,{},groups,{},threads,{threads}",
                         packed[4] / 32,
@@ -566,7 +611,12 @@ impl Device {
         };
         let shared = if matches!(
             name,
-            "matrix_project"
+            "attn_score_reuse"
+                | "attn_find_reuse"
+                | "attn_value_reuse"
+                | "cuda_rnn_conv"
+                | "cuda_rnn_update"
+                | "matrix_project"
                 | "matrix_project_bf16"
                 | "matrix_project_sixteen"
                 | "matrix_pack"
@@ -679,6 +729,10 @@ pub(crate) mod kernels;
 #[cfg(test)]
 #[path = "cuda/mixer_tests.rs"]
 mod mixer_tests;
+
+#[cfg(test)]
+#[path = "cuda/ar_tests.rs"]
+mod ar_tests;
 
 #[cfg(test)]
 mod tests {
