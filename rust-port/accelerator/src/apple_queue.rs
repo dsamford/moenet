@@ -48,6 +48,9 @@ impl<C: Command> Line<C> {
         }
         Ok(())
     }
+    pub(super) fn empty(&self) -> bool {
+        self.sent.is_empty()
+    }
     /// Take over a buffer that was sent after all others here.
     pub(super) fn push(&mut self, command: C) {
         self.sent.push_back(command);
@@ -249,7 +252,7 @@ mod tests {
             };
             assert_eq!(seen.unwrap_err(), "buffer 2 failed");
             assert_eq!(gpu.done.get(), 5);
-            assert!(line.sent.is_empty());
+            assert!(line.empty());
             // Later calls repeat the reason instead of sending more.
             assert!(send(&mut line, &gpu, 1).is_err());
             assert_eq!(line.finish().unwrap_err(), "buffer 2 failed");
