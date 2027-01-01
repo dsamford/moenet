@@ -2,6 +2,7 @@
 // Supply a trusted private request, worker admission and both executables.
 // Combined device budgets must fit the reserved hardware.
 import {spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {cpus} from 'node:os';
 import {join,resolve} from 'node:path';
 import {mkdirSync,readFileSync,writeFileSync,openSync,closeSync} from 'node:fs';
@@ -14,15 +15,24 @@ assert(output,'Expected MAIN TRANSPORT GPU_EXE REQUEST.json ADMISSION.json NEW_R
 const read=file=>JSON.parse(readFileSync(file,'utf8').replace(/^\uFEFF/,''));
 const link=resolve(launcher),exe=resolve(worker),out=resolve(output);
 const request=read(template),site=read(admission);
-assert(!request.remote && request.draft?.dflash2 && request.plan?.family==='nano');
-assert(site.family==='nano' && site.rows===16 && site.rollback===7 && !site.residual_only);
-assert(request.plan.tile===16 && request.plan.shards.length===1);
-assert.equal(site.dflash2_target_sha256,request.plan.shards[0].sha256);
+assert(!request.remote && request.plan?.family===site.family);
+assert(site.rows===16 && site.rollback===7);
+const flash=site.family==='flash';
+if(flash){
+  assert(site.residual_only===true && !request.draft?.dflash2);
+  assert.equal(request.plan.shards.length,3);
+  const pins=request.plan.shards.map(s=>{assert(/^[a-f0-9]{64}$/i.test(s.sha256));return Buffer.from(s.sha256,'hex')});
+  assert.equal(site.target_sha256,createHash('sha256').update(Buffer.concat(pins)).digest('hex'));
+}else{
+  assert(site.family==='nano' && request.draft?.dflash2 && !site.residual_only);
+  assert(request.plan.tile===16 && request.plan.shards.length===1);
+  assert.equal(site.target_sha256??site.dflash2_target_sha256,request.plan.shards[0].sha256);
+}
 assert.equal(site.capacity,request.plan.capacity);
 assert(request.plan.logits);
 assert(Number.isSafeInteger(site.prompt_tokens) && site.prompt_tokens>0,'Set the exact tokenized admission prompt length for audited generation');
 const {first,end}=site.stage;
-const {network,link_format,feature_format}=site;
+const {network,link_format,feature_format,residual_only}=site;
 const snapshot=()=>cpus().reduce(([i,t],{times:x})=>[i+x.idle,t+x.idle+x.user+x.sys+x.nice+x.irq],[0,0]);
 mkdirSync(out,{mode:0o700});
 const saveLog=(file,data)=>writeFileSync(join(out,file),data,{flag:'wx',mode:0o600});
@@ -38,7 +48,7 @@ await withTransport(base,async({listen,dial,save,launch,sha})=>{
   const port=await listener.port();
   const file=save('dial',JSON.stringify({...dial(port),...config}));
   const endpoint={transport,link:{file,sha256:sha(readFileSync(file))},timeout_ms:600000};
-  const plan={...request,remote:[{first,end,network,link_format,feature_format,endpoint}]};
+  const plan={...request,remote:[{first,end,network,link_format,feature_format,residual_only,endpoint}]};
   const spec=save('coordinator',JSON.stringify(plan));
   const log=join(out,'coordinator.log'),result=join(out,'result.json');
   const fd=openSync(log,'wx',0o600);
@@ -58,7 +68,7 @@ await withTransport(base,async({listen,dial,save,launch,sha})=>{
   assert.equal(remote.code,0,'worker failed, check private logs');
   const reply=read(result);
   const evidence=audit(plan,reply,readFileSync(log,'utf8'));
-  assert.equal(reply.speculation?.drafter,'dflash2');
+  assert.equal(reply.speculation?.drafter,flash?(request.draft?'mtp':undefined):'dflash2');
   const [i,t]=snapshot();
   const summary={worker:gpu.sha256,transport:transport.sha256,request:sha(readFileSync(template)),
     admission:config.plan_sha256,hostBusyPct:t>total?100*(1-(i-idle)/(t-total)):null,

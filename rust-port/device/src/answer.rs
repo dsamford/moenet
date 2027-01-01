@@ -635,6 +635,9 @@ impl Loaded {
     pub(crate) fn rows(&self) -> [u32; 3] {
         [self.policy.frame, self.policy.width, self.policy.depth]
     }
+    pub(crate) fn remote_rows(&self) -> Vec<serde_json::Value> {
+        remote::Links::negotiated(&self.stages, self.tile)
+    }
     pub(crate) fn draft_report(&self) -> Option<serde_json::Value> {
         self.draft.as_ref().map(|c| c.report())
     }

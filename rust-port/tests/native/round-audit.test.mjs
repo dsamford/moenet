@@ -129,3 +129,29 @@ test('INT8 accounting includes rejected rows and pins both formats independently
   Object.assign(r,{link_format:'float32',residual_bytes_each_way:68*36864});
   audit(request,result,lines);
 });
+
+test('Flash budgets all three residual streams with WAN defaults and an exact override',()=>{
+  const {request,result}=example();
+  const plan=request.plan;
+  result.family=plan.family='flash';
+  plan.stages=[{first:0,end:52,device:{backend:'cuda'}}];
+  plan.shards=Array(3).fill(plan.shards[0]);
+  result.batchRows=plan.tile=256;
+  request.draft={strategy:'mtp',depth:3};
+  result.speculation.drafter='mtp';
+  request.remote=[{first:3,end:50,network:'wan',residual_only:true}];
+  const r={first:3,end:50,tap_mask:0,frames:6,rows:68,retained:67,rewound:1,discarded:0,depth:1,
+    residual_only:true,feature_bytes:0,link_format:'int8',residual_bytes_each_way:68*19008};
+  result.remote=[r];
+  audit(request,result,'');
+  for(const bad of [{residual_bytes_each_way:68*10368},{feature_bytes:1},{tap_mask:1},{residual_only:false},
+    {residual_bytes_each_way:undefined}])assert.throws(()=>audit(request,{...result,remote:[{...r,...bad}]},''));
+  request.remote[0].link_format='float32';
+  assert.throws(()=>audit(request,result,''));
+  Object.assign(r,{link_format:'float32',residual_bytes_each_way:68*67584});
+  audit(request,result,'');
+  request.remote[0]={first:3,end:50,residual_only:true};
+  audit(request,result,'');
+  plan.shards.pop();
+  assert.throws(()=>audit(request,result,''));
+});

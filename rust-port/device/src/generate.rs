@@ -127,6 +127,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         },
         &mut Quiet,
     )?;
+    let negotiated = loaded.remote_rows();
     let exchanges = loaded.close()?;
     let mut sha = Sha256::new();
     for id in &a.tokens {
@@ -140,6 +141,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         "setup_ms":opened,"prefill_ms":prefilled.as_millis()-opened,"decode_ns":(decoded-prefilled).as_nanos(),"ttft_ns":prefilled.as_nanos(),"wall_ms":start.elapsed().as_millis()});
     if !exchanges.is_empty() {
         report["remote"] = json!(exchanges);
+        report["remote_prompt"] = json!(negotiated);
     }
     if let Some(times) = a.tiles {
         report["prefill_tiles_ns"] = json!(times);

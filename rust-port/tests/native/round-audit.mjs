@@ -61,7 +61,9 @@ export function audit(plan, result, log) {
   const planned=plan.remote??[], replies=result.remote??[];
   assert(Array.isArray(planned)&&Array.isArray(replies));
   assert.equal(replies.length,planned.length,'remote evidence missing or unexpected');
-  const routes=[3,4,5,7,8,9,10,12,13,14,15,17,18,19,20,22,23,24,25,27,28,29,30,32,33,34,36,37];
+  const flash=family==='flash';
+  const routes=flash?[3,4,5,7,8,9,11,12,13,15,16,17,19,20,21,23,24,25,27,28,29,30,32,33,34,36,37,38,40,41,42,44,45,46,48,49]
+    :[3,4,5,7,8,9,10,12,13,14,15,17,18,19,20,22,23,24,25,27,28,29,30,32,33,34,36,37];
   const offloaded=new Set();
   let endOfLast=0;
   for(const [i,{first,end,residual_only=false,network="lan",link_format,feature_format}] of planned.entries()){
@@ -77,22 +79,37 @@ export function audit(plan, result, log) {
     assert.equal(r.feature_format===undefined?'float32':r.feature_format,features,'wrong feature format');
     assert.equal(r.residual_only===undefined?false:r.residual_only,residual_only,'wrong remote readout mode');
     assert(!residual_only || s?.drafter!=='dflash2','DFlash2 requires all trained readouts');
-    assert(family==='nano' && tile===16 && routes.includes(first) && (end===38||routes.includes(end)));
+    assert(flash ? residual_only && shards.length===3 : family==='nano');
+    assert(tile>=16 && tile<=1024 && tile%16===0 && routes.includes(first) && (end===(flash?50:38)||routes.includes(end)));
     assert(first>=endOfLast && first<end && stages.some(s=>s.first<=first && end<=s.end));
     endOfLast=end;
     assert(r.first===first && r.end===end && r.retained===result.last_input_exclusive);
     const taps=[3,12,22,32].map(b=>!residual_only && first<=b && b<end);
     const mask=taps.reduce((m,live,k)=>live ? m|(1<<k) : m,0);
     assert.equal(r.tap_mask,mask);
-    assert(integer(r.depth) && r.depth<=128 && r.depth<=(result.pipeline??1));
+    assert(integer(r.depth) && r.depth<=128 && r.depth<=(plan.pipeline??128));
+    if(result.remote_prompt!==undefined){
+      assert.equal(result.remote_prompt.length,planned.length);
+      const q=result.remote_prompt[i];
+      assert.equal(q.first,first);
+      assert.equal(q.end,end);
+      assert.equal(q.frame_rows,16);
+      assert.equal(q.window_frames,r.depth);
+      assert.equal(q.worker_tile_rows,r.tile);
+      assert.equal(q.effective_tile_rows,Math.min(result.coordinatorRows,...replies.map(x=>x.tile)));
+      assert.equal(q.tile_window_frames,Math.max(r.depth,Math.ceil(q.effective_tile_rows/16)));
+      assert.equal(q.link_format,link);
+      assert.equal(q.feature_format,features);
+      assert.equal(q.residual_only,residual_only);
+    }else assert(r.depth<=(result.pipeline??1));
     assert(integer(r.rows) && integer(r.frames) && r.frames<=r.rows && r.rows<=16*r.frames);
     assert(Number.isSafeInteger(r.rewound)&&r.rewound>=0);
     assert(Number.isSafeInteger(r.discarded)&&r.discarded>=0&&r.discarded<=7);
     assert.equal(r.rewound+r.discarded,result.speculation?.rewound??0);
     assert.equal(r.rows,r.retained+r.rewound+r.discarded);
     assert.equal(r.feature_bytes,r.rows*(features==='int8'?3456:12288)*taps.filter(Boolean).length);
-    if(link==='int8'||features==='int8'||r.residual_bytes_each_way!==undefined)
-      assert.equal(r.residual_bytes_each_way,r.rows*(link==='int8'?10368:36864));
+    if(flash||link==='int8'||features==='int8'||r.residual_bytes_each_way!==undefined)
+      assert.equal(r.residual_bytes_each_way,r.rows*(flash?5632:3072)*3*(link==='int8'?36/32:4));
     for(let b=first;b<end;b++)offloaded.add(b);
   }
   const records=log.trim().split(/\r?\n/);

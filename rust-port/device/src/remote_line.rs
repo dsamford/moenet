@@ -83,7 +83,11 @@ fn spans(ids: &[usize], cuts: impl Iterator<Item = usize>) -> Vec<(usize, Range<
 
 /// Whether the prompt of this plan can run ahead.
 pub(in super::super) fn fits(stages: &[Segment]) -> bool {
-    let whole = |s: &Segment| s.family == Family::Nano && !s.borders.active();
+    let whole = |s: &Segment| {
+        s.family == stages[0].family
+            && !s.borders.active()
+            && s.remote.iter().all(|r| r.contract.family == s.family)
+    };
     stages.iter().any(|s| !s.remote.is_empty())
         && stages.iter().all(whole)
         && stages[1..]
@@ -106,6 +110,8 @@ pub(in super::super) fn run(
         return Err("a prompt over remote machines needs plain staged local links".into());
     }
     let start = stages[0].window.end as usize;
+    let config = stages[0].family.config();
+    let stride = config.width * config.streams;
     let (work, places) = split(stages, window, tile)?;
     let count = stages.len();
     let mut hops = Hops {
@@ -121,12 +127,12 @@ pub(in super::super) fn run(
     let stats = flow::run(
         &mut hops,
         &places,
-        STRIDE,
+        stride,
         start,
         marks,
         next,
         |h, pos, rows| {
-            let end = pos + rows.len() / STRIDE;
+            let end = pos + rows.len() / stride;
             finished = end;
             let kept = match h.keeping.front() {
                 Some(k) if k.pos == end => Some(h.saved()?),
@@ -186,9 +192,11 @@ impl Line for Hops<'_> {
             return Err("this hop is a machine".into());
         };
         let s = &mut self.stages[*stage];
-        let rows = data.len() / STRIDE;
+        let config = s.family.config();
+        let stride = config.width * config.streams;
+        let rows = data.len() / stride;
         if rows == 0
-            || !data.len().is_multiple_of(STRIDE)
+            || !data.len().is_multiple_of(stride)
             || rows > s.max_rows
             || pos + rows > s.window.capacity as usize
             || !all_finite(data)
@@ -318,6 +326,7 @@ fn local_layers_fall_between_the_remote_ranges() {
 #[cfg(all(test, unix, feature = "qualification"))]
 pub(crate) mod timed {
     use super::*;
+    use wire::STRIDE;
     /// Milliseconds per row and block, from measured prompts on R9700s.
     pub(crate) const COST: f64 = 0.009;
     /// `net`: one way in ms and Mbit/s. `tiles` is how many rows each has.

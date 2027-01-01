@@ -52,9 +52,9 @@ pub struct Plan {
     pub batch_ms: f64,
 }
 
-/// The same input gives the same plan. The engine has one tile of `rows`
-/// prompt rows on the way at once, and the next one starts when it is back.
-pub fn choose(local: &Card, remotes: &[Remote], rows: u32) -> Result<Plan> {
+/// The same input gives the same plan. Price a single tile in flight as a
+/// conservative estimate. The engine negotiates live credits independently.
+pub fn choose(family: Family, local: &Card, remotes: &[Remote], rows: u32, decode_rows: usize, local_minimum: usize) -> Result<Plan> {
     let card = |id: u32| if id == 0 { local } else { &remotes[id as usize - 1].card };
     let most = |c: &Card, first: usize| c.ends.get(first).copied().unwrap_or(0);
     let mut links = vec![];
@@ -80,11 +80,14 @@ pub fn choose(local: &Card, remotes: &[Remote], rows: u32) -> Result<Plan> {
         fixed: None,
         incumbent: None,
         most: MOST,
-        pipeline: Pipeline { rows: rows as usize, tile: 4, depth: 1, head: false },
+        pipeline: Pipeline { rows: rows as usize, tile: decode_rows, depth: 1, head: false },
     };
     // `speed` is per 16 rows.
     let batches = f64::from(rows) / 16.;
     let quote = |id: u32, _, r: std::ops::Range<usize>| {
+        if id == 0 && r.end < local_minimum {
+            return None;
+        }
         let (c, n) = (card(id), r.len() as f64);
         let prefill_ms = n * c.speed.prompt * batches;
         Some(Quote {
@@ -96,8 +99,8 @@ pub fn choose(local: &Card, remotes: &[Remote], rows: u32) -> Result<Plan> {
         })
     };
     let chain = Topology::new(&links, &[])?
-        .choose_nano(&request, quote, |_| true)
-        .map_err(|_| misfit(local, remotes))?;
+        .choose_family(family, &request, quote, |_| true)
+        .map_err(|_| misfit(family, local, remotes))?;
     let mut parts = vec![];
     let mut at = 0;
     for (id, n) in std::iter::once(0).chain(chain.route.iter().copied()).zip(&chain.counts) {
@@ -108,10 +111,14 @@ pub fn choose(local: &Card, remotes: &[Remote], rows: u32) -> Result<Plan> {
     }
     let cards: Vec<u32> = parts.iter().map(|(id, _)| *id).collect();
     let parts: Vec<Part> = parts.into_iter().map(|(_, p)| p).collect();
-    if chain.counts.len() != chain.route.len() + 1 || !complete(&parts, Family::Nano.routed().len()) {
+    // A border-only coordinator still owns the dense ends and the head.
+    // The verified chain then starts at the first worker's routed layer.
+    let empty = family == Family::Flash && chain.counts.first() == Some(&0);
+    let routed = parts.iter().skip(usize::from(empty)).copied().collect();
+    if chain.counts.len() != chain.route.len() + 1 || !complete(&routed, family.routed().len()) {
         return Err("the planner's result is not a complete chain".into());
     }
-    let cut = |l| block(l).ok_or("a cut outside the model");
+    let cut = |l| block(family, l).ok_or("a cut outside the model");
     let ranges = cards.iter().zip(&parts).skip(1);
     let ranges = ranges.map(|(id, p)| Ok(Range { worker: *id as usize - 1, first: cut(p.first)?, end: cut(p.end)? }));
     Ok(Plan {
@@ -122,12 +129,12 @@ pub fn choose(local: &Card, remotes: &[Remote], rows: u32) -> Result<Plan> {
 }
 
 /// Why there is no chain, in numbers that the owner can change.
-fn misfit(local: &Card, remotes: &[Remote]) -> String {
+fn misfit(family: Family, local: &Card, remotes: &[Remote]) -> String {
     let longest = |c: &Card| (0..c.ends.len()).map(|l| c.ends[l].saturating_sub(l)).max().unwrap_or(0);
     let others: Vec<_> = remotes.iter().map(|r| longest(&r.card).to_string()).collect();
     format!(
         "the layers don't fit on the connected cards. This machine can hold the first {} of {} routed layers, the workers at most {}. A higher `budget_mib` or a smaller `tile` in `serve.plan` leaves more room for them",
-        local.ends.first().unwrap_or(&0), Family::Nano.routed().len(), others.join(" + ")
+        local.ends.first().unwrap_or(&0), family.routed().len(), others.join(" + ")
     )
 }
 

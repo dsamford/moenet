@@ -1,5 +1,5 @@
-//! Opt-in Nano readout protocol. The residual and every tap use the same
-//! frame cut. No network length controls an allocation.
+//! The residual and every tap use the same frame cut. Geometry comes only
+//! from the pinned target family. Flash has three streams and no Nano taps.
 use super::{
     all_finite,
     draft::speculate::{Tap, BLOCKS},
@@ -17,10 +17,13 @@ mod int8;
 pub(crate) use bounds::window_end;
 
 pub(crate) const WIDTH: usize = 3072;
+const FLASH_WIDTH: usize = 5632;
+#[cfg(test)]
 pub(crate) const STRIDE: usize = 3 * WIDTH;
 pub(crate) const FLAG: u32 = 1 << 24;
 pub(crate) const READY: u32 = FLAG | (7 << 16) | (16 << 8);
 const DFR1: u32 = u32::from_le_bytes(*b"DFR1");
+const DFR2: u32 = u32::from_le_bytes(*b"DFR2");
 const TAP1: u32 = u32::from_le_bytes(*b"TAP1");
 
 const TAP8: u32 = u32::from_le_bytes(*b"TAP8");
@@ -61,17 +64,18 @@ impl FeatureFormat {
             "float32"
         }
     }
-    pub fn bytes(self) -> usize {
+    pub fn bytes(self, width: usize) -> usize {
         if self == Self::Int8 {
-            WIDTH + WIDTH / 8
+            width + width / 8
         } else {
-            WIDTH * 4
+            width * 4
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Contract {
+    pub family: Family,
     pub first: u32,
     pub end: u32,
     pub mask: u32,
@@ -84,19 +88,23 @@ pub(crate) fn words<const N: usize>(a: [u32; N]) -> Vec<u8> {
     a.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 pub(crate) fn msg(seq: u32, first: u32, pos: u32, rows: u32) -> Result<Vec<u8>> {
-    let (tag, packed) = bounds::packed_header(seq, pos, rows).ok_or("invalid DFlash2 frame")?;
+    let (tag, packed) = bounds::packed_header(seq, pos, rows).ok_or("invalid remote frame")?;
     Ok(words([tag, seq, first, packed]))
 }
 impl Contract {
+    #[cfg(test)]
     pub fn new(first: usize, end: usize, sha: &str) -> Result<Self> {
-        let routes = Family::Nano.routed();
+        Self::for_family(Family::Nano, first, end, sha)
+    }
+    pub fn for_family(family: Family, first: usize, end: usize, sha: &str) -> Result<Self> {
+        let routes = family.routed();
         if !routes.contains(&first)
             || first >= end
-            || !(end == 38 || routes.contains(&end))
+            || !(end == family.blocks() - 2 || routes.contains(&end))
             || sha.len() != 64
             || !sha.bytes().all(|x| x.is_ascii_hexdigit())
         {
-            return Err("invalid Nano remote interval or target hash".into());
+            return Err("invalid remote interval or target hash".into());
         }
         let mut hash = [0u8; 32];
         for (i, b) in hash.iter_mut().enumerate() {
@@ -104,16 +112,33 @@ impl Contract {
         }
         let (first, end) = (first as u32, end as u32);
         Ok(Self {
+            family,
             first,
             end,
-            mask: bounds::mask(first, end),
-            residual_only: false,
+            mask: if family == Family::Nano {
+                bounds::mask(first, end)
+            } else {
+                0
+            },
+            residual_only: family == Family::Flash,
             feature_format: FeatureFormat::Float32,
             link_format: FeatureFormat::Float32,
             sha: hash,
         })
     }
+    pub fn width(self) -> usize {
+        match self.family {
+            Family::Nano => WIDTH,
+            Family::Flash => FLASH_WIDTH,
+        }
+    }
+    pub fn stride(self) -> usize {
+        3 * self.width()
+    }
     pub fn with_mode(mut self, residual_only: bool, dflash2: bool) -> Result<Self> {
+        if self.family == Family::Flash && (!residual_only || dflash2) {
+            return Err("Flash remote sessions require residual_only without DFlash2".into());
+        }
         if residual_only && (dflash2 || self.feature_format == FeatureFormat::Int8) {
             return Err("DFlash2 requires full remote target readouts".into());
         }
@@ -139,8 +164,8 @@ impl Contract {
         self.link_format = f;
         Ok(self)
     }
-    // These pinned Nano sessions are MXFP4. There is no implicit detection
-    // of network location from the address of a local TLS subprocess.
+    // A LAN uses float32 by default. A WAN uses INT8 unless the operator
+    // pins float32. A residual-only contract cannot request packed features.
     pub fn formats(
         self,
         network: Network,
@@ -155,9 +180,12 @@ impl Contract {
         self.link_format == FeatureFormat::Int8
     }
     pub fn request_size(self, rows: u32) -> Result<usize> {
-        bounds::request_bytes(rows, self.packed())
-            .map(|n| n as usize)
-            .ok_or_else(|| "invalid residual frame geometry".into())
+        match self.family {
+            Family::Nano => bounds::request_bytes(rows, self.packed()),
+            Family::Flash => bounds::flash_request_bytes(rows, self.packed()),
+        }
+        .map(|n| n as usize)
+        .ok_or_else(|| "invalid residual frame geometry".into())
     }
     pub fn header(self, seq: u32, pos: u32, rows: u32) -> Result<Vec<u8>> {
         let mut h = msg(seq, self.first, pos, rows)?;
@@ -178,8 +206,12 @@ impl Contract {
         }
     }
     pub fn write_residual(self, mut out: impl Write, x: &[f32]) -> Result<()> {
+        if !x.len().is_multiple_of(self.stride()) || !(1..=16).contains(&(x.len() / self.stride()))
+        {
+            return Err("invalid residual frame length".into());
+        }
         if self.packed() {
-            out.write_all(&int8::encode_residual(x)?)
+            out.write_all(&int8::encode_residual(self.family, x)?)
         } else {
             write_words(&mut out, x)
         }
@@ -189,15 +221,18 @@ impl Contract {
         if !self.packed() {
             return Err("unexpected packed residual".into());
         }
-        int8::decode_residual(&exact(r, self.request_size(rows)? - 16)?)
+        int8::decode_residual(self.family, &exact(r, self.request_size(rows)? - 16)?)
     }
     pub fn hello(self, prompt: u32, depth: u32) -> Vec<u8> {
         let mut b = words([
-            DFR1,
+            match self.family {
+                Family::Nano => DFR1,
+                Family::Flash => DFR2,
+            },
             self.first,
             self.end,
             self.mask,
-            WIDTH as u32,
+            self.width() as u32,
             prompt,
             depth,
             u32::from(self.residual_only)
@@ -208,7 +243,7 @@ impl Contract {
         b
     }
     pub fn layers(self) -> u32 {
-        Family::Nano
+        self.family
             .routed()
             .iter()
             .filter(|&&b| (self.first as usize..self.end as usize).contains(&b))
@@ -234,10 +269,21 @@ impl Contract {
             self.first,
             self.end,
             self.mask,
-            WIDTH as u32,
+            self.width() as u32,
         ])
     }
     pub fn reply_size(self, rows: u32) -> Result<usize> {
+        if self.family == Family::Flash {
+            if self.mask != 0
+                || !self.residual_only
+                || self.feature_format != FeatureFormat::Float32
+            {
+                return Err("unsupported Flash readouts".into());
+            }
+            return bounds::flash_reply_bytes(self.first, self.end, rows, self.packed())
+                .map(|n| n as usize)
+                .ok_or_else(|| "invalid Flash frame geometry".into());
+        }
         bounds::link_reply_bytes(
             self.first,
             self.end,
@@ -261,9 +307,13 @@ impl Contract {
     }
     /// Bytes of a reply whose features are those in this header.
     pub fn announced(self, tap_header: &[u8], rows: u32) -> Result<usize> {
-        match tap_header[24..28] {
-            [0, 0, 0, 0] => self.plain().reply_size(rows),
-            _ => self.reply_size(rows),
+        if tap_header.len() != 32 {
+            return Err("invalid remote feature header length".into());
+        }
+        match u32::from_le_bytes(tap_header[24..28].try_into().unwrap()) {
+            0 => self.plain().reply_size(rows),
+            bits if bits == self.mask => self.reply_size(rows),
+            _ => Err("invalid remote feature mask".into()),
         }
     }
     pub fn parse(
@@ -280,12 +330,12 @@ impl Contract {
             || bytes[..16] != header
             || bytes[end..end + 32] != self.tap_header(seq, pos, rows)
         {
-            return Err("unmatched DFlash2 frame or feature mask".into());
+            return Err("unmatched remote frame or feature mask".into());
         }
         let mut taps = Vec::new();
         for (b, buf) in self
             .blocks()
-            .zip(bytes[end + 32..].chunks_exact(n * self.feature_format.bytes()))
+            .zip(bytes[end + 32..].chunks_exact(n * self.feature_format.bytes(self.width())))
         {
             let data = if self.feature_format == FeatureFormat::Int8 {
                 int8::decode(buf)?
@@ -295,7 +345,7 @@ impl Contract {
             taps.push((b, pos as usize, data));
         }
         let data = if self.packed() {
-            int8::decode_residual(&bytes[16..end])?
+            int8::decode_residual(self.family, &bytes[16..end])?
         } else {
             floats(&bytes[16..end])?
         };
@@ -345,7 +395,7 @@ impl Batch {
                     || !all_finite(x)
             })
         {
-            return Err("invalid joined Nano readouts".into());
+            return Err("invalid joined remote readouts".into());
         }
         Ok(Self {
             contract,
@@ -387,20 +437,158 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flash_has_an_independent_residual_only_contract() {
+        let key = "af".repeat(32);
+        let c = Contract::for_family(Family::Flash, 3, 50, &key).unwrap();
+        assert_eq!((c.layers(), c.width(), c.stride()), (36, 5632, 16896));
+        assert!(c.residual_only && c.mask == 0 && c.blocks().count() == 0);
+        assert_eq!(c.hello(0, 2)[..32], words([DFR2, 3, 50, 0, 5632, 0, 2, 1]));
+        for (first, end) in [(0, 50), (3, 51), (6, 9), (40, 43), (49, 49), (50, 50)] {
+            assert!(Contract::for_family(Family::Flash, first, end, &key).is_err());
+        }
+        for (residual, draft) in [(false, false), (false, true), (true, true)] {
+            assert!(c.with_mode(residual, draft).is_err());
+        }
+        assert!(c.with_format(FeatureFormat::Int8).is_err());
+        assert!(Batch::capture(c, 0, 1, vec![(3, 0, vec![1.; WIDTH])]).is_err());
+        for network in [Network::Lan, Network::Wan] {
+            let automatic = c
+                .formats(network, FeatureFormat::Unset, FeatureFormat::Unset)
+                .unwrap();
+            assert_eq!(automatic.packed(), network == Network::Wan);
+            assert_eq!(automatic.feature_format, FeatureFormat::Float32);
+            let f = c
+                .formats(network, FeatureFormat::Float32, FeatureFormat::Unset)
+                .unwrap();
+            assert!(!f.packed());
+            assert_eq!(f.hello(0, 4), c.hello(0, 4));
+            let i = c
+                .formats(network, FeatureFormat::Int8, FeatureFormat::Unset)
+                .unwrap();
+            assert!(i.packed());
+            assert_eq!(i.hello(0, 2)[..32], words([DFR2, 3, 50, 0, 5632, 0, 2, 5]));
+            for n in 1..=16 {
+                for (contract, bytes) in [(f, 67584), (i, 19008)] {
+                    assert_eq!(contract.request_size(n).unwrap(), 16 + n as usize * bytes);
+                    assert_eq!(contract.reply_size(n).unwrap(), 48 + n as usize * bytes);
+                    assert_eq!(
+                        contract.plain().reply_size(n).unwrap(),
+                        contract.reply_size(n).unwrap()
+                    );
+                }
+            }
+            for n in [0, 17, u32::MAX] {
+                assert!(f.request_size(n).is_err());
+                assert!(i.reply_size(n).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn flash_fp32_preserves_all_streams_and_rejects_mismatched_replies() -> Result<()> {
+        let c = Contract::for_family(Family::Flash, 48, 50, &"a0".repeat(32))?;
+        let batch = Batch::capture(c, 65520, 33, vec![])?;
+        for (seq, pos, n) in [(1, 65520, 16), (2, 65536, 16), (3, 65552, 1)] {
+            let x = (0..n as usize * c.stride())
+                .map(|i| match i % 7 {
+                    0 => -0.0,
+                    1 => f32::from_bits(1),
+                    _ => (i as f32 - pos as f32) / 9.,
+                })
+                .collect::<Vec<_>>();
+            let mut b = c.header(seq, pos, n)?;
+            c.write_residual(&mut b, &x)?;
+            let at = b.len();
+            batch.send(&mut b, seq, pos, n)?;
+            let (got, features) = c.parse(&b, seq, pos, n)?;
+            assert!(features.is_empty());
+            assert_eq!(got.len(), x.len());
+            assert!(got.iter().zip(x).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert_eq!(c.announced(&b[at..], n)?, b.len());
+            assert!(c.announced(&b[at..at + 31], n).is_err());
+            for j in [
+                0,
+                4,
+                8,
+                12,
+                at,
+                at + 4,
+                at + 8,
+                at + 12,
+                at + 16,
+                at + 20,
+                at + 24,
+                at + 28,
+            ] {
+                b[j] ^= 1;
+                assert!(c.parse(&b, seq, pos, n).is_err(), "corrupt field at {j}");
+                b[j] ^= 1;
+            }
+            assert!(c.parse(&b[..b.len() - 1], seq, pos, n).is_err());
+            b[at - 4..at].copy_from_slice(&f32::NAN.to_le_bytes());
+            assert!(c.parse(&b, seq, pos, n).is_err());
+        }
+        assert!(c.write_residual(Vec::new(), &vec![0.; STRIDE]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn int8_frames_match_untouched_fork_for_both_stream_layouts() {
         use sha2::{Digest, Sha256};
         let fixtures: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("../../tests/native/int8-wire.json")).unwrap();
         assert_eq!(fixtures.len(), 8);
-        let c = Contract::new(3, 38, &"ab".repeat(32))
-            .unwrap()
-            .formats(Network::Wan, FeatureFormat::Unset, FeatureFormat::Unset)
-            .unwrap();
-        for v in fixtures {
+        // Independent Flash vectors from the same int8-wire.test.mjs input
+        // generator with runtime/wan/link-format.mjs activationCodec(5632).
+        // Only the three-stream residual path is valid for this family.
+        let flash = [
+            (
+                1,
+                0,
+                "49df96ba9a5e98310505aaa63e311fd3fcdb3e67877a29bf1b92081f15ba60c4",
+                "24e7bd334c3054447cbcf639ed881f1939e71d7ea68946b84bd04e240c98d21a",
+            ),
+            (
+                3,
+                65535,
+                "90879c3937575f0cda8479115041535b10a2fce2e25b600e5f3c04c986173958",
+                "30889e7bedf4c7c3e17e5d595d8b42a9b3c69b928ff60d2a5ec83ea7c9a61084",
+            ),
+            (
+                8,
+                65536,
+                "9528b4b8833962aa19886f9df20e9daa38e8af11ac03069f8070526ad39e7b17",
+                "a9521854d5bf27b7b339d1a8ce2f00879fb73702d59a945e10fae227b78db3c1",
+            ),
+            (
+                16,
+                1048560,
+                "4e393cee15ceb4b9ec4df3865ce17946c95ca0df180855dfde1ef18e53a1526a",
+                "5a71d294e2477ada51b6556f65a8e1dd15b1fe912145bab343c70d1560c109e6",
+            ),
+        ];
+        let nano = fixtures.iter().map(|v| {
             let rows = v["rows"].as_u64().unwrap() as u32;
             let streams = v["streams"].as_u64().unwrap() as usize;
             let pos = v["pos"].as_u64().unwrap() as u32;
-            let mut x: Vec<_> = (0..rows as usize * WIDTH * streams)
+            (
+                Family::Nano,
+                rows,
+                pos,
+                streams,
+                v["wire"].as_str().unwrap(),
+                v["decoded"].as_str().unwrap(),
+            )
+        });
+        let flash = flash
+            .into_iter()
+            .map(|(n, p, w, d)| (Family::Flash, n, p, 3, w, d));
+        for (family, rows, pos, streams, wire_digest, decoded_digest) in nano.chain(flash) {
+            let c = Contract::for_family(family, 3, family.blocks() - 2, &"ab".repeat(32))
+                .unwrap()
+                .formats(Network::Wan, FeatureFormat::Unset, FeatureFormat::Unset)
+                .unwrap();
+            let mut x: Vec<_> = (0..rows as usize * c.width() * streams)
                 .map(|i| {
                     let i = i as u32;
                     let u = (i + 1).wrapping_mul(0x9e3779b9) ^ (i >> 3);
@@ -423,10 +611,10 @@ mod tests {
                 wire.extend(int8::encode(&x).unwrap());
                 int8::decode(&wire[16..]).unwrap()
             };
-            assert_eq!(v["wire"], format!("{:x}", Sha256::digest(wire)));
+            assert_eq!(wire_digest, format!("{:x}", Sha256::digest(wire)));
             let mut bytes = Vec::new();
             write_words(&mut bytes, &y).unwrap();
-            assert_eq!(v["decoded"], format!("{:x}", Sha256::digest(bytes)));
+            assert_eq!(decoded_digest, format!("{:x}", Sha256::digest(bytes)));
         }
     }
 

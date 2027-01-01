@@ -317,8 +317,12 @@ pub(super) fn serve(
     let mut source = Reader::new(input, s);
     source.slots = links.slots.clone();
     source.border = links.border;
-    // Room for one whole tile and the start of the next one.
-    let tiles = s.offer.map_or(0, |o| 2 * o.tile.div_ceil(s.tile));
+    // Room for two joined tiles, as priced at admission. Single-frame
+    // workers can have just one frame of host memory available.
+    let tiles = s
+        .offer
+        .filter(|o| o.tile > s.tile)
+        .map_or(0, |o| 2 * o.tile.div_ceil(s.tile));
     let count = depth.max(tiles) as usize;
     let (release, slots) = sync_channel(count);
     for _ in 0..count {

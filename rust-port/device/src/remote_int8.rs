@@ -1,10 +1,12 @@
-//! Nano INT8 bodies for DFlash2 taps and three-stream residual links.
+//! INT8 bodies for Nano DFlash2 taps and three-stream residual links.
 //! Wire order is row, stream, column, with all signed code bytes before
 //! all little-endian binary32 scales. Local residuals interleave streams.
-use super::{Result, WIDTH};
+use super::{Family, Result, FLASH_WIDTH, WIDTH};
 
 const BLOCK: usize = 32;
-const ROW_BYTES: usize = WIDTH + 4 * (WIDTH / BLOCK);
+const fn row_bytes(width: usize) -> usize {
+    width + 4 * (width / BLOCK)
+}
 
 fn rows(len: usize, stride: usize) -> Result<usize> {
     let n = len / stride;
@@ -15,40 +17,46 @@ fn rows(len: usize, stride: usize) -> Result<usize> {
 }
 
 pub(super) fn encode(x: &[f32]) -> Result<Vec<u8>> {
-    encode_streams::<1>(x)
+    encode_streams::<WIDTH, 1>(x)
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Result<Vec<f32>> {
-    decode_streams::<1>(bytes)
+    decode_streams::<WIDTH, 1>(bytes)
 }
 
-pub(super) fn encode_residual(x: &[f32]) -> Result<Vec<u8>> {
-    encode_streams::<3>(x)
+pub(super) fn encode_residual(family: Family, x: &[f32]) -> Result<Vec<u8>> {
+    match family {
+        Family::Nano => encode_streams::<WIDTH, 3>(x),
+        Family::Flash => encode_streams::<FLASH_WIDTH, 3>(x),
+    }
 }
 
-pub(super) fn decode_residual(bytes: &[u8]) -> Result<Vec<f32>> {
-    decode_streams::<3>(bytes)
+pub(super) fn decode_residual(family: Family, bytes: &[u8]) -> Result<Vec<f32>> {
+    match family {
+        Family::Nano => decode_streams::<WIDTH, 3>(bytes),
+        Family::Flash => decode_streams::<FLASH_WIDTH, 3>(bytes),
+    }
 }
 
 // First local index of a wire block. Subsequent lanes advance by STREAMS.
-fn block_start<const STREAMS: usize>(k: usize) -> usize {
+fn block_start<const W: usize, const STREAMS: usize>(k: usize) -> usize {
     let first = k * BLOCK;
-    let row = first / (WIDTH * STREAMS);
-    let stream = first / WIDTH % STREAMS;
-    let col = first % WIDTH;
-    (row * WIDTH + col) * STREAMS + stream
+    let row = first / (W * STREAMS);
+    let stream = first / W % STREAMS;
+    let col = first % W;
+    (row * W + col) * STREAMS + stream
 }
 
-fn encode_streams<const STREAMS: usize>(x: &[f32]) -> Result<Vec<u8>> {
-    let n = rows(x.len(), WIDTH * STREAMS)?;
-    let mut body = vec![0; n * ROW_BYTES * STREAMS];
+fn encode_streams<const W: usize, const STREAMS: usize>(x: &[f32]) -> Result<Vec<u8>> {
+    let n = rows(x.len(), W * STREAMS)?;
+    let mut body = vec![0; n * row_bytes(W) * STREAMS];
     let (codes, scales) = body.split_at_mut(x.len());
     for (k, (out, scale_bytes)) in codes
         .chunks_exact_mut(BLOCK)
         .zip(scales.chunks_exact_mut(4))
         .enumerate()
     {
-        let base = block_start::<STREAMS>(k);
+        let base = block_start::<W, STREAMS>(k);
         let mut peak = 0.0f32;
         for lane in 0..BLOCK {
             let value = x[base + lane * STREAMS];
@@ -75,8 +83,8 @@ fn encode_streams<const STREAMS: usize>(x: &[f32]) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-fn decode_streams<const STREAMS: usize>(bytes: &[u8]) -> Result<Vec<f32>> {
-    let count = rows(bytes.len(), ROW_BYTES * STREAMS)? * WIDTH * STREAMS;
+fn decode_streams<const W: usize, const STREAMS: usize>(bytes: &[u8]) -> Result<Vec<f32>> {
+    let count = rows(bytes.len(), row_bytes(W) * STREAMS)? * W * STREAMS;
     let (codes, scales) = bytes.split_at(count);
     let mut out = vec![0.0; count];
     for (k, (block, scale_bytes)) in codes
@@ -84,7 +92,7 @@ fn decode_streams<const STREAMS: usize>(bytes: &[u8]) -> Result<Vec<f32>> {
         .zip(scales.chunks_exact(4))
         .enumerate()
     {
-        let base = block_start::<STREAMS>(k);
+        let base = block_start::<W, STREAMS>(k);
         let scale = f32::from_le_bytes(scale_bytes.try_into().unwrap());
         if scale.is_sign_negative() || scale.is_subnormal() || !(scale * 127.0).is_finite() {
             return Err("invalid INT8 scale".into());
@@ -103,6 +111,32 @@ fn decode_streams<const STREAMS: usize>(bytes: &[u8]) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const ROW_BYTES: usize = row_bytes(WIDTH);
+
+    #[test]
+    fn flash_residual_planes_have_independent_scales_through_the_last_block() -> Result<()> {
+        let mut x = vec![0.; 16 * 3 * FLASH_WIDTH];
+        let mut expected = vec![0; 16 * 19008];
+        for row in 0..16 {
+            for stream in 0..3 {
+                for col in [0, 31, 63, 3072, 5631] {
+                    let scale = (1 << ((row + stream + col / BLOCK) % 7)) as f32;
+                    let code: i8 = if col == 31 { -3 } else { 127 };
+                    x[(row * FLASH_WIDTH + col) * 3 + stream] = scale * f32::from(code);
+                    let pos = (row * 3 + stream) * FLASH_WIDTH + col;
+                    expected[pos] = code as u8;
+                    let at = x.len() + (pos / BLOCK) * 4;
+                    expected[at..at + 4].copy_from_slice(&scale.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(encode_residual(Family::Flash, &x)?, expected);
+        assert_eq!(decode_residual(Family::Flash, &expected)?, x);
+        assert!(decode_residual(Family::Nano, &expected).is_err());
+        expected[x.len() - 1] = 128;
+        assert!(decode_residual(Family::Flash, &expected).is_err());
+        Ok(())
+    }
 
     #[test]
     fn residual_streams_transpose_within_each_row_and_keep_independent_scales() {
@@ -123,12 +157,12 @@ mod tests {
             let offset = x.len() + 4 * (pos / 32);
             wire[offset..offset + 4].copy_from_slice(&scale.to_le_bytes());
         }
-        assert_eq!(encode_residual(&x).unwrap(), wire);
-        assert_eq!(decode_residual(&wire).unwrap(), x);
-        assert!(encode_residual(&x[..WIDTH]).is_err());
-        assert!(decode_residual(&wire[..3456]).is_err());
-        assert!(encode_residual(&vec![0.0; 17 * 3 * WIDTH]).is_err());
-        assert!(decode_residual(&vec![0; 17 * 3 * 3456]).is_err());
+        assert_eq!(encode_residual(Family::Nano, &x).unwrap(), wire);
+        assert_eq!(decode_residual(Family::Nano, &wire).unwrap(), x);
+        assert!(encode_residual(Family::Nano, &x[..WIDTH]).is_err());
+        assert!(decode_residual(Family::Nano, &wire[..3456]).is_err());
+        assert!(encode_residual(Family::Nano, &vec![0.0; 17 * 3 * WIDTH]).is_err());
+        assert!(decode_residual(Family::Nano, &vec![0; 17 * 3 * 3456]).is_err());
     }
 
     #[test]

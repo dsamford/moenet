@@ -1,5 +1,9 @@
 use super::*;
 
+fn choose(local: &Card, remotes: &[Remote], rows: u32) -> Result<Plan> {
+    super::choose(Family::Nano, local, remotes, rows, 4, 0)
+}
+
 const FAST: Speed = Speed { prompt: 0.8, answer: 0.6 };
 const SLOW: Speed = Speed { prompt: 3.2, answer: 2.4 };
 
@@ -28,7 +32,7 @@ fn every_layer_has_one_card() {
         assert_eq!(ends.last(), Some(&38));
         assert!(p.ranges.windows(2).all(|w| w[0].end == w[1].first));
         for r in &p.ranges {
-            let at = |b| (0..=28).find(|&l| block(l) == Some(b)).unwrap();
+            let at = |b| (0..=28).find(|&l| block(Family::Nano, l) == Some(b)).unwrap();
             assert!(at(r.end) <= remotes[r.worker].card.ends[at(r.first)]);
         }
         assert!(p.round_ms > 42.);
@@ -70,7 +74,7 @@ fn two_real_cards_hold_nano() {
     for (local, card, most_here) in [(whole(), worker(), 15), (drafted(), worker(), 12), (small(), real(0, 17, 11), 11), (real(16, 0, 0), smaller(), 16)] {
         let least_here = (0..=28).find(|&l| l == 28 || card.ends[l] == 28).unwrap();
         let got = split(local, card).unwrap();
-        let at = (0..=28).find(|&l| block(l) == Some(got[0].1)).unwrap();
+        let at = (0..=28).find(|&l| block(Family::Nano, l) == Some(got[0].1)).unwrap();
         assert!(got.len() == 1 && got[0].2 == 38 && (least_here..=most_here).contains(&at), "{got:?}");
     }
     // One layer too many, in each direction.
@@ -114,4 +118,38 @@ fn the_estimate_counts_the_bytes_that_are_sent() {
     let (float32, int8) = (time(class::Format::Float32), time(class::Format::Int8));
     assert!((float32.batch_ms - int8.batch_ms - 2. * (589_840. - 165_904.) / 25_000.).abs() < 0.01);
     assert!(float32.round_ms > int8.round_ms);
+}
+
+#[test]
+fn flash_covers_the_full_middle_and_costs_its_actual_residual_width() {
+    let card = |n: usize| Card { ends: (0..36).map(|l| (l + n).min(36)).collect(), speed: FAST };
+    let w = |n| Remote { card: card(n), required: true, ..remote(10, FAST, 42.) };
+    let run = |workers: &[Remote], decode| super::choose(Family::Flash,&card(0),workers,256,decode,0);
+    assert!(run(&[w(17),w(18)],1).is_err());
+    let mut workers = [w(18),w(18)];
+    let p = run(&workers,1).unwrap();
+    assert_eq!(p.ranges.len(), 2);
+    assert_eq!((p.ranges[0].first, p.ranges[0].end, p.ranges[1].first, p.ranges[1].end), (3,27,27,50));
+    // One INT8 residual row in each direction, request and reply headers
+    // per worker. Both 200 Mbit/s paths transfer 25,000 bytes per ms.
+    let expected = 36. * FAST.answer + 2. * (42. + (2. * 19008. + 16. + 48.) / 25000.);
+    assert!((p.round_ms - expected).abs() < 1e-9);
+    let mtp = run(&workers,4).unwrap();
+    assert!(mtp.round_ms > p.round_ms);
+    for w in &mut workers {
+        w.way.format = class::Format::Float32;
+    }
+    let float = run(&workers,4).unwrap();
+    assert!(float.round_ms > mtp.round_ms && float.batch_ms > mtp.batch_ms);
+}
+
+#[test]
+fn helper_blocks_cannot_be_assigned_to_a_worker() {
+    let local = Card { ends:(0..36).map(|l| if l==0 { 8 } else { l }).collect(), speed:SLOW };
+    let worker = Remote { card: Card { ends:vec![36;36],speed:FAST }, ..remote(10,FAST,42.) };
+    let workers = [worker];
+    let run = |n| super::choose(Family::Flash,&local,&workers,256,1,n);
+    assert_eq!(run(0).unwrap().ranges[0].first,3);
+    assert_eq!(run(8).unwrap().ranges[0].first,13);
+    assert!(run(9).is_err());
 }

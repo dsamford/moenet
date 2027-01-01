@@ -1,7 +1,7 @@
-//! Interleave admitted, remote Nano intervals with the remaining local
+//! Interleave admitted remote intervals with the remaining local
 //! layers. The local target owns the vocabulary, sampler and draft KV.
 use super::super::draft::speculate::Tap;
-use super::super::remote_wire::{self as wire, Contract, STRIDE};
+use super::super::remote_wire::{self as wire, Contract};
 use super::*;
 use crate::driver::r9700::Attention;
 use serde_json::Value;
@@ -35,6 +35,16 @@ impl Peer {
     pub(super) fn packed(&self) -> bool {
         self.link_format.packed(self.network)
     }
+    fn contract(&self, family: Family, pin: &str, dflash2: bool) -> Result<Contract> {
+        Contract::for_family(family, self.first, self.end, pin)?
+            .with_mode(self.residual_only, dflash2)?
+            .formats(self.network, self.link_format, self.feature_format)
+    }
+}
+
+fn pin(plan: &Plan, family: Family) -> Result<String> {
+    let pins: Vec<_> = plan.shards.iter().map(|s| s.sha256.as_str()).collect();
+    moenet_reference::target_pin(family, &pins)
 }
 
 /// Bytes before the first frame: readiness, contract and offer.
@@ -134,7 +144,11 @@ fn admit(
     }
     let [magic, count, cap, flags, lo, hi] = pipe::fields(b);
     let [_, _, _, _, _, declared, window, _] = pipe::fields(&b[24..56]);
-    if magic != 0x33474452
+    let expected = match c.family {
+        Family::Nano => 0x33474452,
+        Family::Flash => 0x34474452,
+    };
+    if magic != expected
         || count != c.layers()
         || cap as usize != capacity
         || flags != wire::READY
@@ -147,6 +161,9 @@ fn admit(
         return Err("remote readiness, checkpoint, prompt or interval mismatch".into());
     }
     let offer = Offer::parse(pipe::fields(&b[88..]))?;
+    if c.family == Family::Flash && offer.precise {
+        return Err("Flash requires exact attention".into());
+    }
     Ok((window.min(depth) as usize, offer))
 }
 
@@ -154,19 +171,20 @@ pub(super) fn place(plan: &mut Plan, family: Family, peers: &[Peer]) -> Result<(
     if peers.is_empty() {
         return Ok(());
     }
-    if family != Family::Nano
+    if super::family(plan)? != family
         || !plan.tile.is_multiple_of(16)
         || !(16..=MAX_TILE as usize).contains(&plan.tile)
         || !plan.capacity.is_power_of_two()
-        || peers.len() > Family::Nano.routed().len()
+        || peers.len() > family.routed().len()
     {
         return Err(
-            "remote generation requires Nano, a tile of 16 to 1024 rows and a power-of-two capacity".into(),
+            "remote generation requires a matching family, a tile of 16 to 1024 rows and a power-of-two capacity".into(),
         );
     }
     let mut last = 0;
+    let pin = pin(plan, family)?;
     for peer in peers {
-        Contract::new(peer.first, peer.end, &plan.shards[0].sha256)?;
+        peer.contract(family, &pin, false)?;
         if peer.first < last {
             return Err("overlapping or out of order remote stages".into());
         }
@@ -229,16 +247,22 @@ impl Links {
         depth: u32,
         prompt: Option<usize>,
     ) -> Result<Self> {
+        // Local-only inference also supports other layouts. Only remote
+        // sessions require an externally comparable shard-set identity.
+        if peers.is_empty() {
+            return Ok(Self {
+                links: vec![],
+                capacity: plan.capacity,
+                depth,
+            });
+        }
         let dflash2 = stages.iter().any(|s| s.ctx.taps.is_some());
-        let mut links = vec![];
-        let precise = match peers.is_empty() {
-            true => false,
-            false => one_kind(stages.iter().map(Segment::precise))?,
-        };
+        let mut links = Vec::with_capacity(peers.len());
+        let precise = one_kind(stages.iter().map(Segment::precise))?;
+        let family = super::family(plan)?;
+        let target = pin(plan, family)?;
         for p in peers {
-            let contract = Contract::new(p.first, p.end, &plan.shards[0].sha256)?
-                .with_mode(p.residual_only, dflash2)?
-                .formats(p.network, p.link_format, p.feature_format)?;
+            let contract = p.contract(family, &target, dflash2)?;
             p.endpoint.validate()?;
             links.push(Link {
                 stage: plan
@@ -333,6 +357,23 @@ impl Links {
         let all = stages.iter().flat_map(|s| &s.remote);
         all.map(|r| r.offer.tile).min().unwrap_or(MAX_TILE) as usize
     }
+    /// Snapshot the live negotiation for each turn. After reconnection a
+    /// different worker may set a smaller ceiling. No peer addresses or pins.
+    pub(super) fn negotiated(stages: &[Segment], local_rows: usize) -> Vec<Value> {
+        let tile = local_rows.min(Self::tile(stages));
+        stages
+            .iter()
+            .flat_map(|s| &s.remote)
+            .map(|r| {
+                let c = r.contract;
+                json!({"first":c.first,"end":c.end,"frame_rows":16,
+                       "worker_tile_rows":r.offer.tile,"effective_tile_rows":tile,
+                       "window_frames":r.depth,"tile_window_frames":r.tile_window(tile),
+                       "link_format":c.link_format.label(),"residual_only":c.residual_only,
+                       "feature_format":c.feature_format.label()})
+            })
+            .collect()
+    }
     /// Most chunks of waiting chats on every worker.
     pub(super) fn chunks(stages: &[Segment]) -> usize {
         let all = stages.iter().flat_map(|s| &s.remote);
@@ -385,6 +426,11 @@ impl Drop for Session {
     }
 }
 impl Session {
+    /// A named tile has to arrive in full before the first reply. Depth has
+    /// already been capped by both the worker and the coordinator at admit().
+    fn tile_window(&self, tile: usize) -> usize {
+        self.depth.max(tile.div_ceil(16))
+    }
     fn new(contract: Contract, io: pipe::Pipe, depth: usize, offer: Offer, room: usize) -> Self {
         Self {
             contract,
@@ -529,8 +575,9 @@ impl Session {
     }
     /// Send the next frame. The pipe takes its own copy and never waits.
     pub(crate) fn push(&mut self, data: &[f32]) -> Result<()> {
-        let n = data.len() / STRIDE;
-        if !data.len().is_multiple_of(STRIDE)
+        let stride = self.contract.stride();
+        let n = data.len() / stride;
+        if !data.len().is_multiple_of(stride)
             || !(1..=16).contains(&n)
             || self.left != 0 && n != self.left.min(16)
             || !all_finite(data)
@@ -564,7 +611,7 @@ impl Session {
         wait: bool,
     ) -> Result<bool> {
         let ask = self.open.front().ok_or("no remote reply is due")?;
-        if out.len() != ask.rows as usize * STRIDE {
+        if out.len() != ask.rows as usize * self.contract.stride() {
             return Err("bad room for a remote reply".into());
         }
         let c = if ask.plain {
@@ -610,12 +657,13 @@ impl Session {
         mut taps: Option<&mut Vec<Tap>>,
         whole: bool,
     ) -> Result<()> {
-        let rows = data.len() / STRIDE;
+        let stride = self.contract.stride();
+        let rows = data.len() / stride;
         // One computation there, like a tile on a local card. Otherwise each
         // frame is one.
         let plain = whole && taps.is_none() && self.contract.mask != 0;
         let whole = plain || whole && rows > 16;
-        if !data.len().is_multiple_of(STRIDE)
+        if !data.len().is_multiple_of(stride)
             || (taps.is_some() && self.contract.residual_only)
             || !(1..=if whole { MAX_TILE } else { 256 } as usize).contains(&rows)
             || !self.open.is_empty()
@@ -631,7 +679,7 @@ impl Session {
         // writer takes an owned frame before its input can be overwritten.
         let count = rows.div_ceil(16) as u32;
         let mut sent = 0;
-        let span = |i: u32| i as usize * 16 * STRIDE..rows.min((i as usize + 1) * 16) * STRIDE;
+        let span = |i: u32| i as usize * 16 * stride..rows.min((i as usize + 1) * 16) * stride;
         for retired in 0..count {
             let limit = if whole {
                 count
@@ -655,11 +703,16 @@ pub(crate) fn run(
     rows: usize,
     batch: Option<&CoordinatorBatch>,
 ) -> Result<()> {
-    if s.family != Family::Nano || s.borders.active() || rows == 0 || rows > s.max_rows {
+    if s.borders.active()
+        || rows == 0
+        || rows > s.max_rows
+        || s.remote.iter().any(|p| p.contract.family != s.family)
+    {
         return Err("unsupported remote execution shape".into());
     }
     let base = s.ctx.s.residual;
     let d = s.family.config();
+    let stride = d.width * d.streams;
     let mut cursor = 0;
     // Rows that a machine returned and the card doesn't have yet.
     let mut away: Option<Vec<f32>> = None;
@@ -684,7 +737,7 @@ pub(crate) fn run(
                 s.ctx.gpu.write(buffer, offset, raw(&x))?;
             }
             let mut run = |range: std::ops::Range<usize>, at: u32, n: u32| {
-                s.ctx.s.residual = base + (at - pos as u32) * STRIDE as u32;
+                s.ctx.s.residual = base + (at - pos as u32) * stride as u32;
                 let layers = &s.layers[start + range.start..start + range.end];
                 for (i, layer) in layers.iter().enumerate() {
                     lifetime::boundary()?;
@@ -703,7 +756,7 @@ pub(crate) fn run(
         if i < s.remote.len() {
             let mut x = match away.take() {
                 Some(x) => x,
-                None => s.download(rows * STRIDE)?,
+                None => s.download(rows * stride)?,
             };
             s.remote[i].exchange(pos, &mut x, s.ctx.taps.as_mut(), batch.is_none())?;
             away = Some(x);
@@ -731,9 +784,9 @@ pub(super) fn close(stages: &mut [Segment]) -> Result<Vec<Value>> {
             output.push(
                 json!({"first":c.first,"end":c.end,"tap_mask":c.mask,"frames":r.frames,
                 "rows":r.rows,"rewound":r.rewinds,"discarded":r.end.saturating_sub(retained),"retained":retained,
-                "feature_bytes":r.featured*u64::from(c.mask.count_ones())*c.feature_format.bytes() as u64,
+                "feature_bytes":r.featured*u64::from(c.mask.count_ones())*c.feature_format.bytes(c.width()) as u64,
                 "feature_format":c.feature_format.label(),"link_format":c.link_format.label(),
-                "residual_bytes_each_way":r.rows*3*c.link_format.bytes() as u64,
+                "residual_bytes_each_way":r.rows*3*c.link_format.bytes(c.width()) as u64,
                 "residual_only":c.residual_only,"depth":r.depth,"tile":r.offer.tile,"states":r.offer.slots}),
             );
         }
@@ -822,6 +875,76 @@ mod tests {
         assert_eq!(kind(&[false]), Ok(false));
         assert!(kind(&[]).is_err() && kind(&[false, true]).is_err());
         assert!(one_kind([Ok(true), Err("x".into())].into_iter()).is_err());
+    }
+    #[test]
+    fn flash_admission_binds_the_complete_checkpoint_and_family() -> Result<()> {
+        let pins = ["a1".repeat(32), "b2".repeat(32), "c3".repeat(32)];
+        let a = json!({"file":"test","sha256":pins[0]});
+        let card = json!({"backend":"cuda","index":0,"product":"test","budget_mib":2048});
+        let mut p: Plan = serde_json::from_value(json!({
+            "family":"flash","tile":256,"shards":[a,
+                {"file":"b","sha256":pins[1]},{"file":"c","sha256":pins[2]}],
+            "tokens":[1,2],"stages":[{"first":0,"end":52,"device":card}]
+        }))
+        .unwrap();
+        let peer = |first: usize, end: usize| -> Peer {
+            serde_json::from_value(json!({"first":first,"end":end,
+                "residual_only":true,"network":"wan",
+                "endpoint":{"transport":a,"link":a,"timeout_ms":1000}}))
+            .unwrap()
+        };
+        let f = Family::Flash;
+        let hash = pin(&p, f)?;
+        assert!(peer(3, 50).contract(f, &hash, true).is_err());
+        let c = peer(3, 50).contract(f, &hash, false)?;
+        assert!(c.packed());
+        assert!(place(&mut p, Family::Nano, &[peer(3, 38)]).is_err());
+        place(&mut p, f, &[peer(3, 50)])?;
+        let limits = Limits {
+            capacity: 4096,
+            max_rows: 256,
+            max_rollback: 7,
+            max_bytes: u64::MAX,
+        };
+        let local = layout_except(
+            0,
+            0..52,
+            f,
+            limits,
+            &Borders::default(),
+            &p.stages[0].offloaded,
+        )?;
+        let worker = layout(3..50, f, limits)?;
+        let ids = |l: &Layout| {
+            l.layers
+                .iter()
+                .map(|layer| layer.block.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&local), [0, 1, 2, 50, 51]);
+        assert_eq!(ids(&worker), (3..50).collect::<Vec<_>>());
+        p.stages[0].offloaded.clear();
+        place(&mut p, f, &[peer(3, 27), peer(27, 48), peer(48, 50)])?;
+        assert_eq!(p.stages[0].offloaded, [3..27, 27..48, 48..50]);
+        let mut bytes = wire::words([0x34474452, 36, 65536, wire::READY, 1, 0]);
+        bytes.extend(c.hello(0, 8));
+        bytes.extend(OFFER.bytes());
+        let check = |b: &[u8]| admit(b, c, 65536, None, 1);
+        assert_eq!(check(&bytes)?, (1, OFFER));
+        for j in [0, 4, 24, 28, 32, 36, 40, 52, 56, 87, 103] {
+            bytes[j] ^= 1;
+            assert!(check(&bytes).is_err(), "bad Flash startup field at {j}");
+            bytes[j] ^= 1;
+        }
+        bytes[103] |= 0x80;
+        assert!(check(&bytes).is_err(), "precise Flash worker");
+        bytes[103] &= 0x7f;
+        p.shards.swap(1, 2);
+        let other = peer(3, 50).contract(f, &pin(&p, f)?, false)?;
+        assert!(admit(&bytes, other, 65536, None, 1).is_err());
+        p.shards.pop();
+        assert!(pin(&p, f).is_err());
+        Ok(())
     }
     #[test]
     fn feature_suppression_is_pinned_even_for_intervals_without_taps() {

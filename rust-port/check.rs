@@ -1407,6 +1407,30 @@ fn check_native_tiles() {
 }
 
 fn check_int8_replies() {
+    for host in (0..=2049).chain([u32::MAX]) {
+        for requested in [0u32, 8, 16, 17, 32, 48, 64, 128, 256, 512, 1024, 2048, u32::MAX] {
+            let expected = if requested.is_power_of_two() && (16..=1024).contains(&requested)
+                && (16..=2048).contains(&host) && host % 8 == 0 {
+                [1024,512,256,128,64,32,16].into_iter()
+                    .find(|&n| n <= requested && (n == 16 || 2 * n <= host))
+            } else { None };
+            assert_eq!(prefill_bounds::remote_ceiling(requested,host),expected);
+        }
+    }
+    for rows in (0..=17).chain([u32::MAX]) {
+        for packed in [false, true] {
+            let width = if packed { 5632 + 5632 / 32 * 4 } else { 5632 * 4 };
+            let request = (1..=16).contains(&rows).then(|| 16 + rows * 3 * width);
+            assert_eq!(remote_bounds::flash_request_bytes(rows, packed), request);
+            for first in (0..=52).chain([u32::MAX]) {
+                for end in (0..=52).chain([u32::MAX]) {
+                    let reply = request.filter(|_| 3 <= first && first < end && end <= 50);
+                    assert_eq!(remote_bounds::flash_reply_bytes(first,end,rows,packed), reply.map(|n| n + 32));
+                }
+            }
+        }
+    }
+    println!("Passed Flash residual-only FP32 and INT8 frame lengths for every layer cut.");
     use remote_bounds::{int8_reply_bytes, link_reply_bytes, request_bytes};
     for rows in (0..=17).chain([u32::MAX]) {
         for compressed in [false, true] {
