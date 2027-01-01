@@ -154,7 +154,7 @@ impl Engine {
         {
             return self.launch(name, g, 1024, self.dummy, p);
         }
-        let g = if name == "pack_codes" && self.gpu.gfx1201(r9700::WIDE) {
+        let g = if matches!(name, "pack_codes" | "pack_rotated") && self.gpu.gfx1201(r9700::WIDE) {
             r9700::unfilled(g)
         } else {
             g
