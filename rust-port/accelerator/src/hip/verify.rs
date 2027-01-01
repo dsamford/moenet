@@ -100,8 +100,7 @@ impl Host {
                 params,
             },
             check.groups,
-            THREADS,
-        )
+            THREADS, false)
     }
 
     pub(super) fn read_check(&self, check: Check) -> Result<()> {

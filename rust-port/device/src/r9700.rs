@@ -22,6 +22,8 @@ pub(crate) const WIDE: u16 = 32768;
 pub(crate) const ONLINE: u16 = 8192;
 // The same with about 22 instead of 11 bits for the query and the shares.
 pub(crate) const PRECISE: u16 = 16384;
+// Mixer and routed experts of a block at the same time. Same bits, opt-in until qualified.
+pub(crate) const BESIDE: u16 = 2048;
 const ALL: u16 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
 #[cfg(any(feature = "hip", test))]
@@ -42,6 +44,7 @@ fn items(value: &str) -> Option<u16> {
             "online" => ONLINE,
             "precise" => PRECISE,
             "wide" => WIDE,
+            "beside" => BESIDE,
             _ => return None,
         };
         (flags & bit == 0).then_some(flags | bit)
@@ -56,7 +59,7 @@ fn parse(value: &str) -> Option<u16> {
         // Everything qualified plus any of the opt-in items.
         _ if value.starts_with("all,") => {
             let extra = items(&value[4..])?;
-            (extra & !(SHORT | JOINED | ONLINE | PRECISE | WIDE) == 0)
+            (extra & !(SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE) == 0)
                 .then_some(ALL | extra)
                 .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0)
         }
@@ -102,6 +105,16 @@ pub(crate) fn unfilled(groups: u32) -> u32 {
     groups + u32::from((253..=256).contains(&groups))
 }
 
+/// Whether this process asked for a profile, before any device is open.
+pub(crate) fn requested(bit: u16) -> bool {
+    #[cfg(feature = "hip")]
+    if initialize().is_ok() {
+        return matches!(PROFILE.get(), Some(Ok(flags)) if flags & bit != 0);
+    }
+    let _ = bit;
+    false
+}
+
 impl super::Gpu {
     #[inline]
     pub(crate) fn gfx1201(&self, bit: u16) -> bool {
@@ -138,19 +151,27 @@ mod tests {
         assert_eq!(parse("router,wide"), Some(ROUTER | WIDE));
         assert_eq!(parse("all,joined,online"), Some(ALL | JOINED | ONLINE));
         assert_eq!(parse("attention,online"), Some(ATTENTION | ONLINE));
-        for invalid in [
-            "online",
-            "dense,online",
-            "all,",
-            "all,all",
-            "all,online,online",
-        ] {
-            assert_eq!(parse(invalid), None);
-        }
-        assert_eq!(ALL & (SHORT | JOINED | ONLINE | PRECISE | WIDE), 0);
+        assert_eq!(parse("all,beside"), Some(ALL | BESIDE));
+        assert_eq!(parse("all,joined,beside"), Some(ALL | JOINED | BESIDE));
+        assert_eq!(parse("beside"), Some(BESIDE));
+        assert_eq!(
+            parse("all,short,joined,online,precise,wide,beside"),
+            Some(ALL | SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE)
+        );
+        assert_eq!(
+            ALL & (SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE),
+            0
+        );
         for invalid in [
             "",
             "all,index",
+            "all,",
+            "all,all",
+            "online",
+            "dense,online",
+            "all,precise",
+            "all,online,online",
+            "all,beside,beside",
             "matrix,",
             "matrix,matrix",
             "indexer",
