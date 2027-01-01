@@ -8,8 +8,9 @@ use crate::{
     offer::{self, Assignment, File, Offer, Place, Speed},
     plan::{self, Card, Link, Remote},
     platform,
-    report::{self, Own, Reason, Shared, Teller, Tested},
+    report::{self, Kernels, Own, Reason, Shared, Teller, Tested},
     rules::pause,
+    selftest::{self, Subject},
     state, Final, Result,
 };
 use moenet_reference::Family;
@@ -50,6 +51,11 @@ struct Session {
     /// From older files, only to refuse it with a reason.
     #[serde(default)]
     layers_mib: Value,
+    /// True: the owner goes without the card's test before its first use.
+    #[serde(default)]
+    skip_selftest: bool,
+    #[serde(skip)]
+    tested: Option<Tested>,
 }
 
 const FAMILY: &str = "nano";
@@ -421,8 +427,21 @@ fn file_digest(path: &Path) -> Result<String> {
 }
 
 pub async fn run(folder: PathBuf, path: &Path, stop: watch::Receiver<bool>) -> Result<()> {
-    let s = Session::open(path)?;
+    let mut s = Session::open(path)?;
     platform::one_engine(&folder)?;
+    // The engine's own default may be the portable kernels.
+    for stage in s.serve["plan"]["stages"].as_array_mut().into_iter().flatten() {
+        if let Some(d) = stage["device"].as_object_mut() {
+            d.entry("path").or_insert("auto".into());
+        }
+    }
+    let plan = &s.serve["plan"];
+    let model: File = serde_json::from_value(plan["shards"][0].clone()).map_err(|_| "`serve.plan` names no model")?;
+    let cards = s.stages().iter().map(|stage| Subject { engine: &s.engine, model: &model, device: stage["device"].clone(), skip: s.skip_selftest });
+    s.tested = selftest::each(&folder, cards.collect(), &stop).await?;
+    if s.tested.is_none() {
+        return Ok(());
+    }
     let mut last = None;
     let result = engines(&folder, &s, stop, &mut last).await;
     if let Some(session) = last {
@@ -562,7 +581,8 @@ fn teller(folder: &Path, s: &Session, chosen: &Chosen, session: String) -> Telle
     };
     let product = offer::products(s.stages().iter().filter_map(|s| s["device"]["product"].as_str()));
     let capacity = s.capacity().unwrap_or_default();
-    let own = report::own(&product, Tested::Unknown, capacity, chosen.plan.ranges.iter().map(range).collect());
+    let mut own = report::own(&product, s.tested.unwrap_or(Tested::UNKNOWN), capacity, chosen.plan.ranges.iter().map(range).collect());
+    own.kernels = Kernels::named(&s.serve["plan"]["stages"][0]["device"]);
     let workers = chosen.plan.ranges.iter().map(|r| chosen.all[r.worker].id.clone()).collect();
     Teller::start(folder, session, workers, own)
 }

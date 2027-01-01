@@ -1,6 +1,6 @@
 //! What a worker's owner allows, and how a coordinator's request becomes the
 //! engine's start file. Only the owner names programs, files and cards.
-use crate::{crypto, report, session_rules, state, wire::LIMITS, Result};
+use crate::{crypto, report, selftest::Subject, session_rules, state, wire::LIMITS, Result};
 use moenet_reference::Family;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -46,6 +46,13 @@ pub struct Device {
     /// If this card isn't as fast as the file's `layer_ms` says.
     #[serde(default)]
     pub layer_ms: Option<Speed>,
+}
+
+impl Device {
+    /// As the engine's files describe a card.
+    fn engine(&self, budget: u64, path: &str) -> Value {
+        json!({"backend": self.backend, "index": self.index, "product": self.product, "pci": self.pci, "path": path, "budget_mib": budget})
+    }
 }
 
 /// One card, or a list. Each card of the list gets layers.
@@ -98,6 +105,9 @@ pub struct Allowed {
     /// Host memory for its waiting conversations.
     #[serde(default)]
     pub chats_mib: Option<u64>,
+    /// True: the owner goes without the card's test before its first use.
+    #[serde(default)]
+    pub skip_selftest: bool,
 }
 
 impl Allowed {
@@ -289,13 +299,19 @@ impl Allowed {
         Ok(a)
     }
 
+    /// Every card for the test before the first use, with one of `paths`.
+    pub fn subjects(&self, path: &str) -> Vec<Subject<'_>> {
+        let device = |d: &Device| d.engine(d.budget_mib, path);
+        self.device.iter().map(device).map(|device| Subject { engine: &self.engine, model: &self.model, device, skip: self.skip_selftest }).collect()
+    }
+
     pub async fn verify(&self) -> Result<()> {
         let e = self.engine.clone();
         tokio::task::spawn_blocking(move || moenet_transport::verify(&e.file, moenet_transport::digest(&e.sha256)?)).await?
     }
 
     /// Kernels that the owner allows on every card.
-    fn paths(&self) -> Vec<String> {
+    pub fn paths(&self) -> Vec<String> {
         let all = |p: &&String| self.device.iter().all(|d| d.paths.contains(p));
         self.device[0].paths.iter().filter(all).cloned().collect()
     }
@@ -317,8 +333,7 @@ impl Allowed {
     }
 
     fn stage(d: &Device, first: usize, end: usize, budget: u64, path: &str) -> Value {
-        json!({"first": first, "end": end, "device": {"backend": d.backend, "index": d.index,
-            "product": d.product, "pci": d.pci, "path": path, "budget_mib": budget}})
+        json!({"first": first, "end": end, "device": d.engine(budget, path)})
     }
 
     async fn reach(&self, d: &Device, budget: u64, path: &str, contexts: &[u32]) -> Result<Vec<Vec<usize>>> {
@@ -436,7 +451,7 @@ pub async fn reach(exe: &Path, model: &Path, stage: Value, contexts: &[u32], row
 }
 
 /// One JSON line from a short run of the engine.
-async fn ask(exe: &Path, args: &[&str], question: &str) -> Result<Value> {
+pub async fn ask(exe: &Path, args: &[&str], question: &str) -> Result<Value> {
     let mut child = Command::new(exe).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (mut input, question) = (child.stdin.take().ok_or("no input")?, question.to_string());
     let run = async move {
