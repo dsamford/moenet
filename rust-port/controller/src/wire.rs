@@ -10,6 +10,7 @@ use tokio::{
 };
 
 pub const ENROL: &[u8] = b"moenet-enrol/2";
+pub const PEER: &[u8] = b"moenet-peer/1";
 pub const TUNNEL: &[u8] = b"moenet-tunnel/3";
 
 /// Version of messages and files. The algorithms are `crypto::SUITE`.
@@ -200,6 +201,8 @@ pub enum Purpose {
     Work,
     /// Carries `Note`s in both directions, also during a session.
     Notes,
+    /// Only asks how its address looks from outside, and ends.
+    Observe,
 }
 
 /// A small message of one module, see modules.rs.

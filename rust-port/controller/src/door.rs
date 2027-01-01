@@ -13,7 +13,7 @@ use rustls::{server::Acceptor, ServerConfig};
 use std::{
     cell::RefCell,
     collections::HashMap,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     rc::Rc,
     sync::{
@@ -286,7 +286,7 @@ impl Drop for Seat {
     }
 }
 
-async fn accept(door: Here, listener: TcpListener, arrivals: mpsc::Sender<(Arrival, IpAddr)>) {
+async fn accept(door: Here, listener: TcpListener, arrivals: mpsc::Sender<(Arrival, SocketAddr)>) {
     loop {
         // One broken connection or a full file table must not end the service.
         let Ok((tcp, from)) = listener.accept().await else {
@@ -306,10 +306,10 @@ async fn accept(door: Here, listener: TcpListener, arrivals: mpsc::Sender<(Arriv
             // What waits from here on has other limits.
             drop(seat);
             match greeted {
-                Ok(Greeted::Login(a)) => drop(arrivals.send((a, ip)).await),
+                Ok(Greeted::Login(a)) => drop(arrivals.send((a, from)).await),
                 Ok(Greeted::Enrol { request, spki, tls }) => {
                     let (go, decision) = oneshot::channel();
-                    if arrivals.send((Arrival::Enrol { request, spki, go }, ip)).await.is_ok() {
+                    if arrivals.send((Arrival::Enrol { request, spki, go }, from)).await.is_ok() {
                         let _ = wait(tls, decision).await;
                     }
                 }
@@ -391,7 +391,7 @@ fn choose(o: &Orders, enrols: bool) -> Result<Arc<ServerConfig>> {
 
 /// The running thread. It ends with this value.
 pub struct Opened {
-    pub arrivals: mpsc::Receiver<(Arrival, IpAddr)>,
+    pub arrivals: mpsc::Receiver<(Arrival, SocketAddr)>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }

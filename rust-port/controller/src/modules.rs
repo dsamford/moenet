@@ -7,7 +7,7 @@
 //! member can be broken or hostile.
 use crate::{
     client::{login, refused},
-    crypto, farewell,
+    crypto, farewell, peers,
     rules::{pause, Digest},
     server::ticker,
     state::Credentials,
@@ -42,20 +42,23 @@ pub struct Desk {
     places: RefCell<HashMap<u128, (u64, mpsc::Sender<Note>)>>,
     next: Cell<u64>,
     pub ends: RefCell<HashMap<u128, farewell::Last>>,
+    pub peers: peers::Broker,
 }
 
 /// A note for the coordinator from the worker `code`. It must not wait.
 fn receive(desk: &Desk, code: u128, note: Note) -> Result<()> {
     match note.module.as_str() {
         farewell::NAME => farewell::receive(desk, code, note.body),
+        peers::NAME => peers::receive(desk, code, note.body),
         _ => Err("a note for an unknown module".into()),
     }
 }
 
 /// A local program asks a module. It must not wait for a worker.
-pub fn command(desk: &Desk, module: &str, body: Value) -> Result<Value> {
+pub fn command(desk: &Rc<Desk>, module: &str, body: Value) -> Result<Value> {
     match module {
         farewell::NAME => farewell::command(desk, body),
+        peers::NAME => peers::command(desk, body),
         _ => Err("unknown module".into()),
     }
 }
@@ -64,6 +67,7 @@ pub fn command(desk: &Desk, module: &str, body: Value) -> Result<Value> {
 pub struct Here {
     /// Weak, because the connection ends with its last sender.
     send: mpsc::WeakSender<Note>,
+    pub peers: Arc<peers::Peers>,
 }
 
 impl Here {
@@ -76,13 +80,15 @@ impl Here {
 
 /// A note for this worker from its coordinator. It must not wait: longer work
 /// belongs into a task, which answers with `Here::send`.
-fn answer(_here: &Arc<Here>, _note: Note) -> Result<()> {
-    Err("a note for an unknown module".into())
+fn answer(here: &Arc<Here>, note: Note) -> Result<()> {
+    match note.module.as_str() {
+        peers::NAME => peers::answer(here, note.body),
+        _ => Err("a note for an unknown module".into()),
+    }
 }
 
 impl Desk {
     /// False if this worker has no connection for notes, or a slow one.
-    #[allow(dead_code)] // the first module only listens
     pub fn send(&self, code: u128, module: &str, body: Value) -> bool {
         let note = Note { module: module.into(), body };
         self.places.borrow().get(&code).is_some_and(|(_, s)| s.try_send(note).is_ok())
@@ -90,10 +96,12 @@ impl Desk {
 
     /// Ends this worker's connection for notes.
     pub fn end(&self, code: u128) {
+        peers::gone(self, code);
         self.places.borrow_mut().remove(&code);
     }
 
     pub fn end_all(&self) {
+        peers::stop(self);
         self.places.borrow_mut().clear();
     }
 
@@ -191,9 +199,11 @@ impl Notes {
 }
 
 /// Keeps the connection for notes until `close`.
-pub fn worker(state: PathBuf, server: Address, pin: Digest) -> Notes {
+pub fn worker(state: PathBuf, server: Address, pin: Digest, direct: peers::Options) -> Notes {
     let (send, mut out) = mpsc::channel(QUEUE);
-    let here = Arc::new(Here { send: send.downgrade() });
+    direct.notice(&state);
+    let peers = Arc::new(peers::Peers::new(direct, state.clone(), server.clone(), pin));
+    let here = Arc::new(Here { send: send.downgrade(), peers });
     let mine = here.clone();
     let task = tokio::spawn(async move {
         let mut failures = 0;

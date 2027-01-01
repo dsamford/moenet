@@ -4,7 +4,7 @@ use crate::{
     crypto::{self, Role},
     rules::Digest,
     state::{Credentials, Identity},
-    wire::{Address, ENROL, STEP, TUNNEL},
+    wire::{Address, ENROL, PEER, STEP, TUNNEL},
     Final, Result,
 };
 use rustls::{
@@ -21,7 +21,7 @@ use rustls::{
     AlertDescription, ClientConfig, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, ServerConfig,
     SignatureScheme,
 };
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, io, sync::Arc, time::Duration};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::{client::TlsStream, TlsConnector};
 
@@ -201,10 +201,121 @@ pub fn client(pin: Digest, member: Option<&Credentials>) -> Result<Arc<ClientCon
     Ok(Arc::new(cfg))
 }
 
+/// For two workers that were introduced: exactly this certificate, whatever
+/// its dates, names or authority say.
+#[derive(Debug)]
+struct Exactly {
+    cert: Vec<u8>,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl Exactly {
+    fn is(&self, leaf: &[u8], others: usize) -> std::result::Result<(), Error> {
+        if leaf == self.cert && others == 0 { Ok(()) } else { Err(Error::General("not the introduced neighbour".into())) }
+    }
+}
+
+impl ServerCertVerifier for Exactly {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, Error> {
+        self.is(leaf, intermediates.len()).map(|()| ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, Error> {
+        Err(Error::General("TLS 1.3 only".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, signed, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+impl ClientCertVerifier for Exactly {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> std::result::Result<ClientCertVerified, Error> {
+        self.is(leaf, intermediates.len()).map(|()| ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, Error> {
+        ServerCertVerifier::verify_tls12_signature(self, message, cert, signed)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, Error> {
+        ServerCertVerifier::verify_tls13_signature(self, message, cert, signed)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        ServerCertVerifier::supported_verify_schemes(self)
+    }
+}
+
+/// Both ends of a connection between two workers.
+pub fn between(own: &[u8], key: &crypto::Key, other: &[u8]) -> Result<(Arc<ServerConfig>, Arc<ClientConfig>)> {
+    let provider = crypto::provider();
+    let other = || Arc::new(Exactly { cert: other.to_vec(), algorithms: crypto::provider().signature_verification_algorithms });
+    let mut accept = ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&TLS13])?
+        .with_client_cert_verifier(other())
+        .with_cert_resolver(identity(own, key));
+    accept.send_tls13_tickets = 0;
+    accept.session_storage = Arc::new(NoServerSessionStorage {});
+    let mut dial = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13])?
+        .dangerous() // rustls's name for a verifier of one's own
+        .with_custom_certificate_verifier(other())
+        .with_client_cert_resolver(identity(own, key));
+    dial.resumption = rustls::client::Resumption::disabled();
+    accept.alpn_protocols = vec![PEER.to_vec()];
+    dial.alpn_protocols = vec![PEER.to_vec()];
+    Ok((Arc::new(accept), Arc::new(dial)))
+}
+
 pub async fn dial(server: &Address, cfg: Arc<ClientConfig>) -> Result<TlsStream<TcpStream>> {
+    over(TcpStream::connect((server.host.as_str(), server.port)), cfg).await
+}
+
+pub async fn over(tcp: impl Future<Output = io::Result<TcpStream>>, cfg: Arc<ClientConfig>) -> Result<TlsStream<TcpStream>> {
     let protocol = cfg.alpn_protocols[0].clone();
     let connect = async {
-        let tcp = TcpStream::connect((server.host.as_str(), server.port)).await?;
+        let tcp = tcp.await?;
         tcp.set_nodelay(true)?;
         let name = ServerName::try_from(crypto::COORDINATOR)?;
         Result::Ok(TlsConnector::from(cfg).connect(name, tcp).await)

@@ -198,7 +198,7 @@ impl Neighbours {
         true
     }
 
-    /// Every link of the session is over, and no new one can start in it.
+    /// Every link of the session is over. Nothing starts before `begin`.
     pub fn finish(&mut self)
         requires old(self).wf(),
         ensures final(self).wf(), final(self).current() == 0, final(self).all().len() == 0,

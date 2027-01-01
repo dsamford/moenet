@@ -167,9 +167,42 @@ The program also turns off crash files, and keeps secrets in memory that is wipe
 
 ## Notes between the sides
 
-Each worker keeps a second connection for small messages, also during a session. It needs the same certificate and the same proof. A note names its module and has at most 64 KiB. A new feature is a file of its own and one line in `src/modules.rs`. So far there is one module: the worker says whether its session ended in order, was stopped by its owner, or failed.
+Each worker keeps a second connection for small messages, also during a session. It needs the same certificate and the same proof. A note names its module and has at most 64 KiB. A new feature is a file of its own and one line in `src/modules.rs`. One module tells whether a worker's session ended in order, was stopped by its owner, or failed. The other one prepares direct links.
+
+## Direct links
+
+Two workers that follow each other in a chain can send their data directly to each other, so it doesn't make the detour through the coordinator's home. Both owners have to allow it:
+
+```
+moenet-net work ... --direct internet
+```
+
+`home` also allows addresses in the own network, for two workers in one home. Without `--direct`, a worker never opens a socket for this. **With it, the owner of a neighbouring worker can learn this computer's public address.** No program writes a neighbour's address into its log.
+
+The coordinator only introduces the two and never sees the data of a direct link:
+
+1. Each worker makes a key and a certificate for this session. Its lasting enrolment key signs them together with the session's number.
+2. Each one asks the coordinator, from a new port, how that port looks from outside. This is a separate connection with the full login.
+3. Both dial each other from these ports at the same moment. That opens most home routers, without any setting in them. IPv6 comes first, then IPv4.
+4. Both check the exact certificate of the other side, and then that both mean the same session, workers and connection. Only then the link counts, and only after both reported it may it be used.
+
+A missed meeting gets a second try from new ports. A wrong certificate or session is final. Everything else ends at the relay through the coordinator, which always works. A link that is lost during a session ends the session: nothing is sent twice or moved to another way.
+
+Some routers use a new port for each destination. Two workers behind such routers, or one behind such a router and one behind an ordinary one, need an open port on one side. That owner forwards it in the router and names it: `--direct-address HOST:PORT`, and `--direct-listen PORT` if the port in the home is another one.
+
+The coordinator's owner can try it out, outside a session:
+
+```
+moenet-net direct --state DIR --workers CODE,CODE
+```
+
+Each worker prints its own lasting fingerprint, and that of each neighbour. A dishonest coordinator could introduce itself as a neighbour. **Only comparing these fingerprints once with the other owner, over another channel, rules that out.** The program doesn't remember yet that you compared them.
+
+Links are not used by sessions yet. [`src/peers.rs`](src/peers.rs) offers them to the engine's pipeline: `introduce_chain` and `release` beside the coordinator, `take` on a worker.
 
 ## Limits
+
+- Direct links were tested with simulated routers only, never between real homes. Two workers behind one router need `--direct home` on both sides. If the coordinator's program is killed, unused links close after 30 minutes at most.
 
 - 16 requests may wait, 2 per address or IPv6 /48, and 256 workers may be members, revoked ones included. While enrolment is open, 8 strange addresses can take all places for requests. Close it, or open it for a short time only.
 - About 16 or more attacking addresses can keep out a member **whose address has just changed**. Members at their last address have places of their own. An attacker in the same home or behind the same provider's shared address also gets them.
@@ -183,7 +216,7 @@ Each worker keeps a second connection for small messages, also during a session.
 
 ## Checks
 
-The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. Memory estimates, TLS, files, JSON and timing are outside the proofs.
+The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. So are those in [`peer_bounds.rs`](../peer_bounds.rs): at most two neighbours and a few attempts each, a refusal is final, a link can be used once and only after both sides confirmed the same values, and which addresses a worker may dial. Memory estimates, TLS, files, JSON and timing are outside the proofs.
 
 ```
 cargo +1.97.1 test --locked --manifest-path rust-port/controller/Cargo.toml
@@ -192,3 +225,5 @@ node rust-port/controller/tests/loopback.mjs PATH/moenet-net     # Node 24.8 or 
 ```
 
 The last one contains a second worker, written with OpenSSL, that follows the description above. It also tries wrong secrets, reflected and recorded proofs, older algorithms, and a flood of handshakes during a session.
+
+[`tests/peers.py`](tests/peers.py) runs the program in homes behind simulated routers, in a container without a network. Its first lines say how.
