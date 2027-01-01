@@ -1,10 +1,10 @@
 // The recurrence and the index scores for batches with many rows. Both do the calculation of the kernels in ops.cuh in the
 // same order of additions, so the results have the same bits and a batch may use either.
 //
-// Origin: our own code. The layout of the recurrence (8 lanes hold a state row, so sums need 3 exchanges, not 5) follows
-// gdp_scan_prompt_kernel of Basalt (MIT, Copyright (c) 2026 Jesús Gulfo, see THIRD_PARTY_NOTICES.md), without its other
-// order of sums and without its barriers. Reading a stretch of keys once for many rows follows the idea of Strata's
-// k_dsa_indexer_scores_fast (MIT), which calculates in BF16. No code of Strata is in here.
+// Origin: recur_wide_kernel is derived from gdp_scan_prompt_kernel of Basalt (MIT, Copyright (c) 2026 Jesús Gulfo, licence
+// text in THIRD_PARTY_NOTICES.md). It keeps how state rows are spread over lanes, warps and blocks, so sums need 3 exchanges,
+// not 5. The order of sums, the fetching of inputs and the stored states are Moenet's. Reading a stretch of keys once for many
+// rows follows the idea of Strata's k_dsa_indexer_scores_fast (MIT), which calculates in BF16. No code of Strata is in here.
 #pragma once
 #include "ops.cuh"
 

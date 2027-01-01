@@ -36,15 +36,37 @@ SOFTWARE.
 
 The 8-bit products in `runtime/backend/metal/tensor.metal` follow the structure of [MLX](https://github.com/ml-explore/mlx)'s `quantized_nax.h` (one tensor operation per group of 32 inputs, then the scales of the group), written anew for Moenet's storage. MLX is copyright © 2023 Apple Inc. and licensed under the [MIT License](https://github.com/ml-explore/mlx/blob/main/LICENSE), whose text is the same as the MIT text above.
 
-## Basalt and Strata
+## Basalt
 
-The large-batch recurrence in `runtime/backend/cuda/mixer.cuh` uses the register layout of the prompt scan in [Basalt](https://github.com/jesdga95/basalt), and the index scores beside it use the idea of reading a stretch of keys once for many rows from [Strata](https://github.com/Niko1221/Strata). Both were written anew for Moenet, with Moenet's order of additions. Basalt is copyright © 2026 Jesús Gulfo and Strata is copyright © 2026 Niko1221 and the Strata contributors. Both are under the MIT License, whose text is the same as the MIT text above.
+The large-batch recurrence `recur_wide_kernel` in `runtime/backend/cuda/mixer.cuh` is derived from `gdp_scan_prompt_kernel` in [Basalt](https://github.com/jesdga95/basalt) (`src/models/mistral5/kernels/gdp_scan.cuh`). It keeps the organisation of that kernel: eight lanes hold a state row, a warp four rows and a block sixteen rows of one head, with the same numbering of lanes and blocks and sums in three exchanges. Changed for Moenet: the order of the calculation, which is that of Moenet's other recurrence kernels, how inputs are fetched, without a feeder warp and barriers, and the states stored for rollback.
 
-## Strata and Basalt
+`recur_prepare` and `recur_scan` in `runtime/backend/sycl/baseline.hpp` were written for Moenet and copy no code from other projects. From Basalt comes the idea of taking all products of a row from the state before it.
 
-`recur_prepare` and `recur_scan` in `runtime/backend/sycl/baseline.hpp` were written for Moenet and copy no code from other projects. Two ideas come from
-MIT-licensed kernels: [Strata](https://github.com/Niko1221/Strata) keeps the recurrent state in registers and reads the inputs through local memory, and
-[Basalt](https://github.com/jesdga95/basalt) takes all products of a row from the state before it.
+MIT License
+
+Copyright (c) 2026 Jesús Gulfo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+## Strata
+
+Two ideas come from the kernels of [Strata](https://github.com/Niko1221/Strata), copyright © 2026 Niko1221 and the Strata contributors, under the MIT License. No code was copied. The index scores in `runtime/backend/cuda/mixer.cuh` read a stretch of keys once for many rows. The recurrence in `runtime/backend/sycl/baseline.hpp` keeps the state in registers and reads the inputs through local memory.
 
 ## Prebuilt runtime packages
 
