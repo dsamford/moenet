@@ -289,6 +289,8 @@ struct Total {
     frames: u64,
     rows: u64,
     busy: Duration,
+    /// How often this many rows were one computation.
+    batches: std::collections::BTreeMap<u32, u64>,
 }
 impl Drop for Total {
     fn drop(&mut self) {
@@ -299,6 +301,8 @@ impl Drop for Total {
             self.rows,
             self.busy.as_micros()
         );
+        let sizes = self.batches.iter().map(|(n, k)| format!(",{n}:{k}"));
+        eprintln!("segment_batches{}", sizes.collect::<String>());
     }
 }
 
@@ -361,7 +365,9 @@ pub(super) fn serve(
         let reply = execute(frames, s, &mut packed, finished, &mut compute)?;
         total.busy += start.elapsed();
         total.frames += reply.frames.len() as u64;
-        total.rows += reply.frames.iter().map(|f| u64::from(f.rows)).sum::<u64>();
+        let rows = reply.frames.iter().map(|f| f.rows).sum();
+        total.rows += u64::from(rows);
+        *total.batches.entry(rows).or_default() += 1;
         send.send(reply).map_err(|_| "worker output stopped")?;
         finished = Instant::now();
     }

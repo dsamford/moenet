@@ -72,6 +72,13 @@ impl Queue {
         }
     }
 
+    /// After an ambiguous query nobody knows what the device still uses.
+    pub fn quarantine(self: &Rc<Self>) {
+        for q in self.group() {
+            q.complete(false);
+        }
+    }
+
     // The caller selects the right device for each query. Reusing storage
     // after an ambiguous query is forbidden, including on a later Drop.
     pub fn drain(
