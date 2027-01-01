@@ -114,3 +114,65 @@ fn native_published_drafters_follow_the_originals() -> Result<()> {
     compare("MTP", &ours, &theirs, equal(&first, &second));
     Ok(())
 }
+
+/// A wide target tile, cut into strips, against 16-row commits.
+#[test]
+#[ignore = "requires idle native GPU and the published container"]
+fn native_drafters_take_wide_tiles() -> Result<()> {
+    let env = |name: &str| std::env::var(name).map_err(|_| format!("set {name}"));
+    let rad = moenet_reference::rad::Rad::open(&PathBuf::from(env("MOENET_RAD")?))?;
+    let mut files = [Gguf::from_rad(rad, Family::Nano)?];
+    let device: Value =
+        serde_json::from_str(&env("MOENET_BLOCK_DEVICE")?).map_err(|e| e.to_string())?;
+    let table = files[0].load_tensor("token_embd.weight", u64::MAX)?;
+    // One row past a strip, so that the last strip is short as well.
+    let tokens: Vec<u32> = (0..1025).map(|i| 1000 + 7 * i).collect();
+    for strategy in ["mtp", "dflash2"] {
+        let mut expected = None;
+        for (strip, tile) in [(ROWS, ROWS), (256, 2048)] {
+            let mut p: Plan = serde_json::from_value(
+                json!({"family":"nano","strategy":strategy,"device":device,"capacity":4096}),
+            )
+            .map_err(|e| e.to_string())?;
+            p.inside = true;
+            p.prompt_rows = strip;
+            p.select(Family::Nano)?;
+            let width = p.width(Family::Nano);
+            let mut states = vec![];
+            for &t in &tokens {
+                for part in 0..width / 3072 {
+                    states.extend(table.row(0, t as usize + 50 * part)?);
+                }
+            }
+            let mut active = if strategy == "mtp" {
+                let mut file = files[0].mtp()?;
+                let s = Session::load(Family::Nano, &p, &mut file, Engine::open)?;
+                Active::Mtp(Box::new(s))
+            } else {
+                Active::Dflash(Box::new(dflash::Session::load(&p, None, &mut files)?))
+            };
+            let tile = tile as usize;
+            let count = tokens.len().div_ceil(tile);
+            let tiles = tokens.chunks(tile).zip(states.chunks(tile * width));
+            for (i, (t, x)) in tiles.enumerate() {
+                let depth = if i + 1 == count { DEPTH } else { 0 };
+                active.feed(t, x, width, 99, depth)?;
+            }
+            let (pos, limit, proposal) = active.cursor();
+            assert_eq!((pos as usize, limit), (tokens.len(), ROWS));
+            let guesses = proposal.ok_or("no proposal")?.tokens.clone();
+            let hidden = match &mut active {
+                Active::Mtp(s) => s.read(s.hidden, DEPTH * 3072)?,
+                Active::Dflash(s) => raw(&s.states(DEPTH)?).to_vec(),
+            };
+            let digest = Sha256::digest(&hidden);
+            println!("{strategy}, tile {tile}: {guesses:?} {digest:x}");
+            let found = (guesses, hidden);
+            assert!(
+                *expected.get_or_insert(found.clone()) == found,
+                "{strategy}"
+            );
+        }
+    }
+    Ok(())
+}

@@ -24,6 +24,8 @@ pub(crate) struct Options {
 pub(crate) struct Coordinator {
     active: Active,
     width: usize,
+    /// Prompt rows of one target tile.
+    tile: usize,
     depth: u32,
     guesses: usize,
     accepted: usize,
@@ -33,16 +35,27 @@ pub(crate) struct Coordinator {
 }
 
 impl Options {
+    /// Prompt rows the draft takes at once for a target tile. A wider tile
+    /// reaches it in strips, so its buffers stay at 256 rows.
+    fn strip(&self, family: Family, tile: u32) -> Option<u32> {
+        match (tile, self.backend()) {
+            (16 | 64 | 128 | 256, _) => Some(tile),
+            (512, "cuda") if family == Family::Nano => Some(tile),
+            (512 | 1024 | 2048, "hip") if family == Family::Nano => Some(256),
+            _ => None,
+        }
+    }
+
     fn plan(&self, family: Family, files: &[Gguf], capacity: usize, tile: u32) -> Result<Plan> {
         let named = self.dflash2.is_some() || !self.checkpoint.as_os_str().is_empty();
         // The generator also checks the target placement. Validate the draft
         // here so pricing and loading agree before either graph is allocated.
-        let wide = tile == 512 && family == Family::Nano && self.backend() == "cuda";
-        if !(1..=7).contains(&self.depth) || !(wide || matches!(tile, 16 | 64 | 128 | 256)) {
-            return Err(
-                "use depth 1..7 and 16/64/128/256 target rows (512 on local CUDA Nano)".into(),
-            );
-        }
+        let strip = self
+            .strip(family, tile)
+            .filter(|_| (1..=7).contains(&self.depth))
+            .ok_or(
+                "use depth 1..7 and 16/64/128/256 target rows (local Nano: 512 on CUDA, 512/1024/2048 on HIP)",
+            )?;
         let mut p = Plan {
             family: String::new(),
             strategy: self.strategy,
@@ -59,7 +72,7 @@ impl Options {
             fork_native_q8: false,
             state_digest: false,
             pipeline: None,
-            prompt_rows: tile,
+            prompt_rows: strip,
             helpers: vec![],
             rounds: vec![],
         };
@@ -72,7 +85,7 @@ impl Options {
     }
 
     /// Check the draft's own budget at this width. DFlash2 feeds itself in
-    /// 16-row steps, so only MTP grows with the tile.
+    /// 16-row steps, so only MTP grows with the tile, up to its strip.
     pub(crate) fn fits(
         &mut self,
         family: Family,
@@ -159,6 +172,7 @@ impl Coordinator {
         Ok(Self {
             active,
             width: p.width(family),
+            tile: tile as usize,
             depth: o.depth,
             guesses: 0,
             accepted: 0,
@@ -205,7 +219,13 @@ impl Coordinator {
         remaining: usize,
     ) -> Result<Vec<u32>> {
         let (pos, limit, _) = self.active.cursor();
-        if tokens.is_empty() || tokens.len() > limit as usize {
+        // After the first proposal only verified rows arrive, never a tile.
+        let most = if limit > ROWS {
+            self.tile
+        } else {
+            ROWS as usize
+        };
+        if tokens.is_empty() || tokens.len() > most {
             return Err("draft exceeds current commit limit".into());
         }
         if stages
@@ -223,13 +243,9 @@ impl Coordinator {
             last
         };
         let depth = self.depth.min(remaining.saturating_sub(1) as u32);
-        let result = self.active.round(&Round {
-            tokens: tokens.to_vec(),
-            states,
-            pending,
-            depth,
-        })?;
-        self.nanos += result["timing_ns"].as_u64().ok_or("invalid draft timing")?;
+        self.nanos += self
+            .active
+            .feed(tokens, &states, self.width, pending, depth)?;
         let proposal = self.active.cursor().2.ok_or("missing proposal")?;
         if proposal.tokens.len() != depth as usize {
             return Err("incorrect proposal depth".into());
@@ -272,13 +288,48 @@ impl Coordinator {
     }
 }
 
+impl Active {
+    /// Commit confirmed rows in strips of the current limit. Only the last
+    /// strip proposes. Returns the time in nanoseconds.
+    pub(super) fn feed(
+        &mut self,
+        tokens: &[u32],
+        states: &[f32],
+        width: usize,
+        pending: u32,
+        depth: u32,
+    ) -> Result<u64> {
+        let strip = self.cursor().1 as usize;
+        if states.len() != tokens.len() * width {
+            return Err("draft rows and features differ".into());
+        }
+        let count = tokens.len().div_ceil(strip);
+        let mut nanos = 0;
+        for (i, (t, x)) in tokens
+            .chunks(strip)
+            .zip(states.chunks(strip * width))
+            .enumerate()
+        {
+            let last = i + 1 == count;
+            let result = self.round(&Round {
+                tokens: t.to_vec(),
+                states: x.to_vec(),
+                pending: if last { pending } else { 0 },
+                depth: if last { depth } else { 0 },
+            })?;
+            nanos += result["timing_ns"].as_u64().ok_or("invalid draft timing")?;
+        }
+        Ok(nanos)
+    }
+}
+
 pub(crate) fn combine(
     parts: impl Iterator<Item = Tap>,
     pos: usize,
     n: usize,
     last: &[f32],
 ) -> Result<Vec<f32>> {
-    if n == 0 || n > 512 || last.len() != n * 3072 {
+    if n == 0 || n > 2048 || last.len() != n * 3072 {
         return Err("invalid final readout".into());
     }
     let mut states = vec![f32::NAN; n * dflash::FEATURES];
@@ -353,7 +404,7 @@ fn assemble_taps_across_stages_and_discard_rejected_rows() {
 }
 
 #[test]
-fn only_nano_cuda_drafts_price_512_prompt_rows() -> Result<()> {
+fn wide_tiles_reach_the_draft_in_strips() -> Result<()> {
     for backend in ["cuda", "hip", "intel", "metal"] {
         let mut options: Options = serde_json::from_value(json!({
             "device":{"backend":backend,"index":0,"budget_mib":6144,"product":"test"},
@@ -366,14 +417,19 @@ fn only_nano_cuda_drafts_price_512_prompt_rows() -> Result<()> {
             assert_eq!(p.strategy, strategy);
             assert_eq!(p.prompt_rows, 256);
             let wide = options.plan(Family::Nano, &[], 8192, 512);
-            assert_eq!(wide.is_ok(), backend == "cuda");
+            assert_eq!(wide.is_ok(), matches!(backend, "cuda" | "hip"));
             if let Ok(p) = wide {
                 assert_eq!(p.strategy, strategy);
-                assert_eq!(p.prompt_rows, 512);
+                assert_eq!(p.prompt_rows, if backend == "cuda" { 512 } else { 256 });
                 assert_eq!(p.pipeline, None);
             }
             assert!(options.plan(Family::Flash, &[], 8192, 512).is_err());
-            for n in [257, 511, 513, 1024] {
+            for n in [1024, 2048] {
+                let wide = options.plan(Family::Nano, &[], 8192, n);
+                assert_eq!(wide.is_ok(), backend == "hip");
+                assert!(wide.map_or(true, |p| p.prompt_rows == 256));
+            }
+            for n in [257, 511, 513, 1023, 4096] {
                 assert!(options.plan(Family::Nano, &[], 8192, n).is_err());
             }
         }

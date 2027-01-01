@@ -140,8 +140,8 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         &p.stages,
         draft.as_ref().map(|d| d.backend()),
     );
-    if p.tile == 512 && draft.is_some() && local != target_prefill::Local::Cuda {
-        return Err("512-row draft commits require local CUDA Nano without a pipeline".into());
+    if p.tile >= 512 && draft.is_some() && local == target_prefill::Local::Frame {
+        return Err("512+ prompt rows with a draft require local Nano without a pipeline".into());
     }
     let start = Instant::now();
     let mut files = open_shards(&p.shards)?;
@@ -167,7 +167,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     );
     let automatic = p.tile == 0;
     let shared = match &draft {
-        Some(d) if (automatic && local != target_prefill::Local::Frame) || p.tile == 512 => {
+        Some(d) if (automatic && local != target_prefill::Local::Frame) || p.tile >= 512 => {
             d.room(&p.stages)?
         }
         _ => None,
