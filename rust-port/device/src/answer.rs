@@ -417,6 +417,9 @@ impl Loaded {
         if overlapped && policy.width != policy.frame {
             return Err("overlapped prefill has no wider coordinator".into());
         }
+        if policy.width != policy.frame && p.stages.iter().any(Stage::halved) {
+            return Err("half_width does not support MOENET_COORDINATOR_ROWS yet".into());
+        }
         if shortened() {
             p.logits = false;
             p.shards.truncate(1);

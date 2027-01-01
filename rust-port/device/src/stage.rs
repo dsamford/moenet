@@ -634,7 +634,12 @@ fn plan_halves(
                 .iter()
                 .find(|file| file.tensor_bytes(&name).is_ok())
                 .ok_or("missing planned tensor")?;
-            dtype(file.tensor_shape(&name)?.0)?;
+            let kind = file.tensor_shape(&name)?.0;
+            dtype(kind)?;
+            // The card holds these in another form, which is not cut yet.
+            if matches!(kind, DType::Int8Rotated | DType::Int8Group) {
+                return Err("half_width does not support grouped int8 files (IQ8R) yet".into());
+            }
             let split = (full.k, full.n) != (half.k, half.n);
             let size = file.tensor_bytes(&name)? / if split { 2 } else { 1 };
             if !size.is_multiple_of(4 * full.m as u64) {
