@@ -62,8 +62,9 @@ pub fn need(first: usize, end: usize, capacity: u32) -> u64 {
     of.len() as u64 * LAYER + states * POSITION * u64::from(capacity) + CARD
 }
 
-/// The same input gives the same plan.
-pub fn choose(local: Card, remotes: &[Remote], capacity: u32, wan: bool) -> Result<Plan> {
+/// The same input gives the same plan. `depth` is how many requests of 16
+/// prompt rows the engine really has on the way at once.
+pub fn choose(local: Card, remotes: &[Remote], capacity: u32, wan: bool, depth: usize) -> Result<Plan> {
     let format = if wan { Format::Int8 } else { Format::Float32 };
     let formats = Formats { prefill: format, decode: format };
     let card = |id: u32| if id == 0 { local } else { remotes[id as usize - 1].card };
@@ -85,7 +86,7 @@ pub fn choose(local: Card, remotes: &[Remote], capacity: u32, wan: bool) -> Resu
         fixed: None,
         incumbent: None,
         most: MOST,
-        pipeline: Pipeline { rows: 16, tile: 4, depth: 16, head: false },
+        pipeline: Pipeline { rows: 16, tile: 4, depth, head: false },
     };
     let quote = |id: u32, _, r: std::ops::Range<usize>| {
         let (c, n) = (card(id), r.len() as f64);
