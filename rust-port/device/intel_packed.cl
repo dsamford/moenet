@@ -311,4 +311,85 @@ void intel_narrow(__global uint *a, __global const uint *w, mn_parameters params
     else if (p[13] > 2u) mn_thin(a, w, p, 4u, 1u);
     else mn_thin(a, w, p, p[13] > 1u ? 2u : 1u, 1u);
 }
+
+// One to four rows of a product with few outputs. A subgroup that walks a
+// whole row of weights waits for memory at every block, about 20 us for
+// 3,072 inputs however few outputs there are. Here eight subgroups take an
+// eighth of the blocks each. Integer sums are exact in any order, so they
+// and the scales meet in local memory, and one subgroup per row then adds
+// them in the order of mn_dense. Results are bit-identical.
+// Fewer rows compute the last one again, which costs no time here.
+#define MN_PARTS 8u
+#define MN_FEW_WORDS 4096u // per row: 128 blocks of 16 sums and scales
+
+static inline __attribute__((always_inline))
+void mn_few_block(__global const uint *a, __private const uint *p, __local uint *q, const uint j, const int8 weights, const float scale) {
+    const uint blocks = p[4] / 32u;
+    short4 x;
+    float4 steps;
+    #pragma unroll
+    for (uint r = 0; r < 4u; ++r) {
+        const uint at = min(r, p[13] - 1u) * blocks + j;
+        x[r] = as_short(intel_sub_group_block_read_us((__global const ushort *)(a + p[2] + at * 8u)));
+        steps[r] = as_float(a[p[3] + at]);
+    }
+    const float4 dots = convert_float4(intel_sub_group_i8_i8_matrix_mad_k32(x, weights, (int4)(0)));
+    #pragma unroll
+    for (uint r = 0; r < 4u; ++r)
+        intel_sub_group_block_write_ui2(q + (r * blocks + j) * 32u, as_uint2((float2)(dots[r], steps[r] * scale)));
+}
+
+static inline __attribute__((always_inline))
+void mn_few_sums(__global uint *a, __private const uint *p, __local const uint *q) {
+    const uint r = (uint)get_sub_group_id(), blocks = p[4] / 32u;
+    const uint out = (uint)get_group_id(0) * 16u + (uint)get_sub_group_local_id();
+    if (r >= p[13]) return;
+    float acc = 0.0f;
+    for (uint j = 0; j < blocks; ++j) {
+        const float2 v = as_float2(intel_sub_group_block_read_ui2(q + (r * blocks + j) * 32u));
+        acc = fma(v.s0, v.s1, acc);
+    }
+    if (out < p[5]) a[p[1] + r * p[6] + out] = as_uint(p[12] ? mn_act(acc) : acc);
+}
+
+static inline __attribute__((always_inline))
+void mn_few_dense(__global const uint *a, __global const uint *w, __private const uint *p, __local uint *q) {
+    const uint part = (uint)get_sub_group_id(), blocks = p[4] / 32u, end = blocks * (part + 1u) / MN_PARTS;
+    for (uint j = blocks * part / MN_PARTS; j < end; ++j) {
+        __global const uint *panel = w + (size_t)((uint)get_group_id(0) * blocks + j) * MN_PANEL_Q8;
+        if (j + MN_AHEAD < end) {
+            MN_FETCH_Q8(panel + MN_AHEAD * MN_PANEL_Q8);
+            MN_FETCH_LINE(panel + MN_AHEAD * MN_PANEL_Q8 + 120u);
+        }
+        const float scale = mn_scale(p[7], (uint)intel_sub_group_block_read_us((__global const ushort *)(panel + 128u)));
+        mn_few_block(a, p, q, j, as_int8(intel_sub_group_block_read8(panel)), scale);
+    }
+}
+
+// The file layout of mn_thin.
+static inline __attribute__((always_inline))
+void mn_few_thin(__global const uint *a, __global const uint *w, __private const uint *p, __local uint *q) {
+    const uint part = (uint)get_sub_group_id(), pairs = p[4] / 64u;
+    const uint out = (uint)get_group_id(0) * 16u + (uint)get_sub_group_local_id();
+    __global const uint *src = w + (size_t)min(out, p[5] - 1u) * (pairs * 17u);
+    for (uint i = pairs * part / MN_PARTS; i < pairs * (part + 1u) / MN_PARTS; ++i) {
+        const uint8 u = vload8(0, src + i * 17u), v = vload8(0, src + i * 17u + 9u);
+        const uint mid = src[i * 17u + 8u];
+        mn_few_block(a, p, q, i * 2u, as_int8((u >> 16u) | ((uint8)(u.s1234, u.s567, mid) << 16u)), mn_scale(p[7], u.s0 & 65535u));
+        mn_few_block(a, p, q, i * 2u + 1u, as_int8(v), mn_scale(p[7], mid >> 16u));
+    }
+}
+
+#define MN_FEW(name, body) \
+__attribute__((reqd_work_group_size(128,1,1))) \
+__kernel __attribute__((intel_reqd_sub_group_size(16))) \
+void name(__global uint *a, __global const uint *w, mn_parameters params) { \
+    __private const uint *p = params.words; \
+    __local uint q[MN_FEW_WORDS * 4u]; \
+    body(a, w, p, q); \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    mn_few_sums(a, p, q); \
+}
+MN_FEW(intel_dense_few, mn_few_dense)
+MN_FEW(intel_narrow_few, mn_few_thin)
 #endif
