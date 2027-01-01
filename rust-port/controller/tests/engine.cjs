@@ -139,7 +139,7 @@ async function serve(file) {
   const fail = why => { console.error('stand-in: ' + why); process.exit(1); };
   // The sizes of 'reach'. A drafter's whole budget has to be free beside them.
   const draft = config.draft?.device;
-  if (draft) {
+  if (draft?.backend) {
     const free = json('cards.json').cards[draft.index].free / 2 ** 20 - 2048 - (draft.backend === 'hip' ? 384 : 0) - draft.budget_mib;
     const used = plan.stages.map((t, i, all) => t.device.backend === draft.backend && t.device.index === draft.index
       ? (i + 1 === all.length ? 7024 : 1024) + 1700 * count(t.first, remote[0] && i + 1 === all.length ? remote[0].first : t.end) : 0).reduce((a, b) => a + b);
