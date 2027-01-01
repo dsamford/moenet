@@ -10,12 +10,19 @@ pub(crate) mod attention_reuse_bounds;
 mod dma_bounds;
 #[path = "cuda/host.rs"]
 mod host;
+#[allow(clippy::manual_is_multiple_of, clippy::manual_range_contains)]
+#[path = "../../large_product_bounds.rs"]
+mod large_product_bounds;
+#[path = "../../cuda_overlap.rs"]
+pub(crate) mod overlap;
 #[path = "cuda/peer.rs"]
 mod peer;
 #[path = "pinned.rs"]
 mod pinned;
 #[path = "../../recurrence_bounds.rs"]
 pub(crate) mod recurrence_bounds;
+#[path = "cuda/staging.rs"]
+mod staging;
 #[path = "cuda/step.rs"]
 pub(crate) mod step;
 #[path = "cuda/store.rs"]
@@ -322,10 +329,12 @@ pub struct Device {
     query: Query,
     library: Library,
     uploads: pinned::Uploads,
+    staging: staging::Staging,
     store: store::Store,
     multiprocessors: i32,
     tuning: Option<Box<Occupancy>>,
     mixer16: bool,
+    large_products: bool,
     pub(crate) experiments: Experiments,
     peer: Box<peer::Endpoint>,
     steps: Option<Box<step::Steps>>,
@@ -398,6 +407,11 @@ impl Device {
     pub fn open(ordinal: usize, direct: &[u8], grouped: &[u8]) -> Result<Self> {
         kernels::initialize()?;
         let (experiments, mixer16) = Experiments::from_env()?;
+        let large_products = Experiments::flag(
+            "MOENET_CUDA_LARGE",
+            std::env::var_os("MOENET_CUDA_LARGE").as_deref(),
+            kernels::selection::baseline()?,
+        )?;
         let ordinal = i32::try_from(ordinal).map_err(|_| "invalid CUDA ordinal")?;
 
         let api = Driver::get()?;
@@ -445,10 +459,12 @@ impl Device {
             query,
             library,
             uploads: pinned::Uploads::New,
+            staging: staging::Staging::default(),
             store: store::Store::default(),
             multiprocessors: sms,
             tuning: None,
             mixer16: mixer16 && major >= 8,
+            large_products: large_products && (major, minor) == (12, 0),
             experiments: if major >= 8 {
                 experiments
             } else {
@@ -635,8 +651,14 @@ impl Device {
         }
         self.submit()?;
         self.ctx.run(|api| {
-            self.uploads
-                .write(api, &self.library, ptr, data, self.peer.active())
+            self.uploads.write(
+                api,
+                &self.library,
+                ptr,
+                data,
+                self.peer.active(),
+                null_mut(),
+            )
         })
     }
 
@@ -710,6 +732,14 @@ impl Device {
         let arena = self.buffer(*a)?.ptr;
         let weights = self.buffer(*b)?.ptr;
         let packed = arguments(groups, threads, params)?;
+        // Only the existing Q8_0 wide dispatch knows that all the descriptors
+        // are dense, packed, local and account for the entire bank. Leave
+        // routed experts, small batches and the vocabulary path unchanged.
+        let (name, groups, threads) = if self.large_products {
+            kernels::large(name, groups, threads, &packed).unwrap_or((name, groups, threads))
+        } else {
+            (name, groups, threads)
+        };
         if matches!(name, "matrix_project" | "matrix_vocab16") {
             let index = match threads {
                 64 => 0,
@@ -748,6 +778,8 @@ impl Device {
                         | "attn_value_reuse"
                         | "cuda_rnn_conv"
                         | "cuda_rnn_update"
+                        | "matrix_project_large"
+                        | "matrix_bundle_large"
                 ) {
                     eprintln!(
                         "cuda_experiment,{name},groups,{},threads,{threads}",
@@ -780,11 +812,13 @@ impl Device {
                 | "matrix_project"
                 | "matrix_project_bf16"
                 | "matrix_project_sixteen"
+                | "matrix_project_large"
                 | "matrix_pack"
                 | "matrix_bundle"
                 | "matrix_bundle_bf16"
                 | "matrix_bundle16"
                 | "matrix_bundle_sixteen"
+                | "matrix_bundle_large"
                 | "matrix_vocab16"
                 | "matrix_vocab16_bf16"
         ) {
@@ -903,6 +937,7 @@ impl Drop for Device {
             // SAFETY: nothing on the card may use what goes away below. That
             // includes other cards, whose copies this default stream awaits.
             api.check("finish device", unsafe { (api.sync)() })?;
+            self.staging.close(api);
             self.store.shutdown(api)?;
             self.uploads.shutdown(api)?;
             self.peer.close(api);

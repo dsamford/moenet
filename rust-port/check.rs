@@ -12,6 +12,8 @@ mod ggml_bounds;
 mod device_bounds;
 mod gpu_bounds;
 mod cuda_matrix_bounds;
+mod cuda_overlap;
+mod large_product_bounds;
 mod dma_bounds;
 mod hip_peer_bounds;
 mod hip_fence_bounds;
