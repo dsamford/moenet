@@ -204,7 +204,7 @@ const tests = {
       c.on('secureConnect', () => { open = c.alpnProtocol; c.write(Buffer.from([0, 0, 0, 2, 0x7b, 0x7d])); });
       c.on('data', () => r('data')).on('error', e => r(e.code ?? e.message)).on('close', () => r('closed ' + open));
     });
-    assert.notEqual(await talk('moenet-tunnel/2', tls('b')), 'data');
+    assert.notEqual(await talk('moenet-tunnel/3', tls('b')), 'data');
     assert.notEqual(await talk('moenet-enrol/2', tls('b')), 'data');
     for (const alpn of ['moenet-worker/1', 'moenet-enroll/1']) assert.match(await talk(alpn, tls('b')), /ALERT|ALPN/i);
     // The upgrade itself: no certificate, a stranger's, another key exchange,

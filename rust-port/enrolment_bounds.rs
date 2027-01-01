@@ -1,6 +1,12 @@
 //! Who may join, connect and use a worker. The controller runs exactly these
 //! functions. Inputs are digests, codes and monotonic times that it computed
 //! before. TLS, hashing, files and the task scheduler are outside the proof.
+// Verus wants these forms.
+#![allow(
+    clippy::question_mark,
+    clippy::implicit_saturating_sub,
+    clippy::too_many_arguments
+)]
 use vstd::prelude::*;
 
 verus! {

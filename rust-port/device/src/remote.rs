@@ -231,7 +231,9 @@ impl Links {
             });
         }
         for l in &links {
-            let session = l.open(plan.capacity, prompt, depth)?;
+            let session = l
+                .open(plan.capacity, prompt, depth)
+                .map_err(|e| lost(l.contract, &e))?;
             stages[l.stage].remote.push(session);
         }
         Ok(Self {

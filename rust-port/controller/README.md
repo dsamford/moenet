@@ -73,7 +73,7 @@ Each worker gets new keys and a new code. `list` shows where it came from, with 
 - A worker that was revoked in the older program can't move. If you revoke it there later, that counts here too, at its next login, before its next session and within a minute while it is connected. Revoking it here doesn't change the older files.
 - If you have no older workers left, start with `--upgrade no`.
 
-`peer_sha256` is the worker's `fingerprint` in `list`. Further commands are `deny`, `revoke` and `stop`. Revoking ends a running session at once, and the engine worker still finishes its current batch.
+`peer_sha256` is the worker's `fingerprint` in `list`. Further commands are `deny`, `revoke`, `stop` and `why`, which says how a worker's last session ended. Revoking ends a running session at once, and the engine worker still finishes its current batch.
 
 ## Live plans
 
@@ -88,25 +88,27 @@ Instead of one fixed plan, a worker's owner can set limits, and the coordinator 
  "capacity":65536,"available_mib":8192,"layer_ms":{"prompt":0.8,"answer":0.6}}
 ```
 
-Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is the largest context that this worker accepts. `layer_ms` is optional: the time of one layer for 16 prompt rows, and for a short batch of an answer. The coordinator learns the product name, the usable memory, the context, these times and the SHA-256 values. It never learns paths or the PCI address.
+Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is the largest context that this worker accepts. `layer_ms` is optional: the time of one layer per 16 prompt rows, measured with large batches, and for a short batch of an answer. `paths` in `device` is optional too and lists the kernels that a coordinator may ask for, `["auto"]` if it is missing. Three more limits are optional and go to the engine, see [SERVICE.md](../SERVICE.md): `tile_rows` (512 here), `states_mib` and `chats_mib`. **Host memory:** these limits add up. A coordinator can make this worker use `available_mib` for waiting batches, plus `states_mib` for the states of its conversations (1,024 if it isn't set), plus `chats_mib` for the waiting ones (a quarter of the free memory if it isn't set, at most 4,096). In this example that is up to 8 + 1 + 4 GiB, and `work` prints it as `moenet_host_memory`. With `"chats_mib":0`, this worker keeps no waiting chats, and then no machine of the session does. The coordinator learns the product name, the usable memory, the context, these times, which layers fit, and the SHA-256 values. It never learns paths or the PCI address.
 
 **On the coordinator,** with `serve` running, `moenet-net session --state DIR --plan SESSION.json`:
 
 ```json
 {"engine":{"file":"/opt/moenet/moenet-gpu","sha256":"..."},
  "serve":{"plan":{"family":"nano","capacity":65536,"stages":[...]},"listen":"127.0.0.1:8600"},
- "layers_mib":14000,"layer_ms":{"prompt":0.8,"answer":0.6},"network":"wan","timeout_ms":300000,
+ "layer_ms":{"prompt":0.8,"answer":0.6},"network":"wan","timeout_ms":300000,
  "required":["CODE"]}
 ```
 
-`serve` is the engine's own configuration, with one stage for all 40 blocks and without `remote`. `layers_mib` is the memory on this card for routed layers. `network` is `wan` (8-bit values between machines) or `lan` (32-bit values). Workers in `required` have to take part. Others are used if that helps. If `serve.draft` names no `strategy`, a DFlash2 file is used before an MTP checkpoint, on both sides of each link.
+`serve` is the engine's own configuration, with one stage for all 40 blocks and without `remote`. The `budget_mib` of its device limits everything on this card except a drafter, which has its own. Older session files also have `layers_mib`, the memory for the routed layers alone. Remove it, and check that `budget_mib` covers everything. Without `tile` in the plan, prompts are read 512 rows at a time. `network` is `wan` (8-bit values between machines) or `lan` (32-bit values). Workers in `required` have to take part. Others are used if that helps. If `serve.draft` names no `strategy`, a DFlash2 file is used before an MTP checkpoint, on both sides of each link. Each owner also decides which kernels may calculate: the `path` of the stage's device (`auto`, if it isn't set) has to be one of the worker's `paths`.
 
 1. The program asks each waiting worker for its offer, and measures round trip and speed with about 4 MB in each direction.
-2. It looks for the chain with the best mix of prompt and answer speed. Memory needs are estimates here. Each engine checks its own exactly, before it loads anything.
+2. It looks for the chain with the best mix of prompt and answer speed. Which layers fit is calculated, not estimated: each engine says so for its own card, for every context and every first layer. The coordinator's engine counts the blocks around the routed layers and the output matrix too. `moenet-gpu reach` reads only the header of the model file for that. If not all layers fit, the message says how many each machine can hold. For the calibrated Nano file with tiles of 512 rows, two cards with 29,700 MiB each have room for three layers more than needed. One with 25,200 MiB beside a drafter and one with 29,700 MiB fit exactly. A 24 GB and a 32 GB card need 23,300 and 31,400 MiB, or 23,300 and 30,700 MiB with the smaller card as the worker.
 3. It writes the engine's configuration and one link file per worker, and starts `moenet-gpu serve`. `moenet_serving,ADDRESS` means that all machines are ready.
-4. Each worker checks its part against the offer: same model, whole layers, a context that it allows, enough free memory now. Only then does it write the engine's start file.
-5. If a worker is lost, the running answer fails, and the engine keeps its own layers. For the next request it starts all links again. The program makes a new plan if the worker stays away for 30 s, or if it is back but the engine couldn't open its link for 30 s. That happens if its owner allows less now, or its card is full. If the new plan is a different one, the program ends the engine and starts it again. Otherwise it waits. An error of the old engine at that point is only a warning. Five failed starts in a row end it, and the message names the worker whose part failed. No batch is sent twice.
-6. A worker whose part failed twice within 10 minutes, for example because of a damaged file, is left out if the others can hold all layers. `moenet_doubt` in the log names it.
+4. Each worker checks its part against the offer: same model, whole layers, a context that it allows, and layers that fit into the free memory now. Only then does it write the engine's start file.
+5. If a worker is lost, the running answer fails, and the engine keeps its own layers. For the next request it starts all links again. The program makes a new plan if the worker stays away for 30 s, or if it is back but the engine couldn't open its link for 30 s. That happens if its owner allows less now, or its card is full. If the new plan is a different one, the program ends the engine and starts it again. Otherwise it waits. An error of the old engine at that point is only a warning. If the same part fails twice in a row while it loads, and no other chain is possible within 30 s, the program ends and names the worker. Five failed starts in a row end it too. No batch is sent twice.
+6. A worker whose part failed twice within 10 minutes, for example because of a damaged file, is left out if the others can hold all layers. The same happens to a worker that was lost three times within 10 minutes, even if it came back each time. For such a worker, the engine only starts again if there is a chain without it. `moenet_doubt` in the log names it.
+
+If several people use one session, set `"share_beginnings":false` in `serve` and give each an `Authorization` header of its own. Otherwise the speed of an answer can show that somebody has sent the same text before.
 
 Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because a card may be working.
 
@@ -144,7 +146,7 @@ Enrolment, protocol `moenet-enrol/2`. The worker checks `C` against the pin befo
 3. Both take `secret = X("EXPORTER-moenet-enrol-secret/2", C | W)`. It is never sent. Each saves it with mode 0600.
 4. With `x = X("EXPORTER-moenet-login/2", C | W)`, the worker sends `H(secret, "moenet-enrol/2 worker" | x)` once its files are saved. Only then does the coordinator save and admit it, and answers with `H(secret, "moenet-enrol/2 coordinator" | x)`.
 
-Login, protocol `moenet-tunnel/2`, with certificates on both sides:
+Login, protocol `moenet-tunnel/3`, with certificates on both sides:
 
 1. Worker: `H(secret, "moenet-login/2 worker" | x)`.
 2. Coordinator: `H(secret, "moenet-login/2 coordinator" | x)`, or a refusal. Nothing else is sent or accepted before.
@@ -192,6 +194,10 @@ IPv6 addresses count as one per /64. Short bursts may be larger: 40 handshakes t
 
 The program also turns off crash files, and keeps secrets in memory that is wiped after use. Copies that the compiler, rustls or the allocator make can't be ruled out.
 
+## Notes between the sides
+
+Each worker keeps a second connection for small messages, also during a session. It needs the same certificate and the same proof. A note names its module and has at most 64 KiB. A new feature is a file of its own and one line in `src/modules.rs`. So far there is one module: the worker says whether its session ended in order, was stopped by its owner, or failed.
+
 ## Limits
 
 - 16 requests may wait, 2 per address or IPv6 /48, and 256 workers may be members, revoked ones included. While enrolment is open, 8 strange addresses can take all places for requests. Close it, or open it for a short time only.
@@ -206,7 +212,7 @@ The program also turns off crash files, and keeps secrets in memory that is wipe
 
 ## Checks
 
-The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, move here from an older enrolment (valid, not revoked, with its exact certificate, once, and only with the owner's yes after any worker was revoked), connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. Memory estimates, TLS, files, JSON and timing are outside the proofs.
+The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, move here from an older enrolment (valid, not revoked, with its exact certificate, once, and only with the owner's yes after any worker was revoked), connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. What fits on a card comes from the engine's own memory plan. That plan, TLS, files, JSON and timing are outside the proofs.
 
 ```
 cargo +1.97.1 test --locked --manifest-path rust-port/controller/Cargo.toml

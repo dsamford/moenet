@@ -7,11 +7,11 @@
 use crate::{
     crypto::{self, Channel, Role, Says, Secret},
     door::{self, network, source, Arrival, Go, Noise, Sock},
-    former, link,
+    former, link, modules::{self, Desk},
     offer::Offer,
     plan::Link,
     platform,
-    rules::{Digest, Gate, Registry, Word},
+    rules::{same, Digest, Gate, Registry, Word},
     state::{self, Control, Identity, Lock, Member, Record, ShutOut, Upgraded},
     tls,
     wire::{self, *},
@@ -107,6 +107,7 @@ struct Hub {
     requests: Noise,
     noise: Noise,
     stop: watch::Sender<bool>,
+    desk: Rc<Desk>,
 }
 
 type Shared = Rc<RefCell<Hub>>;
@@ -336,6 +337,7 @@ impl Hub {
             r.farewell = Secret::from_text(&m.secret).and_then(|s| s.farewell()).map(|s| s.text()).ok();
         }
         self.door.orders().members.remove(&code);
+        self.desk.end(code);
         if let Some(live) = self.live.remove(&code) {
             let _ = live.end.send(true);
         }
@@ -512,6 +514,7 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
         requests: Noise::default(),
         noise: Noise::default(),
         stop,
+        desk: Rc::default(),
     };
     hub.restore()?;
     state::save(&file, &Control { pipe: admin.path().into(), token })?;
@@ -546,6 +549,7 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
             let _ = live.end.send(true);
         }
         hub.pending.clear();
+        hub.desk.end_all();
     }
     tasks.run_until(sleep(Duration::from_millis(200))).await;
     let _ = std::fs::remove_file(&file);
@@ -581,7 +585,10 @@ async fn receive(hub: &Shared, arrivals: &mut mpsc::Receiver<(Arrival, IpAddr)>)
             let result = async {
                 match a {
                     Arrival::Enrol { request, spki, go } => enrol(&hub, go, request, spki, ip).await,
-                    Arrival::Login { code, identity, hello, tls } => worker(&hub, tls, code, identity, &hello.proof, ip).await,
+                    Arrival::Login { code, identity, hello, tls } => match hello.purpose {
+                        Purpose::Work => worker(&hub, tls, code, identity, &hello.proof, ip).await,
+                        Purpose::Notes => notes(&hub, tls, code, identity, &hello.proof).await,
+                    },
                     Arrival::Move { shown, request, spki, tls } => move_in(&hub, tls, shown, request, spki, ip).await,
                 }
             };
@@ -607,7 +614,9 @@ async fn refresh(hub: Shared) {
             Err(e) => eprintln!("moenet_expires,{} days,{e}", crypto::days_left(&h.id.cert_der).unwrap_or(0)),
         }
         h.offer_upgrade(false);
-        for code in h.live.keys().copied().collect::<Vec<_>>() {
+        // A worker may have a connection for notes and none for work.
+        let all: HashSet<u128> = h.live.keys().copied().chain(h.desk.connected()).collect();
+        for code in all {
             if let Err(e) = h.still_welcome(code) {
                 eprintln!("moenet_warning,{},{e}", crypto::code_text(code));
             }
@@ -815,6 +824,34 @@ async fn worker(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proo
         Err(e) => eprintln!("moenet_disconnected,{text},{e}"),
     }
     Ok(())
+}
+
+/// The same checks as for work, apart from the registry: it counts sessions.
+/// A new connection replaces an old one, which may be dead already.
+async fn notes(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proof: &str) -> Result<()> {
+    tls.get_mut().0.move_here()?;
+    hub.borrow_mut().still_welcome(code)?;
+    let (desk, proof) = {
+        let h = hub.borrow();
+        let m = h.records.get(&code).and_then(|r| r.member.as_ref());
+        let c = tls.get_ref().1;
+        let shown = c.peer_certificates().and_then(|c| c.first()).ok_or("no certificate")?;
+        let proof = match m {
+            Some(m) if same(m.identity()?, cert) && crypto::in_force(shown).is_ok() => prove_back(c, m, h.pin, cert, proof).ok(),
+            _ => None,
+        };
+        (h.desk.clone(), proof)
+    };
+    let Some(proof) = proof else {
+        put(&mut tls, &Welcome { accepted: false, proof: None, reason: Some(Refusal::Unknown) }).await?;
+        let _ = timeout(STEP, tls.shutdown()).await;
+        return Ok(());
+    };
+    // Before any wait, so that `revoke` finds it.
+    let place = desk.enter(code);
+    put(&mut tls, &Welcome { accepted: true, proof: Some(proof), reason: None }).await?;
+    tls.get_mut().0.unlimited();
+    place.attend(tls).await
 }
 
 fn prove_back(c: &impl Channel, m: &Member, pin: Digest, cert: Digest, proof: &str) -> Result<String> {
@@ -1042,6 +1079,9 @@ struct Command {
     timeout_ms: Option<u64>,
     assignment: Option<String>,
     minutes: Option<u64>,
+    module: Option<String>,
+    #[serde(default)]
+    body: Value,
 }
 
 async fn control_loop(hub: Shared, mut admin: platform::Listener) {
@@ -1102,6 +1142,7 @@ fn command(hub: &Shared, c: Command) -> Result<Value> {
     match c.command.as_str() {
         "list" => return Ok(h.list()),
         "enrol" => return Ok(h.open_enrolment(c.minutes.unwrap_or(10))?.into()),
+        "module" => return modules::command(&h.desk, c.module.as_deref().unwrap_or_default(), c.body),
         "stop" => return Ok("Stopping the coordinator".into()),
         _ => (),
     }

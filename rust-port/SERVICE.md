@@ -79,6 +79,15 @@ The worker checks every message against these limits before it computes or alloc
 
 Both programs need the same session version, which `moenet-gpu version` prints. Update the coordinator and all workers together: version 2 and older programs refuse each other before a model loads, or at the first message without the network program.
 
+`moenet-gpu reach` says which layers fit on a card. It reads a question from standard input and only the headers of the model files, and opens no card:
+
+```json
+{"family":"nano","shards":["/models/nano.gguf"],"stage":{"first":0,"end":1,"device":{"backend":"hip","index":0,"product":"...","budget_mib":28000}},
+ "capacities":[32768,65536],"rows":[512],"rollback":7}
+```
+
+For each context, `ends` has one number per routed layer: where the longest range that begins there ends. It is the layer's own number if not even this layer fits.
+
 ## Continued conversations
 
 The worker keeps the newest conversation on the cards and earlier ones in host memory. A prompt that begins with the same tokens continues from the last saved boundary instead of row 0. `usage.prompt_tokens_details.cached_tokens` shows how many rows were not read again.
@@ -86,7 +95,7 @@ The worker keeps the newest conversation on the cards and earlier ones in host m
 * Attention rows stay on the cards. Recurrent states and the drafter's state are copied to host memory at up to three tile boundaries of each prompt: before its newest message, before its last rows, and at its end. This is about 30 MiB per state for Nano (calculated), and 20 MiB more with DFlash2. Above `state_mib`, the least recently used state is dropped.
 * With more than 256 prompt rows per tile, a tile also ends with a message of the user or of a tool, if it then has at least 256 rows. The next turn of a chat can continue there. The cut follows from the earlier tokens alone, so a full read makes the same cuts. Measured on two Radeon AI PRO R9700s with 512 prompt rows and no drafter: the next turn of a 13,900-token chat starts after 0.14 s, and a full read of it takes 3.0 s. For 150 very short exchanges the shorter tiles make a full read 17% slower (2.14 instead of 1.83 s), for usual chats 1-4%.
 * The model's previous answer is read again as part of the new prompt, in the same tiles as in a new process. An answer therefore does not depend on earlier requests.
-* When another conversation comes in, the attention rows of the current one are copied to host memory, in blocks of 1,024 rows. Conversations with the same beginning share its blocks. Between requests the worker copies the newest rows ahead, so that a switch has less to do. For Nano this is about 10 MiB per 1,024 rows, and 1.3 MiB more with MTP (calculated). Above `chats_mib`, the least recently used conversation is dropped. At most 64 wait.
+* When another conversation comes in, the attention rows of the current one are copied to host memory, in blocks of 1,024 rows. Conversations with the same beginning share its blocks. Between requests the worker copies the newest rows ahead, so that a switch has less to do. For Nano this is about 10 MiB per 1,024 rows, and 1.3 MiB more with MTP (calculated). Above `chats_mib`, the least recently used conversation is dropped. At most 64 wait. Measured on two Radeon AI PRO R9700s with conversations of 32,000 and 16,000 tokens that take turns: the first token comes after 0.2 to 1.0 s with 512 prompt rows and no drafter, and after 7.1 s with a full read. Tokens and the last prompt row had the same bits in both cases.
 * With layers on other machines, every worker keeps its part of each waiting conversation, and the smallest offer counts for all. Their states share `states_mib` of the worker, so a small value there means fewer conversations. If one layer's experts are split with another machine, only the newest conversation is kept, and switching means a full read.
 * **Conversations are private.** They stay in memory, never go to a file, and the kept tokens, rows and states are overwritten with zeros when they are dropped. The text of a request and its answer pass through ordinary memory, which isn't overwritten. Reuse can still be noticed: a fast answer shows that somebody sent the same beginning before. If several people use one service, set `share_beginnings` to false and give each an own `Authorization` header. The service doesn't check this key, it only keeps the conversations apart. Requests without the header share one group.
 * After an error, the worker keeps nothing and reads the next prompt in full. After a cancel it finishes the tile that runs, at least one, and keeps the finished tiles. Two failed answers in a row end the process.

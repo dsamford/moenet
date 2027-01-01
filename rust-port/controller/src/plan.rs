@@ -13,11 +13,6 @@ use serde::{Deserialize, Serialize};
 
 /// Most workers in one chain.
 const MOST: usize = 8;
-/// Estimates for the calibrated MXFP4 file, from sessions in mainline: bytes
-/// of a layer, of one context position in an attention block, and per card.
-const LAYER: u64 = 1_717_986_918;
-const POSITION: u64 = 1280;
-const CARD: u64 = 1 << 30;
 
 /// Measured between the coordinator and one worker.
 #[derive(Clone, Copy, Serialize, Deserialize, Debug)]
@@ -28,10 +23,10 @@ pub struct Link {
     pub down_mbps: f64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Card {
-    /// For the routed layers.
-    pub budget: u64,
+    /// For each layer, where the longest range from there ends that fits.
+    pub ends: Vec<usize>,
     pub speed: Speed,
 }
 
@@ -55,19 +50,13 @@ pub struct Plan {
     pub batch_ms: f64,
 }
 
-pub fn need(first: usize, end: usize, capacity: u32) -> u64 {
-    let attention = [3, 7, 12, 17, 22, 27, 32, 36];
-    let of = &Family::Nano.routed()[first..end];
-    let states = of.iter().filter(|b| attention.contains(b)).count() as u64;
-    of.len() as u64 * LAYER + states * POSITION * u64::from(capacity) + CARD
-}
-
-/// The same input gives the same plan. `depth` is how many requests of 16
-/// prompt rows the engine really has on the way at once.
-pub fn choose(local: Card, remotes: &[Remote], capacity: u32, wan: bool, depth: usize) -> Result<Plan> {
+/// The same input gives the same plan. The engine has one tile of `rows`
+/// prompt rows on the way at once, and the next one starts when it is back.
+pub fn choose(local: &Card, remotes: &[Remote], wan: bool, rows: u32) -> Result<Plan> {
     let format = if wan { Format::Int8 } else { Format::Float32 };
     let formats = Formats { prefill: format, decode: format };
-    let card = |id: u32| if id == 0 { local } else { remotes[id as usize - 1].card };
+    let card = |id: u32| if id == 0 { local } else { &remotes[id as usize - 1].card };
+    let most = |c: &Card, first: usize| c.ends.get(first).copied().unwrap_or(0);
     let mut links = vec![];
     let mut machines = vec![];
     let mut required = vec![];
@@ -86,26 +75,29 @@ pub fn choose(local: Card, remotes: &[Remote], capacity: u32, wan: bool, depth: 
         fixed: None,
         incumbent: None,
         most: MOST,
-        pipeline: Pipeline { rows: 16, tile: 4, depth, head: false },
+        pipeline: Pipeline { rows: rows as usize, tile: 4, depth: 1, head: false },
     };
+    // `speed` is per 16 rows.
+    let batches = f64::from(rows) / 16.;
     let quote = |id: u32, _, r: std::ops::Range<usize>| {
         let (c, n) = (card(id), r.len() as f64);
-        let prefill_ms = n * c.speed.prompt;
+        let prefill_ms = n * c.speed.prompt * batches;
         Some(Quote {
-            need: need(r.start, r.end, capacity),
-            budget: c.budget,
+            // Only whether it fits. The engine has compared the bytes.
+            need: r.end as u64,
+            budget: most(c, r.start) as u64,
             fetch: 0,
             cost: Cost { decode_ms: n * c.speed.answer, prefill_ms, service_ms: prefill_ms },
         })
     };
     let chain = Topology::new(&links, &[])?
         .choose_nano(&request, quote, |_| true)
-        .map_err(|_| "the layers don't fit on the connected cards")?;
+        .map_err(|_| misfit(local, remotes))?;
     let mut parts = vec![];
     let mut at = 0;
     for (id, n) in std::iter::once(0).chain(chain.route.iter().copied()).zip(&chain.counts) {
         let end = at + n;
-        let part = Part { first: at, end, need: need(at, end, capacity), budget: card(id).budget };
+        let part = Part { first: at, end, most: most(card(id), at) };
         parts.push((id, part));
         at = end;
     }
@@ -120,8 +112,18 @@ pub fn choose(local: Card, remotes: &[Remote], capacity: u32, wan: bool, depth: 
     Ok(Plan {
         ranges: ranges.collect::<Result<_>>()?,
         round_ms: chain.timing.round_ms,
-        batch_ms: chain.timing.batch_ms,
+        batch_ms: chain.timing.batch_ms / batches,
     })
+}
+
+/// Why there is no chain, in numbers that the owner can change.
+fn misfit(local: &Card, remotes: &[Remote]) -> String {
+    let longest = |c: &Card| (0..c.ends.len()).map(|l| c.ends[l].saturating_sub(l)).max().unwrap_or(0);
+    let others: Vec<_> = remotes.iter().map(|r| longest(&r.card).to_string()).collect();
+    format!(
+        "the layers don't fit on the connected cards. This machine can hold the first {} of {} routed layers, the workers at most {}. A higher `budget_mib` or a smaller `tile` in `serve.plan` leaves more room for them",
+        local.ends.first().unwrap_or(&0), Family::Nano.routed().len(), others.join(" + ")
+    )
 }
 
 #[cfg(test)]

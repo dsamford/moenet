@@ -6,19 +6,20 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Routed layers [first, end) on one card.
+/// Routed layers [first, end) on one card. Its engine said that ranges from
+/// `first` fit up to `most`.
 #[derive(Clone, Copy)]
-pub struct Part { pub first: usize, pub end: usize, pub need: u64, pub budget: u64 }
+pub struct Part { pub first: usize, pub end: usize, pub most: usize }
 
 pub open spec fn has(p: Part, layer: int) -> bool { p.first <= layer < p.end }
 
 pub open spec fn adjacent(s: Seq<Part>, n: int) -> bool {
     &&& s.len() > 0 && s[0].first == 0 && s[s.len() - 1].end == n
-    &&& forall|i: int| 0 <= i < s.len() ==> (#[trigger] s[i]).first < s[i].end && s[i].need <= s[i].budget
+    &&& forall|i: int| 0 <= i < s.len() ==> (#[trigger] s[i]).first < s[i].end && s[i].end <= s[i].most
     &&& forall|i: int| 1 <= i < s.len() ==> (#[trigger] s[i]).first == s[i - 1].end
 }
 
-/// Every layer once, in order, and no card above its limit.
+/// Every layer once, in order, and no card with more than fits.
 pub fn complete(parts: &Vec<Part>, n: usize) -> (ok: bool)
     ensures ok == adjacent(parts@, n as int),
 {
@@ -29,12 +30,12 @@ pub fn complete(parts: &Vec<Part>, n: usize) -> (ok: bool)
             i <= parts.len(),
             i == 0 ==> at == 0,
             i > 0 ==> parts@[0].first == 0 && at == parts@[i - 1].end,
-            forall|j: int| 0 <= j < i ==> (#[trigger] parts@[j]).first < parts@[j].end && parts@[j].need <= parts@[j].budget,
+            forall|j: int| 0 <= j < i ==> (#[trigger] parts@[j]).first < parts@[j].end && parts@[j].end <= parts@[j].most,
             forall|j: int| 1 <= j < i ==> (#[trigger] parts@[j]).first == parts@[j - 1].end,
         decreases parts.len() - i,
     {
         let p = parts[i];
-        if p.first != at || p.first >= p.end || p.need > p.budget {
+        if p.first != at || p.first >= p.end || p.end > p.most {
             proof { let q = parts@[i as int]; assert(q == p); }
             return false;
         }
@@ -80,6 +81,34 @@ pub proof fn exactly_once(s: Seq<Part>, n: int, layer: int) -> (at: int)
     at
 }
 
+/// For each layer, where the longest range from there ends. Another machine
+/// wrote this list.
+pub open spec fn table(ends: Seq<usize>, n: int) -> bool {
+    &&& ends.len() == n
+    &&& forall|i: int| 0 <= i < n ==> i <= #[trigger] ends[i] <= n
+}
+
+pub fn sound(ends: &Vec<usize>, n: usize) -> (ok: bool)
+    ensures ok == table(ends@, n as int),
+{
+    if ends.len() != n { return false; }
+    let mut i = 0;
+    while i < n
+        invariant
+            i <= n, ends.len() == n,
+            forall|j: int| 0 <= j < i ==> j <= #[trigger] ends@[j] <= n,
+        decreases n - i,
+    {
+        let e = ends[i];
+        if e < i || e > n {
+            proof { assert(ends@[i as int] == e); }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 pub open spec fn two_power(c: u32) -> bool { c & sub(c, 1) == 0 }
 
 /// The worker's own check of what a coordinator asks for.
@@ -94,11 +123,15 @@ pub fn allowed(first: usize, end: usize, n: usize, capacity: u32, most: u32) -> 
 
 #[allow(dead_code)]
 pub fn check() {
-    let p = |first, end| Part { first, end, need: 1, budget: 1 };
+    let p = |first, end| Part { first, end, most: 28 };
     assert!(complete(&vec![p(0, 9), p(9, 28)], 28));
     for bad in [vec![], vec![p(0, 27)], vec![p(1, 28)], vec![p(0, 9), p(10, 28)], vec![p(0, 9), p(8, 28)], vec![p(0, 0), p(0, 28)],
-        vec![p(9, 28), p(0, 9)], vec![Part { need: 2, ..p(0, 28) }]] {
+        vec![p(9, 28), p(0, 9)], vec![Part { most: 27, ..p(0, 28) }]] {
         assert!(!complete(&bad, 28));
+    }
+    assert!(sound(&vec![2, 1, 3], 3) && sound(&vec![], 0));
+    for bad in [vec![2, 1], vec![2, 0, 3], vec![4, 1, 3], vec![2, 1, 3, 3]] {
+        assert!(!sound(&bad, 3));
     }
     assert!(allowed(1, 28, 28, 65536, 65536));
     for (a, b, c) in [(0, 9, 65536), (9, 9, 65536), (1, 29, 65536), (1, 9, 131072), (1, 9, 2048), (1, 9, 50000)] {

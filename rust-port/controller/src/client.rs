@@ -2,7 +2,9 @@
 //! from its owner: the coordinator can only name the plan it expects.
 use crate::{
     crypto::{self, Key, Says, Secret},
-    former, platform,
+    farewell, former,
+    modules::{self, Notes},
+    platform,
     offer::Allowed,
     rules::{pause, Digest},
     server::{collect, message, ticker},
@@ -73,7 +75,7 @@ pub async fn join(j: Join) -> Result<String> {
     let unknown = Credentials::path(&j.state).exists();
     if unknown {
         // Also after an enrolment whose last message got lost.
-        match login(&e.server, pin, &Credentials::load(&j.state)?).await? {
+        match login(&e.server, pin, &Credentials::load(&j.state)?, Purpose::Work).await? {
             Ok(_) | Err(Refusal::Connected) => return Ok(format!("{code} is already enrolled")),
             Err(Refusal::Unknown) => (),
             Err(r) => return Err(refused(r)),
@@ -128,11 +130,12 @@ pub async fn login(
     server: &Address,
     pin: Digest,
     c: &Credentials,
+    purpose: Purpose,
 ) -> Result<std::result::Result<TlsStream<TcpStream>, Refusal>> {
     let cert = crypto::identity(&c.cert_der)?;
     let mut tls = tls::dial(server, tls::client(pin, Some(c))?).await?;
     let proof = c.secret.prove(tls.get_ref().1, Says::WorkerLogin, pin, cert)?;
-    put(&mut tls, &Hello { proof }).await?;
+    put(&mut tls, &Hello { proof, purpose }).await?;
     let w: Welcome = timeout(STEP, get(&mut tls, STRANGER))
         .await
         .map_err(|_| "the coordinator doesn't answer")??;
@@ -157,7 +160,7 @@ pub async fn login(
 const UNKNOWN: &str = "the coordinator doesn't know this worker. If that stays so, enrol it again with `join`";
 
 /// Only a proven answer ends this program.
-fn refused(r: Refusal) -> crate::Error {
+pub fn refused(r: Refusal) -> crate::Error {
     match r {
         Refusal::Revoked => Final("the coordinator's owner revoked this worker".into()).into(),
         Refusal::Connected => "the coordinator still holds the earlier connection".into(),
@@ -182,9 +185,21 @@ pub enum Plan {
 
 /// Connects again after every end, except when that can't help. With `once`
 /// it returns the result of the first engine session.
-pub async fn work(w: Work, mut stop: watch::Receiver<bool>) -> Result<()> {
+pub async fn work(w: Work, stop: watch::Receiver<bool>) -> Result<()> {
     check_files(&w.plan).await?;
     let _lock = Lock::take(&w.state)?;
+    if let Plan::Offer(a) = &w.plan {
+        eprintln!("moenet_host_memory,up to {} MiB", a.memory());
+    }
+    let mut notes = None;
+    let result = sessions(&w, &mut notes, stop).await;
+    if let Some(n) = notes {
+        n.close().await;
+    }
+    result
+}
+
+async fn sessions(w: &Work, notes: &mut Option<Notes>, mut stop: watch::Receiver<bool>) -> Result<()> {
     let mut older = older(&w.state)?;
     let mut upgrade = !Credentials::path(&w.state).exists();
     if upgrade && older.is_none() {
@@ -215,6 +230,7 @@ pub async fn work(w: Work, mut stop: watch::Receiver<bool>) -> Result<()> {
         let e: Enrolment = state::load(&Enrolment::path(&w.state))?;
         let code = crypto::code_text(crypto::code(&e.request.check()?));
         let pin = crypto::digest(&e.pin)?;
+        let notes = notes.get_or_insert_with(|| modules::worker(w.state.clone(), e.server.clone(), pin));
         let mut welcome = false;
         let c = Credentials::load(&w.state)?;
         match crypto::days_left(&c.cert_der)? {
@@ -223,10 +239,11 @@ pub async fn work(w: Work, mut stop: watch::Receiver<bool>) -> Result<()> {
             n @ ..=7 => eprintln!("moenet_expires,{n} days. The coordinator renews this by itself once it is reachable"),
             _ => (),
         }
-        let result = session(&w, &e.server, pin, &c, &code, &mut welcome, &mut stop).await;
+        let result = session(w, &e.server, pin, &c, &code, &mut welcome, &mut stop).await;
         match result {
             Ok(End::Stopped) => return Ok(()),
             Ok(End::Session(r)) => {
+                notes.send(farewell::NAME, farewell::after(&r, *stop.borrow()));
                 match &r {
                     Ok(()) => eprintln!("moenet_session,ok"),
                     Err(e) => eprintln!("moenet_session,failed,{e}"),
@@ -340,7 +357,7 @@ async fn session(
     stop: &mut watch::Receiver<bool>,
 ) -> Result<End> {
     let tls = tokio::select! {
-        r = login(server, pin, c) => r?.map_err(refused)?,
+        r = login(server, pin, c, Purpose::Work) => r?.map_err(refused)?,
         _ = stop.wait_for(|s| *s) => return Ok(End::Stopped),
     };
     *welcome = true;

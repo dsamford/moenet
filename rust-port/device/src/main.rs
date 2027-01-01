@@ -20,6 +20,7 @@ mod long;
 mod matrix_bounds;
 mod prefill;
 mod private;
+mod reach;
 #[cfg(feature = "qualification")]
 mod resident_check;
 mod stage;
@@ -51,6 +52,7 @@ fn main() -> Result<()> {
             println!("{}", serde_json::json!({"session":2}));
             Ok(())
         }
+        [cmd] if cmd == "reach" => reach::run(),
         [cmd, config] if cmd == "serve" => stage::serve::run(Path::new(config)),
         [cmd,plan,out] if cmd=="generate"=>stage::generate::run(Path::new(plan),Path::new(out)),
         #[cfg(feature="qualification")]
