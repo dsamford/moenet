@@ -102,7 +102,7 @@ pub fn choose(local: &[Card], remotes: &[Remote], rows: u32) -> Result<Plan> {
     };
     let chain = Topology::new(&links, &[])?
         .choose_nano(&request, quote, |_| true)
-        .map_err(|_| "the layers don't fit on the connected cards")?;
+        .map_err(|_| misfit(local, remotes))?;
     let each = std::iter::once(0).chain(chain.route.iter().copied());
     let each: Vec<(u32, &Card)> = each.flat_map(|id| cards(id).iter().map(move |c| (id, c))).collect();
     let mut at = 0;
@@ -136,6 +136,18 @@ pub fn choose(local: &[Card], remotes: &[Remote], rows: u32) -> Result<Plan> {
         round_ms: chain.timing.round_ms,
         batch_ms: chain.timing.batch_ms / batches,
     })
+}
+
+/// Why there is no chain, in numbers that the owner can change.
+fn misfit(local: &[Card], remotes: &[Remote]) -> String {
+    // One card goes on where the one before ends.
+    let end = |cards: &[Card], first| cards.iter().fold(first, |l, c| c.ends.get(l).copied().unwrap_or(l).max(l));
+    let longest = |cards: &[Card]| (0..Family::Nano.routed().len()).map(|l| end(cards, l) - l).max().unwrap_or(0);
+    let others: Vec<_> = remotes.iter().map(|r| longest(&r.cards).to_string()).collect();
+    format!(
+        "the layers don't fit on the connected cards. This machine can hold the first {} of {} routed layers, the workers at most {}. A higher `budget_mib` or a smaller `tile` in `serve.plan` leaves more room for them",
+        end(local, 0), Family::Nano.routed().len(), others.join(" + ")
+    )
 }
 
 #[cfg(test)]
