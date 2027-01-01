@@ -1161,6 +1161,81 @@ impl Segment {
         Ok(Self::border_pipeline(stages, pos, input, None)?.0)
     }
 
+    /// Keep every stage busy during a long prompt. Stage i works on tile n
+    /// while stage i + 1 works on tile n - 1. One thread owns all queues. Each
+    /// residual buffer is rewritten only after its complete download, so the
+    /// launches, their order per device and all results equal `pipeline`.
+    #[cfg(feature = "qualification")]
+    pub(crate) fn overlap(
+        stages: &mut [Self],
+        mut next: impl FnMut() -> Result<Option<(usize, Vec<f32>)>>,
+        mut done: impl FnMut(&mut Self, usize, Vec<f32>) -> Result<()>,
+    ) -> Result<()> {
+        let family = stages.first().ok_or("missing stage")?.family;
+        let d = family.config();
+        let stride = d.width * d.streams;
+        let count = stages.len();
+        if stages.iter().enumerate().any(|(i, s)| {
+            s.family != family
+                || s.borders.active()
+                || !s.remote.is_empty()
+                || s.ctx.taps.is_some()
+                || i > 0 && s.incoming != split::Transfer::Staged
+        }) {
+            return Err("overlapped prefill requires plain staged local links".into());
+        }
+        let mut flight: Vec<Option<(usize, usize)>> = vec![None; count];
+        let mut open = true;
+        while open || flight.iter().any(Option::is_some) {
+            // The last stage retires first, which frees each successor
+            // before its predecessor hands over the following tile.
+            for i in (0..count).rev() {
+                let Some((pos, rows)) = flight[i].take() else {
+                    continue;
+                };
+                let host = stages[i].download(rows * stride)?;
+                if !stages[i].window.append(pos as u32, rows as u32) {
+                    return Err("inconsistent stage cursor".into());
+                }
+                if i + 1 == count {
+                    done(&mut stages[i], pos, host)?;
+                } else {
+                    stages[i + 1].start(pos, &host, stride)?;
+                    stages[i + 1].relay_bytes += std::mem::size_of_val(&host[..]) as u64;
+                    flight[i + 1] = Some((pos, rows));
+                }
+            }
+            if open {
+                match next()? {
+                    Some((pos, input)) => {
+                        stages[0].start(pos, &input, stride)?;
+                        flight[0] = Some((pos, input.len() / stride));
+                    }
+                    None => open = false,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "qualification")]
+    fn start(&mut self, pos: usize, input: &[f32], stride: usize) -> Result<()> {
+        let rows = input.len() / stride;
+        if rows == 0
+            || !input.len().is_multiple_of(stride)
+            || rows > self.max_rows
+            || pos != self.window.end as usize
+            || rows > (self.window.capacity - self.window.end) as usize
+            || !all_finite(input)
+        {
+            return Err("invalid device input or cursor".into());
+        }
+        lifetime::boundary()?;
+        let (arena, offset) = self.residual();
+        self.ctx.gpu.write(arena, offset, raw(input))?;
+        self.run_layers(pos, rows, None)
+    }
+
     pub(crate) fn border_pipeline(
         stages: &mut [Self],
         pos: usize,
