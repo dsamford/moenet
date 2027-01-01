@@ -22,6 +22,8 @@ fn cost(name: &str, groups: u32, k: u32) -> u64 {
         "matrix_project" | "amd_dense" | "amd_dense_joined" | "amd_dense_ahead"
         | "amd_joined_ahead" | "amd_expert_ahead" | "amd_expert_pack" => 20 + k / 10 + g * k / 2300,
         "amd_dense_wide" | "amd_joined_wide" => 20 + k / 10 + g * k / 270,
+        // An estimate from the memory it reads, not measured.
+        "amd_expert_many" => 20 + k / 10 + g * k / 800,
         "amd_router_wide" => 200 + g * 7 / 2,
         "amd_router_project" | "float_project" => 170 + g / 3,
         "amd_route" => 90,

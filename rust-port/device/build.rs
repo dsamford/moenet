@@ -295,6 +295,7 @@ fn main() {
                     "amd_online.cl",
                     "amd_index.cl",
                     "amd_recurrent.cl",
+                    "amd_expert.cl",
                     "amd_router.cl",
                     "amd_verify.cl",
                 ] {

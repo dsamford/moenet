@@ -759,8 +759,8 @@ fn gfx1201_expert_pack() -> Result<()> {
         let weights = gpu.alloc(panels.len())?;
         gpu.write(weights, 0, &panels)?;
         let mut anchor = None;
-        for rows in (1..=17).chain([31, 32, 33, 63, 64, 65]) {
-            if n > 128 && !matches!(rows, 1 | 4 | 16 | 17) {
+        for rows in (1..=17).chain([31, 32, 33, 63, 64, 65, 100, 130]) {
+            if n > 128 && !matches!(rows, 1 | 4 | 16 | 17 | 100) {
                 continue;
             }
             let first = expert_pack_case(&mut gpu, weights, k, n, rows)?;
@@ -776,8 +776,8 @@ fn gfx1201_expert_pack() -> Result<()> {
 
 fn expert_pack_case(gpu: &mut Gpu, weights: u32, k: u32, n: u32, rows: u32) -> Result<Vec<u8>> {
     let jobs = rows * 10;
-    // For short batches also exercise mode 2, which indexes by job.
-    let inputs = if rows <= 16 { jobs } else { rows };
+    // One input per job also serves mode 2, which indexes by job.
+    let inputs = jobs;
     let blocks = inputs * (k / 32);
     let (hist, meta, records) = crate::matrix_bounds::grouped_layout(jobs).unwrap();
     let mut p = [0; 32];
@@ -896,6 +896,27 @@ fn expert_pack_case(gpu: &mut Gpu, weights: u32, k: u32, n: u32, rows: u32) -> R
     let offset = ((p[20] - p[1]) * 4) as usize;
     assert!(fused[..offset].iter().all(|&b| b == 0xff));
     exact(&expected, &fused[offset..], &format!("expert pack {label}"));
+    if rows >= 32 && n.is_multiple_of(128) {
+        let tiles = jobs / 64 + 512;
+        let groups = tiles * (n / 128);
+        let mut down = p;
+        down[8] = 2;
+        down[12] = 0;
+        let reference = capture(gpu, "matrix_project", grid, buffers, &down, out)?;
+        let mut many = p;
+        many[16] = p[17] - hist;
+        many[18] = tiles;
+        gpu.launch("amd_expert_list", 1, 256, arena, weights, &many)?;
+        let all = (p[1], end - p[1]);
+        let wide = capture(gpu, "amd_expert_many", (groups, 256), buffers, &many, all)?;
+        assert!(wide[..offset].iter().all(|&b| b == 0xff));
+        exact(&expected, &wide[offset..], &format!("expert many {label}"));
+        many[8] = 2;
+        many[12] = 0;
+        many[20..23].fill(0);
+        let wide = capture(gpu, "amd_expert_many", (groups, 256), buffers, &many, out)?;
+        exact(&reference, &wide, &format!("down expert many {label}"));
+    }
     let codes0 = &fused[offset + guard..offset + guard + 10 * n as usize];
     let scales0 = &fused[offset + scales..offset + scales + 10 * n as usize / 8];
     Ok([codes0, scales0].concat())
