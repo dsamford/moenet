@@ -443,7 +443,9 @@ impl Loaded {
             None if fits && remote.is_empty() => r9700::scored_session()?,
             None => {}
             Some(Attention::Precise) if !fits => {
-                return Err("precise attention needs Nano in Q8_0 with whole layers on R9700s".into());
+                return Err(
+                    "precise attention needs Nano in Q8_0 with whole layers on R9700s".into(),
+                );
             }
             Some(Attention::Precise) if remote.iter().any(remote::Peer::packed) => {
                 return Err("precise attention needs float32 links".into());

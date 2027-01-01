@@ -278,7 +278,10 @@ mod tests {
         }
         assert_eq!(Offer::parse(read(&OFFER.bytes())), Ok(OFFER));
         assert_eq!(read(&OFFER.bytes()), [SES2, 64, 2, 3]);
-        let precise = Offer { precise: true, ..OFFER };
+        let precise = Offer {
+            precise: true,
+            ..OFFER
+        };
         assert_eq!(read(&precise.bytes()), [SES2, 64, 2, 1 << 31 | 3]);
         assert_eq!(Offer::parse(read(&precise.bytes())), Ok(precise));
         for bad in [

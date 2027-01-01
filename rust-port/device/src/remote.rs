@@ -3,10 +3,10 @@
 use super::super::draft::speculate::Tap;
 use super::super::remote_wire::{self as wire, Contract, STRIDE};
 use super::*;
+use crate::driver::r9700::Attention;
 use serde_json::Value;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use crate::driver::r9700::Attention;
 use wire::control::{Control, Offer, MAX_TILE};
 #[path = "remote_pipe.rs"]
 mod pipe;
