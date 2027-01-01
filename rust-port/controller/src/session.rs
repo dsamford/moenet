@@ -178,6 +178,12 @@ impl Session {
         rows.filter(|n| *n > 0).unwrap_or_else(offer::rows)
     }
 
+    /// Most messages with prompt rows on the way to a worker. Every worker of
+    /// this program allows the engine's usual number.
+    fn frames(&self) -> u32 {
+        self.serve["pipeline"].as_u64().map_or(128, |n| n.try_into().unwrap_or(u32::MAX))
+    }
+
     /// Which layers fit beside the rest on each of this machine's cards.
     async fn cards(&self) -> Result<Vec<Card>> {
         let p = &self.serve["plan"];
@@ -873,7 +879,7 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
             };
             Remote { cards: c.offer.cards.iter().enumerate().map(card).collect(), link: c.link, way: c.way, required }
         });
-        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.rows())
+        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.rows(), s.frames())
     };
     let plan = choose(true).or_else(|_| choose(false))?;
     // One that isn't connected at this moment is left out too.

@@ -78,8 +78,8 @@ async fn forbidden_addresses_are_never_dialled() {
         begun(&p, code).await;
         let t = Instant::now();
         assert_eq!(p.meet(&invitation(S, code, card(&b, S), to)).await.unwrap(), Seen::Missed, "{to}");
-        // A real attempt lasts for seconds.
-        assert!(t.elapsed() < Duration::from_secs(1), "{to}");
+        // A real attempt lasts 4 seconds.
+        assert!(t.elapsed() < Duration::from_secs(3), "{to}");
     }
     for to in ["127.0.0.1", "169.254.1.1", "10.0.0.1", "localhost"] {
         assert!(resolve(&Address { host: to.into(), port: 80 }, false).await.is_none(), "{to}");

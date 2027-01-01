@@ -209,7 +209,7 @@ async fn renewal(mine: i64, theirs: i64, read_only: bool, end: impl Fn([i64; 2],
         let sha256 = crypto::text(crypto::sha(&std::fs::read(&exe).unwrap()));
         let engine = moenet_transport::Worker { exe: exe.clone(), sha256: sha256.clone(), plan: exe };
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        let w = client::Work { state: b.0.clone(), plan: client::Plan::Fixed(engine, sha256), once: false, direct: Default::default() };
+        let w = client::Work { state: b.0.clone(), plan: client::Plan::Fixed(engine, sha256), once: false, direct: Default::default(), share: None };
         #[cfg(unix)]
         let rights = |mode| std::fs::set_permissions(folder(&b.0), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
         #[cfg(unix)]
