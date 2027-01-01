@@ -6,12 +6,12 @@ use std::sync::OnceLock;
 #[cfg(feature = "bounds")]
 #[path = "bounds.rs"]
 mod bounds;
-#[cfg(feature = "bounds")]
-#[path = "guard.rs"]
-pub mod guard;
 #[cfg(all(test, feature = "bounds"))]
 #[path = "bounds_tests.rs"]
 mod bounds_tests;
+#[cfg(feature = "bounds")]
+#[path = "guard.rs"]
+pub mod guard;
 
 pub type Handle = *mut c_void;
 type Status = i32;
