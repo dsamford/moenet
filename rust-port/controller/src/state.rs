@@ -177,6 +177,64 @@ pub struct Record {
     pub member: Option<Member>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub farewell: Option<Zeroizing<String>>,
+    /// It came from an older enrolment. This stays after `revoke`, so that
+    /// the old key never brings in a second one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgraded: Option<Upgraded>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upgraded {
+    /// The old signature algorithm.
+    pub from: String,
+    /// The worker's code in the older program.
+    pub code: String,
+    /// The digest of its old public key.
+    pub key: String,
+    /// The day, in UTC.
+    pub on: String,
+}
+
+impl Record {
+    pub fn former(&self) -> Result<Option<Digest>> {
+        self.upgraded.as_ref().map(|u| crypto::digest(&u.key)).transpose()
+    }
+}
+
+/// older.json: whom the owner shut out before they moved here. The older
+/// program's own files are never changed.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShutOut {
+    /// Digests of old public keys.
+    keys: Vec<String>,
+}
+
+impl ShutOut {
+    fn path(state: &Path) -> PathBuf {
+        folder(state).join("older.json")
+    }
+
+    pub fn load(state: &Path) -> Result<Self> {
+        let path = Self::path(state);
+        let all: Self = if path.try_exists()? { load(&path)? } else { Self::default() };
+        for k in &all.keys {
+            crypto::digest(k)?;
+        }
+        Ok(all)
+    }
+
+    pub fn has(&self, key: Digest) -> bool {
+        self.keys.contains(&crypto::text(key))
+    }
+
+    pub fn add(&mut self, state: &Path, key: Digest) -> Result<()> {
+        if !self.has(key) {
+            self.keys.push(crypto::text(key));
+        }
+        save(&Self::path(state), self)
+    }
 }
 
 /// The certificate, and what both sides took from the approved connection.
@@ -223,6 +281,7 @@ pub fn records(state: &Path) -> Result<Vec<(u128, Record)>> {
                 return Err(wrong().into());
             }
         }
+        r.former().map_err(|_| wrong())?;
         if let Some(s) = &r.farewell {
             Secret::from_text(s).map_err(|_| wrong())?;
         }

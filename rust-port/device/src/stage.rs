@@ -31,6 +31,8 @@ pub(crate) mod draft;
 mod draft_weights;
 #[path = "../../exchange_bounds.rs"]
 mod exchange_bounds;
+#[path = "fold.rs"]
+mod fold;
 #[path = "gate.rs"]
 mod gate;
 #[path = "generate.rs"]
@@ -68,6 +70,10 @@ pub struct Card {
     path: Option<String>,
 }
 impl Card {
+    /// Without a setting, the fastest verified kernels for the card.
+    fn path(&self) -> &str {
+        self.path.as_deref().unwrap_or("auto")
+    }
     fn budget(&self) -> Result<u64> {
         self.budget_mib
             .checked_mul(1 << 20)
@@ -138,6 +144,10 @@ pub struct Stage {
     // Set only by authenticated generate placement. Never read from a stage JSON.
     #[serde(skip)]
     offloaded: Vec<std::ops::Range<usize>>,
+    /// Bytes that the owner loads after this stage, such as the vocabulary
+    /// head. Never read from a stage JSON.
+    #[serde(skip)]
+    later: u64,
     pub first: usize,
     pub end: usize,
     device: Card,
@@ -265,12 +275,12 @@ struct Scratch {
     /// Residual rows on their way in and out while the card computes.
     boxes: Option<[u32; 2]>,
 }
-struct Bank {
+pub(crate) struct Bank {
     buffer: u32,
     first: u32,
     end: u32,
 }
-struct Matrix {
+pub(crate) struct Matrix {
     amd_packed: bool,
     intel_packed: bool,
     k: u32,
@@ -318,8 +328,8 @@ struct Layout {
 }
 impl Layout {
     /// Transfer boxes for `Segment::overlap_ahead`, behind everything else.
-    /// A card without room for them keeps the plan that it had.
-    fn add_boxes(&mut self, d: Config, limits: Limits, bytes: &mut u64, budget: u64) {
+    /// A card without room for them and for `later` keeps the plan it had.
+    fn add_boxes(&mut self, d: Config, limits: Limits, bytes: &mut u64, later: u64, budget: u64) {
         let words = limits.max_rows as u64 * (d.width * d.streams) as u64;
         let Some((first, middle)) = reserve(self.words, words) else {
             return;
@@ -329,7 +339,7 @@ impl Layout {
         };
         // The arena's share of `bytes` grows by what alignment adds too.
         let total = *bytes + 4 * u64::from(end - self.words);
-        if total <= budget {
+        if total.checked_add(later).is_some_and(|all| all <= budget) {
             self.s.boxes = Some([first, second]);
             self.words = end;
             *bytes = total;
@@ -593,7 +603,8 @@ fn plan_segment(
         }
     }
     if run_ahead() {
-        owner.add_boxes(f.config(), limits, &mut bytes[0], stage.device.budget()?);
+        let budget = stage.device.budget()?;
+        owner.add_boxes(f.config(), limits, &mut bytes[0], stage.later, budget);
     }
     Ok((owner, bytes))
 }
@@ -803,7 +814,13 @@ impl Engine {
             None => card.open(multi, pci)?,
         };
         eprintln!("rust_gpu,{},{},{}", card.backend, card.index, gpu.name());
-        let matrix = gpu.select_path(card.path.as_deref().unwrap_or("direct"))?;
+        let matrix = gpu.select_path(card.path())?;
+        eprintln!(
+            "device_path,{},{},{}",
+            card.backend,
+            card.index,
+            if matrix { "matrix" } else { "direct" }
+        );
         if matrix {
             let (label, columns, threads) = gpu.matrix_info().ok_or("missing matrix path")?;
             eprintln!("matrix_path,{label},{columns},{threads}");
@@ -944,6 +961,25 @@ impl Engine {
         }
         Ok(m)
     }
+    /// Use a matrix that `owner` holds on the same card, without a copy.
+    fn borrow(&mut self, owner: &mut Self, m: &Matrix, t: &Shape) -> Result<Matrix> {
+        if (m.k as usize, m.n as usize, 1) != (t.k, t.n, t.m)
+            || (self.matrix, self.ggml) != (owner.matrix, owner.ggml)
+        {
+            return Err("the shared matrix has another shape or kernel path".into());
+        }
+        let share = |b: &Bank| {
+            let buffer = owner.gpu.lend(b.buffer, &mut self.gpu)?;
+            Ok(Bank {
+                buffer: buffer.ok_or("the matrix is not on the same HIP card")?,
+                ..*b
+            })
+        };
+        Ok(Matrix {
+            banks: m.banks.iter().map(share).collect::<Result<_>>()?,
+            ..*m
+        })
+    }
 }
 pub struct Segment {
     logical_first: usize,
@@ -1043,8 +1079,13 @@ impl Segment {
             let plan = if half { &plan } else { &scratch };
             engines.push(Engine::open(&h.device, plan, true, pci)?);
         }
-        if borders.active() && engines.iter().any(|engine| !engine.matrix) {
-            return Err("border requires an admitted native matrix path".into());
+        if engines.iter().any(|engine| !engine.matrix) {
+            if borders.active() {
+                return Err("border requires an admitted native matrix path".into());
+            }
+            if half {
+                return Err("half_width needs the matrix path on both cards".into());
+            }
         }
         Engine::admit_helpers(&mut engines, &stage.helpers)?;
         let ready = std::time::Instant::now();
@@ -2138,15 +2179,28 @@ fn transfer_boxes_never_cost_a_stage_its_place() -> Result<()> {
     let (first, middle) = reserve(plain.words, u64::from(words)).unwrap();
     let (second, last) = reserve(middle, u64::from(words)).unwrap();
     let full = 4 + 4 * u64::from(last);
-    for (budget, fits) in [(full, true), (full - 1, false), (used, false)] {
+    // The boxes alone would fit, but not together with a vocabulary head.
+    let head = 816 << 20;
+    for (budget, later, fits) in [
+        (full, 0, true),
+        (full - 1, 0, false),
+        (used, 0, false),
+        (full + head, head, true),
+        (full + head - 1, head, false),
+        (full, head, false),
+        (used + head, head, false),
+        (u64::MAX, u64::MAX, false),
+    ] {
         let (mut plan, mut bytes) = (layout(0..2, Family::Nano, limits)?, used);
-        plan.add_boxes(Family::Nano.config(), limits, &mut bytes, budget);
+        plan.add_boxes(Family::Nano.config(), limits, &mut bytes, later, budget);
         let (boxes, end, total) = if fits {
             (Some([first, second]), last, full)
         } else {
             (None, plain.words, used)
         };
         assert_eq!((plan.s.boxes, plan.words, bytes), (boxes, end, total));
+        // So a plan that fits without the boxes is never refused for them.
+        assert!(bytes.saturating_add(later) <= budget || used.saturating_add(later) > budget);
     }
     Ok(())
 }

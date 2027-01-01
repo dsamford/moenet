@@ -119,12 +119,11 @@ static inline __attribute__((always_inline)) float8 amd_ahead_step(
     return acc;
 }
 
-static inline __attribute__((always_inline)) void amd_dense_ahead_run(
-    __global uint *a, __global const uint *w, __private const uint *p, uint joined) {
+static inline __attribute__((always_inline)) float8 amd_dense_ahead_sum(
+    __global const uint *a, __global const uint *w, __private const uint *p) {
     uint tid = MN_LANE, gid = (uint)get_group_id(0);
     uint lane = tid & 31u, part = lane >> 4, col = lane & 15u;
     uint panel = gid * 4u + (tid >> 5), rows = p[13];
-    if (panel * 16u >= p[5]) return;
     // K is a multiple of 256: the blocks come in whole groups of eight.
     uint blocks = p[4] / 32u, q = min(col, rows - 1u) * blocks;
     float8 acc = (float8)(0.0f);
@@ -147,6 +146,16 @@ static inline __attribute__((always_inline)) void amd_dense_ahead_run(
             acc = amd_ahead_step(v[j], d, part, acc);
         }
     }
+    return acc;
+}
+
+static inline __attribute__((always_inline)) void amd_dense_ahead_run(
+    __global uint *a, __global const uint *w, __private const uint *p, uint joined) {
+    uint tid = MN_LANE, gid = (uint)get_group_id(0);
+    uint lane = tid & 31u, part = lane >> 4, col = lane & 15u;
+    uint panel = gid * 4u + (tid >> 5), rows = p[13];
+    if (panel * 16u >= p[5]) return;
+    float8 acc = amd_dense_ahead_sum(a, w, p);
     uint column = panel * 16u + col, dst = p[1] + column, stride = p[6];
     if (joined) {
         uint i = 0u, start = 0u;
@@ -174,17 +183,18 @@ MN_ENTRY void amd_joined_ahead(__global uint *a, __global const uint *w, mn_para
 
 // matrix_project for packed MXFP4 experts in groups of at most eight jobs:
 // same grid, same order of additions. A group's record comes in one trip.
-MN_ENTRY void amd_expert_ahead(__global uint *a, __global const uint *w, mn_parameters params) {
-    __private const uint *p = params.words;
+static inline __attribute__((always_inline)) uint amd_expert_ahead_sum(
+    __global uint *a, __global const uint *w, __private const uint *p,
+    __private float8 *sum, __private uint *slot_out, __private uint *count_out) {
     uint tid = MN_LANE, gid = (uint)get_group_id(0), dim = MN_WIDTH;
     uint lane = tid & 31u, part = lane >> 4, col = lane & 15u;
     uint n = p[5], tiles = (n + 63u) / 64u, mode = p[8];
     uint first = (gid % tiles) * 64u + (tid >> 5) * 16u, record = p[14] + (gid / tiles) * 10u;
-    if (first >= n) return;
+    if (first >= n) return 0u;
     uint2 head = vload2(0, a + record);
     uint own = a[record + 2u + (col & 7u)], zero = a[record + 2u];
     uint expert = head.x, count = head.y;
-    if (count == 0u || expert < p[10] || expert >= p[11]) return;
+    if (count == 0u || expert < p[10] || expert >= p[11]) return 0u;
     // A short group repeats its first job. Only real jobs are stored.
     uint slot = col < count ? own : zero;
     uint blocks = p[4] / 32u, q = (mode == 1u ? slot / 10u : slot) * blocks;
@@ -217,6 +227,19 @@ MN_ENTRY void amd_expert_ahead(__global uint *a, __global const uint *w, mn_para
         }
     }
 #undef AMD_MX
+    *sum = acc;
+    *slot_out = slot;
+    *count_out = count;
+    return 1u;
+}
+
+MN_ENTRY void amd_expert_ahead(__global uint *a, __global const uint *w, mn_parameters params) {
+    __private const uint *p = params.words;
+    uint tid = MN_LANE, n = p[5], slot, count;
+    uint first = ((uint)get_group_id(0) % ((n + 63u) / 64u)) * 64u + (tid >> 5) * 16u;
+    uint part = (tid >> 4) & 1u, col = tid & 15u;
+    float8 acc;
+    if (!amd_expert_ahead_sum(a, w, p, &acc, &slot, &count)) return;
 #pragma unroll
     for (uint i = 0u; i < 8u; ++i) {
         // Every lane takes part in the exchange, also past the last column.

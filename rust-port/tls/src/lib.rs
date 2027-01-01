@@ -1,6 +1,7 @@
 //! What rustls needs to speak TLS 1.3 with exactly one set of algorithms:
 //! X25519MLKEM768, ML-DSA-65 and AES-256-GCM with SHA-384. There is no second
-//! choice, so nobody can talk two computers into a weaker one.
+//! choice, so nobody can talk two computers into a weaker one. `former.rs` is
+//! a separate set for members of an older enrolment, see there.
 //!
 //! rustls runs the protocol and the RustCrypto and dalek crates do the
 //! arithmetic. This crate only connects them. `exchange.rs` and `record.rs`
@@ -9,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod exchange;
+pub mod former;
 mod record;
 mod signature;
 
