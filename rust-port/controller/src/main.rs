@@ -20,6 +20,9 @@ mod peer_rules;
 mod peers;
 mod plan;
 mod platform;
+mod report;
+#[path = "../../report_bounds.rs"]
+mod report_rules;
 #[path = "../../enrolment_bounds.rs"]
 mod rules;
 mod server;
@@ -61,6 +64,7 @@ On the coordinator:
   moenet-net stop    --state DIR
   moenet-net session --state DIR --plan SESSION.json
   moenet-net links   --state DIR      (also on a worker, and to change the owner's rules)
+  moenet-net report  --state DIR      (also on a worker)
 On a worker:
   moenet-net join --state DIR --server HOST:PORT --pin SHA256 [--name NAME] [--devices Vulkan0,Vulkan1]
   moenet-net work --state DIR --exe FILE --exe-sha256 SHA256 --plan FILE --plan-sha256 SHA256 [--once yes]
@@ -178,6 +182,10 @@ async fn run(args: Vec<String>) -> Result<()> {
         "direct" => {
             let mut f = Flags::parse(rest, &["state", "workers"])?;
             println!("{}", peers::try_out(&f.path("state")?, &f.take("workers")?).await?);
+            Ok(())
+        }
+        "report" => {
+            print!("{}", report::show(&Flags::parse(rest, &["state"])?.path("state")?)?);
             Ok(())
         }
         "join" => {

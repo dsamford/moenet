@@ -281,7 +281,7 @@ async fn run(plan: Plan) -> Result<()> {
         .await
         .map_err(|_| "transport admission timeout")??;
     if let Some(w) = &plan.worker {
-        worker::run(w, socket, timing, plan.shutdown()).await
+        worker::run(w, socket, timing, plan.shutdown(), |_| ()).await
     } else {
         relay::run(socket, io::stdin(), io::stdout(), timing, None).await
     }

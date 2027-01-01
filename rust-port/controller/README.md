@@ -220,7 +220,7 @@ The program also turns off crash files, and keeps secrets in memory that is wipe
 
 ## Notes between the sides
 
-Each worker keeps a second connection for small messages, also during a session. It needs the same certificate and the same proof. A note names its module and has at most 64 KiB. A new feature is a file of its own and one line in `src/modules.rs`. One module tells whether a worker's session ended in order, was stopped by its owner, or failed. The other one prepares direct links.
+Each worker keeps a second connection for small messages, also during a session. It needs the same certificate and the same proof. A note names its module and has at most 64 KiB. A new feature is a file of its own and one line in `src/modules.rs`. The modules tell whether a worker's session ended in order, was stopped by its owner, or failed, agree on the kind of each link, prepare direct links, and share the report.
 
 ## Direct links
 
@@ -252,6 +252,16 @@ moenet-net direct --state DIR --workers CODE,CODE
 Each worker prints its own lasting fingerprint, and that of each neighbour. A dishonest coordinator could introduce itself as a neighbour. **Only comparing these fingerprints once with the other owner, over another channel, rules that out.** The program doesn't remember yet that you compared them.
 
 Links are not used by sessions yet. [`src/peers.rs`](src/peers.rs) offers them to the engine's pipeline: `introduce_chain` and `release` beside the coordinator, `take` on a worker.
+
+## Report of a session
+
+Each start of the coordinator's engine with one plan is a session, and each session gets one report with the same bytes at every site, also after a fault. `moenet-net report --state DIR` shows the newest one, on the coordinator and on a worker. The files are in `enrolment-2/reports`, the newest 100 stay.
+
+- **Contents.** The coordinator's part has the answers, tokens, times and drafts, one line for each of the newest answers (200 or more), and per worker the number format, the measured round trip and speed of the link, and how often it was lost. A worker's part has its blocks, its card's product name, start, end and reason for the end, the number of connections, the bytes in both directions, and the memory, loading time, batches, rows and card time that its engine printed. The bytes include frame headers and signs of life, but not TLS. A field is `null` if the engine didn't print it.
+- **Not in it.** Codes, names of computers, addresses, paths, PCI addresses, model names, prompts and error texts. Sites only have a number, in the order of the chain. Everything is a whole number or a word from a fixed list, except the product names, which have at most 128 printable ASCII characters.
+- **How it gets everywhere.** `session` gives its program's part to `serve` every 10 seconds and at the end. A worker sends its part as a note, and again until the report comes, also after a restart. `serve` joins them once all have ended, or 8 seconds after the coordinator's end. A worker without a part is then listed as `no-answer`. If the `session` program disappears, `serve` closes the report after 60 seconds. The next session doesn't wait for any of this.
+- **Without `serve`.** If `serve` itself stops before the end, there is no common report. Each worker keeps its own part, marked `incomplete`, for at most seven days and eight sessions. A fixed plan (`work --plan`) never has more than this part.
+- **Trust.** Only the workers of a session can add to its report, each only its own blocks. They can write wrong numbers about themselves. A worker refuses a report that changes its own part, and reports of sessions in which it had no part. Sums stop at 2^53 - 1. Verus proves that, and that a full report fits into one note as long as its parts keep the sizes that a test measures (`report_bounds.rs`).
 
 ## Limits
 
