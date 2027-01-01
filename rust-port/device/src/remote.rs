@@ -233,10 +233,11 @@ impl Links {
             eprintln!("remote_back,{first},{}", l.contract.end);
         }
         // A link that came back before another one failed is still new.
-        let all = lists.iter_mut().flat_map(|list| list.iter_mut());
-        Ok(Some(
-            all.fold(false, |new, r| std::mem::take(&mut r.fresh) || new),
-        ))
+        let mut new = false;
+        for r in lists.iter_mut().flat_map(|list| list.iter_mut()) {
+            new |= std::mem::take(&mut r.fresh);
+        }
+        Ok(Some(new))
     }
     /// Most rows of a tile that every worker computes at once.
     pub(super) fn tile(stages: &[Segment]) -> usize {
