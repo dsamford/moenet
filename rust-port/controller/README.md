@@ -134,11 +134,13 @@ Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because
 - A member of the older program moved over without a new approval.
 - An earlier version also ran with a simulated delay of 42 ms. The tokens were the same with 32-bit links. 8-bit links worked too, where small differences are normal.
 
-One machine with only AMD cards uses a faster kind of attention for Nano with Q8_0 weights. A session with a worker doesn't use it yet, on either side. Its sums are rounded in another order, so a close choice can fall the other way: the same question can get another wording over a link than on one machine. To compare the two, give both the same list of kernels in `MOENET_GFX1201`.
+One machine with only R9700s uses a faster kind of attention for Nano with Q8_0 weights. A session uses it only with 32-bit links, see [attention kernels](#live-plans). Its sums are rounded in another order, so a close choice can fall the other way: the same question can get another wording over an 8-bit link than on one machine. To compare the two, set `"attention":"exact"` on both sides.
 
 Answers over loopback took 17-24 ms per token, against 16 ms on one machine without a link.
 
-Not tried yet: a real internet connection, a limited bandwidth, a worker or a coordinator with several real cards, other cards than the R9700, and a card that fails in the middle of an answer. Refusals and such failures are tested with [a stand-in](tests/engine.cjs) without model and card.
+Two machines with two R9700s each, both in one computer, passed as well, with a simulated delay of 42 ms and 265 Mbit/s: with 32-bit links and the faster attention, all four answers had the tokens of a local run. After the worker's program ended in the middle of an answer, the next one came after 122 s with the right tokens.
+
+Not tried yet: a real internet connection, other cards than the R9700 in a session, and a card that fails in the middle of an answer. Refusals and such failures are tested with [a stand-in](tests/engine.cjs) without model and card.
 
 ## Local network or internet
 
@@ -301,7 +303,8 @@ moenet-net fetch --state DIR --model mxfp4-q8 --parts 15-28,tail --to MODELS
 Each start of the coordinator's engine with one plan is a session, and each session gets one report with the same bytes at every site, also after a fault. `moenet-net report --state DIR` shows the newest one, on the coordinator and on a worker. The files are in `enrolment-2/reports`, the newest 100 stay.
 
 - **Contents.** The coordinator's part has the answers, tokens, times and drafts, one line for each of the newest answers (200 or more), and per worker the number format, the measured round trip and speed of the link, and how often it was lost. A worker's part has its blocks, its card's product name, start, end and reason for the end, the number of connections, the bytes in both directions, and the memory, loading time, batches, rows and card time that its engine printed. The bytes include frame headers and signs of life, but not TLS. A field is `null` if the engine didn't print it.
-- **Not in it.** Codes, names of computers, addresses, paths, PCI addresses, model names, prompts and error texts. Sites only have a number, in the order of the chain. Everything is a whole number or a word from a fixed list, except the product names, which have at most 128 printable ASCII characters.
+- **Matching an HTTP result.** Keep the response's `moenet_session` and the final numeric part of its `id` together. Match the former to `coordinator.moenet_session` and the number to exactly one `coordinator.answers[].seq`. A new engine process gets a fresh 32-digit hexadecimal nonce. The outer `session` identifies the network report itself. Older reports and answers without valid identifiers omit the new fields. A missing or evicted answer has no confirmed match. Keep captures for every turn and use separate short sessions for controls and timing repeats. At eight workers a report retains the newest 218 answers.
+- **Privacy.** The report excludes worker codes, computer names, addresses, paths, PCI addresses, model names, prompts, full HTTP IDs and error texts. Sites only have a number, in the order of the chain. Values are whole numbers, words from fixed lists, random session numbers or product names of at most 128 printable ASCII characters.
 - **How it gets everywhere.** `session` gives its program's part to `serve` every 10 seconds and at the end. A worker sends its part as a note, and again until the report comes, also after a restart. `serve` joins them once all have ended, or 8 seconds after the coordinator's end. A worker without a part is then listed as `no-answer`. If the `session` program disappears, `serve` closes the report after 60 seconds. The next session doesn't wait for any of this.
 - **Without `serve`.** If `serve` itself stops before the end, there is no common report. Each worker keeps its own part, marked `incomplete`, for at most seven days and eight sessions. A fixed plan (`work --plan`) never has more than this part.
 - **Trust.** Only the workers of a session can add to its report, each only its own blocks. They can write wrong numbers about themselves. A worker refuses a report that changes its own part, and reports of sessions in which it had no part. Sums stop at 2^53 - 1. Verus proves that, and that a full report fits into one note as long as its parts keep the sizes that a test measures (`report_bounds.rs`).
@@ -333,6 +336,7 @@ Each start of the coordinator's engine with one plan is a session, and each sess
 - macOS: type-checked, and tested with an emulated GPU on Linux. **Nobody has run it on a Mac yet.** During a session and the first test, the program asks macOS not to fall asleep by itself. A closed lid or a low battery still ends the session.
 - Live plans: Nano with the MXFP4 file, at most 8 cards per worker and 8 workers in a chain. All cards of a worker need the same kernels, and batches go through the computer's memory from one to the next.
 - The coordinator and the workers need engines with the same message version (`moenet-gpu version`). Engines without this command have to be the same file.
+- The session's common report needs `moenet-net` of the same version at every site. A program from before `moenet_session` and `seq` were added refuses a report that has them, and keeps only its own part. Newer programs read older parts and reports.
 - If `moenet-net session` is killed, its engine ends by itself. If it is still loading, it finishes that first. Wait for its end before the next start.
 - If a worker is lost while nobody asks anything, two requests can fail before a refusing worker is replaced.
 

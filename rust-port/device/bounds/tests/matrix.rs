@@ -224,12 +224,20 @@ fn project(c: Case, plant: Plant) -> Result<[bool; 2], String> {
     p[1..9].copy_from_slice(&[out, codes, scales, c.k, c.n, c.n, c.kind, c.mode]);
     (p[10], p[11]) = (c.experts.1, c.experts.1 + c.experts.0);
     (p[13], p[14]) = (c.rows, group);
-    let wide = c.kernel.ends_with("sixteen");
+    let large = c.kernel == "matrix_project_large";
+    let batch = if large {
+        32
+    } else if c.kernel.ends_with("sixteen") {
+        16
+    } else {
+        8
+    };
     let batches = match c.mode {
-        0 => c.rows.div_ceil(if wide { 16 } else { 8 }),
+        0 => c.rows.div_ceil(batch),
         _ => records.len() as u32 / 10,
     };
-    let grid = (c.kernel, c.n.div_ceil(c.threads / 2) * batches, c.threads);
+    let width = if large { 64 } else { c.threads / 2 };
+    let grid = (c.kernel, c.n.div_ceil(width) * batches, c.threads);
     let last = start(grid, &arena, &bank, p, plant)?;
 
     let w = arena.words();
@@ -293,6 +301,31 @@ fn packed_matrices_stay_in_their_bank_and_multiply_right() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn large_prompt_products() {
+    for n in [24, 32, 40, 48, 64, 72, 96] {
+        let c = Case {
+            kernel: "matrix_project_large",
+            kind: Q8,
+            k: 128,
+            n,
+            experts: (1, 0),
+            rows: 64,
+            mode: 0,
+            threads: 64,
+        };
+        assert_eq!(project(c, Plant::default()), Ok([true; 2]));
+        assert!(project(
+            c,
+            Plant {
+                weights: (0, 4, 0),
+                ..Plant::default()
+            }
+        )
+        .is_err());
     }
 }
 

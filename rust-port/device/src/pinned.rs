@@ -70,7 +70,7 @@ pub(super) struct Ring {
 }
 
 impl Uploads {
-    fn open(api: &Driver, lib: &Library) -> Result<Self> {
+    pub(super) fn open(api: &Driver, lib: &Library) -> Result<Self> {
         // SAFETY: signatures follow cuda.h. Device owns lib and explicitly
         // shuts the ring down in the same context before unloading it.
         unsafe {
@@ -126,6 +126,7 @@ impl Uploads {
         ptr: u64,
         data: &[u8],
         peer_active: bool,
+        stream: Handle,
     ) -> Result<()> {
         if matches!(self, Self::New) && data.len() >= 128 << 10 {
             *self = Self::open(api, lib)?;
@@ -137,7 +138,7 @@ impl Uploads {
             if ring.failed {
                 return Err("CUDA staging disabled after a failed transfer".into());
             }
-            if peer_active || data.len() >= 32 << 10 {
+            if peer_active || !stream.is_null() || data.len() >= 32 << 10 {
                 ring.failed = true;
                 let first = ring.next;
                 for (i, chunk) in data.chunks(SLOT).enumerate() {
@@ -163,9 +164,9 @@ impl Uploads {
                         let staged = Instant::now();
                         api.check(
                             "copy pinned upload",
-                            (ring.send)(dst, src.cast(), chunk.len(), null_mut()),
+                            (ring.send)(dst, src.cast(), chunk.len(), stream),
                         )?;
-                        api.check("record pinned slot", (ring.record)(event, null_mut()))?;
+                        api.check("record pinned slot", (ring.record)(event, stream))?;
                         ring.stats[0] += count as u64;
                         ring.stats[1] += u64::from(pool.is_some()) * count as u64;
                         ring.stats[2] += (start - before).as_nanos() as u64;
@@ -177,6 +178,11 @@ impl Uploads {
                 ring.failed = false;
                 return Ok(());
             }
+        }
+        // An explicit stream must never fall through to an unordered
+        // default-stream upload. The pager checks availability up front.
+        if !stream.is_null() {
+            return Err("missing CUDA staging ring".into());
         }
         // SAFETY: the driver copies the caller's bytes before returning.
         api.check("write", unsafe {
