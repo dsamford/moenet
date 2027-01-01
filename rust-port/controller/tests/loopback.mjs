@@ -891,18 +891,19 @@ const cases = {
     const s = await serve(folder('server')), GiB = 2 ** 30;
     const model = join(root, 'model.gguf'), target = sha('the model'), pci = i => '0000:0' + i + ':00.0';
     writeFileSync(model, 'not a model');
-    const cards = {session: 2, cards: [0, 1].map(i => ({backend: 'hip', product: 'Test card ' + i, pci: pci(i), free: 32 * GiB}))};
+    const cards = {session: 2, cards: [0, 1, 2].map(i => ({backend: 'hip', product: 'Test card ' + i, pci: pci(i), free: 32 * GiB}))};
     const set = () => writeFileSync(join(root, 'cards.json'), JSON.stringify(cards));
     set();
     const offer = (...device) => {
       const file = folder('offer') + '.json';
       writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
-        device, capacity: 32768, available_mib: 4096, layer_ms: {prompt: 0.8, answer: 0.6}}));
+        device, capacity: 32768, available_mib: 4096, layer_ms: {prompt: 0.8, answer: 0.6}, skip_selftest: true}));
       return {args: ['--offer', file]};
     };
     const card = (i, change = {}) => ({backend: 'hip', index: i, product: 'Test card ' + i, pci: pci(i), budget_mib: 20_000, ...change});
     const state = folder('worker'), id = await enrol(s, state, 'pair');
     for (const [list, why] of [[[card(0), card(1, {pci: pci(0).toUpperCase()})], /names a card twice/], [[], /expected 1 to 8 cards/],
+      [[card(0, {helpers: [{...card(1), blocks: {3: [1]}}]}), card(1)], /names a card twice/], [[card(0, {helpers: [{...card(1), blocks: {6: [1]}}]})], /experts of block 6 are empty, unknown or named twice/],
       [[card(0), card(1, {paths: ['direct']})], /no kernels in common/], [[card(0), card(1, {paths: ['x']})], /may name auto/]]) {
       const r = await work(state, offer(...list)).done;
       assert.ok(r.code === 1 && why.test(r.log), r.log);
@@ -912,7 +913,7 @@ const cases = {
 
     const config = folder('session') + '.json', device = (budget_mib, change) => ({device: {budget_mib, ...change}});
     const run = stages => {
-      writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layer_ms: {prompt: 0.8, answer: 0.6},
+      writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layer_ms: {prompt: 0.8, answer: 0.6}, skip_selftest: true,
         network: 'lan', timeout_ms: 15_000, required: [id], serve: {plan: {family: 'nano', capacity: 32768, tokens: [], logits: true,
           shards: [{file: model, sha256: target}], stages}, listen: '127.0.0.1:1'}}));
       return start('session', '--state', s.state, '--plan', config);
@@ -950,6 +951,31 @@ const cases = {
     await ask([25], /card is missing or full/);
     w.kill('SIGTERM');
     assert.equal((await w.done).code, 0);
+
+    // Cards with experts of other cards' layers. Each keeps only those of the
+    // blocks that its card got, and one without any stays out.
+    cards.cards[1].free = 32 * GiB;
+    set();
+    const helper = (i, blocks) => ({...card(i), blocks}), start2 = events().length;
+    const v = work(state, offer(card(0, {helpers: [helper(1, {3: [1, 2], 37: [5]}), helper(2, {3: [9]})]})));
+    await ready(s, id);
+    const q = run([{...device(20_000), helpers: [{device: {budget_mib: 9000}, blocks: {3: [7], 36: [8]}}]}, {...device(20_000), helpers: [{device: {budget_mib: 9000}, blocks: {3: [6]}}]}]);
+    await q.line('answered,3');
+    assert.match(q.log.join('\n'), /moenet_offer,\w+,Test card 0 \+ 2x helper card,20000 MiB/);
+    const [{start: helped}] = events().slice(start2).filter(e => e.start);
+    assert.deepEqual([helped.host_cards, helped.stage.helpers.map(h => [h.device.index, h.blocks])], [2, [[1, {37: [5]}]]]);
+    const used = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json'))).plan.stages.map(t => t.helpers.map(h => h.blocks));
+    assert.deepEqual(used, [[{3: [7]}], []]);
+    q.kill('SIGTERM');
+    assert.equal((await q.done).code, 0);
+    // The helper's memory is gone.
+    cards.cards[1].free = GiB;
+    set();
+    await ready(s, id);
+    const whole = JSON.stringify({version: 1, family: 'nano', target_sha256: target, first: 30, end: 38, capacity: 32768, network: 'lan', readouts: false, path: 'auto'});
+    await refused(await link(s, id, {sha: sha(whole)}, {assignment: whole}), /card is missing or full/);
+    v.kill('SIGTERM');
+    assert.equal((await v.done).code, 0);
     await s.stop();
   },
 

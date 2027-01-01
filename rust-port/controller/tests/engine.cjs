@@ -50,7 +50,14 @@ async function prefill(file) {
   if (a.mode) return require('./mock.cjs');
   appendFileSync('events', JSON.stringify({start: a}) + '\n');
   const {first, device} = a.stage, {end} = [a.stage, ...a.more].at(-1);
-  assert.equal(a.host_cards, 1 + a.more.length);
+  const stages = [a.stage, ...a.more], helpers = stages.flatMap(s => s.helpers ?? []);
+  assert.equal(a.host_cards, stages.length + helpers.length);
+  // The real one refuses a helper without work, and experts of other blocks.
+  for (const s of stages) for (const h of s.helpers ?? []) {
+    const blocks = Object.keys(h.blocks).map(Number);
+    assert.ok(blocks.length && blocks.every(b => b >= s.first && b < s.end), 'helper assigned outside routed stage');
+    assert.ok(h.device.budget_mib > 0 && h.device.path === s.device.path);
+  }
   // Like a damaged model file.
   if (json('cards.json').broken === device.index) throw Error('invalid tensor');
   assert.ok(a.tile_rows >= 16);

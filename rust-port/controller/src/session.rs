@@ -126,9 +126,17 @@ impl Session {
         self.serve["plan"]["stages"].as_array().map_or(&[], Vec::as_slice)
     }
 
+    /// Every card here, those that only hold experts included.
+    fn devices(&self) -> impl Iterator<Item = &Value> {
+        self.stages().iter().flat_map(|s| {
+            let helpers = s.get("helpers").and_then(Value::as_array).into_iter().flatten();
+            std::iter::once(&s["device"]).chain(helpers.map(|h| &h["device"]))
+        })
+    }
+
     /// What every card of the chain calculates with.
     fn kernels(&self) -> Result<&str> {
-        let mut all = self.stages().iter().map(|s| match &s["device"]["path"] {
+        let mut all = self.devices().map(|d| match &d["path"] {
             Value::Null => Some("auto"),
             p => p.as_str(),
         });
@@ -412,8 +420,8 @@ fn write(folder: &Path, s: &Session, Chosen { all, plan, .. }: &Chosen, session:
     config["plan"]["tile"] = s.rows().into();
     let stages = config["plan"]["stages"].as_array_mut().ok_or("`serve.plan` has no stages")?;
     for (i, stage) in stages.iter_mut().enumerate() {
-        stage["first"] = i.checked_sub(1).map_or(0, |i| plan.cuts[i]).into();
-        stage["end"] = plan.cuts.get(i).copied().unwrap_or(Family::Nano.blocks()).into();
+        let first = i.checked_sub(1).map_or(0, |i| plan.cuts[i]);
+        offer::place(stage, first, plan.cuts.get(i).copied().unwrap_or(Family::Nano.blocks()));
     }
     // A signal would also cut its links, and it would report a failure.
     config["stop_with_stdin"] = true.into();
@@ -431,13 +439,19 @@ pub async fn run(folder: PathBuf, path: &Path, stop: watch::Receiver<bool>) -> R
     platform::one_engine(&folder)?;
     // The engine's own default may be the portable kernels.
     for stage in s.serve["plan"]["stages"].as_array_mut().into_iter().flatten() {
-        if let Some(d) = stage["device"].as_object_mut() {
-            d.entry("path").or_insert("auto".into());
+        let auto = |d: &mut Value| {
+            if let Some(d) = d.as_object_mut() {
+                d.entry("path").or_insert("auto".into());
+            }
+        };
+        auto(&mut stage["device"]);
+        for h in stage.get_mut("helpers").and_then(Value::as_array_mut).into_iter().flatten() {
+            auto(&mut h["device"]);
         }
     }
     let plan = &s.serve["plan"];
     let model: File = serde_json::from_value(plan["shards"][0].clone()).map_err(|_| "`serve.plan` names no model")?;
-    let cards = s.stages().iter().map(|stage| Subject { engine: &s.engine, model: &model, device: stage["device"].clone(), skip: s.skip_selftest });
+    let cards = s.devices().map(|d| Subject { engine: &s.engine, model: &model, device: d.clone(), skip: s.skip_selftest });
     s.tested = selftest::each(&folder, cards.collect(), &stop).await?;
     if s.tested.is_none() {
         return Ok(());
@@ -579,7 +593,7 @@ fn teller(folder: &Path, s: &Session, chosen: &Chosen, session: String) -> Telle
             back_kbit: whole(link.down_mbps * 1000.), links: 0, lost: 0, stream: None,
         }
     };
-    let product = offer::products(s.stages().iter().filter_map(|s| s["device"]["product"].as_str()));
+    let product = offer::products(s.devices().filter_map(|d| d["product"].as_str()));
     let capacity = s.capacity().unwrap_or_default();
     let mut own = report::own(&product, s.tested.unwrap_or(Tested::UNKNOWN), capacity, chosen.plan.ranges.iter().map(range).collect());
     own.kernels = Kernels::named(&s.serve["plan"]["stages"][0]["device"]);

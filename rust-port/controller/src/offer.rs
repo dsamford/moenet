@@ -5,6 +5,7 @@ use moenet_reference::Family;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -46,6 +47,33 @@ pub struct Device {
     /// If this card isn't as fast as the file's `layer_ms` says.
     #[serde(default)]
     pub layer_ms: Option<Speed>,
+    /// Further cards that hold some experts of this card's layers.
+    #[serde(default)]
+    pub helpers: Vec<Helper>,
+}
+
+/// A card with experts only. Its owner chooses them, for each model block by
+/// their numbers. Nobody else can.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Helper {
+    pub backend: String,
+    pub index: usize,
+    pub product: String,
+    pub pci: String,
+    pub budget_mib: u64,
+    #[serde(deserialize_with = "blocks")]
+    pub blocks: BTreeMap<usize, Vec<usize>>,
+}
+
+/// Inside of `Cards`, serde can't read numbers as names by itself.
+fn blocks<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<BTreeMap<usize, Vec<usize>>, D::Error> {
+    let named = BTreeMap::<String, Vec<usize>>::deserialize(d)?;
+    let number = |(name, ids): (String, _)| {
+        let n: usize = name.parse().ok().filter(|n: &usize| n.to_string() == name)?;
+        Some((n, ids))
+    };
+    named.into_iter().map(number).collect::<Option<_>>().ok_or_else(|| serde::de::Error::custom("expected block numbers in `blocks`"))
 }
 
 impl Device {
@@ -53,6 +81,54 @@ impl Device {
     fn engine(&self, budget: u64, path: &str) -> Value {
         json!({"backend": self.backend, "index": self.index, "product": self.product, "pci": self.pci, "path": path, "budget_mib": budget})
     }
+
+    /// The card itself, then its helpers. They calculate with its kernels.
+    pub fn all(&self) -> impl Iterator<Item = Self> + '_ {
+        let helper = |h: &Helper| Self {
+            backend: h.backend.clone(), index: h.index, product: h.product.clone(), pci: h.pci.clone(), budget_mib: h.budget_mib,
+            paths: self.paths.clone(), layer_ms: None, helpers: vec![],
+        };
+        std::iter::once(Self { helpers: vec![], ..self.clone() }).chain(self.helpers.iter().map(helper))
+    }
+
+    /// Every expert has one place, and the card itself keeps some of each layer.
+    fn check_helpers(&self) -> Result<()> {
+        let routed = Family::Nano.routed();
+        let mut away: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for h in &self.helpers {
+            if h.blocks.is_empty() {
+                return Err("a helper card needs experts in `blocks`".into());
+            }
+            for (block, ids) in &h.blocks {
+                let all = away.entry(*block).or_default();
+                if !routed.contains(block) || ids.is_empty() || !ids.iter().all(|i| *i < EXPERTS && all.insert(*i)) {
+                    return Err(format!("the helper cards' experts of block {block} are empty, unknown or named twice").into());
+                }
+                if all.len() == EXPERTS {
+                    return Err(format!("the card itself has to keep some experts of block {block}").into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Experts of each routed block.
+const EXPERTS: usize = 512;
+
+/// Gives a stage its blocks. Experts of other blocks don't stay on helpers,
+/// and a helper without any isn't used, as in the engine.
+pub fn place(stage: &mut Value, first: usize, end: usize) {
+    stage["first"] = first.into();
+    stage["end"] = end.into();
+    let Some(helpers) = stage.get_mut("helpers").and_then(Value::as_array_mut) else { return };
+    helpers.retain_mut(|h| {
+        let whole = h["tensor_parallel"] == true || h["half_width"] == true;
+        let Some(blocks) = h.get_mut("blocks").and_then(Value::as_object_mut) else { return true };
+        // The engine refuses other names itself.
+        blocks.retain(|b, _| b.parse().map_or(true, |b| (first..end).contains(&b)));
+        whole || !blocks.is_empty()
+    });
 }
 
 /// One card, or a list. Each card of the list gets layers.
@@ -69,7 +145,7 @@ fn cards<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Devi
     })
 }
 
-/// Most cards of one worker.
+/// Most cards of one worker, helpers included.
 pub const CARDS: usize = 8;
 
 fn paths() -> Vec<String> {
@@ -167,8 +243,15 @@ pub struct Card {
     /// Free now, and allowed by the owner.
     pub budget_mib: u64,
     pub layer_ms: Option<Speed>,
+    /// How many further cards hold experts of its layers.
+    #[serde(default, skip_serializing_if = "none")]
+    pub helpers: usize,
     /// For each context from 4096 up to the offer's, doubled each time.
     pub reach: Vec<Vec<usize>>,
+}
+
+fn none(n: &usize) -> bool {
+    *n == 0
 }
 
 /// One text for all cards of a computer, with "2x" for equal ones.
@@ -200,7 +283,8 @@ impl Offer {
     }
 
     pub fn products(&self) -> String {
-        products(self.cards.iter().map(|c| c.product.as_str()))
+        let helper = |c: &Card| vec!["helper card"; c.helpers.min(CARDS)];
+        products(self.cards.iter().map(|c| c.product.as_str()).chain(self.cards.iter().flat_map(helper)))
     }
 
     /// A member wrote this, but it still gets into logs and sums.
@@ -210,7 +294,8 @@ impl Offer {
         if !(1..=3).contains(&self.paths.len()) || !self.paths.iter().all(|p| known_path(p)) {
             return Err("unknown kernels in the offer".into());
         }
-        if !(1..=CARDS).contains(&self.cards.len()) {
+        let helpers = self.cards.iter().fold(0usize, |n, c| n.saturating_add(c.helpers));
+        if self.cards.is_empty() || self.cards.len().saturating_add(helpers) > CARDS {
             return Err("invalid number of cards in the offer".into());
         }
         let n = Family::Nano.routed().len();
@@ -269,10 +354,12 @@ impl Allowed {
         a.engine.check()?;
         a.model.check()?;
         a.layer_ms.map(Speed::check).transpose()?;
-        if !(1..=CARDS).contains(&a.device.len()) {
-            return Err(format!("expected 1 to {CARDS} cards in the offer").into());
+        let all: Vec<Device> = a.cards().collect();
+        if !(1..=CARDS).contains(&all.len()) {
+            return Err(format!("expected 1 to {CARDS} cards in the offer, helpers included").into());
         }
-        for (i, d) in a.device.iter().enumerate() {
+        a.device.iter().try_for_each(Device::check_helpers)?;
+        for (i, d) in all.iter().enumerate() {
             if d.budget_mib == 0 || d.budget_mib > 1 << 24 || d.product.is_empty() || d.pci.is_empty() || d.backend.starts_with('-') {
                 return Err("invalid device in the offer".into());
             }
@@ -280,7 +367,7 @@ impl Allowed {
                 return Err("`paths` may name auto, matrix and direct".into());
             }
             d.layer_ms.map(Speed::check).transpose()?;
-            if a.device[..i].iter().any(|o| o.pci.eq_ignore_ascii_case(&d.pci)) {
+            if all[..i].iter().any(|o| o.pci.eq_ignore_ascii_case(&d.pci)) {
                 return Err("the offer names a card twice".into());
             }
         }
@@ -302,7 +389,12 @@ impl Allowed {
     /// Every card for the test before the first use, with one of `paths`.
     pub fn subjects(&self, path: &str) -> Vec<Subject<'_>> {
         let device = |d: &Device| d.engine(d.budget_mib, path);
-        self.device.iter().map(device).map(|device| Subject { engine: &self.engine, model: &self.model, device, skip: self.skip_selftest }).collect()
+        self.cards().map(|d| device(&d)).map(|device| Subject { engine: &self.engine, model: &self.model, device, skip: self.skip_selftest }).collect()
+    }
+
+    /// Every card that the engine may use.
+    pub fn cards(&self) -> impl Iterator<Item = Device> + '_ {
+        self.device.iter().flat_map(Device::all)
     }
 
     pub async fn verify(&self) -> Result<()> {
@@ -332,12 +424,21 @@ impl Allowed {
         }
     }
 
-    fn stage(d: &Device, first: usize, end: usize, budget: u64, path: &str) -> Value {
-        json!({"first": first, "end": end, "device": d.engine(budget, path)})
+    /// A card and its helpers with what each can use now, for `place`.
+    async fn stage(&self, d: &Device, path: &str) -> Result<Value> {
+        let mut stage = json!({"first": 0, "end": 1, "device": d.engine(self.budget(d).await?, path)});
+        let mut helpers = vec![];
+        for (card, h) in d.all().skip(1).zip(&d.helpers) {
+            helpers.push(json!({"device": card.engine(self.budget(&card).await?, path), "blocks": h.blocks}));
+        }
+        if !helpers.is_empty() {
+            stage["helpers"] = helpers.into();
+        }
+        Ok(stage)
     }
 
-    async fn reach(&self, d: &Device, budget: u64, path: &str, contexts: &[u32]) -> Result<Vec<Vec<usize>>> {
-        reach(&self.engine.file, &self.model.file, Self::stage(d, 0, 1, budget, path), contexts, self.tile_rows, Place::Worker).await
+    async fn reach(&self, stage: &Value, contexts: &[u32]) -> Result<Vec<Vec<usize>>> {
+        reach(&self.engine.file, &self.model.file, stage.clone(), contexts, self.tile_rows, Place::Worker).await
     }
 
     pub async fn offer(&self) -> Result<Offer> {
@@ -345,9 +446,10 @@ impl Allowed {
         let (paths, contexts) = (self.paths(), contexts(self.capacity));
         let mut cards = vec![];
         for d in &self.device {
-            let budget_mib = self.budget(d).await?;
-            let reach = self.reach(d, budget_mib, &paths[0], &contexts).await?;
-            cards.push(Card { product: d.product.clone(), budget_mib, layer_ms: d.layer_ms.or(self.layer_ms), reach });
+            let stage = self.stage(d, &paths[0]).await?;
+            let reach = self.reach(&stage, &contexts).await?;
+            let budget_mib = stage["device"]["budget_mib"].as_u64().unwrap_or_default();
+            cards.push(Card { product: d.product.clone(), budget_mib, layer_ms: d.layer_ms.or(self.layer_ms), helpers: d.helpers.len(), reach });
         }
         Offer {
             engine_sha256: self.engine.sha256.clone(),
@@ -391,15 +493,16 @@ impl Allowed {
         let bounds: Vec<usize> = [a.first].into_iter().chain(a.cuts.iter().copied()).chain([a.end]).collect();
         let mut stages = vec![];
         for (d, r) in self.device.iter().zip(bounds.windows(2)) {
-            let budget = self.budget(d).await?;
-            let ends = self.reach(d, budget, &a.path, &[a.capacity]).await?.pop().ok_or("no answer from the engine")?;
+            let mut stage = self.stage(d, &a.path).await?;
+            let ends = self.reach(&stage, &[a.capacity]).await?.pop().ok_or("no answer from the engine")?;
             let first = layer(r[0]).ok_or("the assignment cuts through a layer")?;
             if ends.get(first).is_none_or(|most| Some(r[1]) > block(*most)) {
                 return Err("these layers don't fit on the card".into());
             }
-            stages.push(Self::stage(d, r[0], r[1], budget, &a.path));
+            place(&mut stage, r[0], r[1]);
+            stages.push(stage);
         }
-        let cards = stages.len();
+        let cards: usize = stages.iter().map(|s| 1 + s["helpers"].as_array().map_or(0, Vec::len)).sum();
         let more = stages.split_off(1);
         let mut v = json!({
             "family": "nano",
@@ -489,3 +592,7 @@ pub fn same_engine(a: (Option<u32>, &str), b: (Option<u32>, &str)) -> bool {
 pub fn check_timeout(ms: u64) -> Result<u64> {
     if LIMITS.contains(&ms) { Ok(ms) } else { Err("timeout_ms must be between 1000 and 600000".into()) }
 }
+
+#[cfg(test)]
+#[path = "offer_tests.rs"]
+mod tests;

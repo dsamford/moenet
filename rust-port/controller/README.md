@@ -90,6 +90,15 @@ Instead of one fixed plan, a worker's owner can set limits, and the coordinator 
 
 Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `device` can also be a list of up to 8 cards in this computer, each with its own limit. Then every session uses all of them, one after the other in the order of the list. `capacity` is the largest context that this worker accepts. `layer_ms` is optional: the time of one layer per 16 prompt rows, measured with large batches, and for a short batch of an answer. A device can have its own `layer_ms`. `paths` in `device` is optional too and lists the kernels that a coordinator may ask for, `["auto"]` if it is missing. Only what all cards of the list allow counts. Three more limits are optional and go to the engine, see [SERVICE.md](../SERVICE.md): `tile_rows` (512 here), `states_mib` and `chats_mib`. **Host memory:** these limits add up. A coordinator can make this worker use `available_mib` for waiting batches, plus `states_mib` for the states of its conversations (1,024 if it isn't set), plus `chats_mib` for the waiting ones (a quarter of the free memory if it isn't set, at most 4,096). In this example that is up to 8 + 1 + 4 GiB, and `work` prints it as `moenet_host_memory`. With `"chats_mib":0`, this worker keeps no waiting chats, and then no machine of the session does. The coordinator learns the product names, the usable memory of each card, the context, these times, which layers fit, and the SHA-256 values. It never learns paths or the PCI address.
 
+**Helper cards (optional, off unless the owner names them).** A card that is too small for whole layers can hold some experts of another card's layers. It frees memory there and doesn't make answers faster. In the offer, such a card stands in `helpers` of the card that it helps, with the experts for each model block:
+
+```json
+"helpers":[{"backend":"hip","index":1,"product":"...","pci":"0000:04:00.0","budget_mib":12000,
+            "blocks":{"13":[40,41,42],"14":[7,9]}}]
+```
+
+Every expert has one place, and the card itself keeps at least one of each block. Which ones are used least often is for the owner to measure. All cards together are at most 8. Helpers use the kernels of the card that they help, and are tested like it before their first use. If a session gives one of these blocks to another machine, its experts aren't loaded here, and a helper without any stays unused. The coordinator learns how many helpers each card has, and nothing else about them. `session` takes the engine's own `helpers` in the stages of `serve.plan` in the same way. It has only run on stand-ins for the cards so far.
+
 **On the coordinator,** with `serve` running, `moenet-net session --state DIR --plan SESSION.json`:
 
 ```json

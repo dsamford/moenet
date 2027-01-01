@@ -395,7 +395,10 @@ async fn meanwhile<T>(out: &mut (impl AsyncWrite + Unpin), work: impl Future<Out
 /// The report goes on without its file if the disk is full.
 fn begin(w: &Work, asked: Option<&Assignment>, here: &Outbox) -> (Option<Running>, Shared<Part>) {
     let product = match &w.plan {
-        Plan::Offer(a) => offer::products(a.device.iter().map(|d| d.product.as_str())),
+        Plan::Offer(a) => {
+            let all: Vec<_> = a.cards().collect();
+            offer::products(all.iter().map(|d| d.product.as_str()))
+        }
         Plan::Fixed(..) => String::new(),
     };
     let blocks = asked.map_or((0, 0), |a| (a.first as u32, a.end as u32));
