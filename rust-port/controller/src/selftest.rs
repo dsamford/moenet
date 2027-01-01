@@ -2,7 +2,7 @@
 //! of each kind of the owner's own model from made-up inputs, and the
 //! reference in Rust does the same on the CPU. A pass is kept for exactly this engine, model,
 //! card and driver. A failure isn't kept, and it ends the program.
-use crate::{crypto, offer::{self, Allowed, Attention}, platform, report::{self, Kernels, Tested, Verdict}, state, Final, Result};
+use crate::{crypto, mac, offer::{self, Allowed, Attention}, platform, report::{self, Kernels, Tested, Verdict}, state, Final, Result};
 use moenet_reference::{
     gguf::Gguf,
     load::{load_segment, Limits},
@@ -44,6 +44,8 @@ const CAPACITY: usize = 4096;
 /// routed blocks, these batches).
 const WORST: f64 = 0.03;
 const MIDDLE: f64 = 0.008;
+/// Host memory of the reference.
+const REFERENCE_MIB: u64 = 5 << 10;
 /// Passes that stay on disk.
 const KEPT: usize = 32;
 
@@ -84,7 +86,7 @@ pub async fn all(folder: &Path, a: &Allowed, stop: watch::Receiver<bool>) -> Res
 }
 
 /// None if the owner stops the program meanwhile.
-pub async fn check(folder: &Path, s: Subject<'_>, stop: watch::Receiver<bool>) -> Result<Option<Tested>> {
+pub async fn check(folder: &Path, mut s: Subject<'_>, stop: watch::Receiver<bool>) -> Result<Option<Tested>> {
     if s.skip {
         eprintln!("moenet_warning,the owner switched the card's self-test off. Wrong results stay unnoticed");
         return Ok(Some(Tested::SKIPPED));
@@ -106,6 +108,13 @@ pub async fn check(folder: &Path, s: Subject<'_>, stop: watch::Receiver<bool>) -
     if let Ok(p) = state::load::<Pass>(&file) {
         return passed(p);
     }
+    if mac::is(text("backend")) {
+        // The owner's limit is for a whole session. This needs less, but the
+        // reference takes its part of the same memory.
+        let limit = s.device["budget_mib"].as_u64().unwrap_or_default();
+        s.device["budget_mib"] = mac::allowance("metal", limit, card["free"].as_u64(), offer::HEADROOM, REFERENCE_MIB)?.into();
+    }
+    let text = |k: &str| s.device[k].as_str().unwrap_or_default();
     let began = Instant::now();
     eprintln!("moenet_selftest,{},first use with this version. It takes up to two minutes, longer with a slow disk, about 2 GiB on the card and 5 GiB of memory. It covers short contexts only, up to {} rows", text("product"), ROWS);
     let pass = match examine(&dir, &s, &kinds(&card, text("path"), s.attention), stop).await {

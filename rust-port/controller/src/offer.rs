@@ -12,7 +12,7 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 /// What the engine keeps free on every card.
-const HEADROOM: u64 = 2 << 30;
+pub const HEADROOM: u64 = 2 << 30;
 const PROBE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -119,6 +119,12 @@ pub struct Allowed {
 }
 
 impl Allowed {
+    /// Host memory in MiB that a session may fill. Automatic waiting chats only
+    /// get a share of what is left once the layers are loaded.
+    fn kept_mib(&self) -> u64 {
+        self.available_mib + self.states_mib.unwrap_or(STATES) + self.chats_mib.unwrap_or(0)
+    }
+
     /// What an assignment may cost apart from the card, for the owner's log.
     /// The engine sets the last two itself if they are missing.
     pub fn memory(&self) -> String {
@@ -290,14 +296,7 @@ impl Allowed {
         if v["product"] != d.product.as_str() || v["pci"] != d.pci.as_str() {
             return Err("the card isn't the one in the offer".into());
         }
-        let free = match v["free"].as_u64() {
-            Some(n) => n.saturating_sub(HEADROOM) >> 20,
-            None => d.budget_mib,
-        };
-        match d.budget_mib.min(free) {
-            0 => Err("the card has no free memory".into()),
-            n => Ok((n, v)),
-        }
+        Ok((mac::allowance(&d.backend, d.budget_mib, v["free"].as_u64(), HEADROOM, self.kept_mib())?, v))
     }
 
     fn stage(&self, first: usize, end: usize, budget: u64, path: &str) -> Value {
