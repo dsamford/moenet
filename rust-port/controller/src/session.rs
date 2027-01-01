@@ -168,12 +168,28 @@ struct Candidate {
 /// A chosen chain. Its files are written only when no engine uses the old ones.
 struct Chosen {
     all: Vec<Candidate>,
-    ranges: Vec<plan::Range>,
+    plan: plan::Plan,
+    /// Workers whose parts failed repeatedly, used or not.
+    doubted: Vec<String>,
 }
 
 impl Chosen {
+    fn uses(&self, id: &str) -> bool {
+        self.plan.ranges.iter().any(|r| self.all[r.worker].id == id)
+    }
+
+    fn tell(&self) {
+        for id in &self.doubted {
+            eprintln!("moenet_doubt,{id},its part failed repeatedly,{}", if self.uses(id) { "used" } else { "left out" });
+        }
+        for (id, first, end) in self.chain() {
+            eprintln!("moenet_range,{id},{first},{end}");
+        }
+        eprintln!("moenet_estimate,{:.0} ms per round,{:.1} ms per 16 prompt rows", self.plan.round_ms, self.plan.batch_ms);
+    }
+
     fn chain(&self) -> Vec<(&str, usize, usize)> {
-        self.ranges.iter().map(|r| (self.all[r.worker].id.as_str(), r.first, r.end)).collect()
+        self.plan.ranges.iter().map(|r| (self.all[r.worker].id.as_str(), r.first, r.end)).collect()
     }
 
     /// The workers whose own links couldn't be opened again. Others may have
@@ -197,7 +213,7 @@ impl Chosen {
     }
 
     fn workers(&self, firsts: Vec<u32>) -> impl Iterator<Item = &str> {
-        let of = self.ranges.iter().filter(move |r| firsts.contains(&(r.first as u32)));
+        let of = self.plan.ranges.iter().filter(move |r| firsts.contains(&(r.first as u32)));
         of.map(|r| self.all[r.worker].id.as_str())
     }
 }
@@ -280,14 +296,14 @@ fn skipped(quiet: bool, id: &str, why: &str) {
 }
 
 /// Writes the files of one session and returns the engine's configuration.
-fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<PathBuf> {
+fn write(folder: &Path, s: &Session, Chosen { all, plan, .. }: &Chosen) -> Result<PathBuf> {
     let dir = std::path::absolute(state::folder(folder))?.join("session");
     platform::private_dir(&dir)?;
     let transport = std::env::current_exe()?;
     let transport = json!({"file": transport, "sha256": file_digest(&transport)?});
     let mut remote = vec![];
     let readouts = s.serve["draft"]["strategy"] == "dflash2";
-    for (i, r) in ranges.iter().enumerate() {
+    for (i, r) in plan.ranges.iter().enumerate() {
         let w = &all[r.worker];
         let a = Assignment {
             version: 1,
@@ -389,6 +405,24 @@ impl Starts {
     }
 }
 
+/// The first chain of an engine, without a worker whose part never loads.
+async fn start(folder: &Path, s: &Session, doubts: &Doubts, starts: &Starts) -> Result<Chosen> {
+    let began = Instant::now();
+    loop {
+        let chosen = prepare(folder, s, &[], doubts).await?;
+        // `prepare` has left it out if it could.
+        let Some(id) = chosen.all.iter().map(|c| &c.id).find(|id| chosen.uses(id) && starts.hopeless(Some(id))) else {
+            return Ok(chosen);
+        };
+        // The others may be connecting again after the failed start.
+        if s.required.contains(id) || began.elapsed() > AWAY {
+            return Err(Final(format!("the part of worker {id} failed {LOADS} times while it loaded, and no chain without it is possible. Its log says why. Too little free memory on its card is one cause")).into());
+        }
+        eprintln!("moenet_waiting,there is no chain without worker {id} now");
+        sleep(LOOK).await;
+    }
+}
+
 /// None after the owner's stop, or the chain for the next engine. An engine
 /// that ends by itself is an error.
 async fn once(
@@ -399,18 +433,17 @@ async fn once(
     starts: &mut Starts,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Option<Chosen>> {
+    // Otherwise, a failure before the next engine starts would count as one of
+    // the last engine.
+    starts.serving = None;
     let chosen = match next {
         Some(c) => c,
         None => tokio::select! {
-            r = prepare(folder, s, &[], doubts) => r?,
+            r = start(folder, s, doubts, starts) => r?,
             _ = stop.wait_for(|s| *s) => return Ok(None),
         },
     };
-    // `prepare` has left it out if it could.
-    if let Some(id) = chosen.ranges.iter().map(|r| &chosen.all[r.worker].id).find(|id| starts.hopeless(Some(id))) {
-        return Err(Final(format!("the part of worker {id} failed {LOADS} times while it loaded, and no chain without it is possible. Its log says why. Too little free memory on its card is one cause")).into());
-    }
-    starts.serving = None;
+    chosen.tell();
     let config = write(folder, s, &chosen)?;
     let mut engine = Command::new(&s.engine.file);
     // Ctrl-C in a terminal is for this program only.
@@ -494,7 +527,7 @@ impl Troubles {
 /// keeps its layers, and uses the old links again once it can.
 async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broken, doubts: &Doubts) -> Chosen {
     let mut since = None;
-    let (mut said, mut pause) = (String::new(), LOOK);
+    let (mut said, mut pause, mut looks) = (String::new(), LOOK, 0);
     loop {
         sleep(pause).await;
         // The engine opens links only for a request. So the first message
@@ -524,13 +557,12 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             // With fewer layers, a worker that refuses its part may take it.
             // One that fails again and again wouldn't get better. Another
             // worker may only be connecting again, so this looks a few times.
-            Ok(c) if failing.iter().any(|id| c.ranges.iter().any(|r| c.all[r.worker].id == *id)) => {
+            Ok(c) if failing.iter().any(|id| c.uses(id)) => {
                 eprintln!("moenet_waiting,there is no chain without worker {} now", failing.join(" and "));
-                if pause < AWAY {
-                    pause = (pause * 2).min(AWAY);
+                looks += 1;
+                if looks % 6 != 0 {
                     continue;
                 }
-                pause = LOOK;
             }
             // Loading everything again for the same chain helps nobody.
             Ok(c) if c.chain() != chosen.chain() => return c,
@@ -559,7 +591,7 @@ async fn all_here(folder: &Path, chosen: &Chosen) -> Result<bool> {
     let (_, list) = call(folder, json!({"command": "list"})).await?;
     let workers = list["workers"].as_array().ok_or("no workers")?;
     let here = |id: &str| workers.iter().any(|w| w["id"] == id && ["ready", "running"].iter().any(|s| w["status"] == *s));
-    Ok(chosen.ranges.iter().all(|r| here(&chosen.all[r.worker].id)))
+    Ok(chosen.plan.ranges.iter().all(|r| here(&chosen.all[r.worker].id)))
 }
 
 async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts) -> Result<Chosen> {
@@ -587,15 +619,11 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
         plan::choose(&local, &remotes.collect::<Vec<_>>(), s.network == "wan", s.rows())
     };
     let plan = choose(true).or_else(|_| choose(false))?;
-    for c in all.iter().filter(|c| doubts.about(&c.id)) {
-        let used = plan.ranges.iter().any(|r| all[r.worker].id == c.id);
-        eprintln!("moenet_doubt,{},its part failed repeatedly,{}", c.id, if used { "used" } else { "left out" });
-    }
-    for r in &plan.ranges {
-        eprintln!("moenet_range,{},{},{}", all[r.worker].id, r.first, r.end);
-    }
-    eprintln!("moenet_estimate,{:.0} ms per round,{:.1} ms per 16 prompt rows", plan.round_ms, plan.batch_ms);
-    Ok(Chosen { all, ranges: plan.ranges })
+    // One that isn't connected at this moment is left out too.
+    let mut doubted: Vec<String> = all.iter().chain(old).map(|c| c.id.clone()).filter(|id| doubts.about(id)).collect();
+    doubted.sort();
+    doubted.dedup();
+    Ok(Chosen { all, plan, doubted })
 }
 
 /// The engine ends its links in order. It is never killed: a card may be
@@ -681,7 +709,7 @@ fn only_a_range_that_failed_twice_counts() {
         link: Link { rtt_ms: 1., up_mbps: 100., down_mbps: 100. },
     };
     let ranges = vec![plan::Range { worker: 1, first: 3, end: 17 }, plan::Range { worker: 0, first: 17, end: 38 }];
-    let chosen = Chosen { all: vec![worker("a"), worker("b")], ranges };
+    let chosen = Chosen { all: vec![worker("a"), worker("b")], plan: plan::Plan { ranges, round_ms: 0., batch_ms: 0. }, doubted: vec![] };
     for (counts, want) in [(vec![], vec![]), (vec![(3, 1), (17, 1)], vec![]), (vec![(3, 1), (17, 2)], vec!["a"]), (vec![(3, 3), (17, 2)], vec!["b", "a"])] {
         let broken = Mutex::new(Troubles { down: counts.into_iter().collect(), ..Default::default() });
         assert_eq!(chosen.refusing(&broken).collect::<Vec<_>>(), want);
