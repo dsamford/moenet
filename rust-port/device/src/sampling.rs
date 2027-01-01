@@ -82,19 +82,28 @@ impl Options {
             return Err("incomplete or nonfinite target logits".into());
         }
         let best = top.into_iter().fold(f32::NEG_INFINITY, f32::max);
-        let weight = |z: f32| ((z as f64 - best as f64) / self.temperature as f64).exp();
         let low = self.low(min_p, best);
-        let mut kept: Vec<(u32, f64)> = vec![];
+        let mut near: Vec<(u32, f32)> = vec![];
         for (n, b) in blocks.iter().enumerate() {
             let mut any = false;
             for i in 0..16 {
                 any |= value(b, i) >= low;
             }
             if any {
-                let all = (0..16).map(|i| ((n * 16 + i) as u32, weight(value(b, i))));
-                kept.extend(all.filter(|k| k.1 >= min_p as f64));
+                near.extend((0..16).map(|i| ((n * 16 + i) as u32, value(b, i))));
             }
         }
+        self.among(min_p, best, &near, position)
+    }
+    /// The draw from a list that holds at least every token that `min_p`
+    /// keeps, in ID order. Its other tokens do not change the result.
+    fn among(self, min_p: f32, best: f32, near: &[(u32, f32)], position: usize) -> Result<u32> {
+        let weight = |z: f32| ((z as f64 - best as f64) / self.temperature as f64).exp();
+        let kept: Vec<(u32, f64)> = near
+            .iter()
+            .map(|&(id, z)| (id, weight(z)))
+            .filter(|k| k.1 >= min_p as f64)
+            .collect();
         let sum: f64 = kept.iter().map(|k| k.1).sum();
         let mut left = self.draw(position) as f64 * sum;
         for &(id, w) in &kept {
@@ -221,6 +230,53 @@ fn confirm(
     Ok(chosen.unwrap_or(picked))
 }
 
+/// Words per 1024 scores in the lists of `draft_keep`: a number and 15 pairs.
+const LIST: usize = 31;
+/// One row's best score and its candidates, or None for too many of them.
+type Near = Option<(f32, Vec<(u32, f32)>)>;
+
+/// The few scores that a draw with `min_p` can need, instead of 1 MiB per row.
+/// The lists lie behind the partial results of `draft_pick` in the same
+/// scratch: 256 * 34 words per row of at least 24 * 704.
+fn near(ctx: &mut Engine, o: Options, min_p: f32, dst: u32, rows: u32) -> Result<Vec<Near>> {
+    let s = ctx.s;
+    for (name, groups, p) in passes(o, min_p, [dst, s.mid, s.out, s.ids], rows) {
+        ctx.op(name, groups, &p)?;
+    }
+    lists(&mut ctx.gpu, ctx.arena, s.mid, rows)
+}
+/// Launches of 256 threads. `at`: scores, scratch, best record and its token.
+fn passes(o: Options, min_p: f32, at: [u32; 4], rows: u32) -> [(&'static str, u32, [u32; 4]); 3] {
+    let [dst, mid, best, ids] = at;
+    let reach = ((min_p as f64).ln() * o.temperature as f64) as f32;
+    let keep = [dst, best, reach.to_bits(), mid + rows * 256 * 3];
+    [
+        ("draft_pick", rows * 256, [dst, mid, 0, 0]),
+        ("draft_pick", rows, [mid, best, 1, ids]),
+        ("draft_keep", rows * 256, keep),
+    ]
+}
+fn lists(gpu: &mut Gpu, arena: u32, mid: u32, rows: u32) -> Result<Vec<Near>> {
+    let mut data = vec![0u8; rows as usize * 256 * LIST * 4];
+    gpu.read_output(arena, (mid + rows * 256 * 3) as usize * 4, &mut data)?;
+    Ok(data.chunks_exact(256 * LIST * 4).map(unpack).collect())
+}
+fn unpack(row: &[u8]) -> Near {
+    let (words, _) = row.as_chunks::<4>();
+    let mut list = vec![];
+    for block in words.chunks_exact(LIST) {
+        let n = u32::from_le_bytes(block[0]) as usize;
+        let pairs = block[1..].chunks_exact(2).take(n);
+        if n > pairs.len() {
+            return None;
+        }
+        list.extend(pairs.map(|p| (u32::from_le_bytes(p[0]), f32::from_le_bytes(p[1]))));
+    }
+    list.sort_unstable_by_key(|t| t.0);
+    let best = list.iter().map(|t| t.1).fold(f32::NEG_INFINITY, f32::max);
+    Some((best, list))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project(
     ctx: &mut Engine,
@@ -250,16 +306,30 @@ pub(super) fn project(
         ctx.gpu.write(ctx.arena, s.x as usize * 4, raw(x))?;
         ctx.project(matrix, s.x, dst, VOCAB as u32, rows, 0, false)?;
         if let Some((o, min_p)) = options.and_then(|o| Some((o, o.min_p?))) {
-            let mut scores = vec![0u8; rows as usize * VOCAB * 4];
-            ctx.gpu
-                .read_output(ctx.arena, dst as usize * 4, &mut scores)?;
-            for row in scores.chunks_exact(VOCAB * 4) {
-                let free = o.pick(min_p, row, position + ids.len())?;
-                let id = confirm(&mut check, ids.len(), free, position, || Ok(row.to_vec()))?;
-                ids.push(id);
-            }
+            let lists = near(ctx, o, min_p, dst, rows)?;
             if audit {
-                logits.extend_from_slice(&scores);
+                let base = logits.len();
+                logits.resize(base + rows as usize * VOCAB * 4, 0);
+                ctx.gpu
+                    .read_output(ctx.arena, dst as usize * 4, &mut logits[base..])?;
+            }
+            for (i, list) in lists.into_iter().enumerate() {
+                let at = position + ids.len();
+                let mut row = || {
+                    let mut row = vec![0u8; VOCAB * 4];
+                    let from = (dst as usize + i * VOCAB) * 4;
+                    ctx.gpu.read_output(ctx.arena, from, &mut row)?;
+                    Ok(row)
+                };
+                let free = match &list {
+                    Some((best, list)) => o.among(min_p, *best, list, at)?,
+                    None => o.pick(min_p, &row()?, at)?,
+                };
+                if audit && list.is_some() && o.pick(min_p, &row()?, at)? != free {
+                    return Err("GPU candidates disagree with audited logits".into());
+                }
+                let id = confirm(&mut check, ids.len(), free, position, row)?;
+                ids.push(id);
             }
             continue;
         }
@@ -397,6 +467,112 @@ mod tests {
             left -= w;
         }
         kept.last().unwrap().0
+    }
+    /// On any device: every list holds what a draw from the whole row keeps,
+    /// and the time of both ways.
+    #[test]
+    #[ignore = "requires an idle GPU, MOENET_TEST_BACKEND and MOENET_TEST_DEVICE"]
+    fn native_min_p_candidates() -> Result<()> {
+        let backend =
+            std::env::var("MOENET_TEST_BACKEND").map_err(|_| "set MOENET_TEST_BACKEND")?;
+        let index = std::env::var("MOENET_TEST_DEVICE").unwrap_or_else(|_| "0".into());
+        let mut gpu = Gpu::open(&backend, index.parse().map_err(|_| "invalid device")?)?;
+        gpu.select_path("auto")?;
+        const ROWS: u32 = 8;
+        let n = VOCAB as u32;
+        let at = [
+            0,
+            n * ROWS,
+            n * ROWS + 8704 * ROWS,
+            n * ROWS + 8704 * ROWS + 24,
+        ];
+        let arena = gpu.alloc((at[3] + ROWS) as usize * 4)?;
+        let dummy = gpu.alloc(4)?;
+        let mut seed = 9u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / 16777216.
+        };
+        for (o, shift) in [
+            (min_p(1., 0.005), 0.),
+            (min_p(0.3, 0.5), -900.),
+            (min_p(1.5, 0.02), 1e6),
+            (min_p(1., 1e-30), 3.),
+        ] {
+            // Row 5 has too many candidates in one block, row 6 a NaN.
+            let mut all: Vec<f32> = (0..n * ROWS).map(|_| shift - 3000. * random()).collect();
+            for (i, z) in all.iter_mut().enumerate() {
+                if i / VOCAB == 5 && (4096..4112).contains(&(i % VOCAB)) {
+                    *z = shift + 1.;
+                }
+            }
+            for row in 0..5 {
+                // Ties of the best, in the first and the last lane of blocks.
+                for id in [0, 1023, 1024, VOCAB - 1] {
+                    all[row * VOCAB + id] = shift + row as f32;
+                }
+            }
+            all[6 * VOCAB + 77] = f32::NAN;
+            gpu.write(arena, 0, raw(&all))?;
+            let limit = o.min_p.unwrap();
+            for rows in [1, 4, ROWS] {
+                for (name, groups, p) in passes(o, limit, at, rows) {
+                    let mut args = [0; 32];
+                    args[..4].copy_from_slice(&p);
+                    gpu.launch(name, groups, 256, arena, dummy, &args)?;
+                }
+                let got = lists(&mut gpu, arena, at[1], rows)?;
+                for (row, near) in got.iter().enumerate() {
+                    let scores = raw(&all[row * VOCAB..(row + 1) * VOCAB]);
+                    let Some((best, list)) = near else {
+                        assert!(row > 4 || limit < 1e-20, "row {row} without a list");
+                        continue;
+                    };
+                    assert!(!(5..7).contains(&row), "row {row} must be read whole");
+                    for position in 0..40 {
+                        assert_eq!(
+                            o.among(limit, *best, list, position)?,
+                            o.pick(limit, scores, position)?
+                        );
+                    }
+                }
+            }
+        }
+        let o = min_p(1., 0.005);
+        let mut sink = 0u32;
+        for rows in [1, 4] {
+            let mut time = [vec![], vec![], vec![]];
+            for _ in 0..200 {
+                gpu.finish()?;
+                let t = Instant::now();
+                let mut whole = vec![0u8; rows as usize * VOCAB * 4];
+                gpu.read_output(arena, 0, &mut whole)?;
+                time[0].push(t.elapsed());
+                for row in whole.chunks_exact(VOCAB * 4) {
+                    sink ^= o.pick(0.005, row, 1)?;
+                }
+                time[1].push(t.elapsed());
+                let t = Instant::now();
+                for (name, groups, p) in passes(o, 0.005, at, rows) {
+                    let mut args = [0; 32];
+                    args[..4].copy_from_slice(&p);
+                    gpu.launch(name, groups, 256, arena, dummy, &args)?;
+                }
+                for (best, list) in lists(&mut gpu, arena, at[1], rows)?.iter().flatten() {
+                    sink ^= o.among(0.005, *best, list, 1)?;
+                }
+                time[2].push(t.elapsed());
+            }
+            let [copy, all, near] = time.map(|mut t| {
+                t.sort();
+                t[t.len() / 2].as_secs_f64() * 1e6
+            });
+            eprintln!("{rows} rows, median us: copy {copy:.0}, copy and draw {all:.0}, lists and draw {near:.0}");
+        }
+        std::hint::black_box(sink);
+        gpu.finish()
     }
     #[test]
     fn a_quick_draw_equals_the_plain_one() {
