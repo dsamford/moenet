@@ -571,7 +571,11 @@ impl Session {
         eprintln!(
             "draft_output,{},{}",
             if p.target_head { "target" } else { "own" },
-            if rough.is_some() { "2-bit first" } else { "full" }
+            if rough.is_some() {
+                "2-bit first"
+            } else {
+                "full"
+            }
         );
         for h in &mut engines {
             h.gpu.finish()?;

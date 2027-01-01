@@ -886,6 +886,11 @@ impl Loaded {
             if let Some(c) = draft.as_mut() {
                 let last = head.readout(&residual)?;
                 let mut guesses = c.commit(stages, input, last, anchor, cap - tokens.len())?;
+                // To compare two drafters. These are tokens, so only on request.
+                #[cfg(feature = "qualification")]
+                if std::env::var_os("MOENET_TEST_PROPOSALS").is_some() {
+                    eprintln!("draft_proposal,{pos},{anchor},{guesses:?}");
+                }
                 if let Some(r) = &mut rule {
                     let keep = r.rule.keep(&guesses);
                     guesses.truncate(r.note(keep).unwrap_or(0));
