@@ -79,6 +79,33 @@ impl Coordinator {
         })
     }
 
+    /// Prompt rows the drafter must receive itself. DFlash2 attends only to
+    /// its 2,048 newest confirmed rows, earlier ones are overwritten unread.
+    /// MTP keeps the whole history and has no such shortcut.
+    pub(crate) fn window(&self) -> Option<usize> {
+        matches!(self.active, Active::Dflash(_)).then_some(2048)
+    }
+
+    /// Start at `pos` without the rows before it. The caller then commits
+    /// at least `window` rows before asking for a proposal.
+    pub(crate) fn skip(&mut self, stages: &mut [Segment], pos: usize, total: usize) -> Result<()> {
+        let window = self.window().ok_or("this drafter needs every prompt row")?;
+        if total < pos || pos > 0 && total - pos < window {
+            return Err("drafter window would miss confirmed rows".into());
+        }
+        let Active::Dflash(s) = &mut self.active else {
+            return Err("this drafter needs every prompt row".into());
+        };
+        if s.pos != 0 || s.proposal.is_some() {
+            return Err("only an unused drafter can skip prompt rows".into());
+        }
+        s.pos = u32::try_from(pos).map_err(|_| "position overflow")?;
+        for stage in stages {
+            stage.ctx.taps = Some(vec![]);
+        }
+        Ok(())
+    }
+
     /// Called with exactly the prefix retained by every target stage.
     pub(crate) fn commit(
         &mut self,

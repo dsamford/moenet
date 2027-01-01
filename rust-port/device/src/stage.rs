@@ -1129,7 +1129,13 @@ impl Segment {
 
 impl Engine {
     fn read_floats(&mut self, base: u32, words: usize) -> Result<Vec<f32>> {
-        let mut out = vec![f32::NAN; words];
+        self.read_floats_into(base, words, Vec::new())
+    }
+
+    // Reusing a large vector avoids thousands of page faults per transfer.
+    // `read_output` overwrites every byte or returns an error.
+    fn read_floats_into(&mut self, base: u32, words: usize, mut out: Vec<f32>) -> Result<Vec<f32>> {
+        out.resize(words, f32::NAN);
         // SAFETY: every f32 bit pattern is valid and padding-free. The
         // transfer borrows the vector exclusively until read finishes.
         let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), words * 4) };
@@ -1157,6 +1163,109 @@ impl Segment {
             return Err("border pipeline requires a framed exchange".into());
         }
         Ok(Self::border_pipeline(stages, pos, input, None)?.0)
+    }
+
+    /// Keep every stage busy during a long prompt. Stage i works on tile n
+    /// while stage i + 1 works on tile n - 1. One thread owns all queues. Each
+    /// residual buffer is rewritten only after its complete download, so the
+    /// launches, their order per device and all results equal `pipeline`.
+    #[cfg(feature = "qualification")]
+    pub(crate) fn overlap(
+        stages: &mut [Self],
+        mut next: impl FnMut(Vec<f32>) -> Result<Option<(usize, Vec<f32>)>>,
+        mut done: impl FnMut(&mut Self, usize, Vec<f32>) -> Result<Vec<f32>>,
+    ) -> Result<()> {
+        let family = stages.first().ok_or("missing stage")?.family;
+        let d = family.config();
+        let stride = d.width * d.streams;
+        let count = stages.len();
+        if stages.iter().enumerate().any(|(i, s)| {
+            s.family != family
+                || s.borders.active()
+                || !s.remote.is_empty()
+                || s.ctx.taps.is_some()
+                || i > 0 && s.incoming != split::Transfer::Staged
+        }) {
+            return Err("overlapped prefill requires plain staged local links".into());
+        }
+        let mut flight: Vec<Option<(usize, usize)>> = vec![None; count];
+        // Waiting for a card, and this thread's other work, in turn per stage.
+        let begin = std::time::Instant::now();
+        let mut waited = vec![std::time::Duration::ZERO; count];
+        let mut spare: Vec<Vec<f32>> = Vec::new();
+        let mut open = true;
+        while open || flight.iter().any(Option::is_some) {
+            // A stage restarts as soon as its own tile is out. The host copy
+            // in `carry` lets it run ahead while its successor still works.
+            let mut carry = if open {
+                next(spare.pop().unwrap_or_default())?
+            } else {
+                None
+            };
+            open = carry.is_some();
+            for (i, stage) in stages.iter_mut().enumerate() {
+                let out = match flight[i].take() {
+                    Some((pos, rows)) => {
+                        let wait = std::time::Instant::now();
+                        stage.ctx.gpu.finish()?;
+                        waited[i] += wait.elapsed();
+                        let base = stage.ctx.s.residual;
+                        let host = stage.ctx.read_floats_into(
+                            base,
+                            rows * stride,
+                            spare.pop().unwrap_or_default(),
+                        )?;
+                        if !stage.window.append(pos as u32, rows as u32) {
+                            return Err("inconsistent stage cursor".into());
+                        }
+                        Some((pos, host))
+                    }
+                    None => None,
+                };
+                // The last stage has to stand still here. `done` may use its
+                // scratch memory for logits.
+                let out = match out {
+                    Some((pos, host)) if i + 1 == count => {
+                        spare.push(done(stage, pos, host)?);
+                        None
+                    }
+                    out => out,
+                };
+                if let Some((pos, input)) = carry {
+                    stage.start(pos, &input, stride)?;
+                    if i > 0 {
+                        stage.relay_bytes += std::mem::size_of_val(&input[..]) as u64;
+                    }
+                    flight[i] = Some((pos, input.len() / stride));
+                    spare.push(input);
+                }
+                carry = out;
+            }
+        }
+        let waited: Vec<_> = waited.iter().map(|d| d.as_millis()).collect();
+        eprintln!(
+            "overlap_ms,total,{},waited_per_stage,{waited:?}",
+            begin.elapsed().as_millis()
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "qualification")]
+    fn start(&mut self, pos: usize, input: &[f32], stride: usize) -> Result<()> {
+        let rows = input.len() / stride;
+        if rows == 0
+            || !input.len().is_multiple_of(stride)
+            || rows > self.max_rows
+            || pos != self.window.end as usize
+            || rows > (self.window.capacity - self.window.end) as usize
+            || !all_finite(input)
+        {
+            return Err("invalid device input or cursor".into());
+        }
+        lifetime::boundary()?;
+        let (arena, offset) = self.residual();
+        self.ctx.gpu.write(arena, offset, raw(input))?;
+        self.run_layers(pos, rows, None)
     }
 
     pub(crate) fn border_pipeline(
