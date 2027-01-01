@@ -303,9 +303,9 @@ fn session(net: &Net, server: &str, worker: &str) {
     let engine = json!({"file": me, "sha256": sha(&fs::read(&me).unwrap())});
     let model = json!({"file": me, "sha256": sha(b"a model")});
     let (offer, plan) = (net.path("offer.json"), net.path("session.json"));
-    fs::write(&offer, json!({"engine": engine, "model": model, "capacity": 65536, "available_mib": 4096,
+    fs::write(&offer, json!({"engine": engine, "model": model, "capacity": 65536, "available_mib": 4096, "skip_selftest": true,
         "device": {"backend": "none", "index": 0, "product": "Test card", "pci": "none", "budget_mib": 60000}}).to_string()).unwrap();
-    fs::write(&plan, json!({"engine": engine, "layer_ms": {"prompt": 1, "answer": 1}, "network": "wan", "timeout_ms": 15000,
+    fs::write(&plan, json!({"engine": engine, "layer_ms": {"prompt": 1, "answer": 1}, "network": "wan", "timeout_ms": 15000, "skip_selftest": true,
         "serve": {"plan": {"family": "nano", "capacity": 32768, "shards": [model], "stages": [{"first": 0, "end": 40, "device": {"budget_mib": 60000}}]}}}).to_string()).unwrap();
     let _w = Run::start(&net.exe, &["work", "--state", worker, "--offer", &offer]);
     net.status(server, "ready");
