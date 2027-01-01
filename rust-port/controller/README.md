@@ -176,9 +176,8 @@ The program also turns off crash files, and keeps secrets in memory that is wipe
 
 ## Known faults
 
-1. Ending a session over a link with 42 ms of delay can report an error, although all answers were complete. We are looking for the cause.
-2. Workers started from an offer use the slow portable kernels. The fix follows.
-3. Taking over existing moenet enrolments is not built yet. It follows.
+1. Workers started from an offer use the slow portable kernels. The fix follows.
+2. Taking over existing moenet enrolments is not built yet. It follows.
 
 ## Checks
 
