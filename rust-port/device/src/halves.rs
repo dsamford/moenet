@@ -252,17 +252,23 @@ impl Twin {
                 if weight.shape() != (full.k, full.n, full.m) {
                     return Err(format!("invalid shape for {name}"));
                 }
+                // In this form every block of 32 columns has its own scale.
+                let (kind, rows) = if full.linear {
+                    device_rows(&weight)?
+                } else {
+                    (0, Cow::Borrowed(&[][..]))
+                };
                 for (side, (e, l)) in [(&mut *a, &mut *layer), (&mut *b, &mut other)]
                     .into_iter()
                     .enumerate()
                 {
                     if full.linear {
-                        let data = cut(&full, &half, weight.encoded(), side)?;
+                        let data = cut(&full, &half, &rows, side)?;
                         if join && mixer.contains(&full.name) {
                             joined[side].insert(full.name, (half.k, half.n, data.into_owned()));
                             continue;
                         }
-                        let m = e.upload(&half, dtype(weight.kind())?, &data, None)?;
+                        let m = e.upload(&half, kind, &data, None)?;
                         l.matrices.insert(full.name, m);
                     } else {
                         let values = weight.floats()?;
