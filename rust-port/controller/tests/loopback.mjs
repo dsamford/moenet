@@ -849,10 +849,10 @@ const cases = {
     cards.flaky = 2;
     set();
     for (const id of ids) await ready(s, id);
-    const first = ({log}) => log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).some(l => l.includes(ids[2]));
+    const uses = ({log}) => log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).some(l => l.includes(ids[2]));
     run = plan({required: []});
     await run.line('moenet_serving,');
-    assert.ok(first(run), 'the fast worker takes part');
+    assert.ok(uses(run), 'the fast worker takes part');
     await run.line('moenet_session,changed', 120_000);
     await run.line('answered,3');
     assert.match(run.log.join('\n'), new RegExp('moenet_doubt,' + ids[2] + ',its part failed repeatedly,left out'));
