@@ -1,0 +1,413 @@
+use super::*;
+use std::collections::HashMap;
+
+/// Every byte is a token, then some longer ones, then controls.
+struct Small {
+    texts: Vec<Vec<u8>>,
+    controls: HashMap<String, u32>,
+}
+impl Small {
+    fn new() -> Self {
+        let mut texts: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+        for s in ["ab", "abc", "\": \"", "\"},", "12", " {\"", "é", "\u{1f600}", "```", "\n\n"] {
+            texts.push(s.into());
+        }
+        texts.push(vec![0xf0, 0x9f]);
+        let controls = [("</s>", 300), ("<think>", 301), ("[TOOL]", 302)];
+        Self {
+            texts,
+            controls: controls.map(|(s, i)| (s.to_string(), i)).into(),
+        }
+    }
+}
+impl Vocabulary for Small {
+    fn size(&self) -> usize {
+        303
+    }
+    fn text(&self, id: u32) -> Option<&[u8]> {
+        self.texts.get(id as usize).map(|t| &t[..])
+    }
+    fn ends(&self, id: u32) -> bool {
+        id == 300
+    }
+    fn named(&self, text: &str) -> Option<u32> {
+        self.controls.get(text).copied()
+    }
+}
+
+/// Whether the grammar accepts exactly this text.
+fn fits(g: &Grammar, text: &str) -> bool {
+    let (mut m, mut at) = (g.matcher.clone(), g.start);
+    for &b in text.as_bytes() {
+        m.left = POSITION_WORK;
+        at = m.step(at, b).unwrap();
+    }
+    m.ends(at)
+}
+fn gbnf(text: &str) -> Grammar {
+    Grammar::gbnf(text, &Small::new()).unwrap()
+}
+#[track_caller]
+fn check(text: &str, yes: &[&str], no: &[&str]) {
+    let g = gbnf(text);
+    for s in yes {
+        assert!(fits(&g, s), "{s:?} should fit {text}");
+    }
+    for s in no {
+        assert!(!fits(&g, s), "{s:?} should not fit {text}");
+    }
+}
+
+#[test]
+fn gbnf_forms() {
+    check("root ::= \"a\" | \"bc\" # note\n", &["a", "bc"], &["", "b", "abc"]);
+    check("root ::= [a-c^-]{2,3}", &["ab", "^-", "abc"], &["a", "abca", "ad"]);
+    check("root ::= [^a\\n]+", &["é", "\u{1f600}x", "b"], &["", "a", "b\n"]);
+    check("root ::= (\"ab\"? \"c\")*", &["", "c", "abcc"], &["ab", "abab"]);
+    check("root ::= \"ab\"{2}", &["abab"], &["ab", "ababab", "abb"]);
+    check("root ::= x{0} \"a\"{1,}\nx ::= \"b\"", &["a", "aaa"], &["", "ba"]);
+    check("root ::= \"\\x41\\u00e9\\U0001F600\\\"\\\\\"", &["Aé\u{1f600}\"\\"], &["A"]);
+    check("root ::= (\n\"a\" |\n\"b\"\n)\n\n", &["a", "b"], &["ab"]);
+    check("root ::= . .", &["éé", "\n\n"], &["é", "abc"]);
+    check("root ::= \"(\" root \")\" | \"\"", &["", "()", "((()))"], &["(", "(()"]);
+    check("root ::= x \"a\"{3}\nx ::= \"a\" x |", &["aaa", "aaaaaaa"], &["aa"]);
+}
+#[test]
+fn empty_rounds_end() {
+    check("root ::= (\"a\"? \"b\"?){2,3} \"c\"", &["c", "ac", "bac", "ababac"], &["abababab", "ababababc"]);
+    check("root ::= ((\"a\"*)*)* \"c\"", &["c", "aac"], &["a"]);
+    check("root ::= (\"a\" | \"aa\"){2,3}", &["aa", "aaa", "aaaaaa"], &["a", "aaaaaaa"]);
+    check("root ::= (x{2}){2}\nx ::= \"a\" | \"bb\"", &["aaaa", "abbabb"], &["aaa", "aaaaa"]);
+}
+#[test]
+fn bad_grammars_are_refused() {
+    let v = Small::new();
+    for text in [
+        "", "root", "root ::= (", "root ::= x", "x ::= \"a\"", "root ::= \"a", "root ::= [a", "root ::= *",
+        "root ::= \"\"*", "root ::= \"a\"{2,1}", "root ::= \"a\"{,2}", "root ::= \"\\q\"", "root ::= \"\\x4\"",
+        "root ::= <nothing>", "root ::= <[5-2]>", "root ::= \"a\" )", "root = \"a\"", "root ::= \"\\UFFFFFFFF\"",
+        "root ::= root \"a\" | \"b\"", "root ::= x root\nx ::= \"a\"?", "root ::= \"\"", "root ::= <[999999]>",
+        "root ::= \"a\"{9999999}", "root ::= y\ny ::= z*\nz ::= \"\" y \"a\"",
+    ] {
+        assert!(matches!(Grammar::gbnf(text, &v), Err(Error::Grammar(_))), "{text}");
+    }
+    let deep = format!("root ::= {}\"a\"{}", "(".repeat(500), ")".repeat(500));
+    assert!(Grammar::gbnf(&deep, &v).is_err());
+    assert!(Grammar::gbnf(&"#".repeat(MAX_TEXT + 1), &v).is_err());
+    let Err(Error::Grammar(m)) = Grammar::gbnf("root ::= \"a\"\nx ::= (\"b\"", &v) else {
+        panic!()
+    };
+    assert_eq!(m, "expecting ) at line 2, column 11");
+}
+#[test]
+fn named_tokens() {
+    let v = Small::new();
+    let g = gbnf("root ::= <think> [a-z]* <[302]> | \"<\" !<think>");
+    let mut a = Answer::new(&g);
+    assert!(a.after(a.place(), 302, &v).unwrap().is_none());
+    a.accept(301, &v).unwrap();
+    a.accept(256, &v).unwrap();
+    // The name of a control token is not text, and its text is not the token.
+    assert!(a.after(a.place(), b'[' as u32, &v).unwrap().is_none());
+    assert!(!a.may_end());
+    a.accept(302, &v).unwrap();
+    assert!(a.may_end() && a.must_end());
+    let mut a = Answer::new(&g);
+    a.accept(b'<' as u32, &v).unwrap();
+    assert!(a.after(a.place(), 301, &v).unwrap().is_none());
+    assert!(a.after(a.place(), 302, &v).unwrap().is_some());
+    assert!(a.after(a.place(), 300, &v).unwrap().is_none());
+}
+#[test]
+fn the_best_allowed_token() {
+    let v = Small::new();
+    let g = gbnf("root ::= \"ab\" \"c\"?");
+    let mut a = Answer::new(&g);
+    let mut scores = vec![0f32; 303];
+    scores[300] = 9.;
+    scores[b'x' as usize] = 8.;
+    assert_eq!(a.best(&scores, &v).unwrap(), Some(b'a' as u32));
+    scores[256] = 0.5;
+    assert_eq!(a.best(&scores, &v).unwrap(), Some(256));
+    a.accept(256, &v).unwrap();
+    assert_eq!(a.best(&scores, &v).unwrap(), Some(300));
+    scores[300] = -1.;
+    assert_eq!(a.best(&scores, &v).unwrap(), Some(b'c' as u32));
+}
+#[test]
+fn hostile_grammars_hit_a_limit() {
+    let v = Small::new();
+    for text in [
+        "root ::= (x x | x)* \"b\"\nx ::= \"a\" x \"a\" | \"a\" | x2\nx2 ::= \"a\" (x | x2) \"a\" \"a\" | \"a\"",
+        "root ::= ((((\"a\" | \"aa\"){1,999} ){1,999}){1,999}){1,999} \"b\"",
+        "root ::= \"a\" root \"a\" | \"a\" root \"b\" | \"a\" root \"c\" | \"a\"",
+    ] {
+        let g = Grammar::gbnf(text, &v).unwrap();
+        let mut a = Answer::new(&g);
+        let began = std::time::Instant::now();
+        let mut end = None;
+        for _ in 0..5000 {
+            if let Err(e) = a.accept(b'a' as u32, &v) {
+                end = Some(e);
+                break;
+            }
+        }
+        eprintln!("{end:?} after {:?}, {:?}", began.elapsed(), a.counts);
+        assert!(!matches!(end, Some(Error::Grammar(_))));
+        assert!(began.elapsed().as_secs() < 30);
+    }
+}
+#[test]
+fn old_states_are_dropped_without_a_trace() {
+    let v = Small::new();
+    // Every pair of brackets makes new frames.
+    let g = gbnf("root ::= x*\nx ::= \"(\" x{0,3} \")\" | [a-z]{1,999999}");
+    let (mut a, mut plain) = (Answer::new(&g), Answer::new(&g));
+    let mut z = 1u64;
+    let mut taken = 0;
+    for i in 0..20_000u64 {
+        z = z.wrapping_mul(6364136223846793005).wrapping_add(i | 1);
+        let t = [b'(', b')', b')', b'0'][(z >> 60) as usize % 4] as u32;
+        let (x, y) = (a.after(a.place(), t, &v).unwrap(), plain.after(plain.place(), t, &v).unwrap());
+        assert_eq!(x.is_some(), y.is_some());
+        if x.is_some() {
+            a.accept(t, &v).unwrap();
+            plain.accept(t, &v).unwrap();
+            taken += 1;
+        }
+        if i % 97 == 0 {
+            a.place = a.grammar.matcher.compact(a.place);
+        }
+        assert_eq!(a.may_end(), plain.may_end());
+    }
+    assert!(taken > 5000);
+}
+
+#[track_caller]
+fn schema(text: &str, yes: &[&str], no: &[&str]) {
+    let (g, _) = Grammar::schema(text, Schema::default(), &Small::new()).unwrap_or_else(|e| panic!("{text}: {e}"));
+    for s in yes {
+        assert!(fits(&g, s), "{s} should fit {text}");
+    }
+    for s in no {
+        assert!(!fits(&g, s), "{s} should not fit {text}");
+    }
+}
+#[test]
+fn schema_values() {
+    schema("true", &["1", " {\"a\" : [ 1,{}, null]} ", "\"\\ud83d\\ude00 é\"", "-0.5e-7"], &["", "01", "{a:1}", "[1,]", "\"\\ud83d\"", "\"\n\""]);
+    schema(r#"{"type":"integer"}"#, &["0", "-12"], &["1.5", "1.0", "01", "\"1\"", "1e3"]);
+    schema(r#"{"type":["null","boolean"]}"#, &["null", "true"], &["0", "nul"]);
+    schema(r#"{"enum":["a\"b",1,null,{"x":[1],"y":2}]}"#, &[r#""a\"b""#, "1", "null", r#"{"y": 2, "x": [1]}"#], &["2", "\"a\"", "{}"]);
+    schema(r#"{"enum":["a",1,2],"type":"integer","minimum":2}"#, &["2"], &["1", "\"a\""]);
+    schema(r#"{"enum":["ab","abc","x"],"minLength":2,"pattern":"^a"}"#, &["\"ab\"", "\"abc\""], &["\"x\""]);
+    schema(r#"{"not":{"type":"null"},"maxLength":3}"#, &["\"abc\""], &["null", "1"]);
+}
+#[test]
+fn schema_numbers() {
+    schema(r#"{"type":"integer","minimum":7,"maximum":1203}"#, &["7", "10", "999", "1000", "1203"], &["6", "1204", "0", "007", "2000", "-7"]);
+    schema(r#"{"type":"integer","minimum":-15,"exclusiveMaximum":3}"#, &["-15", "-9", "0", "2"], &["-16", "3", "-20", "15"]);
+    schema(r#"{"type":"integer","exclusiveMinimum":1.5}"#, &["2", "10", "99999"], &["1", "0", "-3"]);
+    schema(r#"{"type":"integer","maximum":-20}"#, &["-20", "-21", "-100"], &["-19", "-3", "0", "20"]);
+    schema(r#"{"type":"number","minimum":0.25,"maximum":1}"#, &["0.25", "0.3", "0.250", "1", "1.0", "0.9999"], &["0.2", "0", "1.01", "1.5", "0.249", "-0.5"]);
+    schema(r#"{"type":"number","exclusiveMinimum":0}"#, &["0.01", "1", "12.5"], &["0", "0.0", "0.00", "-1"]);
+    schema(r#"{"type":"number","exclusiveMaximum":0.1,"minimum":-1.5}"#, &["0.09", "0", "-1.5", "-1.4"], &["0.1", "0.10", "-1.51", "-2"]);
+    schema(r#"{"type":"integer","multipleOf":7}"#, &["0", "7", "-21", "700"], &["8", "17"]);
+    schema(r#"{"type":"integer","multipleOf":250,"minimum":1,"maximum":900}"#, &["250", "750"], &["0", "1000", "300"]);
+    schema(r#"{"type":"number","multipleOf":0.01}"#, &["1.25", "3", "0.5"], &["1.255"]);
+    schema(r#"{"type":"integer","minimum":5,"exclusiveMinimum":true}"#, &["6"], &["5"]);
+}
+#[test]
+fn schema_strings() {
+    schema(r#"{"type":"string","minLength":2,"maxLength":3}"#, &["\"ab\"", "\"é\u{1f600}\\n\""], &["\"a\"", "\"abcd\"", "\"\\u00e9\""]);
+    schema(r#"{"type":"string","pattern":"^[A-Z]{2}-\\d+$"}"#, &["\"AB-12\"", "\"\\u0041B-1\""], &["\"AB-\"", "\"xAB-1\"", "\"AB-1x\""]);
+    schema(r#"{"type":"string","pattern":"a.b"}"#, &["\"a\\\"b\"", "\"xxacbxx\"", "\"\\\\a\\\\b\""], &["\"ab\"", "\"a\"b\"", "\"a\\nb\""]);
+    schema(r#"{"type":"string","pattern":"^(ab|c|)$|^x$"}"#, &["\"ab\"", "\"\"", "\"x\""], &["\"abc\""]);
+    schema(r#"{"type":"string","pattern":"^[a-z_]+$","maxLength":4}"#, &["\"a_b\"", "\"abcd\""], &["\"\"", "\"abcde\""]);
+    schema(r#"{"type":"string","pattern":"^[^\"\\\\\\s]+$"}"#, &["\"a'é\""], &["\"a b\"", "\"\\\"\"", "\"\\\\\"", "\"\\u0022\"", "\"\\t\""]);
+    for (f, yes, no) in [
+        ("date", &["2024-02-29", "2000-02-29", "2023-12-31"][..], &["2023-02-29", "1900-02-29", "2024-04-31", "2024-13-01"][..]),
+        ("date-time", &["2024-01-02T03:04:05Z", "2024-01-02T03:04:05.123+01:00"], &["2024-01-02", "2024-01-02T25:00:00Z", "2024-01-02T03:04:05"]),
+        ("time", &["23:59:59Z"], &["24:00:00Z", "12:00"]),
+        ("duration", &["P1D", "P1Y2M3DT4H5M6S", "PT5M", "P3W"], &["P", "PT", "1D", "P1D2M", "P1W1D"]),
+        ("uuid", &["123e4567-e89b-12d3-a456-426614174000"], &["123e4567e89b12d3a456426614174000"]),
+        ("ipv4", &["0.0.0.0", "255.249.199.9"], &["256.1.1.1", "1.1.1", "01.1.1.1"]),
+        ("ipv6", &["::", "::1", "1:2:3:4:5:6:7:8", "fe80::1:2", "1::", "1:2:3:4:5:6:7::", "::2:3:4:5:6:7:8"], &["1:2:3", ":::", "1::2::3", "1:2:3:4:5:6:7:8:9", "12345::", ":1"]),
+        ("hostname", &["a", "a-b.example.com"], &["-a", "a..b", "a-", "a_b"]),
+        ("email", &["a.b+c@example.com"], &["a", "a@", ".a@b.c", "a b@c.d"]),
+        ("uri", &["https://example.com/a/b?c=d#e", "mailto:a@b.c", "http://a:80"], &["example.com", "http://a b", "http://a/%zz"]),
+    ] {
+        let q = |l: &[&str]| l.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>();
+        let (yes, no) = (q(yes), q(no));
+        schema(
+            &format!(r#"{{"type":"string","format":"{f}"}}"#),
+            &yes.iter().map(|s| &s[..]).collect::<Vec<_>>(),
+            &no.iter().map(|s| &s[..]).collect::<Vec<_>>(),
+        );
+    }
+}
+#[test]
+fn schema_lists() {
+    schema(r#"{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":3}"#, &["[1]", "[ 1 , 2,\n3 ]"], &["[]", "[1,2,3,4]", "[\"a\"]", "[1,]"]);
+    schema(r#"{"prefixItems":[{"type":"integer"},{"type":"string"}],"items":{"type":"null"}}"#, &["[]", "[1]", "[1,\"a\"]", "[1,\"a\",null,null]"], &["[\"a\"]", "[1,null]", "[1,\"a\",1]"]);
+    schema(r#"{"prefixItems":[{"type":"integer"},{"type":"string"}],"items":false,"minItems":2}"#, &["[1,\"a\"]"], &["[1]", "[1,\"a\",2]"]);
+    schema(r#"{"items":[{"type":"integer"}],"additionalItems":{"type":"null"},"maxItems":2}"#, &["[1,null]", "[]"], &["[1,null,null]", "[1,1]"]);
+    schema(r#"{"items":{"enum":["a","b","c"]},"uniqueItems":true,"minItems":2}"#, &["[\"b\",\"a\"]", "[\"c\",\"a\",\"b\"]"], &["[\"a\"]", "[\"a\",\"a\"]", "[\"a\",\"b\",\"c\",\"a\"]"]);
+    schema(r#"{"items":false}"#, &["[]"], &["[1]"]);
+}
+#[test]
+fn schema_objects() {
+    let abc = r#"{"properties":{"a":{"type":"integer"},"ab":{"type":"string"},"c":{"const":1}},"required":["a","c"]"#;
+    schema(&format!("{abc}}}"), &[r#"{"c":1,"a":2}"#, r#"{ "a" : 2 , "z\"":[], "c":1,"ab":"x","abc":1}"#, r#"{"a":1,"c":1,"":0,"A":1}"#],
+        &[r#"{"a":1}"#, r#"{"a":1,"c":1,"a":2}"#, r#"{"a":1,"c":1,"ab":2}"#, r#"{"a":1,"c":1,"\u0061b":2}"#, r#"{"a":"x","c":1}"#, r#"{"a":1,"c":1,}"#]);
+    schema(&format!("{abc},\"additionalProperties\":false}}"), &[r#"{"ab":"","c":1,"a":2}"#], &[r#"{"c":1,"a":2,"z":1}"#, "{}"]);
+    schema(&format!("{abc},\"additionalProperties\":{{\"type\":\"null\"}}}}"), &[r#"{"b":null,"c":1,"a":2}"#], &[r#"{"c":1,"a":2,"z":1}"#]);
+    schema(&format!("{abc},\"maxProperties\":2}}"), &[r#"{"c":1,"a":2}"#], &[r#"{"ab":"","c":1,"a":2}"#, r#"{"c":1,"a":2,"z":1}"#, r#"{"ab":"","c":1"#]);
+    schema(r#"{"type":"object"}"#, &["{}", r#"{"a":{"b":[1]}}"#], &["[]", "1"]);
+    schema(r#"{"additionalProperties":{"type":"integer"},"minProperties":1,"maxProperties":2}"#, &[r#"{"a":1}"#, r#"{"a":1,"b":2}"#], &["{}", r#"{"a":1,"b":2,"c":3}"#, r#"{"a":"x"}"#]);
+    schema(r#"{"propertyNames":{"enum":["x","y"]},"additionalProperties":{"type":"integer"}}"#, &["{}", r#"{"y":1,"x":2}"#], &[r#"{"z":1}"#, r#"{"x":1,"x":1}"#]);
+    schema(r#"{"propertyNames":{"pattern":"^[a-z]+$"}}"#, &[r#"{"ab":1}"#], &[r#"{"A":1}"#]);
+    schema(r#"{"patternProperties":{"^x-":{"type":"integer"}},"additionalProperties":false}"#, &[r#"{"x-a":1}"#, "{}"], &[r#"{"y":1}"#, r#"{"x-a":"b"}"#]);
+    schema(r#"{"properties":{"a":false,"b":{}}}"#, &[r#"{"b":1}"#, "{}"], &[r#"{"a":1}"#]);
+}
+#[test]
+fn schema_parts() {
+    schema(r##"{"$ref":"#/$defs/n","$defs":{"n":{"properties":{"v":{"type":"integer"},"next":{"anyOf":[{"$ref":"#/$defs/n"},{"type":"null"}]}},"required":["v","next"],"additionalProperties":false}}}"##,
+        &[r#"{"v":1,"next":{"next":null,"v":2}}"#], &[r#"{"v":1}"#, r#"{"v":1,"next":{"v":2}}"#]);
+    schema(r#"{"allOf":[{"properties":{"a":{"type":"integer"}},"required":["a"]},{"properties":{"a":{"minimum":5},"b":{"type":"null"}},"required":["b"]}]}"#, &[r#"{"b":null,"a":5}"#], &[r#"{"a":5}"#, r#"{"b":null,"a":4}"#]);
+    schema(r#"{"type":"object","properties":{"k":{"type":"string"}},"anyOf":[{"required":["k"]},{"required":["l"]}]}"#, &[r#"{"k":"a"}"#, r#"{"l":1}"#], &["{}", r#"{"k":1}"#, r#"{"l":1,"k":2}"#]);
+    schema(r#"{"oneOf":[{"type":"integer"},{"type":"string"}]}"#, &["1", "\"a\""], &["null"]);
+    schema(r#"{"oneOf":[{"properties":{"t":{"const":"a"},"x":{"type":"integer"}},"required":["t","x"]},{"properties":{"t":{"const":"b"}},"required":["t"]}]}"#, &[r#"{"x":1,"t":"a"}"#, r#"{"t":"b"}"#], &[r#"{"t":"a"}"#, r#"{"t":"c"}"#]);
+    // A part that can't be satisfied must not become a dead end.
+    schema(r#"{"properties":{"a":{"type":"integer","minimum":3,"maximum":2},"b":{}}}"#, &[r#"{"b":1}"#], &["{\"a"]);
+    schema(r##"{"anyOf":[{"type":"null"},{"$ref":"#"},{"type":"array","items":{"$ref":"#"}}]}"##, &["null", "[[],[null]]"], &["1"]);
+}
+#[test]
+fn schemas_are_refused_by_name() {
+    let v = Small::new();
+    for (text, why) in [
+        ("{", "not valid JSON at line 1, column 1"),
+        (r#"{"type":"text"}"#, "unknown type"),
+        (r#"{"a":1}"#, "unknown keyword"),
+        (r#"{"if":{}}"#, "if is not supported here"),
+        (r#"{"contains":{}}"#, "contains is not supported here"),
+        (r#"{"oneOf":[{"type":"integer"},{"type":"number"}]}"#, "oneOf with parts that can both hold is not supported here"),
+        (r##"{"$ref":"#/$defs/x"}"##, "$ref names nothing"),
+        (r#"{"$ref":"http://x"}"#, "$ref can only name a part of the same schema"),
+        (r#"{"format":"idn-email"}"#, "this format is not supported here"),
+        (r#"{"items":{},"uniqueItems":true}"#, "uniqueItems without a list of values is not supported here"),
+        (r#"{"a":1,"a":2}"#, "not valid JSON at line 1, column 13"),
+        (r#"{"minLength":-1}"#, "minLength is not a count"),
+    ] {
+        match Grammar::schema(text, Schema::default(), &v) {
+            Err(Error::Grammar(m)) => assert_eq!(m, format!("schema: {why}"), "{text}"),
+            other => panic!("{text}: {:?}", other.map(|g| g.1)),
+        }
+    }
+    for text in ["false", r#"{"enum":[]}"#, r#"{"type":"string","minLength":3,"maxLength":2}"#, r##"{"items":{"$ref":"#"},"minItems":1}"##, r#"{"pattern":"(?=a)b"}"#, r#"{"pattern":"a{3"}"#, r#"{"pattern":"("}"#, r#"{"pattern":"a\\bc"}"#] {
+        let r = Grammar::schema(text, Schema::default(), &v);
+        assert_eq!(r.is_err(), !text.contains("{3"), "{text}");
+    }
+    let lenient = Schema { lenient: true, ..Schema::default() };
+    let (_, ignored) = Grammar::schema(r#"{"if":{},"zz":1,"type":"string","format":"regex"}"#, lenient, &v).unwrap();
+    assert_eq!(ignored, ["an unknown keyword", "if", "this format"]);
+}
+#[test]
+fn keys_in_order() {
+    let ordered = Schema { ordered: true, ..Schema::default() };
+    let text = r#"{"properties":{"a":{},"b":{},"c":{}},"required":["b"],"additionalProperties":false}"#;
+    let (g, _) = Grammar::schema(text, ordered, &Small::new()).unwrap();
+    for s in [r#"{"a":1,"b":1}"#, r#"{"b":1,"c":1}"#, r#"{"b":1}"#] {
+        assert!(fits(&g, s), "{s}");
+    }
+    for s in [r#"{"b":1,"a":1}"#, r#"{"a":1,"c"#, "{}"] {
+        assert!(!fits(&g, s), "{s}");
+    }
+}
+
+type Ends = std::collections::BTreeSet<usize>;
+/// Every position where this can end, found the slow and obvious way.
+/// `known` has the same for the rules so far.
+fn ends(e: &program::Expr, known: &[Vec<Ends>], text: &[u8], from: usize) -> Ends {
+    use program::Expr::*;
+    let after = |e, at: Ends| at.iter().flat_map(|&a| ends(e, known, text, a)).collect::<Ends>();
+    match e {
+        Empty => [from].into(),
+        Chars(c) => match text.get(from) {
+            Some(&b) if c.iter().any(|r| r.0 <= b as u32 && b as u32 <= r.1) => [from + 1].into(),
+            _ => [].into(),
+        },
+        Seq(all) => all.iter().fold([from].into(), |at, e| after(e, at)),
+        Alt(all) => all.iter().flat_map(|e| ends(e, known, text, from)).collect(),
+        Rule(r) => known[*r][from].clone(),
+        Repeat(e, min, max) => {
+            let (mut at, mut out) = (Ends::from([from]), Ends::new());
+            for i in 0..=(*max).min(*min + text.len() as u32 + 1) {
+                if i >= *min {
+                    out.extend(&at);
+                }
+                at = after(e, at);
+            }
+            out
+        }
+        _ => unreachable!(),
+    }
+}
+fn slow(source: &program::Source, text: &[u8]) -> bool {
+    let mut known = vec![vec![Ends::new(); text.len() + 1]; source.rules.len()];
+    loop {
+        let next: Vec<Vec<Ends>> = source.rules.iter().map(|e| (0..=text.len()).map(|i| ends(e, &known, text, i)).collect()).collect();
+        if next == known {
+            return known[0][0].contains(&text.len());
+        }
+        known = next;
+    }
+}
+#[test]
+fn random_grammars_match_a_slow_reader() {
+    use program::{Expr, Source};
+    struct Random(u64);
+    impl Random {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+        fn expr(&mut self, depth: u32) -> Expr {
+            let pick = if depth == 0 { self.below(4) } else { self.below(10) };
+            match pick {
+                0..=2 => {
+                    let c = 97 + self.below(2) as u32;
+                    Expr::Chars(vec![(c, c)])
+                }
+                3 => Expr::Rule(self.below(3) as usize),
+                4 | 5 => Expr::Seq((0..self.below(4)).map(|_| self.expr(depth - 1)).collect()),
+                6 | 7 => Expr::Alt((0..1 + self.below(3)).map(|_| self.expr(depth - 1)).collect()),
+                _ => {
+                    let min = self.below(3) as u32;
+                    let max = if self.below(3) == 0 { program::UNLIMITED } else { min + self.below(3) as u32 };
+                    Expr::Repeat(Box::new(self.expr(depth - 1)), min, max)
+                }
+            }
+        }
+    }
+    let mut r = Random(7);
+    let (mut grammars, mut yes, mut no) = (0, 0, 0);
+    while grammars < 500 {
+        let source = Source { rules: (0..3).map(|_| r.expr(3)).collect(), objects: vec![] };
+        let Ok(p) = program::compile(&source, 0) else { continue };
+        let (mut m, start) = Matcher::new(Arc::new(p)).unwrap();
+        grammars += 1;
+        for n in 0..63usize {
+            // All texts of a and b up to five letters.
+            let bits = (n + 1).ilog2();
+            let text: Vec<u8> = (0..bits).map(|i| b'a' + ((n + 1) >> i & 1) as u8).collect();
+            m.left = POSITION_WORK;
+            let Ok(at) = text.iter().try_fold(start, |at, b| m.step(at, *b)) else { continue };
+            let fits = slow(&source, &text);
+            assert_eq!(m.ends(at), fits, "{:?} {:?}", String::from_utf8_lossy(&text), source.rules);
+            *if fits { &mut yes } else { &mut no } += 1;
+        }
+    }
+    eprintln!("{yes} fit, {no} do not");
+    assert!(yes > 1000 && no > 10_000);
+}
