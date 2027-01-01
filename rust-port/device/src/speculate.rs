@@ -15,6 +15,13 @@ pub(crate) struct Options {
     #[serde(default)]
     draft_head: Option<PathBuf>,
     dflash2: Option<PathBuf>,
+    /// Keep MTP's token embeddings in page-locked system memory (HIP).
+    #[serde(default)]
+    host_embeddings: bool,
+    /// Let MTP score its guesses with the target's output matrix, which must
+    /// be complete on the same HIP card.
+    #[serde(default)]
+    target_head: bool,
     device: Card,
     depth: u32,
     /// The authenticated MTP file, from the first check until it is loaded.
@@ -58,6 +65,15 @@ impl Saved {
 const WINDOW: usize = 2048;
 
 impl Options {
+    /// Whether this is a DFlash2 drafter, which reads hidden rows of the
+    /// target. Known from the request alone, as `Plan::select` decides it.
+    pub(crate) fn taps_target(&self) -> bool {
+        match self.strategy {
+            Strategy::Auto => self.dflash2.is_some(),
+            strategy => strategy == Strategy::Dflash2,
+        }
+    }
+
     /// Prompt rows the draft takes at once for a target tile. A wider tile
     /// reaches it in strips, so its buffers stay at 256 rows.
     fn strip(&self, family: Family, tile: u32) -> Option<u32> {
@@ -85,6 +101,8 @@ impl Options {
             checkpoint: self.checkpoint.clone(),
             inside: !named && matches!(files, [f] if f.has_drafters()),
             draft_head: self.draft_head.clone(),
+            host_embeddings: self.host_embeddings,
+            target_head: self.target_head,
             dflash2: self.dflash2.clone().map(|checkpoint| dflash::Model {
                 checkpoint,
                 target: vec![],
@@ -169,6 +187,7 @@ impl Coordinator {
         family: Family,
         files: &mut [Gguf],
         stages: &mut [Segment],
+        head: &Matrix,
         capacity: usize,
         tile: u32,
     ) -> Result<Self> {
@@ -184,7 +203,12 @@ impl Coordinator {
                 Some(file) => file,
                 None => mtp(family, &p, &p.checkpoint, files)?,
             };
-            let session = Session::load(family, &p, &mut file, Engine::open)?;
+            let lent = match (p.target_head, stages.last_mut()) {
+                (false, _) => None,
+                (true, Some(s)) => Some((&mut s.ctx, head)),
+                (true, None) => return Err("target_head needs a local last stage".into()),
+            };
+            let session = Session::load_beside(family, &p, &mut file, lent, Engine::open)?;
             eprintln!(
                 "draft_selected,{:?},features,{}",
                 p.strategy,

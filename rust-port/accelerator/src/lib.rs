@@ -73,6 +73,15 @@ trait Driver: std::any::Any {
     fn peer_copy(&mut self, _src: &mut dyn Driver, _copy: PeerCopy) -> Result<bool> {
         Ok(false)
     }
+    /// Add one zeroed, page-locked host allocation to the buffer list.
+    fn host_buffer(&mut self, _bytes: usize) -> Result<bool> {
+        Ok(false)
+    }
+    /// Add a finished weight buffer to the list of another queue of this
+    /// device.
+    fn lend(&mut self, _id: usize, _other: &mut dyn Driver) -> Result<bool> {
+        Ok(false)
+    }
     /// Add one zeroed host allocation to both devices' buffer lists.
     fn shared_host(&mut self, _other: &mut dyn Driver, _bytes: usize) -> Result<bool> {
         Ok(false)
@@ -317,6 +326,43 @@ impl Device {
             src_at: region(&src.sizes, src_buf, src_offset, len)?,
         };
         self.both(src, |a, b| a.peer_copy(b, copy))
+    }
+    /// One zeroed, page-locked host buffer that kernels read and write in
+    /// place, for data that is rarely used. It takes no device memory. Either
+    /// launch argument accepts it. Copies between devices do not.
+    /// None, before any allocation, when this backend has no such buffer.
+    pub fn host_buffer(&mut self, bytes: usize) -> Result<Option<u32>> {
+        if self.pending.is_some() {
+            return Err("incomplete device weight bank".into());
+        }
+        if bytes == 0 || bytes > isize::MAX as usize {
+            return Err("invalid allocation size".into());
+        }
+        let id = u32::try_from(self.sizes.len()).map_err(|_| "too many GPU allocations")?;
+        if !self.execute(|d| d.host_buffer(bytes))? {
+            return Ok(None);
+        }
+        self.sizes.push(bytes);
+        Ok(Some(id))
+    }
+    /// Let `other`, a second queue of the same physical device, read a
+    /// finished weight buffer. Returns its id there. Neither side can write
+    /// it from now on. The one that closes last frees it.
+    /// None if the two are not on one device that supports this.
+    pub fn lend(&mut self, buf: u32, other: &mut Self) -> Result<Option<u32>> {
+        if self.pending.is_some() || other.pending.is_some() {
+            return Err("incomplete device weight bank".into());
+        }
+        let bytes = *self
+            .sizes
+            .get(buf as usize)
+            .ok_or("unknown device buffer")?;
+        let id = u32::try_from(other.sizes.len()).map_err(|_| "too many GPU allocations")?;
+        if !self.both(other, |a, b| a.lend(buf as usize, b))? {
+            return Ok(None);
+        }
+        other.sizes.push(bytes);
+        Ok(Some(id))
     }
     /// One zeroed, page-locked host buffer that kernels on both devices
     /// read and write in place. Returns its id here and on `other`. Either

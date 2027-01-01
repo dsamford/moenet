@@ -279,6 +279,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
     }
     let bytes = |mib: usize| mib.checked_mul(1 << 20).ok_or("memory limit overflow");
     let (body_bytes, state_bytes) = (bytes(config.body_mib)?, bytes(config.state_mib)?);
+    answer::check_halves(&plan.stages, &config.remote, config.draft.as_ref())?;
     // Before the model, which takes much longer to load than to find out that
     // the address is in use.
     let listener = Listener::open(&config.listen)?;
