@@ -1,7 +1,7 @@
 //! Little-endian GGUF weight rows and the native CPU reference products.
 //! The last matrix dimension indexes experts. Products keep their native
 //! rounding points, including the separate FP4-decoded diagnostic path.
-use crate::{iq2, kquant, Result};
+use crate::{grouped, iq2, kquant, Result};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -20,6 +20,10 @@ pub enum DType {
     IQ2S,
     IQ1S,
     IQ4XS,
+    /// One scale per 128 columns, see [crate::grouped].
+    Int8Rotated,
+    Int8Group,
+    Uint2Group,
 }
 
 impl DType {
@@ -64,6 +68,13 @@ pub fn row_bytes(kind: DType, k: usize) -> Result<usize> {
         }
         DType::Q8_0 => (k / 32, 34),
         DType::MxFp4 => (k / 32, 17),
+        DType::Int8Rotated | DType::Int8Group | DType::Uint2Group => {
+            if !k.is_multiple_of(grouped::GROUP) {
+                return Err("grouped row widths must be multiples of 128".into());
+            }
+            let size = grouped::block_bytes(kind).ok_or("unknown group format")?;
+            (k / grouped::GROUP, size)
+        }
         _ => {
             if !k.is_multiple_of(256) {
                 return Err("K and IQ row widths must be multiples of 256".into());
@@ -330,6 +341,9 @@ impl Weight {
             }
             DType::Q4K | DType::Q5K | DType::Q6K => kquant::decode(self.kind, bytes, &mut out),
             DType::F32 | DType::F16 | DType::BF16 => self.copy_floats(bytes, &mut out),
+            DType::Int8Rotated | DType::Int8Group | DType::Uint2Group => {
+                grouped::decode(self.kind, bytes, &mut out);
+            }
             _ => iq2::decode(self.kind, bytes, &mut out),
         }
         finite_output(out)
@@ -415,6 +429,11 @@ impl Weight {
                 let q = iq2::quantize(input)?;
                 self.project_rows(&mut out, bytes, |w| self.kind.k_dot(w, &q, self.ggml));
             }
+        } else if grouped::block_bytes(self.kind).is_some() {
+            for input in x.chunks_exact(self.k) {
+                let (a, d) = grouped::quantize(input, self.kind == DType::Int8Rotated)?;
+                self.project_rows(&mut out, bytes, |w| grouped::dot(self.kind, w, &a, &d));
+            }
         } else if matches!(self.kind, DType::Q8_0 | DType::MxFp4) {
             let (codes, scales) = quantize(x)?;
             for (a, d) in codes
@@ -488,6 +507,8 @@ pub(crate) struct LatentRow<'a> {
     int8: OnceLock<Result<Codes>>,
     q8_k: OnceLock<Result<Vec<iq2::Q8K>>>,
     fp4: OnceLock<Result<NvInput>>,
+    // [plain, rotated], one step per 128 values.
+    grouped: [OnceLock<Result<Codes>>; 2],
 }
 impl<'a> LatentRow<'a> {
     pub(crate) fn new(x: &'a [f32]) -> Self {
@@ -497,6 +518,7 @@ impl<'a> LatentRow<'a> {
             int8: OnceLock::new(),
             q8_k: OnceLock::new(),
             fp4: OnceLock::new(),
+            grouped: [OnceLock::new(), OnceLock::new()],
         }
     }
     pub(crate) fn project(&self, w: &Weight, expert: usize, fp4: bool) -> Result<Vec<f32>> {
@@ -528,6 +550,13 @@ impl<'a> LatentRow<'a> {
                 .as_ref()
                 .map_err(Clone::clone)?;
             w.project_rows(&mut out, bytes, |r| w.kind.k_dot(r, q, w.ggml));
+        } else if grouped::block_bytes(w.kind).is_some() {
+            let rotated = w.kind == DType::Int8Rotated;
+            let (a, d) = self.grouped[usize::from(rotated)]
+                .get_or_init(|| grouped::quantize(self.x, rotated))
+                .as_ref()
+                .map_err(Clone::clone)?;
+            w.project_rows(&mut out, bytes, |r| grouped::dot(w.kind, r, a, d));
         } else if fp4 && w.uses_nvfp4(expert)? {
             let nv = self
                 .fp4
