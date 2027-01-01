@@ -152,6 +152,15 @@ void mn_float(__global uint *a, __global const uint *w, __private const uint *p,
     #pragma unroll
     for (uint i = 0; i < 4u * m; ++i) lo[i] = hi[i] = 0.0f;
     for (uint j = 0; j < k; j += 32u) {
+        // Few rows wait for the weights of every step. Fetch them early.
+        if (j + 64u < k) {
+            #pragma unroll
+            for (uint c = 0; c < 4u; ++c) {
+                const ulong far = (ulong)min(col + c, n - 1u) * k + j + 64u;
+                if (kind == 0u) MN_FETCH_Q8(w + far);
+                else MN_FETCH_LINE((__global const ushort *)w + far);
+            }
+        }
         float2 x[8];
         #pragma unroll
         for (uint r = 0; r < m; ++r) x[r] = as_float2(intel_sub_group_block_read_ui2(a + row[r] + j));
