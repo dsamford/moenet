@@ -23,26 +23,30 @@ mod beside;
 mod border;
 pub(crate) use border::Borders;
 use moenet_reference::border::Message;
+#[path = "checkpoint.rs"]
+pub(crate) mod checkpoint;
 #[path = "draft.rs"]
 pub(crate) mod draft;
 #[path = "draft_weights.rs"]
 mod draft_weights;
 #[path = "../../exchange_bounds.rs"]
 mod exchange_bounds;
+#[path = "fold.rs"]
+mod fold;
 #[path = "gate.rs"]
 mod gate;
-#[cfg(feature = "qualification")]
 #[path = "generate.rs"]
 pub(crate) mod generate;
 #[path = "halves.rs"]
 mod halves;
 #[path = "operators.rs"]
 pub(crate) mod operators;
-#[cfg(feature = "qualification")]
 #[path = "remote_wire.rs"]
 pub(crate) mod remote_wire;
 #[path = "resident.rs"]
 mod resident;
+#[path = "serve.rs"]
+pub(crate) mod serve;
 #[path = "split.rs"]
 mod split;
 #[allow(clippy::manual_is_multiple_of)]
@@ -66,6 +70,10 @@ pub struct Card {
     path: Option<String>,
 }
 impl Card {
+    /// Without a setting, the fastest verified kernels for the card.
+    fn path(&self) -> &str {
+        self.path.as_deref().unwrap_or("auto")
+    }
     fn budget(&self) -> Result<u64> {
         self.budget_mib
             .checked_mul(1 << 20)
@@ -136,6 +144,10 @@ pub struct Stage {
     // Set only by authenticated generate placement. Never read from a stage JSON.
     #[serde(skip)]
     offloaded: Vec<std::ops::Range<usize>>,
+    /// Bytes that the owner loads after this stage, such as the vocabulary
+    /// head. Never read from a stage JSON.
+    #[serde(skip)]
+    later: u64,
     pub first: usize,
     pub end: usize,
     device: Card,
@@ -263,12 +275,12 @@ struct Scratch {
     /// Residual rows on their way in and out while the card computes.
     boxes: Option<[u32; 2]>,
 }
-struct Bank {
+pub(crate) struct Bank {
     buffer: u32,
     first: u32,
     end: u32,
 }
-struct Matrix {
+pub(crate) struct Matrix {
     amd_packed: bool,
     intel_packed: bool,
     k: u32,
@@ -316,8 +328,8 @@ struct Layout {
 }
 impl Layout {
     /// Transfer boxes for `Segment::overlap_ahead`, behind everything else.
-    /// A card without room for them keeps the plan that it had.
-    fn add_boxes(&mut self, d: Config, limits: Limits, bytes: &mut u64, budget: u64) {
+    /// A card without room for them and for `later` keeps the plan it had.
+    fn add_boxes(&mut self, d: Config, limits: Limits, bytes: &mut u64, later: u64, budget: u64) {
         let words = limits.max_rows as u64 * (d.width * d.streams) as u64;
         let Some((first, middle)) = reserve(self.words, words) else {
             return;
@@ -327,7 +339,7 @@ impl Layout {
         };
         // The arena's share of `bytes` grows by what alignment adds too.
         let total = *bytes + 4 * u64::from(end - self.words);
-        if total <= budget {
+        if total.checked_add(later).is_some_and(|all| all <= budget) {
             self.s.boxes = Some([first, second]);
             self.words = end;
             *bytes = total;
@@ -389,7 +401,7 @@ fn layout_sized(
     let mut alloc = |n: u32| -> Result<u32> {
         let (start, end) =
             reserve(cursor, u64::from(n)).ok_or("GPU arena exceeds 32-bit word index")?;
-        cursor = end;
+        cursor = crate::arena_map::after(cursor, start, end);
         Ok(start)
     };
     let group_words = if j > 160 {
@@ -591,7 +603,8 @@ fn plan_segment(
         }
     }
     if run_ahead() {
-        owner.add_boxes(f.config(), limits, &mut bytes[0], stage.device.budget()?);
+        let budget = stage.device.budget()?;
+        owner.add_boxes(f.config(), limits, &mut bytes[0], stage.later, budget);
     }
     Ok((owner, bytes))
 }
@@ -768,7 +781,6 @@ fn all_finite(x: &[f32]) -> bool {
 }
 
 struct Engine {
-    #[cfg(feature = "qualification")]
     taps: Option<Vec<draft::speculate::Tap>>,
     gpu: Gpu,
     arena: u32,
@@ -802,13 +814,20 @@ impl Engine {
             None => card.open(multi, pci)?,
         };
         eprintln!("rust_gpu,{},{},{}", card.backend, card.index, gpu.name());
-        let matrix = gpu.select_path(card.path.as_deref().unwrap_or("direct"))?;
+        let matrix = gpu.select_path(card.path())?;
+        eprintln!(
+            "device_path,{},{},{}",
+            card.backend,
+            card.index,
+            if matrix { "matrix" } else { "direct" }
+        );
         if matrix {
             let (label, columns, threads) = gpu.matrix_info().ok_or("missing matrix path")?;
             eprintln!("matrix_path,{label},{columns},{threads}");
         }
         let fusion = graph::Fusion::select(&gpu, matrix)?;
         eprintln!("kernel_fusion,{fusion:?}");
+        crate::arena_map::publish(plan.words)?;
         let arena = gpu.alloc(plan.words as usize * 4)?;
         let dummy = gpu.alloc(4)?;
         Ok(Self {
@@ -816,7 +835,6 @@ impl Engine {
             arena,
             dummy,
             s: plan.s,
-            #[cfg(feature = "qualification")]
             taps: None,
             ggml: false,
             dispatches: 0,
@@ -943,10 +961,28 @@ impl Engine {
         }
         Ok(m)
     }
+    /// Use a matrix that `owner` holds on the same card, without a copy.
+    fn borrow(&mut self, owner: &mut Self, m: &Matrix, t: &Shape) -> Result<Matrix> {
+        if (m.k as usize, m.n as usize, 1) != (t.k, t.n, t.m)
+            || (self.matrix, self.ggml) != (owner.matrix, owner.ggml)
+        {
+            return Err("the shared matrix has another shape or kernel path".into());
+        }
+        let share = |b: &Bank| {
+            let buffer = owner.gpu.lend(b.buffer, &mut self.gpu)?;
+            Ok(Bank {
+                buffer: buffer.ok_or("the matrix is not on the same HIP card")?,
+                ..*b
+            })
+        };
+        Ok(Matrix {
+            banks: m.banks.iter().map(share).collect::<Result<_>>()?,
+            ..*m
+        })
+    }
 }
 pub struct Segment {
     logical_first: usize,
-    #[cfg(feature = "qualification")]
     pub(crate) remote: Vec<generate::remote::Session>,
     borders: Borders,
     sender: Option<Layer>,
@@ -1043,8 +1079,13 @@ impl Segment {
             let plan = if half { &plan } else { &scratch };
             engines.push(Engine::open(&h.device, plan, true, pci)?);
         }
-        if borders.active() && engines.iter().any(|engine| !engine.matrix) {
-            return Err("border requires an admitted native matrix path".into());
+        if engines.iter().any(|engine| !engine.matrix) {
+            if borders.active() {
+                return Err("border requires an admitted native matrix path".into());
+            }
+            if half {
+                return Err("half_width needs the matrix path on both cards".into());
+            }
         }
         Engine::admit_helpers(&mut engines, &stage.helpers)?;
         let ready = std::time::Instant::now();
@@ -1159,7 +1200,6 @@ impl Segment {
             None
         };
         Ok(Self {
-            #[cfg(feature = "qualification")]
             remote: Vec::new(),
             logical_first: stage.first,
             borders,
@@ -1245,15 +1285,37 @@ impl Segment {
         }
         Ok(())
     }
-    #[cfg(feature = "qualification")]
-    pub(crate) fn enable_readouts(&mut self) {
-        self.ctx.taps = Some(Vec::new());
+    pub(crate) fn collect_readouts(&mut self, on: bool) {
+        self.ctx.taps = on.then(Vec::new);
     }
-    #[cfg(feature = "qualification")]
     pub(crate) fn take_readouts(&mut self) -> Result<Vec<draft::speculate::Tap>> {
         Ok(std::mem::take(
             self.ctx.taps.as_mut().ok_or("readouts disabled")?,
         ))
+    }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn set_steps(&mut self, mode: crate::cuda::step::Mode) -> Result<()> {
+        self.ctx
+            .gpu
+            .cuda_mut()
+            .ok_or("the step comparison needs a CUDA stage")?
+            .set_steps(mode)
+    }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn host_cost(&mut self) -> [u64; 3] {
+        self.ctx.gpu.cuda_mut().map_or([0; 3], |g| g.host_cost())
+    }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn card(&self) -> String {
+        self.ctx.gpu.name().to_string()
+    }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn kernels(&self) -> &'static str {
+        if self.ctx.matrix {
+            "matrix"
+        } else {
+            "direct"
+        }
     }
     pub fn reset(&mut self) -> Result<()> {
         self.ctx.gpu.finish()?;
@@ -1394,7 +1456,6 @@ impl Segment {
             if incoming.is_some() {
                 return Err("half_width stages have no border".into());
             }
-            #[cfg(feature = "qualification")]
             if !self.remote.is_empty() || self.ctx.taps.is_some() {
                 return Err("half_width supports neither remote peers nor DFlash2 yet".into());
             }
@@ -1403,13 +1464,14 @@ impl Segment {
             };
             return twin.run(&mut self.ctx, h, &self.layers, pos as u32, rows as u32);
         }
-        #[cfg(feature = "qualification")]
         if !self.remote.is_empty() {
             return generate::remote::run(self, pos, rows, None);
         }
         let d = self.family.config();
         for (i, layer) in self.layers.iter().enumerate() {
             lifetime::boundary()?;
+            #[cfg(feature = "qualification")]
+            checkpoint::planted_failure()?;
             self.ctx.block(
                 layer,
                 self.layers.get(i + 1),
@@ -1436,7 +1498,6 @@ impl Segment {
 }
 
 impl Engine {
-    #[cfg(feature = "qualification")]
     fn shift(&mut self, from: u32, to: u32, words: usize) -> Result<()> {
         let words = u32::try_from(words).map_err(|_| "tile too large")?;
         self.op("resid_move", words.div_ceil(4096), &[from, to, words])
@@ -1483,7 +1544,6 @@ impl Segment {
     /// while stage i + 1 works on tile n - 1. One thread owns all queues. Each
     /// residual buffer is rewritten only after its complete download, so the
     /// launches, their order per device and all results equal `pipeline`.
-    #[cfg(feature = "qualification")]
     pub(crate) fn overlap(
         stages: &mut [Self],
         mut next: impl FnMut(Vec<f32>) -> Result<Option<(usize, Vec<f32>)>>,
@@ -1565,7 +1625,6 @@ impl Segment {
     }
 
     /// Whether every stage had room for the boxes of `overlap_ahead`.
-    #[cfg(feature = "qualification")]
     pub(crate) fn has_boxes(stages: &[Self]) -> bool {
         let fit = stages.iter().all(|s| s.ctx.s.boxes.is_some());
         if !fit {
@@ -1582,7 +1641,6 @@ impl Segment {
     ///
     /// `still`: `done` uses the last stage's card, which then has to finish
     /// every tile first.
-    #[cfg(feature = "qualification")]
     pub(crate) fn overlap_ahead(
         stages: &mut [Self],
         still: bool,
@@ -1666,7 +1724,6 @@ impl Segment {
     }
 
     /// Put a tile behind the work already queued on this card.
-    #[cfg(feature = "qualification")]
     fn queue_ahead(
         &mut self,
         tile: Option<(usize, Vec<f32>)>,
@@ -1701,7 +1758,6 @@ impl Segment {
     }
 
     /// Queue the copy of a finished residual to the output box.
-    #[cfg(feature = "qualification")]
     fn post(&mut self, words: usize) -> Result<u64> {
         let [_, outbox] = self.ctx.s.boxes.ok_or("missing transfer box")?;
         self.ctx.shift(self.ctx.s.residual, outbox, words)?;
@@ -1709,7 +1765,6 @@ impl Segment {
     }
 
     /// Read the output box. Its mark must have been reached.
-    #[cfg(feature = "qualification")]
     fn fetch(&mut self, words: usize, spare: Option<Vec<f32>>) -> Result<Vec<f32>> {
         let [_, outbox] = self.ctx.s.boxes.ok_or("missing transfer box")?;
         let mut out = spare.unwrap_or_default();
@@ -1729,7 +1784,6 @@ impl Segment {
         Ok(out)
     }
 
-    #[cfg(feature = "qualification")]
     fn accepts(&self, pos: usize, input: &[f32], stride: usize) -> Result<usize> {
         let rows = input.len() / stride;
         if rows == 0
@@ -1744,7 +1798,6 @@ impl Segment {
         Ok(rows)
     }
 
-    #[cfg(feature = "qualification")]
     fn start(&mut self, pos: usize, input: &[f32], stride: usize) -> Result<()> {
         let rows = self.accepts(pos, input, stride)?;
         lifetime::boundary()?;
@@ -1902,6 +1955,7 @@ mod tests {
             },
         )?;
         let s = plan.s;
+        crate::arena_map::publish(plan.words)?;
         let arena = gpu.alloc(plan.words as usize * 4)?;
         let dummy = gpu.alloc(4)?;
         let mut e = Engine {
@@ -1909,7 +1963,6 @@ mod tests {
             arena,
             dummy,
             s,
-            #[cfg(feature = "qualification")]
             taps: None,
             ggml: false,
             dispatches: 0,
@@ -2111,6 +2164,13 @@ mod tests {
 #[path = "grouped_tests.rs"]
 mod grouped_tests;
 
+impl Stage {
+    /// Whether two cards share every block of this stage.
+    pub(crate) fn halved(&self) -> bool {
+        self.helpers.iter().any(|h| h.half_width)
+    }
+}
+
 #[test]
 fn transfer_boxes_never_cost_a_stage_its_place() -> Result<()> {
     let limits = Limits {
@@ -2126,15 +2186,28 @@ fn transfer_boxes_never_cost_a_stage_its_place() -> Result<()> {
     let (first, middle) = reserve(plain.words, u64::from(words)).unwrap();
     let (second, last) = reserve(middle, u64::from(words)).unwrap();
     let full = 4 + 4 * u64::from(last);
-    for (budget, fits) in [(full, true), (full - 1, false), (used, false)] {
+    // The boxes alone would fit, but not together with a vocabulary head.
+    let head = 816 << 20;
+    for (budget, later, fits) in [
+        (full, 0, true),
+        (full - 1, 0, false),
+        (used, 0, false),
+        (full + head, head, true),
+        (full + head - 1, head, false),
+        (full, head, false),
+        (used + head, head, false),
+        (u64::MAX, u64::MAX, false),
+    ] {
         let (mut plan, mut bytes) = (layout(0..2, Family::Nano, limits)?, used);
-        plan.add_boxes(Family::Nano.config(), limits, &mut bytes, budget);
+        plan.add_boxes(Family::Nano.config(), limits, &mut bytes, later, budget);
         let (boxes, end, total) = if fits {
             (Some([first, second]), last, full)
         } else {
             (None, plain.words, used)
         };
         assert_eq!((plan.s.boxes, plan.words, bytes), (boxes, end, total));
+        // So a plan that fits without the boxes is never refused for them.
+        assert!(bytes.saturating_add(later) <= budget || used.saturating_add(later) > budget);
     }
     Ok(())
 }

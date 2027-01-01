@@ -7,6 +7,8 @@ use crate::{open_shards, Artifact};
 use moenet_reference::{rad::Drafter, weights::row_bytes};
 
 pub(super) const FEATURES: usize = 5 * 3072;
+/// The words of the norms and biases, the last part of the arena.
+const VECTORS: u32 = 2 * 3072 + 5 * (2 * (3072 + 4 * 3072) + 2 * 128);
 const PIN: &str = "928390b772c95b052c76b27d497ac7e5ba568f4556c11dc439517a38f58bcf53";
 const SIZE: usize = 1_119_685_744;
 const HEADER: usize = 8_808;
@@ -347,10 +349,10 @@ pub(super) struct Session {
     logits: u32,
     features: u32,
     scratch: u32,
-    #[cfg(feature = "qualification")]
     pub(super) device_bytes: u64,
     pub(super) pos: u32,
     pub(super) limit: u32,
+    prompt_rows: u32,
     capacity: u32,
     pub(super) proposal: Option<Proposal>,
     digest: bool,
@@ -386,7 +388,7 @@ impl Memory {
         let mut alloc = |words: u32| -> Result<u32> {
             let (base, next) =
                 reserve(arena.words, words as u64).ok_or("DFlash2 arena overflow")?;
-            arena.words = next;
+            arena.words = crate::arena_map::after(arena.words, base, next);
             Ok(base)
         };
         let ring = alloc(10 * CACHE)?;
@@ -395,7 +397,7 @@ impl Memory {
         let scratch = alloc(16 * 16 * 16 * 130)?;
         let features = alloc(16 * FEATURES as u32)?;
         let logits = alloc(16 * VOCAB)?;
-        let vectors = alloc(2 * 3072 + 5 * (2 * (3072 + 4 * 3072) + 2 * 128))?;
+        let vectors = alloc(VECTORS)?;
         let bytes = (4 + arena.words as u64 * 4)
             .checked_add(matrices)
             .and_then(|n| n.checked_add(own))
@@ -525,7 +527,7 @@ impl Session {
             ctx: &mut ctx,
             weights,
             next: vectors,
-            end: arena.words,
+            end: vectors + VECTORS,
         };
         let fc = loader.dense("fc", 15360, 3072)?;
         let rank = loader.dense("candidate_selector.hidden_projection", 3072, 256)?;
@@ -574,12 +576,51 @@ impl Session {
             logits,
             pos: 0,
             limit: p.prompt_rows,
+            prompt_rows: p.prompt_rows,
             capacity: p.capacity,
             proposal: None,
-            #[cfg(feature = "qualification")]
             device_bytes: bytes,
             digest: p.state_digest,
         })
+    }
+
+    /// Ten arrays of 2,048 confirmed rows, each written at its position
+    /// modulo 2,048. The first `pos` rows are all that exist early on.
+    fn rings(&self, pos: u32) -> Vec<(usize, usize)> {
+        let bytes = pos.min(2048) as usize * 256 * 4;
+        let arrays = self.layers.iter().flat_map(|l| [l.key, l.value]);
+        arrays.map(|at| (at as usize * 4, bytes)).collect()
+    }
+    pub(super) fn save(&mut self) -> Result<Vec<u8>> {
+        self.ctx.gpu.finish()?;
+        let rings = self.rings(self.pos);
+        let mut data = vec![0u8; rings.iter().map(|r| r.1).sum()];
+        let mut rest = &mut data[..];
+        for (at, bytes) in rings {
+            let (part, next) = rest.split_at_mut(bytes);
+            self.ctx.gpu.read(self.ctx.arena, at, part)?;
+            rest = next;
+        }
+        Ok(data)
+    }
+    /// Continue at `pos`. Empty data leaves the confirmed rows undefined, so
+    /// the caller must then commit a full window before the next proposal.
+    pub(super) fn restore(&mut self, pos: u32, data: &[u8]) -> Result<()> {
+        self.ctx.settle()?;
+        if !data.is_empty() {
+            let rings = self.rings(pos);
+            if data.len() != rings.iter().map(|r| r.1).sum::<usize>() {
+                return Err("saved DFlash2 state of another plan".into());
+            }
+            let mut rest = data;
+            for (at, bytes) in rings {
+                let (part, next) = rest.split_at(bytes);
+                self.ctx.gpu.write(self.ctx.arena, at, part)?;
+                rest = next;
+            }
+        }
+        (self.pos, self.limit, self.proposal) = (pos, self.prompt_rows, None);
+        Ok(())
     }
 
     fn commit(&mut self, states: &[f32]) -> Result<()> {

@@ -1,6 +1,8 @@
 //! When a direct link between two workers may exist and carry data, and which
 //! addresses a worker dials for it. The controller runs exactly these
 //! functions. TLS, hashing, sockets and routers are outside the proof.
+// Verus wants this form.
+#![allow(clippy::assign_op_pattern)]
 use vstd::prelude::*;
 
 verus! {

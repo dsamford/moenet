@@ -80,7 +80,7 @@ async function enrol(s, state, ...rest) {
 
 // The stand-in from the transport's tests, started as `prefill PLAN`.
 copyFileSync(new URL('../../transport/tests/mock-worker.cjs', import.meta.url), join(root, 'mock.cjs'));
-for (const command of ['prefill', 'probe', 'version', 'serve']) copyFileSync(new URL('engine.cjs', import.meta.url), join(root, command));
+for (const command of ['prefill', 'probe', 'reach', 'version', 'serve']) copyFileSync(new URL('engine.cjs', import.meta.url), join(root, command));
 const exeSha = sha(readFileSync(process.execPath));
 function engine(mode) {
   const plan = folder(mode) + '.json', bytes = JSON.stringify({mode});
@@ -560,6 +560,9 @@ const cases = {
     };
     const states = [folder('worker'), folder('worker'), folder('worker')], ids = [];
     for (const [i, w] of states.entries()) ids.push(await enrol(s, w, 'gpu-' + i));
+    // One link is local and the other one isn't, so their formats differ.
+    await start('links', '--state', states[0], '--local', 'all').done;
+    await start('links', '--state', states[1], '--internet', 'all').done;
     const running = states.slice(0, 2).map((w, i) => work(w, {args: allow(i)}));
     // The third one has another model.
     running.push(work(states[2], {args: allow(2, {model: {file: model, sha256: '1'.repeat(64)}})}));
@@ -597,11 +600,29 @@ const cases = {
     await until(() => events().filter(e => e.end).length === 2, 'orderly end');
     for (const {end} of events().filter(e => e.end)) assert.deepEqual([end.batches, end.resets], [24, 3]);
 
+    // With a DFlash2 file and no strategy, both sides know that it needs the
+    // states inside of the ranges.
+    for (const id of ids.slice(0, 2)) await ready(s, id);
+    const count = events().filter(e => e.start).length;
+    const drafted = {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
+      stages: [{first: 0, end: 40, device: {}}]}, listen: '127.0.0.1:1', draft: {dflash2: model, depth: 3, device: {}}};
+    run = plan({serve: drafted});
+    await until(() => events().filter(e => e.start).length === count + 2, 'two more parts');
+    for (const {start: a} of events().filter(e => e.start).slice(count)) assert.equal(a.residual_only, false);
+    const written = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json')));
+    assert.equal(written.draft.strategy, 'dflash2');
+    assert.ok(written.remote.every(r => r.residual_only === false));
+    await run.line('answered,3');
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+
     // One worker disappears and comes back. The engine keeps running, and
     // uses the same links again.
     for (const id of ids.slice(0, 2)) await ready(s, id);
-    run = plan();
+    run = plan({network: undefined});
     await run.line('answered,3');
+    assert.deepEqual(run.log.filter(l => l.startsWith('moenet_way,')).sort(), ['moenet_way,' + ids[0] + ',local,Float32', 'moenet_way,' + ids[1] + ',internet,Int8'].sort());
+    assert.deepEqual(events().filter(e => e.start).slice(-2).map(e => e.start.network).sort(), ['lan', 'wan']);
     running[0].kill('SIGKILL');
     await running[0].done;
     await run.line('remote_lost,');
@@ -614,10 +635,26 @@ const cases = {
 
     // The other one stays away. A third worker takes its layers.
     for (const id of ids.slice(0, 2)) await ready(s, id);
-    run = plan({required: []});
+    run = plan({required: [], network: undefined});
     await run.line('answered,3');
     running[1].kill('SIGKILL');
     await running[1].done;
+    // The first one starts again, but its connection for notes never lasts.
+    // It was local before, and the next engine still uses that.
+    running[0].kill('SIGKILL');
+    await running[0].done;
+    running[0] = work(states[0], {args: allow(0)});
+    const first = member(states[0]);
+    let flaps = 0, flapping = true;
+    const flap = (async () => {
+      for (; flapping; await delay(5)) {
+        const t = await dial(s, 'moenet-tunnel/3', loginOptions(first)).catch(() => null);
+        if (!t) continue;
+        t.send({proof: loginProof(t, first), purpose: 'notes'});
+        if ((await t.next().catch(() => null))?.accepted) flaps++;
+        t.c.destroy();
+      }
+    })();
     running[2].kill('SIGTERM');
     await running[2].done;
     running[2] = work(states[2], {args: allow(2)});
@@ -625,6 +662,13 @@ const cases = {
     await answers(2);
     const last = run.log.filter(l => l.startsWith('moenet_range,')).slice(-2).map(l => l.split(',')[1]);
     assert.deepEqual(last.sort(), [ids[0], ids[2]].sort());
+    flapping = false;
+    await flap;
+    const part = run.log.filter(l => l.startsWith('moenet_range,' + ids[0])).at(-1).split(',');
+    const kept = events().filter(e => e.start).slice(-2).find(e => e.start.stage.first === +part[2]);
+    console.log('  ' + flaps + ' short connections for notes, then ' + kept.start.network);
+    assert.ok(flaps > 20);
+    assert.equal(kept.start.network, 'lan');
     // That engine had lost a worker, so it ended with an error. The session goes on.
     assert.match(run.log.join('\n'), /moenet_warning,the engine ended with an error/);
 
@@ -669,7 +713,8 @@ const cases = {
     await refused(await ask({}), /missing or full/);
     cards.cards[0].free = 12 * GiB;
     set();
-    const small = await ask({});
+    await refused(await ask({}), /missing or full/); // 17 layers don't fit, 5 do
+    const small = await ask({first: 32});
     await until(() => events().filter(e => e.start).length > before, 'the smaller part');
     small.p.stdin.end();
     assert.equal((await small.done).code, 0);
@@ -679,9 +724,37 @@ const cases = {
     await refused(await ask({}), /missing or full/);
     assert.equal(events().filter(e => e.start).length, before + 1);
 
+    // A part that can't fit is refused before the engine starts.
+    cards.cards[0].pci = '0000:00:00.0';
+    cards.cards[0].free = 4 * GiB;
+    set();
+    await refused(await ask({}), /missing or full/);
+    assert.equal(events().filter(e => e.start).length, before + 1);
+
+    // A fast worker with a good offer whose engine fails at every start.
+    for (const c of cards.cards) c.free = 32 * GiB;
+    cards.broken = 2;
+    set();
+    running[2].kill('SIGTERM');
+    assert.equal((await running[2].done).code, 0);
+    running[2] = work(states[2], {args: allow(2, {layer_ms: {prompt: 0.1, answer: 0.1}, states_mib: 64, chats_mib: 0})});
+    for (const id of ids) await ready(s, id);
+    const others = events().length;
+    run = plan({required: []});
+    await run.line('moenet_serving,');
+    const tried = events().slice(others).filter(e => e.start?.stage.device.index === 2);
+    assert.ok(tried.length >= 2 && tried.every(({start: a}) => a.states_mib === 64 && a.chats_mib === 0 && a.tile_rows === 512));
+    assert.match(run.log.join('\n'), new RegExp('moenet_doubt,' + ids[2] + ',its part failed twice,left out'));
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+    // If it has to take part, the reason names it.
+    const named = await plan({required: [ids[2]]}).done;
+    assert.equal(named.code, 1);
+    assert.match(named.log, new RegExp(`5 starts in a row failed, the last one: .*the part of worker ${ids[2]} failed`));
+
     // Sessions that can't work end with a reason.
     for (const [change, why] of [[{layers_mib: 2000}, /5 starts in a row/], [{engine: {file: process.execPath, sha256: '4'.repeat(64)}}, /missing or changed/],
-      [{serve: {remote: []}}, /must not contain/], [{network: 'x'}, /invalid network/], [{timeout_ms: 5}, /between 1000/]])
+      [{serve: {remote: []}}, /must not contain/], [{serve: {draft: {dflash2: '/missing'}}}, /drafter is missing/], [{network: 'x'}, /invalid network/], [{timeout_ms: 5}, /between 1000/]])
       assert.match((r = await plan(change).done).log + r.code, why);
     for (const w of running) w.kill('SIGTERM');
     for (const w of running) assert.equal((await w.done).code, 0);
@@ -733,6 +806,100 @@ const cases = {
     await s.stop();
     for (const c of open) c.destroy();
     await new Promise(r => proxy.close(r));
+  },
+
+  async 'local or internet, and bandwidth limits'() {
+    const e = engine('echo'), s = await serve(folder('server')), worker = folder('worker'), id = await enrol(s, worker);
+    const rules = (state, ...flags) => run('links', '--state', state, ...flags);
+    const seen = async () => {
+      let l;
+      await until(async () => (l = JSON.parse((await rules(s.state)).match(/^\[[^]*/m)[0]).find(l => l.id === id))?.agreed, 'no class');
+      return l;
+    };
+    // The program reads its rules when it starts.
+    let w = work(worker, e), here = s;
+    await ready(here, id);
+    const first = await seen();
+    // A very busy computer needs more than 5 ms. Then both say internet.
+    if (first.here === 'private-near' && first.there === 'private-near') assert.deepEqual([first.class, first.formats.prompt], ['local', 'float32']);
+    const both = async (reason, text) => {
+      const l = await seen(), log = new RegExp('^moenet_link,[0-9a-f]{32},' + text, 'i');
+      assert.deepEqual([l.class, l.there], [text.toLowerCase(), reason]);
+      await until(() => w.log.some(x => log.test(x)) && here.log.some(x => log.test(x)), 'the same class on both sides');
+      assert.ok(![...w.log, ...here.log].some(x => x.startsWith('moenet_link,') && x.includes('127.0')));
+    };
+    const again = async (state, ...flags) => {
+      await rules(state, ...flags);
+      w.kill('SIGTERM');
+      const r = await w.done;
+      assert.equal(r.code, 0, r.log);
+      await here.stop();
+      here = await serve(s.state, s.port);
+      w = work(worker, e);
+      await ready(here, id);
+    };
+    // The worker's owner says internet, and the coordinator can't change that.
+    await rules(s.state, '--local', id);
+    await again(worker, '--internet', 'all', '--internet-mbps', '50');
+    await both('peer', 'Internet');
+    assert.equal((await seen()).formats.answer, 'int8');
+    // The echo is limited, the way to the worker isn't.
+    const l = await link(here, id, e, {timeout_ms: 60_000}), all = Buffer.alloc(12_000_000, 7);
+    let n = 0, from, to;
+    await new Promise(done => {
+      l.p.stdout.on('data', b => {
+        // The first part fills buffers.
+        if (n < 2_000_000 && n + b.length >= 2_000_000) from = [performance.now(), n + b.length];
+        n += b.length;
+        to = [performance.now(), n];
+        if (n === all.length + greeting.length) done();
+      });
+      l.p.stdin.end(all);
+    });
+    assert.equal((await l.done).code, 0);
+    const payload = (to[1] - from[1]) * 8 / 1000 / (to[0] - from[0]), line = payload * (16384 + 22 + 52 * 12) / 16384;
+    console.log('  limit 50 Mbit/s: ' + payload.toFixed(1) + ' of payload, ' + line.toFixed(1) + ' on the line');
+    assert.ok(line < 52.5 && line > 35, line);
+    // A full budget doesn't hold up the end. At 1 Mbit/s the rest would take a minute.
+    const stop = async mbps => {
+      await again(worker, '--internet-mbps', mbps);
+      const l = await link(here, id, e, {timeout_ms: 60_000});
+      let n = 0;
+      l.p.stdout.on('data', b => { n += b.length; });
+      l.p.stdin.write(Buffer.alloc(8_000_000));
+      await until(() => n > greeting.length, 'an echo');
+      await delay(1000);
+      const t = performance.now();
+      w.kill('SIGTERM');
+      assert.equal((await l.done).code, 1);
+      const ms = performance.now() - t;
+      assert.equal((await w.done).code, 0);
+      w = work(worker, e);
+      await ready(here, id);
+      return ms;
+    };
+    const free = await stop('auto'), full = await stop('1');
+    console.log('  stopped after ' + full.toFixed(0) + ' ms with a full budget, ' + free.toFixed(0) + ' ms without a limit');
+    assert.ok(full < free + 300);
+    // Without the worker's rule the coordinator's counts.
+    await again(worker, '--internet', 'auto', '--internet-mbps', 'auto');
+    assert.equal((await seen()).class, 'local');
+    for (const bad of [['--internet-mbps', '0'], ['--local', 'x'], ['--internet', '10.0.0.0/40'], ['--color', 'red']])
+      assert.equal((await start('links', '--state', worker, ...bad).done).code, 1);
+    // A hostile worker: notes out of their order end the connection.
+    w.kill('SIGTERM');
+    await w.done;
+    const m = member(worker);
+    for (const bad of [{pong: 7}, {ping: 1}, {view: {class: 'local', reason: 'public-address'}}, {view: {class: 'local', reason: 'peer', note: 'x'}}]) {
+      const t = await dial(s, 'moenet-tunnel/3', loginOptions(m));
+      t.send({proof: loginProof(t, m), purpose: 'notes'});
+      assert.ok((await t.next()).accepted);
+      assert.deepEqual(await t.next(), {module: 'class', body: {ping: 0}});
+      t.send({module: 'class', body: bad});
+      await t.closed();
+    }
+    assert.equal((await here.list()).workers.length, 1);
+    await here.stop();
   },
 
   async 'a flood of handshakes slows nobody down'() {
@@ -1001,6 +1168,73 @@ const cases = {
     for (const dir of [a, b, c, d]) assert.ok(!existsSync(join(dir, 'private')));
     await s.stop();
   },
+  async 'model files keep to the upload limits'() {
+    const e = engine('echo'), worker = folder('worker'), models = folder('models');
+    let s = await serve(folder('server'));
+    const id = await enrol(s, worker);
+    mkdirSync(models);
+    writeFileSync(join(models, 'a.rad'), randomBytes(12_000_000));
+    const model = await run('layout', '--dir', models, '--files', 'a.rad');
+    const share = (...more) => run('share', '--state', s.state, '--dir', models, '--model', model, '--workers', 'all', ...more);
+    const give = (...more) => work(worker, e, '--share', models, '--share-model', model, ...more);
+    let n = 0;
+    const rate = async (state, ...more) => {
+      const r = await start('fetch', '--state', state, '--model', model, '--to', folder('to' + n++), ...more).done;
+      assert.equal(r.code, 0, r.log);
+      return Number(/a\.rad,complete,(\d+) Mbit/.exec(r.log)[1]);
+    };
+    const limited = (x, who) => {
+      console.log('  limit 40 Mbit/s, ' + who + ': ' + x + ' of payload');
+      assert.ok(x <= 42 && x > 15, x);
+    };
+    for (const bad of ['0', '1.5', '100001']) await assert.rejects(share('--max-mbps', bad), /Mbit/);
+    await share();
+    const free = await rate(worker);
+    assert.ok(free > 60, free);
+    await share('--max-mbps', '40');
+    limited(await rate(worker), 'the files of the coordinator');
+    let w = give('--share-max-mbps', '40');
+    await ready(s, id);
+    limited(await rate(s.state, '--worker', id), 'the files of the worker');
+    // The limits for the line count without any for files. They are read at the start.
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+    for (const state of [s.state, worker]) await run('links', '--state', state, '--internet', 'all', '--internet-mbps', '40');
+    s = await serve(s.state, s.port);
+    w = give();
+    await ready(s, id);
+    await share();
+    limited(await rate(worker), 'the line of the coordinator');
+    limited(await rate(s.state, '--worker', id), 'the line of the worker');
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+  },
+  /** Another 21 ms in each direction. The end of one direction must not end the other. */
+  async 'a session over a slow link ends in order'() {
+    const s = await serve(folder('far'));
+    const way = (a, b) => {
+      a.on('data', d => setTimeout(() => b.write(d), 21)).on('end', () => setTimeout(() => b.end(), 21));
+      a.on('error', () => b.destroy());
+    };
+    const relay = createServer({allowHalfOpen: true, noDelay: true}, c => {
+      const d = connect({port: s.port, host, allowHalfOpen: true, noDelay: true});
+      way(c, d);
+      way(d, c);
+    }).listen(0, host);
+    await new Promise(r => relay.once('listening', r));
+    const worker = folder('far-worker'), id = await enrol({...s, port: relay.address().port}, worker);
+    const e = engine('echo'), w = work(worker, e);
+    for (let i = 0; i < 5; i++) {
+      await ready(s, id);
+      await echo(s, id, e);
+    }
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+    relay.close();
+  },
 };
 
 try {
@@ -1008,7 +1242,8 @@ try {
     if (!name.includes(process.env.ONLY ?? '')) continue;
     const t = performance.now();
     const end = new AbortController();
-    const late = delay(200_000, null, {signal: end.signal}).then(() => assert.fail(name + ' takes too long'));
+    // The longest case takes 55 s on a quiet machine and 170 s on a full one.
+    const late = delay(400_000, null, {signal: end.signal}).then(() => assert.fail(name + ' takes too long'));
     late.catch(() => {});
     await Promise.race([test(), late]);
     end.abort();

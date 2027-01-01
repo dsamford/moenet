@@ -10,7 +10,7 @@ Give the stage exactly one helper:
 "helpers": [{"half_width": true, "blocks": {}, "device": {"backend": "hip", "path": "matrix", "index": 1, "...": "..."}}]
 ```
 
-The plan is refused for Flash, for other backends or paths, with a `transfer` setting, and together with column parallelism, expert shards, paged experts or border layers. Joined prefill, remote peers and DFlash2 taps are refused when the stage runs.
+The plan is refused for Flash, for other backends or paths, with a `transfer` setting, and together with column parallelism, expert shards, paged experts or border layers. `generate` and `serve` refuse a DFlash2 drafter, and remote blocks inside the stage, before they read any weights. Joined prefill is refused when the stage runs.
 
 `MOENET_FUSION` works in this layout for the routed reads, the expert input and, where the head count allows it, the recurrent output. The mixer update and the feed-forward read stay separate, because the update adds both cards' results first.
 
@@ -28,6 +28,30 @@ The encoded blocks of 32 weights are cut, never changed. Down projections leave 
 A block with a feed-forward part needs two exchanges. The experts read the residual before the mixer writes to it, so the first exchange carries the mixer output and the expert sum together. The second carries the shared or dense output. Blocks without a feed-forward part need one.
 
 The cards exchange through one page-locked host buffer. Kernels write and read it in place. An event pair orders both queues, without a CPU wait inside a batch. The buffer has two generations. The [Verus model](hip_fence_bounds.rs) covers their reuse, given events that HIP reports faithfully. No card accesses the other card's memory.
+
+With `halves` in `MOENET_GFX1201` each card also keeps its own half in its arena. It then fetches only the other half from the host buffer, and issues all those loads before it waits for the first one. A sum of two halves doesn't depend on their order, so the bits stay the same. It works with and without `fold`. Off by default.
+
+`fold`, also in `MOENET_GFX1201` and off by default, saves launches in batches of up to 16 rows. A kernel that produces the next product's input packs it itself, with the bits of `pack_codes`. It helps whole blocks per card as well.
+
+Both together, switched from batch to batch in one process on blocks 3–9, with equal output:
+
+| Rows per batch | Without, ms | Difference, ms | 95 % interval |
+|---:|---:|---:|---:|
+| 1 | 2.475 | −0.356 | −0.368 to −0.343 |
+| 4 | 3.901 | −0.216 | −0.224 to −0.205 |
+
+## MTP without second copies
+
+A drafter shares the last stage's card, and this layout leaves about 4 GB free there. Two options in the `draft` part of a request save card memory. They need the native MTP drafter on HIP and are off by default.
+
+| Option | Effect | Saves |
+|---|---|---:|
+| `host_embeddings` | keeps the drafter's embeddings in page-locked system memory, same bits | 1.61 GB |
+| `target_head` | scores guesses with the target's output matrix, can change which tokens are guessed | 0.86 GB |
+
+The target still decides every token.
+
+On two Radeon AI PRO R9700s with `fold`, `halves`, both options and three guesses, this layout gave 123 tok/s over 31 chat prompts. Whole blocks per card gave 96 tok/s with the drafter's own matrix. That is one start each on a busy host.
 
 ## Seven-block test
 

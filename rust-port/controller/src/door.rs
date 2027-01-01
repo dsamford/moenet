@@ -6,7 +6,7 @@ use crate::{
     rules::{Digest, Gate, Rate},
     state::Identity,
     tls::{self, Configs},
-    wire::{get, put, Answer, Enrol, Hello, Request, ENROL, STEP, STRANGER, TUNNEL},
+    wire::{get, put, Answer, Enrol, Hello, Request, ENROL, STEP, STRANGER, TUNNEL, UPGRADE},
     Result,
 };
 use rustls::{server::Acceptor, ServerConfig};
@@ -73,6 +73,11 @@ impl Sock {
         self.left = usize::MAX;
     }
 
+    /// This machine's address on this connection.
+    pub fn here(&self) -> Option<IpAddr> {
+        Some(self.tcp.as_ref()?.local_addr().ok()?.ip())
+    }
+
     pub fn move_here(&mut self) -> Result<()> {
         let tcp = self.tcp.take().ok_or("no socket")?.into_std()?;
         self.tcp = Some(TcpStream::from_std(tcp)?);
@@ -109,6 +114,8 @@ pub struct Orders {
     /// Until then somebody may ask to join.
     pub enrolment: Option<Instant>,
     pub configs: Configs,
+    /// For members of an older enrolment, with the pin that they know.
+    pub former: Option<(Arc<ServerConfig>, Digest)>,
 }
 
 pub struct Shared {
@@ -118,7 +125,7 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(id: &Identity) -> Result<Arc<Self>> {
-        let orders = Orders { members: HashMap::new(), enrolment: None, configs: tls::server(id)? };
+        let orders = Orders { members: HashMap::new(), enrolment: None, configs: tls::server(id)?, former: None };
         Ok(Arc::new(Self { orders: Mutex::new(orders), refused: AtomicU64::new(0) }))
     }
 
@@ -143,11 +150,14 @@ pub enum Arrival {
     /// rustls checked signature, authority and use of its certificate, and
     /// its dates as in `tls::Late`.
     Login { code: u128, identity: Digest, hello: Hello, tls: TlsStream<Sock> },
+    /// A member of the older enrolment proved the certificate with the digest
+    /// `shown`, and asks for a place for its new key.
+    Move { shown: Digest, request: Request, spki: Vec<u8>, tls: TlsStream<Sock> },
 }
 
 enum Greeted {
     Enrol { request: Request, spki: Vec<u8>, tls: TlsStream<Sock> },
-    Login(Arrival),
+    Member(Arrival),
 }
 
 /// Lines that strangers may cause in one minute. Nobody can fill the disk,
@@ -306,7 +316,7 @@ async fn accept(door: Here, listener: TcpListener, arrivals: mpsc::Sender<(Arriv
             // What waits from here on has other limits.
             drop(seat);
             match greeted {
-                Ok(Greeted::Login(a)) => drop(arrivals.send((a, from)).await),
+                Ok(Greeted::Member(a)) => drop(arrivals.send((a, from)).await),
                 Ok(Greeted::Enrol { request, spki, tls }) => {
                     let (go, decision) = oneshot::channel();
                     if arrivals.send((Arrival::Enrol { request, spki, go }, from)).await.is_ok() {
@@ -347,10 +357,11 @@ async fn greet(door: &Here, tcp: TcpStream, ip: IpAddr, member: bool) -> Result<
     tcp.set_nodelay(true)?;
     let hello = LazyConfigAcceptor::new(Acceptor::default(), Sock { tcp: Some(tcp), left: FIRST });
     let hello = timeout(HELLO, hello).await.map_err(|_| "silent")?.map_err(|_| "no moenet handshake")?;
-    let enrols = hello.client_hello().alpn().is_some_and(|mut all| all.any(|p| p == ENROL));
+    let asks = |what| hello.client_hello().alpn().is_some_and(|mut all| all.any(|p| p == what));
+    let (enrols, moves) = (asks(ENROL), asks(UPGRADE));
     let cfg = {
         let mut d = door.borrow_mut();
-        let cfg = choose(&d.shared.orders(), enrols)?;
+        let cfg = choose(&d.shared.orders(), enrols, moves)?;
         if !d.may_shake(ip, member) {
             return Err("too many handshakes".into());
         }
@@ -373,7 +384,17 @@ async fn greet(door: &Here, tcp: TcpStream, ip: IpAddr, member: bool) -> Result<
                 crypto::has_role(leaf, Role::Worker)?;
                 let identity = crypto::identity(leaf)?;
                 let hello = get(&mut tls, STRANGER).await?;
-                Greeted::Login(Arrival::Login { code: identity.hi, identity, hello, tls })
+                Greeted::Member(Arrival::Login { code: identity.hi, identity, hello, tls })
+            }
+            Some(UPGRADE) => {
+                let leaf = c.peer_certificates().and_then(|c| c.first()).ok_or("no certificate")?;
+                let shown = crypto::sha(leaf);
+                let asked: Box<Enrol> = Box::new(get(&mut tls, STRANGER).await?);
+                let (spki, digest) = (asked.request.check()?, asked.request.digest()?);
+                let signature = crypto::from_base64(&asked.signature, crypto::SIGNATURE)?;
+                let pin = door.borrow().shared.orders().former.as_ref().map(|f| f.1);
+                crypto::check_move(&spki, tls.get_ref().1, pin.ok_or("upgrades have ended")?, shown, digest, &signature)?;
+                Greeted::Member(Arrival::Move { shown, request: asked.request, spki, tls })
             }
             _ => return Err("no moenet protocol".into()),
         })
@@ -381,7 +402,11 @@ async fn greet(door: &Here, tcp: TcpStream, ip: IpAddr, member: bool) -> Result<
     timeout(STEP, rest).await.map_err(|_| "slow login")?
 }
 
-fn choose(o: &Orders, enrols: bool) -> Result<Arc<ServerConfig>> {
+fn choose(o: &Orders, enrols: bool, moves: bool) -> Result<Arc<ServerConfig>> {
+    // Without one, the usual config ends the handshake with a clear no.
+    if let Some((cfg, _)) = o.former.as_ref().filter(|_| moves && !enrols) {
+        return Ok(cfg.clone());
+    }
     match o.enrolment {
         Some(end) if enrols && Instant::now() < end => Ok(o.configs.enrol.clone()),
         _ if enrols => Err("enrolment is closed".into()),

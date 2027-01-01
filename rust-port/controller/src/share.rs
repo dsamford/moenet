@@ -5,8 +5,11 @@
 //! with their SHA-256, and the one who asks names a file's digest and the
 //! number of a block. That says enough for asking several givers later.
 use crate::{
+    class::MBPS,
     client::{login, meanwhile, refused},
-    crypto, link,
+    crypto,
+    limit::{Budget, Limited},
+    link,
     modules::{Desk, Here},
     platform,
     rules::{pause, Digest},
@@ -14,7 +17,7 @@ use crate::{
     share_files::{missing, model, verify, Folder, Incoming, Layout},
     share_rules::WINDOW,
     state::{self, Credentials, Enrolment},
-    wire::{self, put, Address, Purpose, MEMBER},
+    wire::{self, put, Address, Purpose},
     Final, Result,
 };
 use serde::{Deserialize, Serialize};
@@ -45,6 +48,9 @@ const VERSION: u32 = 1;
 const COME: Duration = Duration::from_secs(30);
 /// Both sides give a sign of life every 5 s, also during a pause.
 const SILENT: Duration = Duration::from_secs(30);
+/// Of a block, in one message. With its length it is one TLS record, and one
+/// step of a limit. So many transfers can share a low one.
+const PIECE: usize = (16 << 10) - 4;
 const LOOK: Duration = Duration::from_secs(1);
 
 const TAKEN: &str = "files are on their way between these two already";
@@ -56,7 +62,7 @@ const LATE: &str = "the worker didn't open its connection";
 enum Ask {
     /// First: which model. Answer: `Opened`, then the list itself.
     Open { version: u32, model: String },
-    /// Answer: `Block`, then its bytes in messages of 64 KiB.
+    /// Answer: `Block`, then its bytes in messages of any length.
     Block { file: String, index: u64 },
     /// Wait before the next block, or go on.
     Hold { on: bool },
@@ -110,8 +116,9 @@ pub struct Options {
     pub dir: PathBuf,
     pub model: String,
     pub parts: String,
-    /// Upload limit for files in Mbit/s, for all connections together.
-    pub mbps: Option<f64>,
+    /// Upload limit for files in Mbit/s, for all connections together. The
+    /// limits for the line count as well.
+    pub mbps: Option<u32>,
     /// Also while this side runs a session.
     pub during: bool,
 }
@@ -119,16 +126,17 @@ pub struct Options {
 pub struct Shared {
     folder: Folder,
     during: bool,
+    budget: Arc<Budget>,
 }
 
 impl Shared {
     pub fn open(o: &Options) -> Result<Self> {
-        if o.mbps.is_some_and(|m| !(1.0..=100_000.).contains(&m)) {
+        if o.mbps.is_some_and(|m| !MBPS.contains(&m)) {
             return Err(Final("expected a limit between 1 and 100000 Mbit/s".into()).into());
         }
         let folder = Folder::open(&o.dir, model(&o.model)?, &o.parts)?;
         eprintln!("moenet_sharing,{},{} files", crypto::text(folder.layout.sha256), folder.has().len());
-        Ok(Self { folder, during: o.during })
+        Ok(Self { folder, during: o.during, budget: Arc::new(Budget::new(o.mbps)) })
     }
 }
 
@@ -171,6 +179,7 @@ async fn give<R: AsyncRead + Unpin>(
             return Ok(());
         }
     };
+    let mut w = Limited::new(w, shared.budget.clone());
     let folder = &shared.folder;
     put(&mut w, &Opened { files: folder.has(), refused: None }).await?;
     wire::frame(&mut w, folder.layout.text.as_bytes()).await?;
@@ -208,7 +217,7 @@ async fn give<R: AsyncRead + Unpin>(
                 }
             };
             put(&mut w, &Block { sha256: Some(crypto::text(sha256)) }).await?;
-            for piece in b.chunks(MEMBER as usize) {
+            for piece in b.chunks(PIECE) {
                 wire::frame(&mut w, piece).await?;
             }
         }
@@ -484,6 +493,7 @@ pub async fn asked(
     busy: impl Fn() -> bool,
 ) -> Result<()> {
     let (r, w) = io::split(s);
+    let w = Limited::new(w, desk.links.line(code));
     let Some((_place, ended)) = enter(&desk, code, true) else {
         return give(r, w, Err(Why::Busy), &busy).await;
     };
@@ -556,7 +566,7 @@ pub fn stop(desk: &Desk) {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
 enum Order {
-    Share { dir: PathBuf, model: String, parts: String, mbps: Option<f64>, during: bool, workers: String },
+    Share { dir: PathBuf, model: String, parts: String, mbps: Option<u32>, during: bool, workers: String },
     Unshare {},
 }
 
@@ -626,7 +636,7 @@ pub fn answer(here: &Here, body: Value) -> Result<()> {
         here.send(NAME, json!(Say::NotShared {}));
         return Ok(());
     };
-    let (state, server, pin) = (f.state.clone(), f.server.clone(), f.pin);
+    let (state, server, pin, line) = (f.state.clone(), f.server.clone(), f.pin, here.line.clone());
     let task = tokio::spawn(async move {
         let result = async {
             let c = Credentials::load(&state)?;
@@ -634,7 +644,7 @@ pub fn answer(here: &Here, body: Value) -> Result<()> {
             let tls = login(&server, pin, &c, Purpose::Serve).await?.map_err(refused)?;
             eprintln!("moenet_files,the coordinator's owner asks for files");
             let (r, w) = io::split(tls);
-            give(r, w, Ok(shared), &|| in_session(&state)).await
+            give(r, Limited::new(w, line), Ok(shared), &|| in_session(&state)).await
         };
         match result.await {
             Ok(()) => eprintln!("moenet_files,done"),

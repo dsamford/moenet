@@ -296,7 +296,6 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
         dummy,
         s,
         matrix,
-        #[cfg(feature = "qualification")]
         taps: None,
         ggml: false,
         dispatches: 0,

@@ -1,6 +1,7 @@
 //! Local speculative coordination for the qualification generator. The
 //! target owns every emitted decision, including corrections and EOG.
 use super::*;
+use crate::private::Private;
 pub(crate) type Tap = (usize, usize, Vec<f32>);
 pub(crate) const BLOCKS: [usize; 4] = [3, 12, 22, 32];
 
@@ -14,6 +15,13 @@ pub(crate) struct Options {
     #[serde(default)]
     draft_head: Option<PathBuf>,
     dflash2: Option<PathBuf>,
+    /// Keep MTP's token embeddings in page-locked system memory (HIP).
+    #[serde(default)]
+    host_embeddings: bool,
+    /// Let MTP score its guesses with the target's output matrix, which must
+    /// be complete on the same HIP card.
+    #[serde(default)]
+    target_head: bool,
     device: Card,
     depth: u32,
     /// The authenticated MTP file, from the first check until it is loaded.
@@ -32,9 +40,40 @@ pub(crate) struct Coordinator {
     rounds: usize,
     rollback: usize,
     nanos: u64,
+    /// First prompt row that the drafter holds, after `skip`.
+    since: usize,
 }
 
+/// A drafter's side of a saved position.
+pub(crate) struct Saved {
+    pos: u32,
+    since: usize,
+    data: Private<u8>,
+}
+impl Saved {
+    pub(crate) fn bytes(&self) -> usize {
+        self.data.len()
+    }
+    /// Whether the drafter has every row it needs for the first proposal
+    /// after a prompt of `total` rows. DFlash2 reads the newest 2,048 rows,
+    /// MTP never skips one.
+    pub(crate) fn covers(&self, total: usize) -> bool {
+        total.saturating_sub(WINDOW) >= self.since
+    }
+}
+/// Confirmed rows that DFlash2 attends to.
+const WINDOW: usize = 2048;
+
 impl Options {
+    /// Whether this is a DFlash2 drafter, which reads hidden rows of the
+    /// target. Known from the request alone, as `Plan::select` decides it.
+    pub(crate) fn taps_target(&self) -> bool {
+        match self.strategy {
+            Strategy::Auto => self.dflash2.is_some(),
+            strategy => strategy == Strategy::Dflash2,
+        }
+    }
+
     /// Prompt rows the draft takes at once for a target tile. A wider tile
     /// reaches it in strips, so its buffers stay at 256 rows.
     fn strip(&self, family: Family, tile: u32) -> Option<u32> {
@@ -62,6 +101,8 @@ impl Options {
             checkpoint: self.checkpoint.clone(),
             inside: !named && matches!(files, [f] if f.has_drafters()),
             draft_head: self.draft_head.clone(),
+            host_embeddings: self.host_embeddings,
+            target_head: self.target_head,
             dflash2: self.dflash2.clone().map(|checkpoint| dflash::Model {
                 checkpoint,
                 target: vec![],
@@ -146,6 +187,7 @@ impl Coordinator {
         family: Family,
         files: &mut [Gguf],
         stages: &mut [Segment],
+        head: &Matrix,
         capacity: usize,
         tile: u32,
     ) -> Result<Self> {
@@ -161,7 +203,12 @@ impl Coordinator {
                 Some(file) => file,
                 None => mtp(family, &p, &p.checkpoint, files)?,
             };
-            let session = Session::load(family, &p, &mut file, Engine::open)?;
+            let lent = match (p.target_head, stages.last_mut()) {
+                (false, _) => None,
+                (true, Some(s)) => Some((&mut s.ctx, head)),
+                (true, None) => return Err("target_head needs a local last stage".into()),
+            };
+            let session = Session::load_beside(family, &p, &mut file, lent, Engine::open)?;
             eprintln!(
                 "draft_selected,{:?},features,{}",
                 p.strategy,
@@ -179,6 +226,7 @@ impl Coordinator {
             rounds: 0,
             rollback: 0,
             nanos: 0,
+            since: 0,
         })
     }
 
@@ -186,7 +234,7 @@ impl Coordinator {
     /// its 2,048 newest confirmed rows, earlier ones are overwritten unread.
     /// MTP keeps the whole history and has no such shortcut.
     pub(crate) fn window(&self) -> Option<usize> {
-        matches!(self.active, Active::Dflash(_)).then_some(2048)
+        matches!(self.active, Active::Dflash(_)).then_some(WINDOW)
     }
 
     /// Start at `pos` without the rows before it. The caller then commits
@@ -199,14 +247,89 @@ impl Coordinator {
         let Active::Dflash(s) = &mut self.active else {
             return Err("this drafter needs every prompt row".into());
         };
-        if s.pos != 0 || s.proposal.is_some() {
-            return Err("only an unused drafter can skip prompt rows".into());
+        let to = u32::try_from(pos).map_err(|_| "position overflow")?;
+        if to < s.pos || s.proposal.is_some() {
+            return Err("a drafter can skip prompt rows only before a proposal".into());
         }
-        s.pos = u32::try_from(pos).map_err(|_| "position overflow")?;
+        if to > s.pos {
+            (s.pos, self.since) = (to, pos);
+        }
         for stage in stages {
             stage.ctx.taps = Some(vec![]);
         }
         Ok(())
+    }
+
+    /// Forget the last request: no rows, no counts.
+    pub(crate) fn reset(&mut self) -> Result<()> {
+        match &mut self.active {
+            Active::Mtp(s) => s.restore(0, &vec![0; s.config.width * 4])?,
+            Active::Dflash(s) => s.restore(0, &[])?,
+        }
+        self.since = 0;
+        self.start();
+        Ok(())
+    }
+    /// Collect the target's readouts from the next tile on, if DFlash2 needs
+    /// them. An overlapped prompt that was cancelled leaves them off.
+    pub(crate) fn listen(&self, stages: &mut [Segment]) {
+        if matches!(self.active, Active::Dflash(_)) {
+            for stage in stages {
+                stage.ctx.taps = Some(vec![]);
+            }
+        }
+    }
+    fn start(&mut self) {
+        (self.guesses, self.accepted, self.rounds) = (0, 0, 0);
+        (self.rollback, self.nanos) = (0, 0);
+    }
+
+    /// Copy what the drafter needs to continue at `pos`. DFlash2 may be
+    /// behind the target while prompt tiles overlap. It then has no rows, and
+    /// `covers` asks for a full window after `pos`.
+    pub(crate) fn save(&mut self, pos: usize) -> Result<Saved> {
+        let at = u32::try_from(pos).map_err(|_| "position overflow")?;
+        let behind = self.active.cursor().0 != at;
+        let (since, data) = match &mut self.active {
+            Active::Dflash(_) if behind => (pos, vec![]),
+            _ if behind => return Err("the drafter is not at the saved position".into()),
+            Active::Mtp(s) => (0, s.save()?),
+            Active::Dflash(s) => (self.since, s.save()?),
+        };
+        Ok(Saved {
+            pos: at,
+            since,
+            data: data.into(),
+        })
+    }
+    pub(crate) fn restore(&mut self, saved: &Saved) -> Result<()> {
+        match &mut self.active {
+            Active::Mtp(s) => s.restore(saved.pos, &saved.data)?,
+            Active::Dflash(s) => s.restore(saved.pos, &saved.data)?,
+        }
+        self.since = saved.since;
+        self.start();
+        Ok(())
+    }
+
+    /// Bytes of one K/V row. DFlash2 has its last rows in every saved state.
+    pub(crate) fn row_bytes(&self) -> usize {
+        match &self.active {
+            Active::Mtp(_) => checkpoint::ROW_BYTES,
+            Active::Dflash(_) => 0,
+        }
+    }
+    pub(crate) fn read_rows(&mut self, at: usize, rows: usize) -> Result<Private<u8>> {
+        match &mut self.active {
+            Active::Mtp(s) => s.read_rows(at, rows),
+            Active::Dflash(_) => Ok(Private::default()),
+        }
+    }
+    pub(crate) fn write_rows(&mut self, at: usize, rows: usize, data: &[u8]) -> Result<()> {
+        match &mut self.active {
+            Active::Mtp(s) => s.write_rows(at, rows, data),
+            Active::Dflash(_) => Ok(()),
+        }
     }
 
     /// Called with exactly the prefix retained by every target stage.
@@ -238,7 +361,13 @@ impl Coordinator {
             let parts = stages
                 .iter_mut()
                 .flat_map(|s| s.ctx.taps.iter_mut().flat_map(|v| v.drain(..)));
-            combine(parts, pos as usize, tokens.len(), &last)?
+            if generate::answer::shortened() {
+                // The target ends before the later taps. Any state will do.
+                drop(parts);
+                last.chunks_exact(3072).flat_map(|x| x.repeat(5)).collect()
+            } else {
+                combine(parts, pos as usize, tokens.len(), &last)?
+            }
         } else {
             last
         };

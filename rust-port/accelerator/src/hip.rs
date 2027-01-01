@@ -242,12 +242,16 @@ pub(super) struct Host {
 // https://rocm.docs.amd.com/projects/HIP/en/latest/how-to/hip_runtime_api/memory_management/coherence_control.html
 const SHARED: u32 = 0x4000_0003;
 
-// Host memory in the buffer lists of two devices. Each Host lets go after
-// its own streams are idle. The last one frees it.
+// Host memory in the buffer lists of one or two devices, or weights on the
+// card that a second Host of the same device uses too. Each Host lets go
+// after its own streams are idle. The last one frees it. `peer` is the other
+// device's queue, or the own one if there is no other device.
 struct Shared {
     id: usize,
     memory: Rc<Ptr>,
     peer: Rc<Queue>,
+    /// Weights on the card, used by two queues of this device.
+    lent: bool,
 }
 
 fn enable_access(access: i32, enable: impl FnOnce() -> i32) -> Result<bool> {
@@ -457,8 +461,12 @@ impl Host {
             }
             while let Some(shared) = self.shared.pop() {
                 if let Some(ptr) = Rc::into_inner(shared.memory) {
-                    self.api
-                        .check("free shared host memory", (self.api.host_free)(ptr))?;
+                    if shared.lent {
+                        self.api.check("free lent weights", (self.api.free)(ptr))?;
+                    } else {
+                        self.api
+                            .check("free shared host memory", (self.api.host_free)(ptr))?;
+                    }
                 }
             }
             if !self.verifier.status.is_null() {
@@ -515,17 +523,35 @@ impl Host {
         self.peer_access.insert(source, enabled);
         Ok(enabled)
     }
+    /// Zeroed, page-locked pages without an owner yet.
+    fn host_memory(&self, bytes: usize) -> Result<Ptr> {
+        self.select()?;
+        let mut memory = null_mut();
+        // SAFETY: valid output pointer. The new pages have no other user, so
+        // the CPU can clear them before any device learns the address.
+        unsafe {
+            self.api.check(
+                "allocate shared host memory",
+                (self.api.host_alloc)(&mut memory, bytes, SHARED),
+            )?;
+            if memory.is_null() {
+                return Err("HIP returned no shared host memory".into());
+            }
+            memory.cast::<u8>().write_bytes(0, bytes);
+        }
+        Ok(memory)
+    }
     fn is_shared(&self, id: usize) -> bool {
         self.shared.iter().any(|s| s.id == id)
     }
     // Address of a shared buffer after every stream that can use it is idle.
     fn shared_at(&mut self, id: usize) -> Result<Option<Ptr>> {
-        let Some(shared) = self.shared.iter().find(|s| s.id == id) else {
+        let Some(shared) = self.shared.iter().find(|s| s.id == id && !s.lent) else {
             return Ok(None);
         };
         // A drain forgets its links, and the peer can have launched since.
         // After the peer let go, its stream no longer exists.
-        if Rc::strong_count(&shared.memory) > 1 {
+        if Rc::strong_count(&shared.memory) > 1 && !Rc::ptr_eq(&shared.peer, &self.queue) {
             self.queue.link(&shared.peer);
         }
         let memory = *shared.memory;
@@ -628,6 +654,53 @@ impl Driver for Host {
         self.read_check(check)?;
         Ok(true)
     }
+    fn host_buffer(&mut self, bytes: usize) -> Result<bool> {
+        let _guard = self.watch.arm();
+        self.queue.ready()?;
+        let memory = Rc::new(self.host_memory(bytes)?);
+        self.shared.push(Shared {
+            id: self.allocations.len(),
+            memory: Rc::clone(&memory),
+            peer: Rc::clone(&self.queue),
+            lent: false,
+        });
+        self.allocations.push(*memory);
+        Ok(true)
+    }
+    fn lend(&mut self, id: usize, other: &mut dyn Driver) -> Result<bool> {
+        let Some(other) = (other as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return Ok(false);
+        };
+        if self.ordinal != other.ordinal || Rc::ptr_eq(&self.queue, &other.queue) {
+            return Ok(false);
+        }
+        let _guard = self.watch.arm();
+        other.queue.ready()?;
+        // The upload may still unpack on this queue. Nobody writes later.
+        self.finish()?;
+        let memory = match self.shared.iter().find(|s| s.id == id) {
+            Some(s) if s.lent => Rc::clone(&s.memory),
+            Some(_) => return Ok(false),
+            None => {
+                let memory = Rc::new(self.allocations[id]);
+                self.shared.push(Shared {
+                    id,
+                    memory: Rc::clone(&memory),
+                    peer: Rc::clone(&other.queue),
+                    lent: true,
+                });
+                memory
+            }
+        };
+        other.shared.push(Shared {
+            id: other.allocations.len(),
+            memory: Rc::clone(&memory),
+            peer: Rc::clone(&self.queue),
+            lent: true,
+        });
+        other.allocations.push(*memory);
+        Ok(true)
+    }
     fn shared_host(&mut self, other: &mut dyn Driver, bytes: usize) -> Result<bool> {
         let Some(other) = (other as &mut dyn std::any::Any).downcast_mut::<Self>() else {
             return Ok(false);
@@ -637,27 +710,14 @@ impl Driver for Host {
         }
         let _guard = self.watch.arm();
         other.queue.ready()?;
-        self.select()?;
-        let mut memory = null_mut();
-        // SAFETY: valid output pointer. The new pages have no other user, so
-        // the CPU can clear them before either device learns the address.
-        unsafe {
-            self.api.check(
-                "allocate shared host memory",
-                (self.api.host_alloc)(&mut memory, bytes, SHARED),
-            )?;
-            if memory.is_null() {
-                return Err("HIP returned no shared host memory".into());
-            }
-            memory.cast::<u8>().write_bytes(0, bytes);
-        }
-        let memory = Rc::new(memory);
+        let memory = Rc::new(self.host_memory(bytes)?);
         let queues = [Rc::clone(&other.queue), Rc::clone(&self.queue)];
         for (host, peer) in [self, other].into_iter().zip(queues) {
             host.shared.push(Shared {
                 id: host.allocations.len(),
                 memory: Rc::clone(&memory),
                 peer,
+                lent: false,
             });
             host.allocations.push(*memory);
         }
@@ -752,6 +812,9 @@ impl Driver for Host {
     }
     fn write(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
         let _guard = self.watch.arm();
+        if self.shared.iter().any(|s| s.id == id && s.lent) {
+            return Err("lent weights cannot change".into());
+        }
         if let Some(memory) = self.shared_at(id)? {
             // SAFETY: checked region of live host memory, all users idle.
             unsafe {

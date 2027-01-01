@@ -1,6 +1,8 @@
 //! Which bytes of a model file a block is, how many blocks are on their way,
 //! and when a received file is complete. The controller runs exactly these
 //! functions. Hashing, files and sockets are outside the proof.
+// Verus wants these forms.
+#![allow(clippy::assign_op_pattern, clippy::manual_div_ceil)]
 use vstd::prelude::*;
 
 verus! {
@@ -136,6 +138,7 @@ impl Progress {
 
 } // verus!
 
+#[allow(dead_code)]
 pub fn check() {
     for bytes in [0, 1, BLOCK - 1, BLOCK, BLOCK + 1, 3 * BLOCK, 9 * BLOCK + 7, LARGEST - 1, LARGEST] {
         let n = blocks(bytes);

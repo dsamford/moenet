@@ -4,7 +4,7 @@ This is the independent Rust `moenet-gpu` worker at `b29265ecdd7b9a0e8cfca670478
 
 ## Selecting a card
 
-Set the Rust plan's device or helper `path` to `auto` to select the qualified integer matrix path when available. Missing paths retain `direct`. Explicit `matrix` rejects an unavailable pipeline. There is no CPU fallback for a failed GPU launch. `probe BACKEND ORDINAL` reports the architecture, base matrix layout and automatic policy. A probe describes capabilities. Check the actual kernel and launch counts on a real input before crediting a matrix result.
+Set the Rust plan's device or helper `path` to `auto`, or leave it out, to select the qualified integer matrix path when available. The log line `device_path` names the result. Explicit `matrix` rejects an unavailable pipeline. There is no CPU fallback for a failed GPU launch. `probe BACKEND ORDINAL` reports the architecture, base matrix layout and automatic policy. A probe describes capabilities. Check the actual kernel and launch counts on a real input before crediting a matrix result.
 
 | GPU or ISA | Native path for MXFP4 and Q8_0 | Driver and build evidence |
 | --- | --- | --- |

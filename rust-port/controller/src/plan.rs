@@ -1,6 +1,7 @@
 //! Which worker gets which layers. The search is the engine library's. Its
 //! result is checked by proven rules, and memory again by each engine.
 use crate::{
+    class::{self, Way},
     offer::{block, Speed},
     session_rules::{complete, Part},
     Result,
@@ -13,11 +14,6 @@ use serde::{Deserialize, Serialize};
 
 /// Most workers in one chain.
 const MOST: usize = 8;
-/// Estimates for the calibrated MXFP4 file, from sessions in mainline: bytes
-/// of a layer, of one context position in an attention block, and per card.
-const LAYER: u64 = 1_717_986_918;
-const POSITION: u64 = 1280;
-const CARD: u64 = 1 << 30;
 
 /// Measured between the coordinator and one worker.
 #[derive(Clone, Copy, Serialize, Deserialize, Debug)]
@@ -28,16 +24,17 @@ pub struct Link {
     pub down_mbps: f64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Card {
-    /// For the routed layers.
-    pub budget: u64,
+    /// For each layer, where the longest range from there ends that fits.
+    pub ends: Vec<usize>,
     pub speed: Speed,
 }
 
 pub struct Remote {
     pub card: Card,
     pub link: Link,
+    pub way: Way,
     pub required: bool,
 }
 
@@ -55,24 +52,21 @@ pub struct Plan {
     pub batch_ms: f64,
 }
 
-pub fn need(first: usize, end: usize, capacity: u32) -> u64 {
-    let attention = [3, 7, 12, 17, 22, 27, 32, 36];
-    let of = &Family::Nano.routed()[first..end];
-    let states = of.iter().filter(|b| attention.contains(b)).count() as u64;
-    of.len() as u64 * LAYER + states * POSITION * u64::from(capacity) + CARD
-}
-
 /// The same input gives the same plan.
-pub fn choose(local: Card, remotes: &[Remote], capacity: u32, wan: bool) -> Result<Plan> {
-    let format = if wan { Format::Int8 } else { Format::Float32 };
-    let formats = Formats { prefill: format, decode: format };
-    let card = |id: u32| if id == 0 { local } else { remotes[id as usize - 1].card };
+pub fn choose(local: &Card, remotes: &[Remote]) -> Result<Plan> {
+    let card = |id: u32| if id == 0 { local } else { &remotes[id as usize - 1].card };
+    let most = |c: &Card, first: usize| c.ends.get(first).copied().unwrap_or(0);
     let mut links = vec![];
     let mut machines = vec![];
     let mut required = vec![];
     for (id, r) in (1..).zip(remotes) {
         let Link { rtt_ms, up_mbps, down_mbps } = r.link;
-        links.push(Endpoint { id, local: !wan, rtt_ms, up_mbps, down_mbps, formats });
+        let format = match r.way.format {
+            class::Format::Int8 => Format::Int8,
+            class::Format::Float32 => Format::Float32,
+        };
+        let formats = Formats { prefill: format, decode: format };
+        links.push(Endpoint { id, local: r.way.local, rtt_ms, up_mbps, down_mbps, formats });
         machines.push(Machine { id, cards: 1, tail: false });
         if r.required {
             required.push(id);
@@ -91,8 +85,9 @@ pub fn choose(local: Card, remotes: &[Remote], capacity: u32, wan: bool) -> Resu
         let (c, n) = (card(id), r.len() as f64);
         let prefill_ms = n * c.speed.prompt;
         Some(Quote {
-            need: need(r.start, r.end, capacity),
-            budget: c.budget,
+            // Only whether it fits. The engine has compared the bytes.
+            need: r.end as u64,
+            budget: most(c, r.start) as u64,
             fetch: 0,
             cost: Cost { decode_ms: n * c.speed.answer, prefill_ms, service_ms: prefill_ms },
         })
@@ -104,7 +99,7 @@ pub fn choose(local: Card, remotes: &[Remote], capacity: u32, wan: bool) -> Resu
     let mut at = 0;
     for (id, n) in std::iter::once(0).chain(chain.route.iter().copied()).zip(&chain.counts) {
         let end = at + n;
-        let part = Part { first: at, end, need: need(at, end, capacity), budget: card(id).budget };
+        let part = Part { first: at, end, most: most(card(id), at) };
         parts.push((id, part));
         at = end;
     }

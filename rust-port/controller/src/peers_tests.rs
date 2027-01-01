@@ -152,7 +152,7 @@ async fn an_end_waits_for_the_worker() {
     gone(&desk, 2);
     for _ in 0..2 {
         // Also a second time, because the first connection may have died.
-        let mut place = desk.clone().enter(1);
+        let mut place = desk.clone().enter(1, crate::class::Ends::default()).unwrap();
         let note = place.next().await.unwrap();
         assert_eq!(note.body, json!({"op": "end", "session": crypto::code_text(S), "peer": crypto::code_text(2)}));
     }

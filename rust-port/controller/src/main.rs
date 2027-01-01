@@ -2,10 +2,15 @@
 
 //! moenet's network controller. Workers dial out, the coordinator has the one
 //! open port, and its owner decides who joins. See README.md.
+mod class;
+#[path = "../../class_bounds.rs"]
+mod class_rules;
 mod client;
 mod crypto;
 mod door;
 mod farewell;
+mod former;
+mod limit;
 mod link;
 mod modules;
 mod offer;
@@ -49,7 +54,7 @@ impl std::error::Error for Final {}
 
 const USAGE: &str = "\
 On the coordinator:
-  moenet-net serve   --state DIR --listen IP:PORT
+  moenet-net serve   --state DIR --listen IP:PORT [--upgrade no]
   moenet-net enrol   --state DIR [--minutes 10]
   moenet-net list    --state DIR
   moenet-net approve --state DIR --worker CODE
@@ -62,6 +67,7 @@ On the coordinator:
   moenet-net share   --state DIR --dir DIR --model MODEL --workers all|CODE,... [--parts PARTS] [--max-mbps N] [--during-sessions yes]
     lets these workers fetch these files until the coordinator stops, or until
   moenet-net unshare --state DIR
+  moenet-net links   --state DIR      (also on a worker, and to change the owner's rules)
 On a worker:
   moenet-net join --state DIR --server HOST:PORT --pin SHA256 [--name NAME] [--devices Vulkan0,Vulkan1]
   moenet-net work --state DIR --exe FILE --exe-sha256 SHA256 --plan FILE --plan-sha256 SHA256 [--once yes]
@@ -112,7 +118,7 @@ impl Flags {
             model: self.take(&name("model"))?,
             parts: self.take(&name("parts")).unwrap_or_else(|_| "all".into()),
             mbps: match self.take(&name("max-mbps")) {
-                Ok(n) => Some(n.parse().map_err(|_| "expected a number of Mbit/s")?),
+                Ok(n) => Some(n.parse().map_err(|_| "expected a whole number of Mbit/s")?),
                 Err(_) => None,
             },
             during: self.yes(&name("during-sessions")),
@@ -149,11 +155,16 @@ async fn run(args: Vec<String>) -> Result<()> {
     };
     match command.as_str() {
         "serve" => {
-            let mut f = Flags::parse(rest, &["state", "listen"])?;
+            let mut f = Flags::parse(rest, &["state", "listen", "upgrade"])?;
             let options = server::Options {
                 state: f.path("state")?,
                 listen: f.address("listen")?,
                 ttl: Duration::from_secs(300),
+                upgrade: match f.0.remove("upgrade").as_deref() {
+                    Some("no") => false,
+                    Some("yes") | None => true,
+                    _ => return Err(USAGE.into()),
+                },
             };
             server::serve(options, |_| ()).await
         }
@@ -186,6 +197,18 @@ async fn run(args: Vec<String>) -> Result<()> {
             let message = json!({"command": "module", "module": farewell::NAME, "body": {"id": f.take("worker")?}});
             let (_, v) = link::call(&f.path("state")?, message).await?;
             println!("{}", v.as_str().unwrap_or_default());
+            Ok(())
+        }
+        "links" => {
+            let allowed: Vec<_> = class::FLAGS.into_iter().chain(["state"]).collect();
+            let mut f = Flags::parse(rest, &allowed)?;
+            let state = f.path("state")?;
+            println!("{}", serde_json::to_string_pretty(&class::change(&state, &f.0)?)?);
+            // Only a running coordinator knows its workers' links.
+            let message = json!({"command": "module", "module": class::NAME, "body": {}});
+            if let Ok((_, v)) = link::call(&state, message).await {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            }
             Ok(())
         }
         "direct" => {

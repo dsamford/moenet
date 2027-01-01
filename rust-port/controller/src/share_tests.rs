@@ -3,8 +3,11 @@ use crate::share_files::tests::{model, Dir};
 use std::fs;
 
 fn shared(from: &Dir, sha256: Digest) -> Arc<Shared> {
-    let dir = from.0.clone();
-    Arc::new(Shared::open(&Options { dir, model: crypto::text(sha256), parts: "all".into(), mbps: None, during: false }).unwrap())
+    Arc::new(Shared::open(&options(from, sha256, None)).unwrap())
+}
+
+fn options(from: &Dir, sha256: Digest, mbps: Option<u32>) -> Options {
+    Options { dir: from.0.clone(), model: crypto::text(sha256), parts: "all".into(), mbps, during: false }
 }
 
 fn wants(to: &Dir, sha256: Digest) -> Fetch {
@@ -31,6 +34,33 @@ async fn files_arrive() {
     gave.unwrap();
     assert!(took.unwrap().1 == [0, 1] && got.get());
     same_files(&from, &to);
+}
+
+/// The owner's limit is for all transfers together.
+#[tokio::test]
+async fn two_transfers_share_the_limit() {
+    let (from, sha256) = model();
+    for bad in [0, 100_001] {
+        assert!(Shared::open(&options(&from, sha256, Some(bad))).is_err());
+    }
+    let all = Arc::new(Shared::open(&options(&from, sha256, Some(100))).unwrap());
+    let one = async || {
+        let to = Dir::new();
+        let (a, b) = io::duplex(1 << 16);
+        let (r, w) = io::split(a);
+        let (f, got) = (wants(&to, sha256), Cell::new(false));
+        let (gave, took) = tokio::join!(
+            give(r, w, Ok(all.clone()), &|| false),
+            take(b, &f, sha256, &got, async || false));
+        gave.unwrap();
+        took.unwrap();
+        same_files(&from, &to);
+    };
+    let begin = Instant::now();
+    tokio::join!(one(), one());
+    // 4 blocks of 4 MiB, apart from the 20 ms that a limit saves up.
+    let least = 4. * 4_194_304. * 8. / 100e6 - 0.02;
+    assert!(begin.elapsed().as_secs_f64() > least);
 }
 
 /// Neither side moves a block while it is busy, and both go on afterwards.
