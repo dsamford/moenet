@@ -642,3 +642,38 @@ fn small_copies_use_the_locked_buffer_and_large_ones_do_not() {
         assert_eq!(freed, usize::from(on));
     }
 }
+
+unsafe extern "C" fn broken(_: Ptr, _: *const c_void, _: usize, _: i32) -> i32 {
+    999
+}
+
+#[test]
+fn locked_buffer_is_neither_reused_nor_freed_after_a_failed_copy() {
+    for reading in [false, true] {
+        let mut card = vec![0u8; 8192];
+        let (mut host, _) = host(0);
+        host.bounce = bounce::Bounce::set(true);
+        host.api.copy = moving;
+        let at: Ptr = card.as_mut_ptr().cast();
+        let mut data = vec![7u8; 8192];
+        host.upload(at, &data).unwrap();
+        let locked = host.bounce.memory;
+        assert!(!locked.is_null());
+        host.api.copy = broken;
+        let failed = if reading {
+            host.readback(at, &mut data)
+        } else {
+            host.upload(at, &data)
+        };
+        assert!(failed.is_err());
+        assert!(host.bounce.memory.is_null());
+        // Later copies go directly, and the buffer is not freed.
+        COPIES.take();
+        host.api.copy = moving;
+        host.readback(at, &mut data).unwrap();
+        assert_eq!(COPIES.take(), [(2, data.as_ptr().addr(), 8192)]);
+        TRACE.with_borrow_mut(|t| t.seen.clear());
+        drop(host);
+        assert!(!TRACE.with_borrow(|t| t.seen.contains(&"release shared")));
+    }
+}

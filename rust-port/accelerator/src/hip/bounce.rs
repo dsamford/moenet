@@ -33,14 +33,17 @@ impl Bounce {
 }
 
 impl Host {
-    /// The locked buffer if this copy should go through it.
-    fn bounce(&mut self, bytes: usize) -> Result<Option<Ptr>> {
+    /// Takes the locked buffer if this copy should go through it. It comes
+    /// back only after the copy reported success. After a failure nobody
+    /// knows whether the card still uses it, so it is never used or freed
+    /// again: it stays locked until the process ends.
+    fn take_locked(&mut self, bytes: usize) -> Result<Option<Ptr>> {
         if !self.bounce.on || bytes == 0 || bytes > ROOM {
             return Ok(None);
         }
-        if self.bounce.memory.is_null() {
+        let mut memory = std::mem::replace(&mut self.bounce.memory, null_mut());
+        if memory.is_null() {
             self.select()?;
-            let mut memory = null_mut();
             // SAFETY: a valid output pointer. `release` frees the memory.
             self.api.check("allocate locked host memory", unsafe {
                 (self.api.host_alloc)(&mut memory, ROOM, SHARED)
@@ -48,38 +51,40 @@ impl Host {
             if memory.is_null() {
                 return Err("HIP returned no host memory".into());
             }
-            self.bounce.memory = memory;
         }
-        Ok(Some(self.bounce.memory))
+        Ok(Some(memory))
     }
 
     /// A blocking copy to the card. The caller has waited for its work.
     pub(super) fn upload(&mut self, to: Ptr, data: &[u8]) -> Result<()> {
-        let locked = self.bounce(data.len())?;
-        // SAFETY: the caller checked the device region. The buffer has room
-        // for the slice, and no earlier copy still uses it: all of them
-        // block until they are complete.
-        self.api.check("upload", unsafe {
-            let mut from = data.as_ptr();
-            if let Some(memory) = locked {
+        let locked = self.take_locked(data.len())?;
+        let mut from = data.as_ptr();
+        if let Some(memory) = locked {
+            // SAFETY: the buffer has room for the slice and nobody uses it.
+            unsafe {
                 memory
                     .cast::<u8>()
-                    .copy_from_nonoverlapping(from, data.len());
-                from = memory.cast();
-            }
+                    .copy_from_nonoverlapping(from, data.len())
+            };
+            from = memory.cast();
+        }
+        // SAFETY: the caller checked the device region, and the host memory
+        // lives until the copy has returned.
+        let copied = self.api.check("upload", unsafe {
             (self.api.copy)(to, from.cast(), data.len(), 1)
-        })
+        });
+        self.put_back(locked, copied)
     }
 
     /// A blocking copy from the card. The caller has waited for its work.
     pub(super) fn readback(&mut self, from: Ptr, dst: &mut [u8]) -> Result<()> {
-        let locked = self.bounce(dst.len())?;
+        let locked = self.take_locked(dst.len())?;
         let to = locked.unwrap_or(dst.as_mut_ptr().cast());
         // SAFETY: as in `upload`.
-        self.api.check("readback", unsafe {
+        let copied = self.api.check("readback", unsafe {
             (self.api.copy)(to, from, dst.len(), 2)
-        })?;
-        if let Some(memory) = locked {
+        });
+        if let (Some(memory), Ok(())) = (locked, &copied) {
             // SAFETY: the copy is complete and has filled this many bytes.
             unsafe {
                 memory
@@ -87,6 +92,15 @@ impl Host {
                     .copy_to_nonoverlapping(dst.as_mut_ptr(), dst.len());
             }
         }
-        Ok(())
+        self.put_back(locked, copied)
+    }
+
+    fn put_back(&mut self, locked: Option<Ptr>, copied: Result<()>) -> Result<()> {
+        match (locked, &copied) {
+            (Some(memory), Ok(())) => self.bounce.memory = memory,
+            (Some(_), Err(_)) => self.bounce.on = false,
+            (None, _) => (),
+        }
+        copied
     }
 }
