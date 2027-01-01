@@ -83,10 +83,10 @@ impl Segment {
             })
             .collect()
     }
-    /// Whether attention here really runs the precise kernels. A half-width
-    /// stage has too few heads per card for them.
+    /// Whether attention here runs the precise kernels. A half-width stage
+    /// has its own, and falls back to the exact ones above 512 rows.
     pub(crate) fn precise(&self) -> Result<bool> {
-        Ok(self.ctx.gpu.precise()? && self.twin.is_none())
+        Ok(self.ctx.gpu.precise()?)
     }
     /// Host bytes of one saved state, on all of its cards.
     pub(crate) fn saved_bytes(&self) -> u64 {
