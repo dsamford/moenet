@@ -101,7 +101,7 @@ void mn_dense(__global uint *a, __global const uint *w, __private const uint *p,
         for (uint t = 0; t < 2u; ++t) {
             __global const uint *panel = w + (size_t)((tile * 2u + t) * blocks + j) * MN_PANEL_Q8;
             const int8 weights = as_int8(intel_sub_group_block_read8(panel));
-            const float scale = mn_widen((uint)intel_sub_group_block_read_us((__global const ushort *)(panel + 128u)));
+            const float scale = mn_scale(p[7], (uint)intel_sub_group_block_read_us((__global const ushort *)(panel + 128u)));
             #pragma unroll
             for (uint i = 0; i < sets; ++i) acc[i][t] = mn_block(x[i], weights, steps[i], scale, acc[i][t], m);
         }
@@ -277,7 +277,7 @@ void mn_thin(__global uint *a, __global const uint *w, __private const uint *p, 
         int8 codes[2];
         codes[0] = as_int8((u >> 16u) | ((uint8)(u.s1234, u.s567, mid) << 16u));
         codes[1] = as_int8(v);
-        const float scale[2] = {mn_widen(u.s0 & 65535u), mn_widen(mid >> 16u)};
+        const float scale[2] = {mn_scale(p[7], u.s0 & 65535u), mn_scale(p[7], mid >> 16u)};
         #pragma unroll
         for (uint b = 0; b < 2u; ++b)
             #pragma unroll

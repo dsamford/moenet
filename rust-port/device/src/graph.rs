@@ -340,7 +340,12 @@ impl Engine {
             self.pack_input(m, input, input_rows)?;
         } else if pack {
             let blocks = input_rows * (m.k / 32);
-            if self.matrix && !self.ggml && self.gpu.intel(crate::driver::intel::DENSE) {
+            // Its launch takes longer and only pays off for larger inputs.
+            if self.matrix
+                && !self.ggml
+                && blocks >= 2048
+                && self.gpu.intel(crate::driver::intel::DENSE)
+            {
                 let threads = crate::driver::intel::THREADS;
                 let p = [input, s.codes, s.scales, blocks];
                 self.launch(
@@ -394,7 +399,7 @@ impl Engine {
                 s.groups,
                 0,
             ];
-            if m.intel_packed && m.kind == 8 {
+            if m.intel_packed && int8 {
                 if !self.matrix || self.ggml || mode != 0 || (bank.first, bank.end) != (0, 1) {
                     return Err("invalid packed Intel projection".into());
                 }
@@ -405,7 +410,7 @@ impl Engine {
                 continue;
             }
             if self.matrix
-                && m.kind == 8
+                && int8
                 && mode == 0
                 && !self.ggml
                 && !m.amd_packed
