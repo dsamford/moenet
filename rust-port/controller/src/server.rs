@@ -182,10 +182,10 @@ impl Hub {
         }
     }
 
-    /// A worker of that name joined here with a new approval, or was revoked.
-    /// It could be the same one.
-    fn namesake(&self, name: &str) -> bool {
-        self.records.values().any(|r| r.request.name == name && (r.upgraded.is_none() || r.member.is_none()))
+    /// A worker of that name joined here with a new approval, or somebody was
+    /// denied. It could be the same one.
+    fn doubt(&self, name: &str) -> bool {
+        self.shut_out.denied || self.records.values().any(|r| r.request.name == name && r.upgraded.is_none())
     }
 
     /// Who from the older enrolment may move to this new key now. Otherwise
@@ -209,9 +209,9 @@ impl Hub {
         if !self.registry.may_move(m.rules, shown, now, code) {
             return Err(failed("its old certificate has ended, this key is known already, or there are too many workers"));
         }
-        if !self.registry.is_free(word, self.namesake(&m.name)) {
+        if !self.registry.is_free(word, self.doubt(&m.name)) {
             let (old, name) = (&m.code, &m.name);
-            return Err((NoMove::Approval, format!("moenet_older,{old},{name},waits for your yes, because a worker that joined here was revoked or has the same name. If this is another machine, approve {old}. To shut it out, revoke {old}")));
+            return Err((NoMove::Approval, format!("moenet_older,{old},{name},waits for your yes, because somebody was revoked or denied here, or a worker with this name joined. If this is another machine, approve {old}. To shut it out, revoke {old}")));
         }
         Ok(m)
     }
@@ -221,12 +221,12 @@ impl Hub {
     fn take_over(&mut self, shown: Digest, request: Request, certificate: String, cert: Digest, ip: IpAddr, secret: &Secret) -> Result<()> {
         let (code, (on, now)) = (cert.hi, crypto::today());
         let m = self.mover(shown, &request, code, now).map_err(|_| "the older enrolment changed meanwhile")?;
-        let (word, namesake) = (self.word(m.rules.key), self.namesake(&m.name));
+        let (word, doubt) = (self.word(m.rules.key), self.doubt(&m.name));
         let member = Member { certificate, secret: secret.text(), address: Some(ip) };
         let upgraded = Upgraded { from: "P-256".into(), code: m.code.clone(), key: crypto::text(m.rules.key), on };
         let record = Record { request, member: Some(member), farewell: None, upgraded: Some(upgraded) };
         state::save(&state::record_path(&self.state, code), &record)?;
-        if !self.registry.upgrade(m.rules, shown, now, code, cert, word, namesake) {
+        if !self.registry.upgrade(m.rules, shown, now, code, cert, word, doubt) {
             return Err("the older enrolment changed meanwhile".into());
         }
         self.may_come.remove(&[m.rules.key.hi, m.rules.key.lo]);
@@ -289,7 +289,7 @@ impl Hub {
         }
         self.may_come.insert([m.rules.key.hi, m.rules.key.lo]);
         eprintln!("moenet_older,{code},approved");
-        Ok(format!("Approved {code}. It can move until you revoke a worker or end this program"))
+        Ok(format!("Approved {code}. It can move until you revoke or deny a worker, or end this program"))
     }
 
     /// After somebody was shut out: how the same person could still come.
@@ -299,7 +299,7 @@ impl Hub {
             return String::new();
         }
         let names = all.iter().flatten().map(|m| format!("\n  {} {}", m.code, m.name)).collect::<String>();
-        format!("\nThe same person may have an approval of the older program too. These older workers haven't moved here yet:{names}\nTo shut one out: moenet-net revoke --state DIR --worker CODE, with the code from this list")
+        format!("\nThe same person may have an approval of the older program too. These older workers haven't moved here yet:{names}\nTo shut one out: moenet-net revoke --state DIR --worker CODE, with the code from this list\nFrom now on, none of them moves without your yes.")
     }
 
     /// A worker that came from the older enrolment is also revoked there. If
@@ -316,8 +316,11 @@ impl Hub {
     }
 
     fn deny(&mut self, code: u128) -> Result<String> {
-        let p = self.pending.remove(&code).ok_or("no pending request with that code")?;
-        self.registry.withdraw(code, p.digest);
+        let p = self.pending.get(&code).ok_or("no pending request with that code")?.digest;
+        self.shut_out.deny(&self.state).map_err(|e| format!("not denied, try again. {e}"))?;
+        self.may_come.clear();
+        self.pending.remove(&code);
+        self.registry.withdraw(code, p);
         Ok(format!("Denied {}", crypto::code_text(code)))
     }
 
@@ -328,7 +331,6 @@ impl Hub {
         self.registry.revoke(code);
         self.may_come.clear();
         let r = self.records.get_mut(&code).ok_or("unknown worker")?;
-        let moved = r.upgraded.is_some();
         // With it goes the secret, here and in the file.
         if let Some(m) = r.member.take() {
             r.farewell = Secret::from_text(&m.secret).and_then(|s| s.farewell()).map(|s| s.text()).ok();
@@ -340,8 +342,7 @@ impl Hub {
         eprintln!("moenet_revoked,{text}");
         state::save(&state::record_path(&self.state, code), r)
             .map_err(|e| format!("revoked {text} until the next restart only, try again. {e}"))?;
-        let asks = if moved || self.older().is_empty() { "" } else { "\nFrom now on, none of them moves without your yes." };
-        Ok(format!("Revoked {text}{}{asks}", self.back_doors()))
+        Ok(format!("Revoked {text}{}", self.back_doors()))
     }
 
     /// How long strangers may still ask to join.
@@ -443,7 +444,7 @@ impl Hub {
         let older: Vec<_> = self.older().iter().flatten().map(|m| {
             let status = match self.word(m.rules.key) {
                 Word::Yes => "approved",
-                w if self.registry.is_free(w, self.namesake(&m.name)) => "can move",
+                w if self.registry.is_free(w, self.doubt(&m.name)) => "can move",
                 _ => "needs approval",
             };
             json!({"id": m.code, "name": m.name, "devices": m.devices, "status": status})

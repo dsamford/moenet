@@ -63,18 +63,17 @@ impl Registry {
         exists|i:int| 0 <= i < self.members@.len() && (#[trigger] self.members@[i]).former == Some(key)
     }
 
-    /// Somebody who joined here without an older key was revoked. They may
-    /// have an older key too, and nobody can tell which one.
+    /// Somebody was revoked here. They may have another older key, and nobody
+    /// can tell which one.
     pub closed spec fn parted(self) -> bool {
         exists|i:int| 0 <= i < self.members@.len() && (#[trigger] self.members@[i]).revoked
-            && self.members@[i].former.is_none()
     }
 
-    pub open spec fn cleared(self, word: Word, namesake: bool) -> bool {
+    pub open spec fn cleared(self, word: Word, doubt: bool) -> bool {
         match word {
             Word::No => false,
             Word::Yes => true,
-            Word::Nothing => !namesake && !self.parted(),
+            Word::Nothing => !doubt && !self.parted(),
         }
     }
 
@@ -221,25 +220,26 @@ impl Registry {
     }
 
     /// May a member of the older enrolment move without a new word from the
-    /// owner? `namesake`: a worker with the same name joined or was revoked.
-    pub fn is_free(&self, word: Word, namesake: bool) -> (ok: bool)
-        ensures ok == self.cleared(word, namesake),
+    /// owner? `doubt`: a worker with the same name joined here, or somebody
+    /// was denied.
+    pub fn is_free(&self, word: Word, doubt: bool) -> (ok: bool)
+        ensures ok == self.cleared(word, doubt),
     {
         match word {
             Word::No => return false,
             Word::Yes => return true,
             Word::Nothing => (),
         }
-        if namesake { return false; }
+        if doubt { return false; }
         let mut i = 0usize;
         while i < self.members.len()
             invariant
-                i <= self.members@.len(), word == Word::Nothing, !namesake,
-                forall|j:int| 0 <= j < i ==> !((#[trigger] self.members@[j]).revoked && self.members@[j].former.is_none()),
+                i <= self.members@.len(), word == Word::Nothing, !doubt,
+                forall|j:int| 0 <= j < i ==> !(#[trigger] self.members@[j]).revoked,
             decreases self.members@.len() - i,
         {
             let m = self.members[i];
-            if m.revoked && m.former.is_none() {
+            if m.revoked {
                 proof { assert(self.members@[i as int].revoked); }
                 return false;
             }
@@ -262,19 +262,19 @@ impl Registry {
     /// revoked, the owner has to say yes.
     /// That works once, whatever happens to the new member later. `shown` is
     /// the leaf that TLS verified.
-    pub fn upgrade(&mut self, was: Former, shown: Digest, now: u64, code: u128, cert: Digest, word: Word, namesake: bool) -> (ok: bool)
+    pub fn upgrade(&mut self, was: Former, shown: Digest, now: u64, code: u128, cert: Digest, word: Word, doubt: bool) -> (ok: bool)
         requires old(self).wf(),
         ensures
             final(self).wf(), final(self).kept(*old(self)),
-            ok == (old(self).movable(was, shown, now, code) && old(self).cleared(word, namesake)),
-            ok ==> word != Word::No && (old(self).parted() || namesake ==> word == Word::Yes),
+            ok == (old(self).movable(was, shown, now, code) && old(self).cleared(word, doubt)),
+            ok ==> word != Word::No && (old(self).parted() || doubt ==> word == Word::Yes),
             ok ==> !was.revoked && was.cert == shown && now < was.ends && !old(self).came(was.key)
                 && !old(self).known(code)
                 && final(self).active(code, cert) && final(self).came_as(was.key, code)
                 && final(self).added(*old(self), code),
             !ok ==> *final(self) == *old(self),
     {
-        if !self.may_move(was, shown, now, code) || !self.is_free(word, namesake) { return false; }
+        if !self.may_move(was, shown, now, code) || !self.is_free(word, doubt) { return false; }
         self.members.push(Member { code, cert, revoked: false, session: 0, busy: false, former: Some(was.key) });
         proof {
             let last = self.members@.len() - 1;
@@ -768,7 +768,7 @@ pub fn check() {
         // Older members move: key n with certificate n + 100, which ends at 50.
         let mut r = Registry::new();
         let (mut came, mut codes, mut gone) = ([None::<u128>; 6], [false; 12], [false; 6]);
-        let parted = next(3) == 0;
+        let mut parted = next(3) == 0;
         if parted {
             assert!(r.restore(99, digest(99), true, None));
         }
@@ -781,16 +781,17 @@ pub fn check() {
             let fits = !gone[k] && shown == k as u64 + 100 && now < 50 && came[k].is_none();
             let fits = fits && !codes[c as usize];
             assert_eq!(r.may_move(old, digest(shown), now, c), fits);
-            let (word, namesake) = ([Word::Nothing, Word::Yes, Word::No][next(3) as usize], next(4) == 0);
-            let free = word == Word::Yes || word == Word::Nothing && !namesake && !parted;
-            assert_eq!(r.is_free(word, namesake), free);
+            let (word, doubt) = ([Word::Nothing, Word::Yes, Word::No][next(3) as usize], next(4) == 0);
+            let free = word == Word::Yes || word == Word::Nothing && !doubt && !parted;
+            assert_eq!(r.is_free(word, doubt), free);
             let fits = fits && free;
-            let ok = r.upgrade(old, digest(shown), now, c, digest(c as u64), word, namesake);
+            let ok = r.upgrade(old, digest(shown), now, c, digest(c as u64), word, doubt);
             assert_eq!(ok, fits);
             if ok {
                 (came[k], codes[c as usize]) = (Some(c), true);
                 if next(3) == 0 {
                     assert!(r.revoke(c));
+                    parted = true;
                 }
             }
             assert_eq!(r.successor(digest(k as u64)), came[k]);

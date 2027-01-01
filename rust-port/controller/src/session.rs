@@ -14,7 +14,7 @@ use moenet_transport::verify;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -312,14 +312,14 @@ async fn once(
     let log = child.stderr.take().ok_or("no log from the engine")?;
     let broken = Arc::new(Broken::default());
     let serving = Arc::new(AtomicBool::new(false));
-    let failed = Arc::new(Mutex::new(BTreeSet::new()));
+    let failed = Arc::new(Mutex::new(None));
     let log = tokio::spawn(follow(log, broken.clone(), failed.clone(), serving.clone()));
     let next = tokio::select! {
         r = child.wait() => {
             let _ = timeout(Duration::from_secs(5), log).await;
             let mut why = format!("the engine ended with {}", r?);
             if !serving.load(Ordering::Relaxed) {
-                for id in failed.lock().unwrap().iter() {
+                if let Some(id) = &*failed.lock().unwrap() {
                     doubts.add(id, 1);
                     why += &format!(", because the part of worker {id} failed. Its log says why");
                 }
@@ -461,7 +461,7 @@ async fn finish(child: &mut Child, stdin: Option<ChildStdin>, serving: bool) -> 
 async fn follow(
     log: impl tokio::io::AsyncRead + Unpin,
     broken: Arc<Broken>,
-    failed: Arc<Mutex<BTreeSet<String>>>,
+    failed: Arc<Mutex<Option<String>>>,
     serving: Arc<AtomicBool>,
 ) {
     let mut log = BufReader::new(log);
@@ -479,7 +479,8 @@ async fn follow(
         } else if let Some(first) = text.strip_prefix("remote_back,").and_then(first) {
             broken.lock().unwrap().remove(&first);
         } else if let Some(id) = text.strip_prefix(link::PART).and_then(|t| t.split(',').next()) {
-            failed.lock().unwrap().insert(id.into());
+            // The engine ends after the first one, and that breaks the others.
+            failed.lock().unwrap().get_or_insert_with(|| id.into());
         }
         line.clear();
     }

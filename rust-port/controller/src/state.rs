@@ -209,6 +209,10 @@ impl Record {
 pub struct ShutOut {
     /// Digests of old public keys.
     keys: Vec<String>,
+    /// The owner said no to somebody who asked to join. They may have an older
+    /// key too.
+    #[serde(default)]
+    pub denied: bool,
 }
 
 impl ShutOut {
@@ -227,6 +231,15 @@ impl ShutOut {
 
     pub fn has(&self, key: Digest) -> bool {
         self.keys.contains(&crypto::text(key))
+    }
+
+    /// Nothing to remember without an older enrolment.
+    pub fn deny(&mut self, state: &Path) -> Result<()> {
+        if !self.denied && state.join("authority").try_exists()? {
+            self.denied = true;
+            save(&Self::path(state), self).inspect_err(|_| self.denied = false)?;
+        }
+        Ok(())
     }
 
     pub fn add(&mut self, state: &Path, key: Digest) -> Result<()> {
