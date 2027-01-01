@@ -28,6 +28,14 @@
 | `remote` | none | Layers on other machines |
 | `stop_with_stdin` | false | Stop at the end of standard input, for systems without SIGTERM |
 
+## Stopping
+
+Send SIGTERM or SIGINT to the worker itself. It finishes the step the cards are computing, fails the running and waiting requests with status 503, frees the cards and prints `stopped`. Do not use SIGKILL while it computes. That takes the memory away under running kernels, and the driver may have to reset the card.
+
+- **Container:** make the worker the container's own process, `docker run --init IMAGE moenet-gpu serve CONFIG.json`. Docker sends SIGTERM only to that process, and after 10 seconds it kills the rest. Allow more time with `docker stop -t 120 NAME`.
+- **Shell wrapper:** start the worker with `exec moenet-gpu serve CONFIG.json`. Without `exec` the shell gets the signal and ends, and the worker is killed with the container.
+- **No SIGTERM:** set `stop_with_stdin` and close the worker's standard input.
+
 ## Requests
 
 * `POST /v1/chat/completions` with `messages`. The worker applies the model's own template. Message text is never read as a control token. `reasoning_effort` is `low`, `high` (default) or `max`. Thinking comes back as `reasoning_content`.
