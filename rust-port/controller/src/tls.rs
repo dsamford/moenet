@@ -33,26 +33,35 @@ pub fn roots(ca: Vec<u8>) -> Result<Arc<RootCertStore>> {
     Ok(Arc::new(roots))
 }
 
-/// A worker that isn't enrolled yet has no certificate. What it may do
-/// without one is decided by the protocol it names.
-pub fn server(id: &Identity) -> Result<Arc<ServerConfig>> {
-    let provider = crypto::provider();
-    let ca = roots(crypto::cert_der(&id.authority.ca)?)?;
-    let verifier = WebPkiClientVerifier::builder_with_provider(ca, provider.clone())
-        .allow_unauthenticated()
-        .build()?;
-    let mut cfg = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&TLS13])?
-        .with_client_cert_verifier(verifier)
-        .with_cert_resolver(identity(&id.cert_der, &id.key));
-    cfg.alpn_protocols = vec![ENROL.to_vec(), TUNNEL.to_vec()];
-    cfg.send_tls13_tickets = 0;
-    cfg.session_storage = Arc::new(NoServerSessionStorage {});
-    Ok(Arc::new(cfg))
+/// One for each protocol. Only a worker that isn't enrolled yet has no
+/// certificate.
+pub struct Configs {
+    pub enrol: Arc<ServerConfig>,
+    pub member: Arc<ServerConfig>,
+    pub pin: Digest,
 }
 
-/// The coordinator must show exactly the certificate whose digest the two
-/// owners compared. Once enrolled, its authority must have signed it too.
+pub fn server(id: &Identity) -> Result<Configs> {
+    let config = |protocol: &[u8]| {
+        let provider = crypto::provider();
+        let cfg = ServerConfig::builder_with_provider(provider.clone()).with_protocol_versions(&[&TLS13])?;
+        let cfg = if protocol == ENROL {
+            cfg.with_no_client_auth()
+        } else {
+            let ca = roots(crypto::cert_der(&id.authority.ca)?)?;
+            cfg.with_client_cert_verifier(WebPkiClientVerifier::builder_with_provider(ca, provider).build()?)
+        };
+        let mut cfg = cfg.with_cert_resolver(identity(&id.cert_der, &id.key));
+        cfg.alpn_protocols = vec![protocol.to_vec()];
+        cfg.send_tls13_tickets = 0;
+        cfg.session_storage = Arc::new(NoServerSessionStorage {});
+        Result::Ok(Arc::new(cfg))
+    };
+    Ok(Configs { enrol: config(ENROL)?, member: config(TUNNEL)?, pin: id.pin() })
+}
+
+/// The coordinator must hold exactly the key whose digest the two owners
+/// compared. Once enrolled, its authority must have signed the certificate.
 #[derive(Debug)]
 struct Pinned {
     pin: [u128; 2],
@@ -69,7 +78,7 @@ impl ServerCertVerifier for Pinned {
         ocsp: &[u8],
         now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, Error> {
-        let d = crypto::sha(leaf);
+        let d = crypto::identity(leaf).map_err(|_| Error::General(PIN.into()))?;
         if [d.hi, d.lo] != self.pin {
             return Err(Error::General(PIN.into()));
         }
@@ -106,7 +115,7 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
-const PIN: &str = "this coordinator doesn't have the certificate that you pinned";
+const PIN: &str = "this coordinator doesn't have the identity that you pinned";
 const VERSION: &str = "the coordinator has another moenet version or other algorithms";
 
 pub fn client(pin: Digest, member: Option<&Credentials>) -> Result<Arc<ClientConfig>> {

@@ -1,10 +1,12 @@
 //! The coordinator's side: one open port for enrolment and for the workers'
 //! own connections, and a local channel for its owner and its engine.
 //!
-//! Everything runs on one thread. A change to the registry and its file is
-//! one step between two awaits, so nothing can come between check and use.
+//! Strangers are handled on another thread, see door.rs. Everything else runs
+//! on one thread. A change to the registry and its file is one step between
+//! two awaits, so nothing can come between check and use.
 use crate::{
     crypto::{self, Channel, Role, Says, Secret},
+    door::{self, source, Arrival, First, Noise, Sock},
     offer::Offer,
     plan::Link,
     platform,
@@ -14,7 +16,6 @@ use crate::{
     wire::{self, *},
     Result,
 };
-use rustls::ServerConfig;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -24,17 +25,18 @@ use std::{
     net::IpAddr,
     path::PathBuf,
     rc::Rc,
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::{mpsc, oneshot, watch},
     task::{spawn_local, LocalSet},
     time::{interval, sleep, sleep_until, timeout, Instant, MissedTickBehavior},
 };
-use tokio_rustls::{server::TlsStream, TlsAcceptor};
+
+type TlsStream = tokio_rustls::server::TlsStream<Sock>;
 
 pub struct Options {
     pub state: PathBuf,
@@ -45,6 +47,7 @@ pub struct Options {
 
 struct Pending {
     request: Request,
+    digest: Digest,
     spki: Vec<u8>,
     ip: IpAddr,
     expires: SystemTime,
@@ -78,7 +81,7 @@ struct Live {
 struct Hub {
     state: PathBuf,
     listen: Address,
-    /// Of our certificate.
+    /// Of our public key.
     pin: Digest,
     ttl: Duration,
     id: Identity,
@@ -88,16 +91,17 @@ struct Hub {
     records: HashMap<u128, Record>,
     pending: HashMap<u128, Pending>,
     live: HashMap<u128, Live>,
-    logins: Gate,
     waiters: Gate,
-    refused: u64,
-    /// Lines that strangers caused in the current minute.
-    noise: (u64, u32),
+    door: Arc<door::Shared>,
+    /// Lines about requests have a budget of their own.
+    requests: Noise,
+    noise: Noise,
     stop: watch::Sender<bool>,
 }
 
 type Shared = Rc<RefCell<Hub>>;
 
+const HOUR: Duration = Duration::from_secs(3600);
 const NOBODY: Digest = Digest { hi: 0, lo: 0 };
 
 impl Hub {
@@ -105,23 +109,14 @@ impl Hub {
         self.start.elapsed().as_millis() as u64
     }
 
-    /// A stranger can't fill the disk with log lines.
-    fn note(&mut self, line: std::fmt::Arguments) {
-        let minute = self.now() / 60_000;
-        if self.noise.0 != minute {
-            self.noise = (minute, 0);
-        }
-        self.noise.1 = self.noise.1.saturating_add(1);
-        if self.noise.1 <= 30 {
-            eprintln!("{line}");
-        }
-    }
-
     fn restore(&mut self) -> Result<()> {
         for (code, r) in state::records(&self.state)? {
-            let cert = r.member.as_ref().map_or(Ok(NOBODY), Member::digest)?;
+            let cert = r.member.as_ref().map_or(Ok(NOBODY), Member::identity)?;
             if !self.registry.restore(code, cert, r.member.is_none()) {
                 return Err("too many workers in this state folder".into());
+            }
+            if let Some(ip) = r.member.as_ref().and_then(|m| m.address) {
+                self.door.orders().members.insert(code, ip);
             }
             self.records.insert(code, r);
         }
@@ -135,9 +130,8 @@ impl Hub {
         self.registry.request(code, at).ok_or(none)?;
         let p = self.pending.get_mut(&code).ok_or(none)?;
         let ca = self.id.authority.ca.clone();
-        crypto::in_force(&crypto::cert_der(&ca)?)?;
         let certificate = self.id.authority.issue(Role::Worker, &p.spki)?;
-        let cert = crypto::sha(&crypto::cert_der(&certificate)?);
+        let cert = crypto::sha(&p.spki);
         let answer = p.answer.take().ok_or("this request is being approved already")?;
         let (done, result) = oneshot::channel();
         answer
@@ -151,22 +145,24 @@ impl Hub {
     fn admit(&mut self, code: u128, certificate: String, cert: Digest, at: u64, secret: &Secret) -> Result<()> {
         let none = "the request ended before the worker answered";
         self.registry.request(code, at).ok_or(none)?;
-        let request = self.pending.get(&code).ok_or(none)?.request.clone();
-        let member = Member { certificate, secret: secret.text().to_string() };
-        let record = Record { request, member: Some(member) };
+        let p = self.pending.get(&code).ok_or(none)?;
+        let (request, ip) = (p.request.clone(), p.ip);
+        let member = Member { certificate, secret: secret.text(), address: Some(ip) };
+        let record = Record { request, member: Some(member), farewell: None };
         state::save(&state::record_path(&self.state, code), &record)?;
         if !self.registry.approve(code, cert, at) {
             return Err(none.into());
         }
         self.pending.remove(&code);
         self.records.insert(code, record);
+        self.door.orders().members.insert(code, ip);
         eprintln!("moenet_approved,{}", crypto::code_text(code));
         Ok(())
     }
 
     fn deny(&mut self, code: u128) -> Result<String> {
         let p = self.pending.remove(&code).ok_or("no pending request with that code")?;
-        self.registry.withdraw(code, p.request.digest()?);
+        self.registry.withdraw(code, p.digest);
         Ok(format!("Denied {}", crypto::code_text(code)))
     }
 
@@ -177,7 +173,10 @@ impl Hub {
         self.registry.revoke(code);
         let r = self.records.get_mut(&code).ok_or("unknown worker")?;
         // With it goes the secret, here and in the file.
-        r.member = None;
+        if let Some(m) = r.member.take() {
+            r.farewell = Secret::from_text(&m.secret).and_then(|s| s.farewell()).map(|s| s.text()).ok();
+        }
+        self.door.orders().members.remove(&code);
         if let Some(live) = self.live.remove(&code) {
             let _ = live.end.send(true);
         }
@@ -185,6 +184,58 @@ impl Hub {
         state::save(&state::record_path(&self.state, code), r)
             .map_err(|e| format!("revoked {text} until the next restart only, try again. {e}"))?;
         Ok(format!("Revoked {text}"))
+    }
+
+    /// How long strangers may still ask to join.
+    fn enrolment(&self) -> u64 {
+        let end = self.door.orders().enrolment;
+        end.map_or(0, |t| t.saturating_duration_since(Instant::now()).as_secs())
+    }
+
+    fn open_enrolment(&mut self, minutes: u64) -> Result<String> {
+        if minutes > 60 {
+            return Err("enrolment can be open for at most 60 minutes".into());
+        }
+        let end = Instant::now() + Duration::from_secs(60 * minutes);
+        self.door.orders().enrolment = (minutes > 0).then_some(end);
+        eprintln!("moenet_enrolment,{minutes} minutes");
+        Ok(match minutes {
+            0 => "Enrolment is closed".into(),
+            _ => format!("Enrolment is open for {minutes} minutes. Pin {}", crypto::text(self.pin)),
+        })
+    }
+
+    /// The connected worker came from here. Its home gets places of its own.
+    fn remember(&mut self, code: u128, ip: IpAddr) {
+        self.door.orders().members.insert(code, ip);
+        let Some(r) = self.records.get_mut(&code) else { return };
+        let Some(m) = r.member.as_mut() else { return };
+        if m.address.map(source) != Some(source(ip)) {
+            m.address = Some(ip);
+            if let Err(e) = state::save(&state::record_path(&self.state, code), r) {
+                eprintln!("moenet_warning,{e}");
+            }
+        }
+    }
+
+    /// New certificates for a worker, if it is time.
+    fn renewal(&self, code: u128) -> Result<Option<Granted>> {
+        let Some(m) = self.records.get(&code).and_then(|r| r.member.as_ref()) else { return Ok(None) };
+        let der = crypto::cert_der(&m.certificate)?;
+        if !crypto::old(&der, state::RENEW)? {
+            return Ok(None);
+        }
+        let certificate = self.id.authority.issue(Role::Worker, &crypto::spki_of(&der)?)?;
+        Ok(Some(Granted { ca: self.id.authority.ca.clone(), certificate }))
+    }
+
+    /// The worker has saved it. If this gets lost, it gets another one later.
+    fn renewed(&mut self, code: u128, certificate: String) -> Result<()> {
+        let Some(r) = self.records.get_mut(&code) else { return Ok(()) };
+        let Some(m) = r.member.as_mut() else { return Ok(()) };
+        m.certificate = certificate;
+        eprintln!("moenet_renewed,{}", crypto::code_text(code));
+        state::save(&state::record_path(&self.state, code), r)
     }
 
     /// For the owner's eyes and for programs. Without secrets.
@@ -210,7 +261,7 @@ impl Hub {
                 (true, _) => "ready",
                 _ => "offline",
             });
-            v["fingerprint"] = json!(m.digest().map(crypto::text).ok());
+            v["fingerprint"] = json!(m.identity().map(crypto::text).ok());
             v["daysLeft"] = json!(days(&m.certificate).ok());
             workers.push(v);
         }
@@ -223,7 +274,8 @@ impl Hub {
             "suite": crypto::SUITE,
             "pin": crypto::text(self.pin),
             "daysLeft": days(&self.id.cert).unwrap_or(0),
-            "refusedConnections": self.refused,
+            "refusedConnections": self.door.refused.load(Ordering::Relaxed),
+            "enrolmentSeconds": self.enrolment(),
             "pending": pending,
             "workers": workers,
         })
@@ -240,7 +292,7 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
     let _lock = Lock::take(&options.state)?;
     let file = Control::path(&options.state);
     let id = Identity::open(&options.state)?;
-    let cfg = tls::server(&id)?;
+    let shared = door::Shared::new(&id)?;
     let listener = TcpListener::bind((ip, options.listen.port)).await?;
     let port = listener.local_addr()?.port();
     let token = crypto::hex(&crypto::random::<32>()?);
@@ -251,7 +303,7 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
         state: options.state,
         listen: Address { port, ..options.listen },
         ttl: options.ttl,
-        pin: crypto::sha(&id.cert_der),
+        pin: id.pin(),
         id,
         token: token.clone(),
         start: Instant::now(),
@@ -259,10 +311,10 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
         records: HashMap::new(),
         pending: HashMap::new(),
         live: HashMap::new(),
-        logins: Gate::new(),
-        waiters: Gate::new(),
-        refused: 0,
-        noise: (0, 0),
+        waiters: Gate::new(16, 2),
+        door: shared.clone(),
+        requests: Noise::default(),
+        noise: Noise::default(),
         stop,
     };
     hub.restore()?;
@@ -274,14 +326,17 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
             eprintln!("moenet_expires,{},{n} days", crypto::code_text(*code));
         }
     }
+    eprintln!("moenet_enrolment,closed. Open it with `moenet-net enrol`");
     let hub = Rc::new(RefCell::new(hub));
+    let mut door = door::open(listener, shared)?;
     ready(port);
     let tasks = LocalSet::new();
     let result = tasks
         .run_until(async {
             spawn_local(control_loop(hub.clone(), admin));
+            spawn_local(refresh(hub.clone()));
             tokio::select! {
-                r = accept(&hub, listener, cfg) => r,
+                r = receive(&hub, &mut door.arrivals) => r,
                 _ = stopping.wait_for(|s| *s) => Ok(()),
                 _ = platform::stopped() => Ok(()),
             }
@@ -300,87 +355,59 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
     result
 }
 
-/// One home, for the limits. IPv6 gives each home at least a /64.
-fn source(ip: IpAddr) -> u128 {
-    match ip.to_canonical() {
-        IpAddr::V4(v) => v.to_ipv6_mapped().to_bits(),
-        IpAddr::V6(v) => v.to_bits() >> 64 << 64,
-    }
-}
-
-/// A place in a gate, given back when it is dropped.
+/// A place for a request that waits for the owner.
 struct Seat {
     hub: Shared,
     slot: usize,
-    gate: fn(&mut Hub) -> &mut Gate,
 }
 
 impl Seat {
-    fn take(hub: &Shared, ip: IpAddr, gate: fn(&mut Hub) -> &mut Gate) -> Option<Self> {
-        let slot = gate(&mut hub.borrow_mut()).enter(source(ip))?;
-        Some(Self { hub: hub.clone(), slot, gate })
+    fn take(hub: &Shared, ip: IpAddr) -> Option<Self> {
+        let slot = hub.borrow_mut().waiters.enter(source(ip))?;
+        Some(Self { hub: hub.clone(), slot })
     }
 }
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        (self.gate)(&mut self.hub.borrow_mut()).leave(self.slot);
+        self.hub.borrow_mut().waiters.leave(self.slot);
     }
 }
 
-async fn accept(hub: &Shared, listener: TcpListener, cfg: Arc<ServerConfig>) -> Result<()> {
-    let acceptor = TlsAcceptor::from(cfg);
+/// Everything here has passed the door: a signed request, or a certificate
+/// of this authority.
+async fn receive(hub: &Shared, arrivals: &mut mpsc::Receiver<Arrival>) -> Result<()> {
     loop {
-        // One broken connection or a full file table must not end the service.
-        let Ok((tcp, from)) = listener.accept().await else {
-            sleep(Duration::from_millis(100)).await;
-            continue;
-        };
-        let ip = from.ip();
-        let Some(seat) = Seat::take(hub, ip, |h| &mut h.logins) else {
-            hub.borrow_mut().refused += 1;
-            continue;
-        };
-        let (hub, acceptor) = (hub.clone(), acceptor.clone());
+        let mut a = arrivals.recv().await.ok_or("the thread of the open port ended")?;
+        let hub = hub.clone();
         spawn_local(async move {
-            if let Err(e) = connection(&hub, acceptor, tcp, ip, seat).await {
+            let ip = a.ip;
+            let result = async {
+                a.tls.get_mut().0.move_here()?;
+                match a.first {
+                    First::Enrol { request, spki } => enrol(&hub, a.tls, request, spki, ip).await,
+                    First::Login { code, identity, hello } => worker(&hub, a.tls, code, identity, &hello.proof, ip).await,
+                }
+            };
+            if let Err(e) = result.await {
                 let mut h = hub.borrow_mut();
-                h.refused += 1;
-                h.note(format_args!("moenet_closed,{ip},{e}"));
+                h.door.refuse();
+                h.noise.note(format_args!("moenet_closed,{ip},{e}"));
             }
         });
     }
 }
 
-enum First {
-    Enrol(Box<Enrol>),
-    Login(u128, Digest, Hello),
-}
-
-async fn connection(hub: &Shared, acceptor: TlsAcceptor, tcp: TcpStream, ip: IpAddr, seat: Seat) -> Result<()> {
-    tcp.set_nodelay(true)?;
-    let login = async {
-        let mut tls = acceptor.accept(tcp).await.map_err(|_| "no moenet handshake")?;
-        let c = tls.get_ref().1;
-        let first = match c.alpn_protocol() {
-            Some(ENROL) => First::Enrol(Box::new(get(&mut tls, STRANGER).await?)),
-            Some(TUNNEL) => {
-                // rustls has checked signature, dates, authority and use.
-                let leaf = c.peer_certificates().and_then(|c| c.first()).ok_or("no certificate")?;
-                crypto::has_role(leaf, Role::Worker)?;
-                let (code, cert) = (crypto::code(&crypto::spki_of(leaf)?), crypto::sha(leaf));
-                First::Login(code, cert, get(&mut tls, STRANGER).await?)
-            }
-            _ => return Err("no moenet protocol".into()),
-        };
-        Result::Ok((tls, first))
-    };
-    let (tls, first) = timeout(STEP, login).await.map_err(|_| "slow login")??;
-    match first {
-        First::Enrol(asked) => enrol(hub, tls, *asked, ip, seat).await,
-        First::Login(code, cert, hello) => {
-            drop(seat);
-            worker(hub, tls, code, cert, &hello.proof).await
+/// Renews this side's own certificates while it runs. The identity stays.
+async fn refresh(hub: Shared) {
+    loop {
+        sleep(HOUR).await;
+        let mut h = hub.borrow_mut();
+        let h = &mut *h;
+        match h.id.renew(&h.state).and_then(|new| if new { tls::server(&h.id).map(Some) } else { Ok(None) }) {
+            Ok(Some(configs)) => h.door.orders().configs = configs,
+            Ok(None) => (),
+            Err(e) => eprintln!("moenet_expires,{} days,{e}", crypto::days_left(&h.id.cert_der).unwrap_or(0)),
         }
     }
 }
@@ -402,18 +429,14 @@ impl Drop for Waits {
     }
 }
 
+/// The worker proved its key and has to wait for the owner now.
+///
 /// A certificate is useless without the secret, which both sides take from
 /// this connection and never send. Each side first shows that it has saved it.
-async fn enrol(hub: &Shared, mut tls: TlsStream<TcpStream>, asked: Enrol, ip: IpAddr, seat: Seat) -> Result<()> {
-    let request = asked.request;
-    let (spki, digest) = (request.check()?, request.digest()?);
-    let pin = hub.borrow().pin;
-    let signature = crypto::from_base64(&asked.signature, crypto::SIGNATURE)?;
-    crypto::check_request(&spki, tls.get_ref().1, pin, digest, &signature)?;
+async fn enrol(hub: &Shared, mut tls: TlsStream, request: Request, spki: Vec<u8>, ip: IpAddr) -> Result<()> {
+    let (digest, pin) = (request.digest()?, hub.borrow().pin);
     let (code, text) = (crypto::code(&spki), crypto::code_text(crypto::code(&spki)));
-    // Waiting for a person must not use up the places for logins.
-    let waiting = Seat::take(hub, ip, |h| &mut h.waiters);
-    drop(seat);
+    let waiting = Seat::take(hub, ip);
     let (answer, decision) = oneshot::channel();
     let (ttl, ok) = {
         let mut h = hub.borrow_mut();
@@ -421,9 +444,9 @@ async fn enrol(hub: &Shared, mut tls: TlsStream<TcpStream>, asked: Enrol, ip: Ip
         let ok = waiting.is_some() && h.registry.offer(code, digest, now, ttl.as_millis() as u64);
         if ok {
             let (name, cards) = (&request.name, request.devices.len());
-            h.note(format_args!("moenet_pending,{text},{name},{ip},{cards} cards. Compare the code, then approve {text} or deny {text}"));
+            h.requests.note(format_args!("moenet_pending,{text},{name},{ip},{cards} cards. Compare the code, then approve {text} or deny {text}"));
             let expires = SystemTime::now() + ttl;
-            h.pending.insert(code, Pending { request, spki, ip, expires, answer: Some(answer) });
+            h.pending.insert(code, Pending { request, digest, spki, ip, expires, answer: Some(answer) });
         }
         (ttl, ok)
     };
@@ -488,34 +511,37 @@ impl Drop for Online {
 
 /// Certificate, secret and registry have to agree before this side says
 /// anything except no.
-async fn worker(hub: &Shared, mut tls: TlsStream<TcpStream>, code: u128, cert: Digest, proof: &str) -> Result<()> {
+async fn worker(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proof: &str, ip: IpAddr) -> Result<()> {
     let text = crypto::code_text(code);
     let (jobs, queue) = mpsc::channel(1);
     let (end, mut ended) = watch::channel(false);
     let login = (|| {
         let mut h = hub.borrow_mut();
-        let Some(r) = h.records.get(&code) else { return Err(Refusal::Unknown) };
-        let Some(m) = &r.member else { return Err(Refusal::Revoked) };
+        let Some(r) = h.records.get(&code) else { return Err((Refusal::Unknown, None)) };
         let (c, pin) = (tls.get_ref().1, h.pin);
-        let answer = prove_back(c, m, pin, cert, proof).map_err(|_| Refusal::Proof)?;
+        let says = |key: &str, what| Secret::from_text(key)?.prove(c, what, pin, cert);
+        let revoked = |r: &Record| (Refusal::Revoked, r.farewell.as_ref().and_then(|f| says(f, Says::Revoked).ok()));
+        let Some(m) = &r.member else { return Err(revoked(r)) };
+        let wrong = (Refusal::Proof, None);
+        let answer = prove_back(c, m, pin, cert, proof).map_err(|_| wrong.clone())?;
+        let connected = says(&m.secret, Says::Connected).ok();
         match h.registry.login(code, cert) {
             Some(session) => {
                 h.live.insert(code, Live { session, jobs, end });
+                h.remember(code, ip);
                 Ok((Online { hub: hub.clone(), code, session }, answer))
             }
             None => match h.registry.state(code) {
-                Some((_, _, true)) => Err(Refusal::Revoked),
-                Some((true, ..)) => Err(Refusal::Connected),
-                // Its key is known, but not this certificate.
-                _ => Err(Refusal::Proof),
+                Some((true, _, false)) => Err((Refusal::Connected, connected)),
+                _ => Err(wrong),
             },
         }
     })();
     let (online, proof) = match login {
         Ok(o) => o,
-        Err(reason) => {
-            hub.borrow_mut().note(format_args!("moenet_refused,{text},{reason:?}"));
-            put(&mut tls, &Welcome { accepted: false, proof: None, reason: Some(reason) }).await?;
+        Err((reason, proof)) => {
+            hub.borrow_mut().noise.note(format_args!("moenet_refused,{text},{reason:?}"));
+            put(&mut tls, &Welcome { accepted: false, proof, reason: Some(reason) }).await?;
             let _ = timeout(STEP, tls.shutdown()).await;
             return Ok(());
         }
@@ -564,25 +590,32 @@ pub fn ticker() -> tokio::time::Interval {
     t
 }
 
+/// A waiting worker's answer, which may take a while. Both sides keep
+/// showing signs of life.
+async fn answer<R>(
+    mut incoming: impl Future<Output = (R, Result<Vec<u8>>)> + Unpin,
+    w: &mut (impl AsyncWrite + Unpin),
+) -> Result<(R, Vec<u8>)> {
+    let mut beat = ticker();
+    let asked = async {
+        loop {
+            tokio::select! {
+                (r, m) = &mut incoming => break Result::Ok((r, m?)),
+                _ = beat.tick() => wire::beat(w).await?,
+            }
+        }
+    };
+    timeout(PREPARE, asked).await.map_err(|_| "no answer from the worker")?
+}
+
 /// Asks a waiting worker for its offer and measures the connection.
 async fn inspect<R: AsyncRead + Unpin>(
     incoming: impl Future<Output = (R, Result<Vec<u8>>)> + Unpin,
     w: &mut (impl AsyncWrite + Unpin),
 ) -> Result<(R, Value)> {
     put(w, &Ask::Offer {}).await?;
-    let mut beat = ticker();
-    let mut incoming = incoming;
-    // The worker may have to wait for its card.
-    let asked = async {
-        loop {
-            tokio::select! {
-                m = &mut incoming => break Result::Ok(m),
-                _ = beat.tick() => wire::beat(w).await?,
-            }
-        }
-    };
-    let (mut r, m) = timeout(PREPARE, asked).await.map_err(|_| "no offer from the worker")??;
-    let offer = parse::<Offered>(&m?)?.offer.map(Offer::check).transpose()?;
+    let (mut r, m) = answer(incoming, w).await?;
+    let offer = parse::<Offered>(&m)?.offer.map(Offer::check).transpose()?;
     let mut link = None;
     if offer.is_some() {
         let mut rtt_ms = f64::MAX;
@@ -630,12 +663,26 @@ pub async fn collect<R: AsyncRead + Unpin>(mut r: R) -> Result<(R, f64)> {
 
 /// Keeps a connected worker until a local program asks for its engine. The
 /// connection then carries that one session and closes.
-async fn attend(online: &Online, tls: TlsStream<TcpStream>, mut queue: mpsc::Receiver<Job>) -> Result<()> {
+async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>) -> Result<()> {
     let (r, mut w) = io::split(tls);
     let mut incoming = Box::pin(message(r));
     let mut beat = ticker();
     let mut job: Option<(Job, Instant)> = None;
+    let mut check = Instant::now();
     loop {
+        if job.is_none() && Instant::now() >= check {
+            check += HOUR;
+            let new = online.hub.borrow().renewal(online.code);
+            if let Some(new) = new.unwrap_or_else(|e| { eprintln!("moenet_warning,{e}"); None }) {
+                let certificate = new.certificate.clone();
+                put(&mut w, &Ask::Renew(new)).await?;
+                let (r, m) = answer(incoming, &mut w).await?;
+                incoming = Box::pin(message(r));
+                if parse::<Renewed>(&m)?.saved {
+                    online.hub.borrow_mut().renewed(online.code, certificate)?;
+                }
+            }
+        }
         let deadline = job.as_ref().map_or_else(Instant::now, |(_, at)| *at);
         tokio::select! {
             (r, m) = &mut incoming => {
@@ -678,7 +725,7 @@ async fn attend(online: &Online, tls: TlsStream<TcpStream>, mut queue: mpsc::Rec
 
 /// The local program and the worker check every byte themselves. This only
 /// carries them. Both sides send signs of life, so silence means a fault.
-async fn bridge(job: Job, r: ReadHalf<TlsStream<TcpStream>>, w: WriteHalf<TlsStream<TcpStream>>) -> Result<()> {
+async fn bridge(job: Job, r: ReadHalf<TlsStream>, w: WriteHalf<TlsStream>) -> Result<()> {
     let idle = Duration::from_millis(job.timeout_ms) + STEP;
     let (local_r, local_w) = io::split(job.local);
     tokio::try_join!(carry(local_r, w, idle), carry(r, local_w, idle))?;
@@ -715,6 +762,7 @@ struct Command {
     plan_sha256: Option<String>,
     timeout_ms: Option<u64>,
     assignment: Option<String>,
+    minutes: Option<u64>,
 }
 
 async fn control_loop(hub: Shared, mut admin: platform::Listener) {
@@ -770,6 +818,7 @@ fn command(hub: &Shared, c: Command) -> Result<Value> {
     let mut h = hub.borrow_mut();
     match c.command.as_str() {
         "list" => return Ok(h.list()),
+        "enrol" => return Ok(h.open_enrolment(c.minutes.unwrap_or(10))?.into()),
         "stop" => return Ok("Stopping the coordinator".into()),
         _ => (),
     }
@@ -787,9 +836,9 @@ type Back = (platform::Stream, crate::Error);
 fn open(hub: &Shared, c: Command, s: platform::Stream) -> std::result::Result<(), Back> {
     let checked = (|| {
         let code = crypto::parse_code(c.id.as_deref().unwrap_or_default())?;
-        let cert = crypto::digest(c.peer_sha256.as_deref().unwrap_or_default())?;
+        let identity = crypto::digest(c.peer_sha256.as_deref().unwrap_or_default())?;
         if c.command == "inspect" {
-            return Ok((code, cert, None, 0));
+            return Ok((code, identity, None, 0));
         }
         let plan_sha256 = c.plan_sha256.unwrap_or_default();
         crypto::digest(&plan_sha256)?;
@@ -798,20 +847,20 @@ fn open(hub: &Shared, c: Command, s: platform::Stream) -> std::result::Result<()
             return Err("timeout_ms must be between 1000 and 600000".into());
         }
         let open = Ask::Open { plan_sha256, timeout_ms, assignment: c.assignment };
-        Result::Ok((code, cert, Some(open), timeout_ms))
+        Result::Ok((code, identity, Some(open), timeout_ms))
     })();
-    let (code, cert, ask, timeout_ms) = match checked {
+    let (code, identity, ask, timeout_ms) = match checked {
         Ok(c) => c,
         Err(e) => return Err((s, e)),
     };
     let mut h = hub.borrow_mut();
-    let Some(session) = h.registry.claim(code, cert) else {
+    let Some(session) = h.registry.claim(code, identity) else {
         let why = match h.registry.state(code) {
             None => "unknown worker",
             Some((_, _, true)) => "this worker was revoked",
             Some((_, true, _)) => "this worker already runs a session",
             Some((false, ..)) => "this worker isn't connected",
-            _ => "this worker has another certificate",
+            _ => "this worker has another identity",
         };
         return Err((s, why.into()));
     };

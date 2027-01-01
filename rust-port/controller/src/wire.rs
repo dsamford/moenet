@@ -170,7 +170,7 @@ pub struct Answer {
     pub granted: Option<Granted>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Granted {
     pub ca: String,
@@ -191,7 +191,8 @@ pub struct Hello {
     pub proof: String,
 }
 
-/// Why a worker isn't accepted. All but the last are final.
+/// Why a worker isn't accepted. `Revoked` and `Connected` are proven. The
+/// others can't be, so the worker doesn't rely on them.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "kebab-case")]
 pub enum Refusal {
@@ -205,7 +206,7 @@ pub enum Refusal {
 #[serde(deny_unknown_fields)]
 pub struct Welcome {
     pub accepted: bool,
-    /// Always there if `accepted` is true.
+    /// Always there, except for `Unknown` and `Proof`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,6 +233,8 @@ pub enum Ask {
     Take {},
     /// Send `BURST` messages.
     Give {},
+    /// Your new certificate. Answer: `Renewed`.
+    Renew(Granted),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -239,6 +242,12 @@ pub enum Ask {
 pub struct Offered {
     /// None without an offer, or if the card can't be used now.
     pub offer: Option<Offer>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Renewed {
+    pub saved: bool,
 }
 
 /// Time between the middle and the last message of a burst.

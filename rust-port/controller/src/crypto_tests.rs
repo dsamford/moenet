@@ -73,11 +73,11 @@ impl Pair {
         Self { coordinator, worker, _folder: folder }
     }
     fn ids(&self) -> (Digest, Digest) {
-        (sha(&self.coordinator.cert_der), sha(&self.worker.cert_der))
+        (self.coordinator.pin(), identity(&self.worker.cert_der).unwrap())
     }
     fn connect(&self) -> (ClientConnection, ServerConnection) {
         let client = tls::client(self.ids().0, Some(&self.worker)).unwrap();
-        shake(client, tls::server(&self.coordinator).unwrap()).unwrap()
+        shake(client, tls::server(&self.coordinator).unwrap().member).unwrap()
     }
 }
 
@@ -136,7 +136,7 @@ fn a_proof_fits_one_secret_one_side_and_one_connection() {
     let (c2, s2) = p.connect();
     let secret = Secret::agree(&c, pin, cert).unwrap();
     let wrong = Secret::agree(&c2, pin, cert).unwrap();
-    let all = [Says::WorkerSaved, Says::CoordinatorSaved, Says::WorkerLogin, Says::CoordinatorLogin];
+    let all = [Says::WorkerSaved, Says::CoordinatorSaved, Says::WorkerLogin, Says::CoordinatorLogin, Says::Connected, Says::Revoked];
     for (i, says) in all.into_iter().enumerate() {
         let proof = secret.prove(&c, says, pin, cert).unwrap();
         secret.check(&s, says, pin, cert, &proof).unwrap();
@@ -161,6 +161,20 @@ fn a_proof_fits_one_secret_one_side_and_one_connection() {
             }
         }
     }
+}
+
+/// What is left of a revoked worker's secret can't log in.
+#[test]
+fn a_farewell_is_not_the_secret() {
+    let p = Pair::new();
+    let (pin, cert) = p.ids();
+    let (c, s) = p.connect();
+    let secret = Secret::agree(&c, pin, cert).unwrap();
+    let farewell = secret.farewell().unwrap();
+    let proof = farewell.prove(&s, Says::Revoked, pin, cert).unwrap();
+    secret.farewell().unwrap().check(&c, Says::Revoked, pin, cert, &proof).unwrap();
+    assert!(secret.check(&c, Says::Revoked, pin, cert, &proof).is_err());
+    assert!(secret.check(&s, Says::WorkerLogin, pin, cert, &farewell.prove(&c, Says::WorkerLogin, pin, cert).unwrap()).is_err());
 }
 
 #[test]
@@ -198,7 +212,7 @@ fn a_connection_outlives_its_keys() {
         .with_root_certificates(tls::roots(p.worker.ca_der.clone()).unwrap())
         .with_client_cert_resolver(client.client_auth_cert_resolver.clone());
     short.alpn_protocols = client.alpn_protocols.clone();
-    let (mut c, mut s) = shake(Arc::new(short), tls::server(&p.coordinator).unwrap()).unwrap();
+    let (mut c, mut s) = shake(Arc::new(short), tls::server(&p.coordinator).unwrap().member).unwrap();
     for i in 0..1000u32 {
         use std::io::{Read, Write};
         c.writer().write_all(&i.to_be_bytes()).unwrap();
@@ -249,4 +263,124 @@ fn digests_and_codes_have_one_spelling() {
         assert!(parse_code(bad).is_err(), "{bad}");
     }
     assert!(equal_secrets("abc", "abc") && !equal_secrets("abc", "abd") && !equal_secrets("abc", "ab"));
+}
+
+/// From the independent review of this login.
+#[test]
+fn wrong_certificates_never_finish() {
+    let (p, q) = (Pair::new(), Pair::new());
+    let server = || tls::server(&p.coordinator).unwrap();
+    let pin = p.ids().0;
+    let with = |cert: Vec<u8>, key: &Key| {
+        let (ca_der, secret) = (p.worker.ca_der.clone(), p.worker.secret.clone());
+        let c = Credentials { key: key.clone(), cert_der: cert, ca_der, secret };
+        shake(tls::client(pin, Some(&c)).unwrap(), server().member).is_ok()
+    };
+    let (a, key) = (&p.coordinator.authority, &p.worker.key);
+    assert!(with(p.worker.cert_der.clone(), key));
+    assert!(!with(q.worker.cert_der.clone(), &q.worker.key), "other authority");
+    assert!(!with(p.coordinator.cert_der.clone(), &p.coordinator.key), "the coordinator's");
+    assert!(!with(p.worker.cert_der.clone(), &Key::new().unwrap()), "other key");
+    let mut bad = p.worker.cert_der.clone();
+    let n = bad.len();
+    bad[n - 1000] ^= 1;
+    assert!(!with(bad, key), "damaged signature");
+    assert!(!with(p.worker.ca_der.clone(), &a.key), "the authority's");
+    let usage = |usage: u8| {
+        vec![
+            extension(19, true, &tlv(SEQ, &[])),
+            extension(15, true, &[3, 2, 7, 0x80]),
+            extension(37, false, &tlv(SEQ, &[&tlv(OID, &[&[0x2b, 6, 1, 5, 5, 7, 3, usage]])])),
+            extension(17, false, &tlv(SEQ, &[&tlv(0x82, &[WORKER.as_bytes()])])),
+        ]
+    };
+    let spki = key.spki();
+    let made = |signer: &Key, issuer: &[u8], spki: &[u8], days, ext: &[_]| {
+        certificate(signer, issuer, WORKER, spki, days, ext).unwrap()
+    };
+    assert!(!with(made(&a.key, &a.issuer, &spki, -1, &usage(2)), key), "expired");
+    assert!(!with(made(&a.key, &a.issuer, &spki, 30, &usage(1)), key), "for servers");
+    assert!(!with(made(key, &a.issuer, &spki, 30, &usage(2)), key), "self-signed");
+    // TLS accepts one without extensions. The door refuses it then.
+    let bare = made(&a.key, &a.issuer, &spki, 30, &[]);
+    assert!(with(bare.clone(), key) && has_role(&bare, Role::Worker).is_err());
+    let other = Key::new().unwrap();
+    assert!(!with(made(key, &name(WORKER), &other.spki(), 30, &usage(2)), &other), "issued by a worker");
+
+    // The worker's side.
+    let member = || tls::client(pin, Some(&p.worker)).unwrap();
+    assert!(shake(member(), tls::server(&q.coordinator).unwrap().member).is_err());
+    let fake = Identity {
+        authority: Authority::load(a.key.clone(), a.ca.clone()).unwrap(),
+        key: Key::new().unwrap(),
+        cert: p.coordinator.cert.clone(),
+        cert_der: p.coordinator.cert_der.clone(),
+    };
+    let fake = tls::server(&fake).unwrap();
+    assert!(shake(member(), fake.member).is_err(), "a certificate without its key");
+    assert!(shake(tls::client(pin, None).unwrap(), fake.enrol).is_err());
+    assert!(shake(tls::client(pin, None).unwrap(), server().enrol).is_ok());
+    // Each protocol has its own rules.
+    assert!(shake(tls::client(pin, None).unwrap(), server().member).is_err());
+    assert!(shake(member(), server().enrol).is_err());
+
+    // A granted authority has to have signed the certificate, and itself.
+    let cert = a.issue(Role::Worker, &spki).unwrap();
+    let check = |ca: &str| Credentials::check(key.clone(), ca, &cert, p.worker.secret.clone()).is_ok();
+    assert!(check(&a.ca) && !check(&q.coordinator.authority.ca));
+    let mut ca = cert_der(&a.ca).unwrap();
+    let n = ca.len();
+    ca[n - 1000] ^= 1;
+    assert!(!check(&armor("CERTIFICATE", &ca)));
+    assert!(signed_by(&p.coordinator.cert_der, &q.worker.ca_der).is_err());
+}
+
+/// Same keys, new certificates. Everybody stays connected to the same pin.
+#[test]
+fn renewed_certificates_keep_the_identity() {
+    let mut p = Pair::new();
+    let state = p._folder.0.clone();
+    let (pin, cert) = p.ids();
+    assert!(!p.coordinator.renew(&state).unwrap());
+    let secret = Secret::agree(&p.connect().0, pin, cert).unwrap();
+    for days in [-3, 14] {
+        let id = &mut p.coordinator;
+        id.cert = id.authority.issue_for(days, Role::Coordinator, &id.key.spki()).unwrap();
+        id.cert_der = cert_der(&id.cert).unwrap();
+        crate::state::write(&crate::state::folder(&state).join("authority/coordinator.crt"), &id.cert).unwrap();
+        p.coordinator = Identity::open(&state).unwrap();
+        assert!(days_left(&p.coordinator.cert_der).unwrap() >= 29);
+        // A worker that still has the older certificate of the authority.
+        assert_eq!(text(p.ids().0), text(pin));
+        let (c, s) = p.connect();
+        let proof = secret.prove(&c, Says::WorkerLogin, pin, cert).unwrap();
+        secret.check(&s, Says::WorkerLogin, pin, cert, &proof).unwrap();
+    }
+    // The authority's own one.
+    let a = &p.coordinator.authority;
+    let next = Authority::certify(a.key.clone()).unwrap();
+    assert_ne!(next.ca, a.ca);
+    signed_by(&p.worker.cert_der, &cert_der(&next.ca).unwrap()).unwrap();
+
+    // The worker's. Its key, its authority and a later end are required.
+    let spki = p.worker.key.spki();
+    let old = a.issue_for(10, Role::Worker, &spki).unwrap();
+    let c = Credentials::check(p.worker.key.clone(), &a.ca, &old, secret).unwrap();
+    let grant = |a: &Authority, days, spki: &[u8]| crate::wire::Granted {
+        ca: a.ca.clone(),
+        certificate: a.issue_for(days, Role::Worker, spki).unwrap(),
+    };
+    let q = Pair::new();
+    for bad in [
+        grant(&q.coordinator.authority, 30, &spki),
+        grant(a, 30, &q.worker.key.spki()),
+        grant(a, 9, &spki),
+        crate::wire::Granted { ca: next.ca.clone(), ..grant(&q.coordinator.authority, 30, &spki) },
+        crate::wire::Granted { certificate: p.coordinator.cert.clone(), ..grant(a, 30, &spki) },
+    ] {
+        assert!(c.renew(&state, &bad).is_err());
+    }
+    assert!(!Credentials::path(&state).exists());
+    c.renew(&state, &grant(&next, 30, &spki)).unwrap();
+    assert!(Credentials::path(&state).exists());
 }

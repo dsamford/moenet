@@ -145,7 +145,7 @@ fn damaged_handshakes_never_finish_or_panic() {
     crate::platform::private_dir(&dir).unwrap();
     crate::state::Lock::take(&dir).unwrap();
     let id = Identity::open(&dir).unwrap();
-    let server = tls::server(&id).unwrap();
+    let server = tls::server(&id).unwrap().enrol;
     let client = tls::client(crypto::sha(&id.cert_der), None).unwrap();
     let hello = || {
         let name = crypto::COORDINATOR.try_into().unwrap();

@@ -2,7 +2,7 @@
 
 Joins computers for the Rust engine. The coordinator has one open port. Workers connect to it, so they need none. The owner of the coordinator approves every worker.
 
-**Not for the internet yet.** The cryptography comes from [`moenet-tls`](../tls/README.md), which still waits for an independent review. Until then, use it on your own network only.
+**Not for the internet yet.** The cryptography comes from [`moenet-tls`](../tls/README.md), which has had one independent review. Its findings are fixed, and the fixes wait for a second look. Until then, use it on your own network only.
 
 ## Use
 
@@ -12,7 +12,13 @@ On the coordinator:
 moenet-net serve --state DIR --listen 0.0.0.0:18442
 ```
 
-It prints the SHA-256 fingerprint of its certificate. Give that and the address to the worker's owner over a channel you trust. On the worker:
+It prints its pin, the SHA-256 value of its public key. Give that and the address to the worker's owner over a channel you trust. Nobody can ask to join until you open enrolment, for 10 minutes or up to 60:
+
+```
+moenet-net enrol --state DIR --minutes 10
+```
+
+`--minutes 0` closes it. Enrolled workers don't need it. On the worker:
 
 ```
 moenet-net join --state DIR --server HOST:18442 --pin SHA256 --name NAME --devices gpu0
@@ -90,12 +96,12 @@ There is no fallback. All of this is in [`src/crypto.rs`](src/crypto.rs). The en
 
 ### Enrolment and login, exactly
 
-`C` and `W` are the SHA-256 values of the coordinator's and the worker's certificate (DER), `0` is 32 zero bytes, `|` joins bytes. `X(label, context)` is 32 bytes from the TLS 1.3 exporter of this connection. `H` is HMAC-SHA-256. Messages are JSON after a 32-bit big-endian length, at most 12 KiB before approval and 64 KiB after it. Length 0 is a sign of life.
+`C` and `W` are the SHA-256 values of the coordinator's and the worker's public key (SubjectPublicKeyInfo, DER), `0` is 32 zero bytes, `|` joins bytes. `X(label, context)` is 32 bytes from the TLS 1.3 exporter of this connection. `H` is HMAC-SHA-256. Messages are JSON after a 32-bit big-endian length, at most 12 KiB before approval and 64 KiB after it. Length 0 is a sign of life.
 
-Enrolment, protocol `moenet-enrol/2`. The worker checks `C` against the pinned fingerprint before it sends anything.
+Enrolment, protocol `moenet-enrol/2`. The worker checks `C` against the pin before it sends anything.
 
 1. Worker: the request and an ML-DSA-65 signature with context `moenet-enrol/2` over `X("EXPORTER-moenet-enrol-request/2", C | 0) | SHA-256(request)`. The digest covers the request's compact JSON with its fields in the given order.
-2. The owner approves the code, which is the first half of the SHA-256 of the worker's public key. The coordinator sends the worker's certificate and its authority.
+2. The owner approves the code, which is the first half of the SHA-256 of the worker's public key. The coordinator sends the worker's certificate and its authority. The worker checks that this authority signed itself, the new certificate and the one that the coordinator showed.
 3. Both take `secret = X("EXPORTER-moenet-enrol-secret/2", C | W)`. It is never sent. Each saves it with mode 0600.
 4. With `x = X("EXPORTER-moenet-login/2", C | W)`, the worker sends `H(secret, "moenet-enrol/2 worker" | x)` once its files are saved. Only then does the coordinator save and admit it, and answers with `H(secret, "moenet-enrol/2 coordinator" | x)`.
 
@@ -104,22 +110,46 @@ Login, protocol `moenet-tunnel/2`, with certificates on both sides:
 1. Worker: `H(secret, "moenet-login/2 worker" | x)`.
 2. Coordinator: `H(secret, "moenet-login/2 coordinator" | x)`, or a refusal. Nothing else is sent or accepted before.
 
+Two refusals are proven too: `connected` with `H(secret, "moenet-login/2 connected" | x)`, and `revoked` with `H(farewell, "moenet-login/2 revoked" | x)`. `farewell = H(secret, "moenet-farewell/2")` is all that the coordinator keeps of a revoked worker's secret. `unknown` and `proof` can't be proven, because the two sides share no secret then. So the worker doesn't rely on them: it keeps its files and tries again.
+
 Proofs are compared in constant time. A proof from another connection, the other side or another step doesn't match. Revoking deletes the secret, and the same key can't enrol again.
+
+### Renewal
+
+Certificates last 30 days and are renewed by themselves after 15. **The keys stay, only the dates change.** What people compared is the public key, so the pin, the worker's code and the shared secret stay valid. A new key would prove nothing more, because only the old one could vouch for it. To change a key, enrol again in a new folder.
+
+- A worker gets its new certificate on its waiting connection, where both sides have already proven their key and the secret. It accepts it only for its own key, from the same authority key, and with a later end. Until it is saved, the old one stays in use.
+- The coordinator renews its own certificates at the start and every hour, also if they have expired. Running sessions go on.
+- A worker that was away for more than 15 days may come back too late. Then revoke it, and enrol it in a new folder.
+
+### Strangers
+
+Strangers are handled on a thread of their own, and sessions on another. A stranger gets no expensive step before it sent a complete first message.
+
+| At most | Strangers | Members' last addresses |
+|---|---|---|
+| Connections before login | 64, 4 per address, 16 per IPv6 /48 | 64 more, 16 per address |
+| Handshakes per second | 20, 2 per address or /48 | 20 more, 10 per address |
+| Time for the first message | 3 s | 3 s |
+| Time for the login after it | 10 s | 10 s |
+
+IPv6 addresses count as one per /64. Short bursts may be larger: 40 handshakes together and 10 for one address.
+
+The program also turns off crash files, and keeps secrets in memory that is wiped after use. Copies that the compiler, rustls or the allocator make can't be ruled out.
 
 ## Limits
 
-- 32 logins at a time, 4 per address, 10 seconds each. 16 requests may wait, 256 workers may be members, revoked ones included.
-- Many attackers together can keep new logins out. They can't end a connection that is already in use.
-- Certificates last 30 days. `list` shows the days left. Then enrol again in a new folder.
-- Windows: the code passes the compiler's checks for `x86_64-pc-windows-msvc`. It has never been linked or run there. That covers the state folder's rights, the local control channel and stopping. An existing folder's rights aren't checked on Windows.
-
+- 16 requests may wait, 2 per address, and 256 workers may be members, revoked ones included. While enrolment is open, 8 strange addresses can take all places for requests. Close it, or open it for a short time only.
+- About 16 or more attacking addresses can keep out a member **whose address has just changed**. Members at their last address have places of their own. An attacker in the same home or behind the same provider's shared address also gets them.
+- Strangers can't end a session in use, and the program's own limits keep handshakes from slowing it. They can still fill your internet connection, or the system's queue for new connections. Only a firewall helps against that. Allow just the homes you know.
+- Windows: the code passes the compiler's checks for `x86_64-pc-windows-msvc`. **It has never been linked or run there, so don't use it there yet.** That covers the rights of the state folder, which are now checked at every start, the local control channel and stopping. Crash files are left to the Windows settings.
 - Live plans: Nano with the MXFP4 file, one card per worker and at most 8 workers in a chain. A computer with several cards runs one `work` per card, each with its own enrolment.
 - The coordinator and the workers need engines with the same message version (`moenet-gpu version`). Engines without this command have to be the same file.
 - If `moenet-net session` is killed, its engine goes on. End that engine before the next start.
 
 ## Checks
 
-The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, connect and start a session, and all limits. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. Memory estimates, TLS, files, JSON and timing are outside the proofs.
+The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. Memory estimates, TLS, files, JSON and timing are outside the proofs.
 
 ```
 cargo +1.97.1 test --locked --manifest-path rust-port/controller/Cargo.toml
@@ -127,4 +157,4 @@ cargo +1.97.1 build --release --locked --manifest-path rust-port/controller/Carg
 node rust-port/controller/tests/loopback.mjs PATH/moenet-net     # Node 24.8 or later
 ```
 
-The last one contains a second worker, written with OpenSSL, that follows the description above. It also tries wrong secrets, reflected and recorded proofs, and older algorithms.
+The last one contains a second worker, written with OpenSSL, that follows the description above. It also tries wrong secrets, reflected and recorded proofs, older algorithms, and a flood of handshakes during a session.

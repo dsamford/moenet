@@ -4,6 +4,7 @@
 //! open port, and its owner decides who joins. See README.md.
 mod client;
 mod crypto;
+mod door;
 mod link;
 mod offer;
 mod plan;
@@ -39,6 +40,7 @@ impl std::error::Error for Final {}
 const USAGE: &str = "\
 On the coordinator:
   moenet-net serve   --state DIR --listen IP:PORT
+  moenet-net enrol   --state DIR [--minutes 10]
   moenet-net list    --state DIR
   moenet-net approve --state DIR --worker CODE
   moenet-net deny    --state DIR --worker CODE
@@ -119,6 +121,14 @@ async fn run(args: Vec<String>) -> Result<()> {
             }
             Ok(())
         }
+        "enrol" => {
+            let mut f = Flags::parse(rest, &["state", "minutes"])?;
+            let minutes = f.take("minutes").unwrap_or_else(|_| "10".into());
+            let minutes: u64 = minutes.parse().map_err(|_| "expected a number of minutes")?;
+            let (_, v) = link::call(&f.path("state")?, json!({"command": command, "minutes": minutes})).await?;
+            println!("{}", v.as_str().unwrap_or_default());
+            Ok(())
+        }
         "approve" | "deny" | "revoke" => {
             let mut f = Flags::parse(rest, &["state", "worker"])?;
             let message = json!({"command": command, "id": f.take("worker")?});
@@ -174,7 +184,7 @@ async fn run(args: Vec<String>) -> Result<()> {
 fn main() {
     let args = std::env::args().skip(1).collect();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
-    let result = rt.map_err(Error::from).and_then(|rt| {
+    let result = platform::no_dumps().and(rt.map_err(Error::from)).and_then(|rt| {
         let r = rt.block_on(run(args));
         // A blocked read from standard input can't be cancelled.
         rt.shutdown_background();

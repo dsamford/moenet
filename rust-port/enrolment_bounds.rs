@@ -7,8 +7,6 @@ verus! {
 
 pub const MAX_PENDING: usize = 16;
 pub const MAX_MEMBERS: usize = 256;
-pub const SLOTS: usize = 32;
-pub const PER_SOURCE: usize = 4;
 
 /// SHA-256, big-endian halves. Public values only, so no constant time needed.
 #[derive(Clone, Copy)]
@@ -357,7 +355,7 @@ impl Registry {
 struct Slot { taken: bool, source: u128 }
 
 /// Connections that have not proven who they are. One address can't take all.
-pub struct Gate { slots: Vec<Slot> }
+pub struct Gate { slots: Vec<Slot>, each: usize }
 
 spec fn hit(s: Slot, source: u128) -> nat {
     if s.taken && s.source == source { 1 } else { 0 }
@@ -389,49 +387,52 @@ proof fn none(s: Seq<Slot>, source: u128, n: nat)
 
 impl Gate {
     pub closed spec fn wf(self) -> bool {
-        self.slots@.len() == SLOTS && forall|k: u128| count(self.slots@, k, SLOTS as nat) <= PER_SOURCE
+        forall|k: u128| count(self.slots@, k, self.slots@.len()) <= self.each
     }
     pub closed spec fn taken(self, i: int) -> bool {
         0 <= i < self.slots@.len() && self.slots@[i].taken
     }
     pub closed spec fn from(self, source: u128) -> nat {
-        count(self.slots@, source, SLOTS as nat)
+        count(self.slots@, source, self.slots@.len())
     }
+    pub closed spec fn size(self) -> nat { self.slots@.len() }
+    pub closed spec fn most(self) -> nat { self.each as nat }
 
-    pub fn new() -> (g: Self)
-        ensures g.wf(), forall|i:int| !g.taken(i),
+    /// So many places, and so many of them for one address.
+    pub fn new(size: usize, each: usize) -> (g: Self)
+        ensures g.wf(), g.size() == size, g.most() == each, forall|i:int| !g.taken(i),
     {
         let mut slots: Vec<Slot> = Vec::new();
-        while slots.len() < SLOTS
-            invariant slots@.len() <= SLOTS, forall|i:int| 0 <= i < slots@.len() ==> !(#[trigger] slots@[i]).taken,
-            decreases SLOTS - slots@.len(),
+        while slots.len() < size
+            invariant slots@.len() <= size, forall|i:int| 0 <= i < slots@.len() ==> !(#[trigger] slots@[i]).taken,
+            decreases size - slots@.len(),
         {
             slots.push(Slot { taken: false, source: 0 });
         }
-        proof { assert forall|k: u128| count(slots@, k, SLOTS as nat) <= PER_SOURCE by { none(slots@, k, SLOTS as nat); } }
-        Gate { slots }
+        proof { assert forall|k: u128| count(slots@, k, slots@.len()) <= each by { none(slots@, k, slots@.len()); } }
+        Gate { slots, each }
     }
 
     pub fn enter(&mut self, source: u128) -> (slot: Option<usize>)
         requires old(self).wf(),
         ensures
-            final(self).wf(),
+            final(self).wf(), final(self).size() == old(self).size(), final(self).most() == old(self).most(),
             slot.is_some() ==> !old(self).taken(slot.unwrap() as int) && final(self).taken(slot.unwrap() as int)
-                && old(self).from(source) < PER_SOURCE,
+                && old(self).from(source) < old(self).most(),
             slot.is_none() ==> *final(self) == *old(self)
-                && (old(self).from(source) >= PER_SOURCE || forall|i:int| 0 <= i < SLOTS ==> old(self).taken(i)),
+                && (old(self).from(source) >= old(self).most() || forall|i:int| 0 <= i < old(self).size() ==> old(self).taken(i)),
     {
         let mut free: Option<usize> = None;
         let mut i = 0usize;
         let mut n = 0usize;
-        while i < SLOTS
+        while i < self.slots.len()
             invariant
-                i <= SLOTS, self.slots@.len() == SLOTS, n <= i, n == count(self.slots@, source, i as nat),
+                i <= self.slots@.len(), *self == *old(self), n <= i, n == count(self.slots@, source, i as nat),
                 match free {
                     Some(f) => f < i && !self.slots@[f as int].taken,
                     None => forall|j:int| 0 <= j < i ==> (#[trigger] self.slots@[j]).taken,
                 },
-            decreases SLOTS - i,
+            decreases self.slots@.len() - i,
         {
             if self.slots[i].taken {
                 if self.slots[i].source == source { n += 1; }
@@ -440,13 +441,13 @@ impl Gate {
             }
             i += 1;
         }
-        if n >= PER_SOURCE { return None; }
+        if n >= self.each { return None; }
         let Some(f) = free else { return None; };
         let v = Slot { taken: true, source };
         proof {
-            assert forall|k: u128| count(self.slots@.update(f as int, v), k, SLOTS as nat) <= PER_SOURCE by {
-                change(self.slots@, f as int, v, k, SLOTS as nat);
-                assert(count(self.slots@, k, SLOTS as nat) <= PER_SOURCE);
+            assert forall|k: u128| count(self.slots@.update(f as int, v), k, self.slots@.len()) <= self.each by {
+                change(self.slots@, f as int, v, k, self.slots@.len());
+                assert(count(self.slots@, k, self.slots@.len()) <= self.each);
             }
         }
         self.slots.set(f, v);
@@ -456,18 +457,58 @@ impl Gate {
     pub fn leave(&mut self, slot: usize)
         requires old(self).wf(),
         ensures
-            final(self).wf(), !final(self).taken(slot as int),
+            final(self).wf(), final(self).size() == old(self).size(), final(self).most() == old(self).most(),
+            !final(self).taken(slot as int),
             forall|i:int| i != slot ==> final(self).taken(i) == old(self).taken(i),
     {
         if slot >= self.slots.len() { return; }
         let v = Slot { taken: false, source: 0 };
         proof {
-            assert forall|k: u128| count(self.slots@.update(slot as int, v), k, SLOTS as nat) <= PER_SOURCE by {
-                change(self.slots@, slot as int, v, k, SLOTS as nat);
-                assert(count(self.slots@, k, SLOTS as nat) <= PER_SOURCE);
+            assert forall|k: u128| count(self.slots@.update(slot as int, v), k, self.slots@.len()) <= self.each by {
+                change(self.slots@, slot as int, v, k, self.slots@.len());
+                assert(count(self.slots@, k, self.slots@.len()) <= self.each);
             }
         }
         self.slots.set(slot, v);
+    }
+}
+
+/// How often something may happen. Each time costs `cost` ms of credit, and
+/// at most `full` ms are saved up.
+#[derive(Clone, Copy)]
+pub struct Rate { left: u64, at: u64 }
+
+impl Rate {
+    pub closed spec fn credit(self, now: u64, full: u64) -> int {
+        let since: int = if now > self.at { now - self.at } else { 0 };
+        if self.left + since > full { full as int } else { self.left + since }
+    }
+
+    pub fn new(now: u64, full: u64) -> (r: Self)
+        ensures r.credit(now, full) == full,
+    {
+        Rate { left: full, at: now }
+    }
+
+    /// Time never runs backwards here, so an old `now` gives nothing back.
+    pub fn take(&mut self, now: u64, cost: u64, full: u64) -> (ok: bool)
+        ensures
+            ok == (old(self).credit(now, full) >= cost),
+            final(self).credit(now, full) == old(self).credit(now, full) - if ok { cost as int } else { 0 },
+    {
+        let since = if now > self.at { now - self.at } else { 0 };
+        let sum = if self.left >= full || since > full - self.left { full } else { self.left + since };
+        if now > self.at { self.at = now; }
+        let ok = sum >= cost;
+        self.left = if ok { sum - cost } else { sum };
+        ok
+    }
+
+    pub fn is_full(&self, now: u64, full: u64) -> (ok: bool)
+        ensures ok == (self.credit(now, full) == full),
+    {
+        let since = if now > self.at { now - self.at } else { 0 };
+        self.left >= full || since >= full - self.left
     }
 }
 
@@ -587,7 +628,7 @@ pub fn check() {
             assert_eq!(r.state(code), model);
         }
     }
-    let mut g = Gate::new();
+    let mut g = Gate::new(32, 4);
     let mut taken = [None; 32];
     for _ in 0..20_000 {
         let source = next(12) as u128;
@@ -606,6 +647,15 @@ pub fn check() {
             }
         }
     }
+    // 4 at once, then one each 500 ms. A plain count over time has to agree.
+    let (mut r, mut now, mut given) = (Rate::new(7, 2000), 7, 0);
+    for _ in 0..20_000 {
+        now += next(400);
+        given += r.take(now, 500, 2000) as u64;
+        assert!(given <= 4 + (now - 7) / 500);
+    }
+    assert!(given > now / 500 * 9 / 10);
+    assert!(!r.is_full(now, 2000) && r.is_full(now + 2000, 2000) && !Rate::new(9, 1).take(9, 2, 1));
     for (n, max, ok) in [(0, 9, true), (1, 9, false), (2, 9, true), (9, 9, true), (10, 9, false), (u32::MAX, 9, false)] {
         assert_eq!(body(n, max).is_some(), ok);
     }

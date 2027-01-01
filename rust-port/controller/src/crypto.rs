@@ -41,7 +41,8 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
 
 pub fn hex(b: &[u8]) -> String {
     use std::fmt::Write;
-    b.iter().fold(String::new(), |mut s, x| {
+    // Never moved while it grows, because it may be a secret.
+    b.iter().fold(String::with_capacity(2 * b.len()), |mut s, x| {
         let _ = write!(s, "{x:02x}");
         s
     })
@@ -244,11 +245,23 @@ pub enum Says {
     CoordinatorSaved,
     WorkerLogin,
     CoordinatorLogin,
+    /// "You are connected already."
+    Connected,
+    /// "You were revoked." Proven with the farewell key.
+    Revoked,
 }
 
 impl Secret {
     pub fn agree(c: &impl Channel, coordinator: Digest, worker: Digest) -> Result<Self> {
         Ok(Self(c.export(SECRET, &pair(coordinator, worker))?))
+    }
+
+    /// What the coordinator keeps of a revoked worker's secret. It can only
+    /// prove the refusal.
+    pub fn farewell(&self) -> Result<Self> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.0[..])?;
+        mac.update(b"moenet-farewell/2");
+        Ok(Self(Zeroizing::new(mac.finalize().into_bytes().into())))
     }
 
     pub fn text(&self) -> Zeroizing<String> {
@@ -269,6 +282,8 @@ impl Secret {
             Says::CoordinatorSaved => b"moenet-enrol/2 coordinator",
             Says::WorkerLogin => b"moenet-login/2 worker",
             Says::CoordinatorLogin => b"moenet-login/2 coordinator",
+            Says::Connected => b"moenet-login/2 connected",
+            Says::Revoked => b"moenet-login/2 revoked",
         });
         mac.update(&c.export(LOGIN, &pair(coordinator, worker))?[..]);
         Ok(mac)
@@ -394,7 +409,7 @@ impl Role {
 
 /// The coordinator's private authority.
 pub struct Authority {
-    key: Key,
+    pub key: Key,
     pub ca: String,
     issuer: Vec<u8>,
     key_id: Vec<u8>,
@@ -402,7 +417,12 @@ pub struct Authority {
 
 impl Authority {
     pub fn create() -> Result<Self> {
-        let key = Key::new()?;
+        Self::certify(Key::new()?)
+    }
+
+    /// A new certificate for the same key. Older leaves stay valid. It lasts
+    /// longer than they do, and protects nothing: the key is what counts.
+    pub fn certify(key: Key) -> Result<Self> {
         let spki = key.spki();
         let cn = "ca.moenet.test";
         let extensions = [
@@ -410,7 +430,7 @@ impl Authority {
             extension(15, true, &[3, 2, 2, 4]),                   // signs certificates only
             extension(14, false, &tlv(OCTETS, &[&key_id(&spki)])),
         ];
-        let der = certificate(&key, &name(cn), cn, &spki, 31, &extensions)?;
+        let der = certificate(&key, &name(cn), cn, &spki, 400, &extensions)?;
         Self::load(key, armor("CERTIFICATE", &der).to_string())
     }
 
@@ -420,6 +440,7 @@ impl Authority {
         if cert.public_key().raw != key.spki() || !cert.is_ca() {
             return Err("the authority's key and certificate don't belong together".into());
         }
+        signed_by(&der, &der)?;
         let key_id = cert
             .extensions()
             .iter()
@@ -438,6 +459,10 @@ impl Authority {
 
     /// The other side supplies only its public key, never names or rights.
     pub fn issue(&self, role: Role, spki: &[u8]) -> Result<String> {
+        self.issue_for(30, role, spki)
+    }
+
+    pub fn issue_for(&self, days: i64, role: Role, spki: &[u8]) -> Result<String> {
         raw(spki)?;
         let usage = match role {
             Role::Coordinator => 1,
@@ -455,7 +480,7 @@ impl Authority {
             extension(14, false, &tlv(OCTETS, &[&key_id(spki)])),
             extension(35, false, &tlv(SEQ, &[&tlv(0x80, &[&self.key_id])])),
         ];
-        let der = certificate(&self.key, &self.issuer, role.name(), spki, 30, &extensions)?;
+        let der = certificate(&self.key, &self.issuer, role.name(), spki, days, &extensions)?;
         Ok(armor("CERTIFICATE", &der).to_string())
     }
 }
@@ -475,6 +500,26 @@ pub fn has_role(der: &[u8], role: Role) -> Result<()> {
         [GeneralName::DNSName(n)] if *n == role.name() => Ok(()),
         _ => Err("certificate for another role".into()),
     }
+}
+
+/// Who somebody is: the digest of their public key. Certificates come and go.
+pub fn identity(der: &[u8]) -> Result<Digest> {
+    Ok(sha(&spki_of(der)?))
+}
+
+/// Did this authority really sign it?
+pub fn signed_by(der: &[u8], ca: &[u8]) -> Result<()> {
+    let (cert, ca) = (parse(der)?, parse(ca)?);
+    let good = ca.is_ca()
+        && cert.issuer().as_raw() == ca.subject().as_raw()
+        && cert.signature_algorithm.algorithm.as_bytes() == ML_DSA_65
+        && verify(raw(ca.public_key().raw)?, &[], cert.tbs_certificate.as_ref(), &cert.signature_value.data);
+    good.then_some(()).ok_or_else(|| "a certificate isn't signed by its authority".into())
+}
+
+/// Time for a new one: in its second half, or the clock was wrong before.
+pub fn old(der: &[u8], days: i64) -> Result<bool> {
+    Ok(in_force(der).is_err() || days_left(der)? <= days)
 }
 
 pub fn in_force(der: &[u8]) -> Result<()> {

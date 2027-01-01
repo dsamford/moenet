@@ -82,11 +82,16 @@ pub async fn join(j: Join) -> Result<String> {
         // Also after an enrolment whose last message got lost.
         match login(&e.server, pin, &Credentials::load(&j.state)?).await? {
             Ok(_) | Err(Refusal::Connected) => return Ok(format!("{code} is already enrolled")),
-            Err(Refusal::Unknown) => std::fs::remove_file(&member)?,
+            Err(Refusal::Unknown) => Credentials::set_aside(&j.state)?,
             Err(r) => return Err(refused(r)),
         }
     }
-    let mut tls = tls::dial(&e.server, tls::client(pin, None)?).await?;
+    let mut tls = tls::dial(&e.server, tls::client(pin, None)?).await.map_err(|e| {
+        if e.is::<Final>() {
+            return e;
+        }
+        format!("{e}. If the address is right, the coordinator's owner first has to run `moenet-net enrol`").into()
+    })?;
     eprintln!("moenet_code,{code}. Compare it with the coordinator's owner, who has to approve it");
     let signature = crypto::sign_request(&key, tls.get_ref().1, pin, e.request.digest()?)?;
     let signature = crypto::to_base64(&signature);
@@ -95,9 +100,12 @@ pub async fn join(j: Join) -> Result<String> {
         .await
         .map_err(|_| "nobody approved this worker in time")??;
     let g = answer.granted.ok_or("the enrolment was denied or expired")?;
-    let cert = crypto::sha(&crypto::cert_der(&g.certificate)?);
+    let cert = crypto::sha(&spki);
     let secret = Secret::agree(tls.get_ref().1, pin, cert)?;
-    Credentials::check(key, &g.ca, &g.certificate, secret.clone())?.save(&j.state, &g)?;
+    let c = Credentials::check(key, &g.ca, &g.certificate, secret.clone())?;
+    let shown = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).ok_or("no certificate")?;
+    crypto::signed_by(shown, &c.ca_der)?;
+    c.save(&j.state, &g)?;
     let proof = secret.prove(tls.get_ref().1, Says::WorkerSaved, pin, cert)?;
     let lost = "the coordinator didn't confirm the enrolment. Run the same command again";
     put(&mut tls, &Saved { proof }).await.map_err(|_| lost)?;
@@ -112,7 +120,7 @@ async fn login(
     pin: Digest,
     c: &Credentials,
 ) -> Result<std::result::Result<TlsStream<TcpStream>, Refusal>> {
-    let cert = crypto::sha(&c.cert_der);
+    let cert = crypto::identity(&c.cert_der)?;
     let mut tls = tls::dial(server, tls::client(pin, Some(c))?).await?;
     let proof = c.secret.prove(tls.get_ref().1, Says::WorkerLogin, pin, cert)?;
     put(&mut tls, &Hello { proof }).await?;
@@ -124,22 +132,27 @@ async fn login(
             c.secret.check(tls.get_ref().1, Says::CoordinatorLogin, pin, cert, &proof)?;
             Ok(Ok(tls))
         }
-        (false, None, Some(r)) => Ok(Err(r)),
+        (false, Some(proof), Some(r @ (Refusal::Connected | Refusal::Revoked))) => {
+            let (key, says) = match r {
+                Refusal::Connected => (c.secret.clone(), Says::Connected),
+                _ => (c.secret.farewell()?, Says::Revoked),
+            };
+            key.check(tls.get_ref().1, says, pin, cert, &proof)?;
+            Ok(Err(r))
+        }
+        (false, None, Some(r @ (Refusal::Unknown | Refusal::Proof))) => Ok(Err(r)),
         _ => Err("invalid answer from the coordinator".into()),
     }
 }
 
+/// Only a proven answer ends this program.
 fn refused(r: Refusal) -> crate::Error {
-    Final(
-        match r {
-            Refusal::Unknown => "the coordinator doesn't know this worker. Enrol it with `join`",
-            Refusal::Revoked => "the coordinator's owner revoked this worker",
-            Refusal::Proof => "the coordinator refused this worker's secret. Enrol with a new --state folder",
-            Refusal::Connected => return "the coordinator still holds the earlier connection".into(),
-        }
-        .into(),
-    )
-    .into()
+    match r {
+        Refusal::Revoked => Final("the coordinator's owner revoked this worker".into()).into(),
+        Refusal::Connected => "the coordinator still holds the earlier connection".into(),
+        Refusal::Unknown => "the coordinator doesn't know this worker. If that stays so, enrol it again with `join`".into(),
+        Refusal::Proof => "the coordinator refused this worker's secret. If that stays so, enrol with a new --state folder".into(),
+    }
 }
 
 pub struct Work {
@@ -173,7 +186,7 @@ pub async fn work(w: Work, mut stop: watch::Receiver<bool>) -> Result<()> {
         let mut welcome = false;
         let c = Credentials::load(&w.state)?;
         if let n @ ..=7 = crypto::days_left(&c.cert_der)? {
-            eprintln!("moenet_expires,{n} days. Enrol again with a new --state folder");
+            eprintln!("moenet_expires,{n} days. The coordinator renews this by itself once it is reachable");
         }
         let result = session(&w, &e.server, pin, &c, &code, &mut welcome, &mut stop).await;
         match result {
@@ -288,7 +301,7 @@ async fn session(
                         (plan_sha256, timeout_ms, assignment),
                     Ask::Open { .. } => return Err("unknown request from the coordinator".into()),
                     ask => {
-                        let r = inform(w, ask, r, &mut out).await?;
+                        let r = inform(w, c, ask, r, &mut out).await?;
                         incoming = Box::pin(message(r));
                         continue;
                     }
@@ -318,7 +331,13 @@ async fn session(
 }
 
 /// Questions before a session.
-async fn inform<R: AsyncRead + Unpin>(w: &Work, ask: Ask, r: R, out: &mut (impl AsyncWrite + Unpin)) -> Result<R> {
+async fn inform<R: AsyncRead + Unpin>(
+    w: &Work,
+    c: &Credentials,
+    ask: Ask,
+    r: R,
+    out: &mut (impl AsyncWrite + Unpin),
+) -> Result<R> {
     match ask {
         Ask::Offer {} => {
             let offer = meanwhile(out, async {
@@ -335,6 +354,14 @@ async fn inform<R: AsyncRead + Unpin>(w: &Work, ask: Ask, r: R, out: &mut (impl 
             let (r, ms) = collect(r).await?;
             put(out, &Took { ms }).await?;
             return Ok(r);
+        }
+        Ask::Renew(new) => {
+            let saved = c.renew(&w.state, &new);
+            match &saved {
+                Ok(()) => eprintln!("moenet_renewed"),
+                Err(e) => eprintln!("moenet_not_renewed,{e}"),
+            }
+            put(out, &Renewed { saved: saved.is_ok() }).await?;
         }
         Ask::Echo {} | Ask::Open { .. } => put(out, &Took { ms: 0. }).await?,
     }

@@ -49,7 +49,7 @@ def run(side, flags=(), limit=1 << 24, text=data, send=N, commands=False):
     cert = ["-cert", other + ".crt", "-key", other + ".key", "-CAfile", "ca.pem", "-tls1_3"]
     tool = (["openssl", "s_client", "-connect", f"127.0.0.1:{port}", "-servername", "listen.test", "-verify_hostname", "listen.test",
              "-verify_return_error"] if side == "listen" else
-            ["openssl", "s_server", "-accept", f"127.0.0.1:{port}", "-Verify", "3", "-verify_return_error", "-naccept", "1"])
+            ["openssl", "s_server", "-accept", f"127.0.0.1:{port}", "-Verify", "3", "-verify_return_error", "-naccept", "1", "-nbio"])
     # -quiet: every byte of stdin is data.
     tool += cert + ([] if commands else ["-quiet"]) + list(flags)
     ours = [peer, side, str(port), dir, str(len(text) if not commands else commands), str(send), str(limit)]

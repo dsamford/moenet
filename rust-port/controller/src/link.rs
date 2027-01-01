@@ -24,7 +24,7 @@ pub struct Link {
     direction: String,
     protocol: String,
     plan_sha256: String,
-    /// The worker's certificate.
+    /// Of the worker's public key.
     peer_sha256: String,
     /// The coordinator's folder and the worker's code.
     state: PathBuf,
