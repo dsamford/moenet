@@ -43,7 +43,7 @@ async fn two_transfers_share_the_limit() {
     for bad in [0, 100_001] {
         assert!(Shared::open(&options(&from, sha256, Some(bad))).is_err());
     }
-    let all = Arc::new(Shared::open(&options(&from, sha256, Some(100))).unwrap());
+    let all = Arc::new(Shared::open(&options(&from, sha256, Some(20))).unwrap());
     let one = async || {
         let to = Dir::new();
         let (a, b) = io::duplex(1 << 16);
@@ -59,7 +59,7 @@ async fn two_transfers_share_the_limit() {
     let begin = Instant::now();
     tokio::join!(one(), one());
     // 4 blocks of 4 MiB, apart from the 20 ms that a limit saves up.
-    let least = 4. * 4_194_304. * 8. / 100e6 - 0.02;
+    let least = 4. * 4_194_304. * 8. / 20e6 - 0.02;
     assert!(begin.elapsed().as_secs_f64() > least);
 }
 

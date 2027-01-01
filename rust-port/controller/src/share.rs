@@ -223,6 +223,8 @@ async fn give<R: AsyncRead + Unpin>(
         }
     };
     tokio::select! {
+        // The other side may hang up right after its `Done`.
+        biased;
         r = reads => r,
         r = writes => r,
     }
