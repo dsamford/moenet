@@ -705,7 +705,7 @@ fn gather(
     Ok((count > 1).then_some((shape, kind, count, data)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hip"))]
 pub(crate) fn router_weights(short: &[u8], k: usize) -> Vec<u8> {
     gate::narrow(30, short, k).unwrap()
 }
