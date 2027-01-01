@@ -583,6 +583,22 @@ const cases = {
     await until(() => events().filter(e => e.end).length === 2, 'orderly end');
     for (const {end} of events().filter(e => e.end)) assert.deepEqual([end.batches, end.resets], [24, 3]);
 
+    // With a DFlash2 file and no strategy, both sides know that it needs the
+    // states inside of the ranges.
+    for (const id of ids.slice(0, 2)) await ready(s, id);
+    const count = events().filter(e => e.start).length;
+    const drafted = {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
+      stages: [{first: 0, end: 40, device: {}}]}, listen: '127.0.0.1:1', draft: {dflash2: model, depth: 3, device: {}}};
+    run = plan({serve: drafted});
+    await until(() => events().filter(e => e.start).length === count + 2, 'two more parts');
+    for (const {start: a} of events().filter(e => e.start).slice(count)) assert.equal(a.residual_only, false);
+    const written = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json')));
+    assert.equal(written.draft.strategy, 'dflash2');
+    assert.ok(written.remote.every(r => r.residual_only === false));
+    await run.line('answered,3');
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+
     // One worker disappears and comes back. The engine keeps running, and
     // uses the same links again.
     for (const id of ids.slice(0, 2)) await ready(s, id);
@@ -686,7 +702,7 @@ const cases = {
 
     // Sessions that can't work end with a reason.
     for (const [change, why] of [[{layers_mib: 2000}, /5 starts in a row/], [{engine: {file: process.execPath, sha256: '4'.repeat(64)}}, /missing or changed/],
-      [{serve: {remote: []}}, /must not contain/], [{network: 'x'}, /invalid network/], [{timeout_ms: 5}, /between 1000/]])
+      [{serve: {remote: []}}, /must not contain/], [{serve: {draft: {dflash2: '/missing'}}}, /drafter is missing/], [{network: 'x'}, /invalid network/], [{timeout_ms: 5}, /between 1000/]])
       assert.match((r = await plan(change).done).log + r.code, why);
     for (const w of running) w.kill('SIGTERM');
     for (const w of running) assert.equal((await w.done).code, 0);
