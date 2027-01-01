@@ -5,7 +5,9 @@
 mod client;
 mod crypto;
 mod door;
+mod farewell;
 mod link;
+mod modules;
 mod offer;
 mod plan;
 mod platform;
@@ -45,6 +47,7 @@ On the coordinator:
   moenet-net approve --state DIR --worker CODE
   moenet-net deny    --state DIR --worker CODE
   moenet-net revoke  --state DIR --worker CODE
+  moenet-net why     --state DIR --worker CODE
   moenet-net stop    --state DIR
   moenet-net session --state DIR --plan SESSION.json
 On a worker:
@@ -132,6 +135,13 @@ async fn run(args: Vec<String>) -> Result<()> {
         "approve" | "deny" | "revoke" => {
             let mut f = Flags::parse(rest, &["state", "worker"])?;
             let message = json!({"command": command, "id": f.take("worker")?});
+            let (_, v) = link::call(&f.path("state")?, message).await?;
+            println!("{}", v.as_str().unwrap_or_default());
+            Ok(())
+        }
+        "why" => {
+            let mut f = Flags::parse(rest, &["state", "worker"])?;
+            let message = json!({"command": "module", "module": farewell::NAME, "body": {"id": f.take("worker")?}});
             let (_, v) = link::call(&f.path("state")?, message).await?;
             println!("{}", v.as_str().unwrap_or_default());
             Ok(())

@@ -331,8 +331,8 @@ const cases = {
       assert.deepEqual((await s.list()).workers, []);
     }
     // Its certificate alone is worth nothing.
-    const outsider = await dial(s, 'moenet-tunnel/2', loginOptions(t.m));
-    outsider.send({proof: loginProof(outsider, t.m)});
+    const outsider = await dial(s, 'moenet-tunnel/3', loginOptions(t.m));
+    outsider.send({proof: loginProof(outsider, t.m), purpose: 'work'});
     assert.deepEqual(await outsider.next(), {accepted: false, reason: 'unknown'});
 
     t = await grant();
@@ -348,28 +348,38 @@ const cases = {
     assert.equal(c.subjectAltName, 'DNS:worker.moenet.test');
 
     // Logins with planted errors. Node checks the coordinator's chain too.
-    const open = () => dial(s, 'moenet-tunnel/2', loginOptions(m));
+    const open = () => dial(s, 'moenet-tunnel/3', loginOptions(m));
     const earlier = await open(), recorded = loginProof(earlier, m);
     for (const proof of [t => loginProof(t, m, 'worker', '00'.repeat(32)), t => loginProof(t, m, 'coordinator'), () => recorded,
       t => mac(hex(m.secret), 'moenet-enrol/2 worker', t.secret('EXPORTER-moenet-login/2', hex(s.pin), m.digest)),
       t => mac(hex(m.secret), 'moenet-login/2 worker', t.secret('EXPORTER-moenet-enrol-secret/2', hex(s.pin), m.digest))]) {
       const t = await open();
-      t.send({proof: proof(t)});
+      t.send({proof: proof(t), purpose: 'work'});
       assert.deepEqual(await t.next(), {accepted: false, reason: 'proof'});
       assert.equal(await t.next(), null);
     }
-    earlier.send({proof: recorded});
+    // The same proof for notes. Another module, and no proof.
+    for (const bad of ['proof', 'module', 'length']) {
+      const t = await open();
+      t.send({proof: bad === 'proof' ? '00'.repeat(32) : loginProof(t, m), purpose: 'notes'});
+      const welcome = await t.next();
+      assert.equal(welcome.accepted, bad !== 'proof', bad);
+      if (bad === 'module') t.send({module: 'nothing', body: null});
+      if (bad === 'length') t.c.write(Buffer.from([0, 1, 0, 1]));
+      await t.closed();
+    }
+    earlier.send({proof: recorded, purpose: 'work'});
     assert.deepEqual(await earlier.next(), {accepted: true, proof: loginProof(earlier, m, 'coordinator')});
     // One connection for each worker.
     const twice = await open();
     const connected = loginProof(twice, m, 'connected');
-    twice.send({proof: loginProof(twice, m)});
+    twice.send({proof: loginProof(twice, m), purpose: 'work'});
     assert.deepEqual(await twice.next(), {accepted: false, proof: connected, reason: 'connected'});
     await s.tell('revoke', id);
     await earlier.closed();
     const late = await open();
     const revoked = loginProof(late, m, 'revoked', mac(hex(m.secret), 'moenet-farewell/2', ''));
-    late.send({proof: loginProof(late, m)});
+    late.send({proof: loginProof(late, m), purpose: 'work'});
     assert.deepEqual(await late.next(), {accepted: false, proof: revoked, reason: 'revoked'});
     assert.ok(!readFileSync(own(s.state, 'workers', id + '.json'), 'utf8').includes(m.secret));
     await s.stop();
@@ -386,15 +396,15 @@ const cases = {
     for (const change of [{ecdhCurve: 'X25519'}, {ecdhCurve: 'P-256'}, {ecdhCurve: 'P-384'}, {ecdhCurve: 'X25519:P-256:P-384'},
       {ciphers: 'TLS_AES_128_GCM_SHA256'}, {ciphers: 'TLS_CHACHA20_POLY1305_SHA256'}, {minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2'},
       {sigalgs: 'ecdsa_secp256r1_sha256:ed25519:rsa_pss_rsae_sha256'}])
-      for (const alpn of ['moenet-enrol/2', 'moenet-tunnel/2'])
+      for (const alpn of ['moenet-enrol/2', 'moenet-tunnel/3'])
         await assert.rejects(dial(s, alpn, {...loginOptions(m), ...change}), JSON.stringify(change));
     await assert.rejects(dial(s, 'moenet-enroll/1', loginOptions(m)));
     // A client that guesses X25519 first is asked for the hybrid.
-    (await dial(s, 'moenet-tunnel/2', {...loginOptions(m), ecdhCurve: 'X25519:X25519MLKEM768'})).c.destroy();
+    (await dial(s, 'moenet-tunnel/3', {...loginOptions(m), ecdhCurve: 'X25519:X25519MLKEM768'})).c.destroy();
     await s.stop();
     // This worker and a coordinator with the right certificate, but older algorithms.
     const identity_ = {key: readFileSync(own(s.state, 'authority/coordinator.key')), cert: readFileSync(own(s.state, 'authority/coordinator.crt')),
-      ca: m.ca, requestCert: true, ALPNProtocols: ['moenet-tunnel/2']};
+      ca: m.ca, requestCert: true, ALPNProtocols: ['moenet-tunnel/3']};
     const impostor = async (change, answer) => {
       let shaken = 0;
       const fake = tlsServer({minVersion: 'TLSv1.3', ecdhCurve: 'X25519MLKEM768', ...identity_, ...change}, c => {
@@ -477,6 +487,7 @@ const cases = {
     l.kill('SIGKILL');
     await w.line('moenet_session,failed');
     assert.deepEqual(e.events().slice(1), ['eof', 'drained']);
+    await s.line('moenet_ended,' + id + ',Failed');
     // The worker's program disappears.
     await ready(s, id);
     l = await link(s, id, e);
@@ -495,6 +506,9 @@ const cases = {
     assert.equal((await l.done).code, 1);
     assert.equal((await w.done).code, 0);
     assert.deepEqual(e.events().slice(-2), ['eof', 'drained']);
+    // The other side learns that this was a decision.
+    await s.line('moenet_ended,' + id + ',Stopped');
+    assert.match(await s.tell('why', id), /owner stopped it/);
     // An engine that crashes.
     const c = engine('crash');
     w = work(worker, c, '--once', 'yes');
@@ -744,7 +758,7 @@ const cases = {
     const keep = ip => hold && connect({port: s.port, host, localAddress: ip}).on('error', () => {}).on('close', () => setTimeout(keep, 20, ip));
     for (let i = 0; i < 64; i++) keep('127.0.4.' + (1 + i % 16));
     await delay(500);
-    await assert.rejects(dial(s, 'moenet-tunnel/2', {...loginOptions(member(worker)), localAddress: '127.0.5.1'}));
+    await assert.rejects(dial(s, 'moenet-tunnel/3', {...loginOptions(member(worker)), localAddress: '127.0.5.1'}));
     w = work(worker, e);
     await w.line('moenet_connected,', 3000);
     hold = false;
@@ -759,7 +773,7 @@ const cases = {
     assert.equal((await s.list()).enrolmentSeconds, 0);
     await refused(joining(s, folder('worker')), /first has to run `moenet-net enrol`/);
     await assert.rejects(dial(s, 'moenet-enrol/2'));
-    await assert.rejects(dial(s, 'moenet-enrol/2', {ALPNProtocols: ['moenet-tunnel/2', 'moenet-enrol/2']}));
+    await assert.rejects(dial(s, 'moenet-enrol/2', {ALPNProtocols: ['moenet-tunnel/3', 'moenet-enrol/2']}));
     await run('enrol', '--state', s.state, '--minutes', '1');
     assert.ok((await s.list()).enrolmentSeconds > 50);
     // Strangers' lines can't hide a real request.
@@ -837,7 +851,7 @@ const cases = {
     let from = 0;
     for (const data of [Buffer.from([255, 255, 255, 255]), Buffer.from([0, 0, 48, 1]), Buffer.alloc(4), frame('{}'),
       frame({request: {}, signature: ''}), frame('['.repeat(8000)), randomBytes(500)])
-      for (const alpn of ['moenet-enrol/2', 'moenet-tunnel/2']) {
+      for (const alpn of ['moenet-enrol/2', 'moenet-tunnel/3']) {
         const t = await dial(s, alpn, {localAddress: '127.0.2.' + ++from});
         t.send(data);
         await t.closed();

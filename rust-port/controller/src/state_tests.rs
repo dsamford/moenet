@@ -299,7 +299,7 @@ async fn a_silent_expired_worker_is_dropped() {
     let test = set.run_until(async {
         let server = Address { host: "127.0.0.1".into(), port: rx.await.unwrap() };
         let c = Credentials::load(&old.its.0).unwrap();
-        let mut tls = client::login(&server, old.id.pin(), &c).await.unwrap().ok().unwrap();
+        let mut tls = client::login(&server, old.id.pin(), &c, crate::wire::Purpose::Work).await.unwrap().ok().unwrap();
         let began = std::time::Instant::now();
         let m: Value = crate::wire::get(&mut tls, crate::wire::MEMBER).await.unwrap();
         assert!(m.to_string().contains("certificate"), "{m}");

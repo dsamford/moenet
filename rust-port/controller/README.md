@@ -55,7 +55,7 @@ The engine starts `moenet-net LINK.json` for a remote part, and uses its standar
  "state":"DIR","worker":"CODE","timeout_ms":60000}
 ```
 
-`peer_sha256` is the worker's `fingerprint` in `list`. Further commands are `deny`, `revoke` and `stop`. Revoking ends a running session at once, and the engine worker still finishes its current batch.
+`peer_sha256` is the worker's `fingerprint` in `list`. Further commands are `deny`, `revoke`, `stop` and `why`, which says how a worker's last session ended. Revoking ends a running session at once, and the engine worker still finishes its current batch.
 
 ## Live plans
 
@@ -116,7 +116,7 @@ Enrolment, protocol `moenet-enrol/2`. The worker checks `C` against the pin befo
 3. Both take `secret = X("EXPORTER-moenet-enrol-secret/2", C | W)`. It is never sent. Each saves it with mode 0600.
 4. With `x = X("EXPORTER-moenet-login/2", C | W)`, the worker sends `H(secret, "moenet-enrol/2 worker" | x)` once its files are saved. Only then does the coordinator save and admit it, and answers with `H(secret, "moenet-enrol/2 coordinator" | x)`.
 
-Login, protocol `moenet-tunnel/2`, with certificates on both sides:
+Login, protocol `moenet-tunnel/3`, with certificates on both sides:
 
 1. Worker: `H(secret, "moenet-login/2 worker" | x)`.
 2. Coordinator: `H(secret, "moenet-login/2 coordinator" | x)`, or a refusal. Nothing else is sent or accepted before.
@@ -153,6 +153,10 @@ A request that waits for its approval stays on the strangers' thread too, and ma
 IPv6 addresses count as one per /64. Short bursts may be larger: 40 handshakes together and 10 for one address.
 
 The program also turns off crash files, and keeps secrets in memory that is wiped after use. Copies that the compiler, rustls or the allocator make can't be ruled out.
+
+## Notes between the sides
+
+Each worker keeps a second connection for small messages, also during a session. It needs the same certificate and the same proof. A note names its module and has at most 64 KiB. A new feature is a file of its own and one line in `src/modules.rs`. So far there is one module: the worker says whether its session ended in order, was stopped by its owner, or failed.
 
 ## Limits
 

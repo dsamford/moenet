@@ -10,7 +10,7 @@ use tokio::{
 };
 
 pub const ENROL: &[u8] = b"moenet-enrol/2";
-pub const TUNNEL: &[u8] = b"moenet-tunnel/2";
+pub const TUNNEL: &[u8] = b"moenet-tunnel/3";
 
 /// Version of messages and files. The algorithms are `crypto::SUITE`.
 pub const VERSION: u32 = 2;
@@ -189,6 +189,25 @@ pub struct Saved {
 #[serde(deny_unknown_fields)]
 pub struct Hello {
     pub proof: String,
+    pub purpose: Purpose,
+}
+
+/// A worker holds one connection of each kind.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum Purpose {
+    /// Waits for a session, then carries the engine's bytes.
+    Work,
+    /// Carries `Note`s in both directions, also during a session.
+    Notes,
+}
+
+/// A small message of one module, see modules.rs.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Note {
+    pub module: String,
+    pub body: serde_json::Value,
 }
 
 /// Why a worker isn't accepted. `Revoked` and `Connected` are proven. The
