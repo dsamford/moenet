@@ -352,7 +352,14 @@ fn short_head(k: u32) -> Result<()> {
     pack.fill(0);
     pack[..4].copy_from_slice(&[p[0], p[2], p[3], 8 * blocks]);
     gpu.launch("pack_codes", blocks, 256, arena, original, &pack)?;
-    for rows in 1..=8 {
+    // The CPU stand-in checks the addresses of a few widths, without times.
+    let quick = std::env::var_os("MOENET_TEST_QUICK").is_some();
+    let sizes: &[u32] = if quick {
+        &[1, 3, 8]
+    } else {
+        &[1, 2, 3, 4, 5, 6, 7, 8]
+    };
+    for &rows in sizes {
         p[13] = rows;
         let grid = super::r9700::vocab_bounds::grid(&p[..16]).unwrap();
         let reference = capture(
@@ -375,7 +382,7 @@ fn short_head(k: u32) -> Result<()> {
         }
         // Warm, synchronized A/B then B/A. Exclude upload, readback and
         // validation. These are full head timings, not generation rates.
-        for trial in 0..6 {
+        for trial in 0..if quick { 0 } else { 6 } {
             for which in 0..2 {
                 let (name, live) = if (trial + which) % 2 == 0 {
                     ("amd_dense", 16)
