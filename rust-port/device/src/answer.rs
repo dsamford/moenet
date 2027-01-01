@@ -513,6 +513,18 @@ impl Loaded {
                 d.beside(&p.stages, &estimates, room)?;
             }
             d.fits(family, &files, p.capacity, policy.width)?;
+            // All local cards compete for the same physical memory. Price
+            // this once, after the final width and drafter are known.
+            #[cfg(all(windows, feature = "cuda"))]
+            {
+                let pending = d.host_bytes()?;
+                if d.backend() == "cuda" {
+                    crate::cuda::Device::check_host(pending)?;
+                }
+                for stage in &mut p.stages {
+                    stage.pending_host = pending;
+                }
+            }
         }
         let estimates: Vec<_> = estimates.iter().map(|bytes| bytes[0]).collect();
         eprintln!("generation_allocations,{estimates:?}");
@@ -830,15 +842,15 @@ impl Loaded {
         let swept = Segment::sweeps(stages);
         let mut pooled_rows = 0;
         if *overlapped || swept {
-            // Whole tiles keep the serial boundaries. The serial loop below takes
-            // the last rows. For DFlash2 these fill its window and it captures
-            // their features. MTP gets every earlier tile as it leaves the cards.
+            // Only the multi-stage overlap path needs a serial tail. A local
+            // pass carries the target's readouts with the tile that owns them.
+            let window = draft.as_ref().and_then(|c| c.window()).unwrap_or(0);
             let end = match &draft {
-                Some(c) => {
+                Some(c) if !swept => {
                     let window = c.window().unwrap_or(1);
                     target_prefill::overlap_end(&bounds, total, window).unwrap_or(from)
                 }
-                None => total,
+                _ => total,
             };
             for stop in marks.iter().copied().filter(|&n| n < end).chain([end]) {
                 if stop == pos {
@@ -869,46 +881,68 @@ impl Loaded {
                     }
                     Ok(Some((at, input)))
                 };
-                let done = |stage: &mut Segment, at: usize, rows: Vec<f32>| {
-                    let n = rows.len() / stride;
-                    if at != pos {
-                        return Err("overlapped tiles left their order".into());
-                    }
-                    if audit {
-                        for end in target_prefill::checkpoints(None, pos, n, total) {
-                            let to = (end - pos) * stride;
-                            let row = &rows[to - stride..to];
-                            let id = decide(&mut stage.ctx, row, end, &mut logits, None)?[0];
-                            prefixes.push((end, id, format!("{:x}", Sha256::digest(&logits))));
+                let mut done =
+                    |stage: &mut Segment,
+                     at: usize,
+                     rows: Vec<f32>,
+                     route: Option<crate::device_bounds::DraftTile>| {
+                        let n = rows.len() / stride;
+                        if at != pos {
+                            return Err("overlapped tiles left their order".into());
                         }
-                    }
-                    let chunk = &prompt[pos..pos + n];
-                    if let Some(c) = draft.as_mut().filter(|c| c.window().is_none()) {
-                        // The earlier stages may be one tile ahead. MTP reads only
-                        // the last one's output.
-                        let last = head.readout(&rows)?;
-                        c.commit(std::slice::from_mut(stage), chunk, last, 0, 0)?;
-                    }
-                    progress(pos, pos + n);
-                    line.rows.extend_from_slice(chunk);
-                    pos += n;
-                    Ok(std::mem::replace(&mut residual, rows))
-                };
+                        if audit {
+                            for end in target_prefill::checkpoints(None, pos, n, total) {
+                                let to = (end - pos) * stride;
+                                let row = &rows[to - stride..to];
+                                let id = decide(&mut stage.ctx, row, end, &mut logits, None)?[0];
+                                prefixes.push((end, id, format!("{:x}", Sha256::digest(&logits))));
+                            }
+                        }
+                        let chunk = &prompt[pos..pos + n];
+                        if let Some(c) = draft.as_mut() {
+                            // Move the DFlash2 cursor only when its first retained
+                            // tile retires. Earlier marks still describe a draft
+                            // behind the target. Restores inside the window keep
+                            // their saved prefix. The last tile, including its
+                            // taps, goes to decode with the true first token.
+                            if route.as_ref().is_some_and(|r| r.enter) && at > from {
+                                c.skip_to(at, total)?;
+                            }
+                            if route.map_or_else(|| c.window().is_none(), |r| r.feed) {
+                                let last = head.readout(&rows)?;
+                                c.commit(std::slice::from_mut(stage), chunk, last, 0, 0)?;
+                            }
+                        }
+                        progress(pos, pos + n);
+                        line.rows.extend_from_slice(chunk);
+                        pos += n;
+                        Ok(std::mem::replace(&mut residual, rows))
+                    };
                 if swept {
-                    pooled_rows += Segment::sweep(stages, next, stopped, done)?;
-                } else if super::run_ahead() && Segment::has_boxes(stages) {
-                    Segment::overlap_ahead(stages, still, next, done)?;
+                    pooled_rows += Segment::sweep(
+                        stages,
+                        total,
+                        window,
+                        next,
+                        stopped,
+                        |s, at, rows, route| done(s, at, rows, Some(route)),
+                    )?;
                 } else {
-                    Segment::overlap(stages, next, done)?;
+                    let retire = |s: &mut Segment, at, rows| done(s, at, rows, None);
+                    if super::run_ahead() && Segment::has_boxes(stages) {
+                        Segment::overlap_ahead(stages, still, next, retire)?;
+                    } else {
+                        Segment::overlap(stages, next, retire)?;
+                    }
                 }
-                if pos < stop {
+                if pos < stop || (swept && sink.cancelled()) {
                     finish!(vec![], Stop::Cancelled, start.elapsed(), String::new());
                 }
                 if marks.contains(&pos) {
                     save(&mut line, stages, draft, pos)?;
                 }
             }
-            if let Some(c) = draft.as_mut().filter(|c| c.window().is_some()) {
+            if let Some(c) = draft.as_mut().filter(|c| !swept && c.window().is_some()) {
                 if pos > from {
                     c.skip(stages, pos, total)?;
                 }

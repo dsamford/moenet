@@ -2,7 +2,7 @@
 //! Unsplit stages keep residuals on device. Optional expert paging also
 //! exchanges route IDs and uploads the encoded weights of cache misses.
 use crate::{
-    device_bounds::{bank_chunk, history, reserve},
+    device_bounds::{bank_chunk, draft_tile, history, reserve, DraftTile},
     driver::Gpu,
     lifetime,
 };
@@ -160,6 +160,9 @@ pub struct Stage {
     /// head. Never read from a stage JSON.
     #[serde(skip)]
     later: u64,
+    #[cfg(all(windows, feature = "cuda"))]
+    #[serde(skip)]
+    pending_host: u64,
     pub first: usize,
     pub end: usize,
     device: Card,
@@ -1114,6 +1117,17 @@ impl Drop for Segment {
         }
     }
 }
+/// A pass stores the residual on device and collects only the feature
+/// rows still needed for DFlash2. Each tile owns its four readouts while
+/// layers run, including across pool reassignment.
+struct SweepTile {
+    pos: usize,
+    rows: usize,
+    offset: u32,
+    draft: DraftTile,
+    taps: Option<Vec<draft::speculate::Tap>>,
+}
+
 impl Segment {
     /// Exact persistent mixer bytes for RDG3/RDG4. This excludes weights,
     /// transient buffers and the extra slot in the CPU reference layout.
@@ -1197,6 +1211,8 @@ impl Segment {
         };
         #[cfg(feature = "cuda")]
         if let (Some(mib), Some(gpu)) = (stage.expert_store_mib, engines[0].gpu.cuda_mut()) {
+            #[cfg(windows)]
+            gpu.reserve_host(stage.pending_host);
             gpu.store_limit(mib.checked_mul(1 << 20).ok_or("expert store overflow")?);
         }
         for layer in plan.layers.iter_mut().filter(|_| !half) {
@@ -1807,16 +1823,18 @@ impl Segment {
     /// pass. Each layer sees the same tiles in the same order, so its history
     /// and all results stay the same.
     ///
-    /// After `stopped` the layers stand at different rows. The cursor stays at
-    /// the start of the pass, and the caller clears or restores the history.
+    /// After a stop the layers may stand at different rows or ahead of the
+    /// retired cursor. The caller clears or restores the last saved history.
     ///
     /// Returns rows completed using the shared expert pool, counted once
     /// across all layers. Single-tile passes use the layer's own slots.
     pub(crate) fn sweep(
         stages: &mut [Self],
+        total: usize,
+        window: usize,
         mut next: impl FnMut(Vec<f32>) -> Result<Option<(usize, Vec<f32>)>>,
         stopped: impl Fn() -> bool,
-        mut done: impl FnMut(&mut Self, usize, Vec<f32>) -> Result<Vec<f32>>,
+        mut done: impl FnMut(&mut Self, usize, Vec<f32>, DraftTile) -> Result<Vec<f32>>,
     ) -> Result<usize> {
         let [stage] = stages else {
             return Err("a pass needs one stage".into());
@@ -1850,12 +1868,21 @@ impl Segment {
                     .ctx
                     .gpu
                     .write(stage.ctx.arena, at as usize * 4, raw(&input))?;
-                tiles.push((pos, n, at));
+                let draft = draft_tile(pos, n, total, window).ok_or("invalid draft tile")?;
+                tiles.push(SweepTile {
+                    pos,
+                    rows: n,
+                    offset: at,
+                    taps: draft.capture.then(Vec::new),
+                    draft,
+                });
                 rows += n;
                 held = next(input)?;
             }
             let pooled = Self::pooled_rows(rows, tiles.len());
-            let whole = stage.pass_layers(&tiles, pooled != 0, &d, &stopped);
+            let whole = stage.pass_layers(&mut tiles, pooled != 0, &d, &stopped);
+            // Discard partial captures on failure or cancellation.
+            stage.ctx.taps = None;
             stage.ctx.s.residual = base;
             if let Some(pool) = &mut stage.ctx.pool {
                 pool.assign(None);
@@ -1865,7 +1892,22 @@ impl Segment {
                 stage.ctx.settle()?;
                 return Ok(pooled_rows);
             }
-            for (pos, n, at) in tiles {
+            for SweepTile {
+                pos,
+                rows: n,
+                offset: at,
+                draft,
+                taps,
+            } in tiles
+            {
+                // A draft commit or readback can take long enough for a
+                // stop to arrive after the last layer finished. Never
+                // retire another tile or save a state inside a partial pass.
+                if stopped() {
+                    stage.ctx.settle()?;
+                    return Ok(pooled_rows);
+                }
+                stage.ctx.taps = taps;
                 let out = stage
                     .ctx
                     .read_floats_into(at, n * stride, std::mem::take(&mut spare))?;
@@ -1874,7 +1916,7 @@ impl Segment {
                 }
                 // `done` may read this tile's rows on the card.
                 stage.ctx.s.residual = at;
-                let used = done(stage, pos, out);
+                let used = done(stage, pos, out, draft);
                 stage.ctx.s.residual = base;
                 spare = used?;
             }
@@ -1886,7 +1928,7 @@ impl Segment {
     /// Every tile through every layer, layer by layer. False if stopped.
     fn pass_layers(
         &mut self,
-        tiles: &[(usize, usize, u32)],
+        tiles: &mut [SweepTile],
         pooled: bool,
         d: &Config,
         stopped: &impl Fn() -> bool,
@@ -1903,11 +1945,13 @@ impl Segment {
                 // One tile finds more in the layer's own slots.
                 pool.assign(pooled.then(|| group[group.len() - 1].block.id));
             }
-            for &(pos, rows, at) in tiles {
+            for tile in tiles.iter_mut() {
+                let (pos, rows, at) = (tile.pos, tile.rows, tile.offset);
                 if stopped() {
                     return Ok(false);
                 }
                 self.ctx.s.residual = at;
+                self.ctx.taps = tile.taps.take();
                 for (i, layer) in group.iter().enumerate() {
                     lifetime::boundary()?;
                     #[cfg(feature = "qualification")]
@@ -1922,6 +1966,7 @@ impl Segment {
                         None,
                     )?;
                 }
+                tile.taps = self.ctx.taps.take();
             }
             first = end;
         }
@@ -2231,6 +2276,48 @@ mod tests {
             stage.expert_slots = None;
             assert!(pass(&stage).is_err());
         }
+    }
+
+    #[test]
+    fn pass_retires_a_single_draft_suffix_even_across_marks_and_restores() {
+        use super::draft_tile;
+        for total in [1usize, 511, 512, 2047, 2048, 2049, 2561, 4096, 4115, 131072] {
+            for tile in [16, 127, 512, 1024, 4096] {
+                for from in [0, total.saturating_sub(2048), total.saturating_sub(17)] {
+                    for window in [0, 2048] {
+                        let mut cursor = from;
+                        let mut captured = 0;
+                        let mut enters = 0;
+                        for at in (from..total).step_by(tile) {
+                            let n = tile.min(total - at);
+                            let plan = draft_tile(at, n, total, window).unwrap();
+                            if plan.enter {
+                                enters += 1;
+                                assert!(total - at >= window);
+                                cursor = at;
+                            }
+                            if plan.capture {
+                                captured += n;
+                            } else if window > 0 {
+                                assert!(!plan.feed);
+                                assert!(total - (at + n) >= window);
+                                continue;
+                            }
+                            assert_eq!(at, cursor);
+                            assert_eq!(plan.feed, at + n < total);
+                            // The final tile is fed exactly once, with the anchor in decode.
+                            cursor += n;
+                        }
+                        assert_eq!(cursor, total);
+                        assert_eq!(enters, usize::from(window > 0 && total - from >= window));
+                        assert!(captured >= window.min(total - from));
+                        assert!(captured < window + tile);
+                    }
+                }
+            }
+        }
+        assert!(draft_tile(0, 0, 1, 0).is_none());
+        assert!(draft_tile(usize::MAX - 1, 2, usize::MAX, 2048).is_none());
     }
 
     #[test]
