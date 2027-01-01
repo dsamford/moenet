@@ -1,10 +1,10 @@
 //! Small copies to and from the card through page-locked memory.
 //!
-//! For more than a few KiB from ordinary memory the runtime locks the pages
-//! of the caller's slice for each copy and lets them go afterwards. That
-//! takes hundreds of microseconds, the copy itself less than ten. So the
-//! bytes go through one buffer that stays locked. Switch:
-//! MOENET_HIP_COPY=pinned|direct.
+//! Copies of more than 64 KiB from ordinary memory take the runtime 110 to
+//! 155 us longer than from page-locked memory (R9700, 192 KiB, HIP 10.1), and
+//! four rows of Nano between two cards are 144 KiB. So the bytes go through
+//! one buffer per opened card that stays locked. MOENET_HIP_COPY=direct
+//! switches it off.
 use super::*;
 
 /// 16 rows of the widest model fit. Weights are larger and go directly.
@@ -18,8 +18,8 @@ pub(super) struct Bounce {
 impl Bounce {
     pub(super) fn new() -> Result<Self> {
         let on = match std::env::var("MOENET_HIP_COPY").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("direct") => false,
-            Ok("pinned") => true,
+            Err(std::env::VarError::NotPresent) | Ok("pinned") => true,
+            Ok("direct") => false,
             _ => return Err("expected MOENET_HIP_COPY=pinned or direct".into()),
         };
         Ok(Self::set(on))
@@ -51,6 +51,10 @@ impl Host {
             if memory.is_null() {
                 return Err("HIP returned no host memory".into());
             }
+            eprintln!(
+                "hip_copy,pinned,device,{},locked_host_bytes,{ROOM}",
+                self.ordinal
+            );
         }
         Ok(Some(memory))
     }
