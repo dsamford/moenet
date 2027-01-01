@@ -22,6 +22,7 @@ fn cost(name: &str, groups: u32, k: u32) -> u64 {
     match name {
         "matrix_project" | "amd_dense" | "amd_dense_joined" | "amd_dense_ahead"
         | "amd_joined_ahead" | "amd_expert_ahead" | "amd_expert_pack" => 20 + k / 10 + g * k / 2300,
+        "amd_dense_fold" | "amd_expert_fold" => 20 + k / 10 + g * k / 2300,
         "amd_dense_wide" | "amd_joined_wide" => 20 + k / 10 + g * k / 270,
         // An estimate from the memory it reads, not measured.
         "amd_expert_many" => 20 + k / 10 + g * k / 800,
@@ -34,7 +35,7 @@ fn cost(name: &str, groups: u32, k: u32) -> u64 {
         "amd_float_rows" => 150 + g / 3,
         "amd_float_wide" => 150 + g * 3,
         "resid_read" | "resid_write" | "resid_pair" | "resid_ffn" | "resid_ffn_pack"
-        | "resid_peek" => 90,
+        | "half_write_read" | "resid_peek" => 90,
         _ => 30 + g / 20,
     }
 }
@@ -71,7 +72,11 @@ pub(crate) type Step = (Option<usize>, Option<usize>);
 
 /// The order with the smallest expected time. Every launch appears once, and
 /// both chains stay in order.
-pub(crate) fn plan(a: &[u64], b: &[u64]) -> Vec<Step> {
+///
+/// `share` is the part, in quarters, of the shorter launch that two at once
+/// take longer than the other alone. Large products read memory all the time:
+/// 0.7 to 0.95 of it measured on one R9700 at 1 to 16 rows.
+pub(crate) fn plan(a: &[u64], b: &[u64], share: u64) -> Vec<Step> {
     let width = b.len() + 1;
     let mut best = vec![0u64; (a.len() + 1) * width];
     let at = |i: usize, j: usize| i * width + j;
@@ -79,7 +84,7 @@ pub(crate) fn plan(a: &[u64], b: &[u64]) -> Vec<Step> {
         let mut out = (u64::MAX, (None, None));
         if i < a.len() && j < b.len() {
             // Both use the same memory, so the shorter one is not free.
-            let both = a[i].max(b[j]) + a[i].min(b[j]) / 4;
+            let both = a[i].max(b[j]) + a[i].min(b[j]) * share / 4;
             out = (best[at(i + 1, j + 1)] + both, (Some(i), Some(j)));
         }
         if i < a.len() && best[at(i + 1, j)] + a[i] < out.0 {
@@ -143,7 +148,7 @@ mod tests {
             call("amd_expert_many", 26624, 768, 0, 0),
             call("amd_expert_many", 4992, 4096, 0, 0),
         ];
-        let steps = |wide| plan(&costs(&mixer, wide), &costs(&experts, wide));
+        let steps = |wide| plan(&costs(&mixer, wide), &costs(&experts, wide), 1);
         assert_eq!(steps(true), [(Some(0), Some(0)), (Some(1), Some(1))]);
         assert_ne!(steps(false), steps(true));
     }
@@ -160,7 +165,7 @@ mod tests {
         for _ in 0..500 {
             let a = (0..next(14)).map(|_| next(900)).collect::<Vec<_>>();
             let b = (0..next(14)).map(|_| next(900)).collect::<Vec<_>>();
-            let steps = plan(&a, &b);
+            let steps = plan(&a, &b, 1);
             let of = |v: Vec<usize>, n: usize| assert_eq!(v, (0..n).collect::<Vec<_>>());
             of(steps.iter().filter_map(|s| s.0).collect(), a.len());
             of(steps.iter().filter_map(|s| s.1).collect(), b.len());
@@ -171,7 +176,7 @@ mod tests {
     #[test]
     fn long_launches_meet() {
         assert_eq!(
-            plan(&[1000, 30, 300], &[200, 90, 900, 300]),
+            plan(&[1000, 30, 300], &[200, 90, 900, 300], 1),
             [
                 (None, Some(0)),
                 (None, Some(1)),

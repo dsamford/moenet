@@ -388,3 +388,44 @@ fn random_numbers_differ() {
     assert_ne!(key.to_spki(), Key::new().unwrap().to_spki());
     assert_ne!(key.sign(&[], b"text").unwrap(), key.sign(&[], b"text").unwrap());
 }
+
+/// RFC 6979 A.2.5, P-256 with SHA-256: two messages and their signatures.
+#[test]
+fn former_signatures() {
+    let n = |s: &str| (0..64).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<_>>();
+    let secret = n("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721");
+    let mut der = vec![0x30, 0x41, 2, 1, 0, 0x30, 0x13, 6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1];
+    der.extend([6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7, 4, 0x27, 0x30, 0x25, 2, 1, 1, 4, 0x20]);
+    der.extend(&secret);
+    let key = former::FormerKey::from_pkcs8(&der).unwrap();
+    let public = key.public();
+    assert_eq!(public[1..33], n("60FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB6"));
+    assert_eq!(public[33..], n("7903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299"));
+    for (message, r, s) in [
+        ("sample", "EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716", "F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8"),
+        ("test", "F1ABB023518351CD71D881567B1EA663ED3EFCF6C5132B354F28D3B0B7D38367", "019F4113742A2B14BD25926B49C649155F267E60D3814B4C0CC84250E46F0083"),
+    ] {
+        let signature = rustls::sign::Signer::sign(&key, message.as_bytes()).unwrap();
+        let mut wanted = vec![];
+        for x in [n(r), n(s)] {
+            let x: Vec<u8> = x.into_iter().skip_while(|b| *b == 0).collect();
+            wanted.extend([2, x.len() as u8 + (x[0] >> 7)]);
+            wanted.extend((x[0] >> 7 == 1).then_some(0));
+            wanted.extend(x);
+        }
+        assert_eq!(signature, [&[0x30, wanted.len() as u8], &wanted[..]].concat());
+        assert!(former::verify(&public, message.as_bytes(), &signature));
+        assert!(!former::verify(&public, b"other", &signature));
+        for i in 0..signature.len() {
+            let mut bad = signature.clone();
+            bad[i] ^= 1;
+            assert!(!former::verify(&public, message.as_bytes(), &bad), "{i}");
+        }
+        assert!(!former::verify(&public, message.as_bytes(), &[&signature[..], &[0]].concat()));
+    }
+    assert!(former::FormerKey::from_pkcs8(&der[..der.len() - 1]).is_none());
+    // Neither set accepts the other's signatures.
+    let schemes = |p: rustls::crypto::CryptoProvider| p.signature_verification_algorithms.supported_schemes();
+    assert_eq!(schemes(former::provider()), [rustls::SignatureScheme::ECDSA_NISTP256_SHA256]);
+    assert_eq!(schemes(provider()), [rustls::SignatureScheme::ML_DSA_65]);
+}

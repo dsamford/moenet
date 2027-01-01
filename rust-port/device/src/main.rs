@@ -1,4 +1,7 @@
 //! Direct Rust GPU worker. No Moenet library or system compiler at runtime.
+#[macro_use]
+#[path = "../../log_line.rs"]
+mod log_line;
 #[cfg(feature = "bounds")]
 mod bounds_check;
 #[cfg(feature = "cuda")]

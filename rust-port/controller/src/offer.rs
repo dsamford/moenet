@@ -206,7 +206,7 @@ impl Allowed {
     fn stage(&self, first: usize, end: usize, budget: u64) -> Value {
         let d = &self.device;
         json!({"first": first, "end": end, "device": {"backend": d.backend, "index": d.index,
-            "product": d.product, "pci": d.pci, "budget_mib": budget}})
+            "product": d.product, "pci": d.pci, "path": "auto", "budget_mib": budget}})
     }
 
     async fn reach(&self, budget: u64, contexts: &[u32]) -> Result<Vec<Vec<usize>>> {

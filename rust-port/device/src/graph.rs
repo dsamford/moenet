@@ -27,7 +27,7 @@ impl Fusion {
     }
     // Only enable the measured one-row scheduling change by default.
     // The qualification sweep explicitly selects All for wider tiles.
-    fn for_rows(self, rows: u32) -> Self {
+    pub(super) fn for_rows(self, rows: u32) -> Self {
         match self {
             Self::Decode if rows == 1 => Self::All,
             Self::Decode => Self::Off,
@@ -62,9 +62,9 @@ pub(super) struct Carry {
     /// The block whose inputs are ready.
     fed: Option<usize>,
     /// The codes of the mixer's input.
-    x: bool,
+    pub(super) x: bool,
     /// The codes of the routed branch's input.
-    q: bool,
+    pub(super) q: bool,
 }
 
 struct ProjectionInput {
@@ -247,7 +247,7 @@ impl Engine {
 
     // A fused producer has populated the single codes/scales pair for
     // exactly this projection. Never cache it across an intervening op.
-    fn project_packed(
+    pub(super) fn project_packed(
         &mut self,
         m: &Matrix,
         rows: u32,
@@ -1261,6 +1261,9 @@ impl Engine {
         rows: u32,
         ids: u32,
     ) -> Result<()> {
+        if self.fold_experts(up, down, rows, ids)? {
+            return Ok(());
+        }
         let s = self.s;
         let mut input = ProjectionInput::new(s.latent, rows);
         input.expert_pack = self.expert_pack_layout(up, down, rows);
@@ -1437,6 +1440,10 @@ impl Engine {
         } else {
             ("ffn_up.weight", "ffn_down.weight")
         };
+        let whole = helpers.is_empty() && l.parallel.is_none();
+        if packed_ffn && whole && self.fold_dense(&l.matrices[up], &l.matrices[down], rows)? {
+            return Ok(());
+        }
         if packed_ffn {
             self.project_packed(&l.matrices[up], rows, s.hidden, 0, true)?;
         } else {
@@ -1515,12 +1522,17 @@ impl Engine {
         Ok(())
     }
     // The mixer's input and, when fused, the routed branch's too. Returns
-    // whether it has read both.
-    pub(super) fn read_mixer(&mut self, l: &Layer, e: u32, rows: u32) -> Result<bool> {
+    // whether it has read both. `apart`: both chains of this block will run
+    // on this card, each with its own codes.
+    pub(super) fn read_mixer(&mut self, l: &Layer, e: u32, rows: u32, apart: bool) -> Result<bool> {
         let s = self.s;
         let v = &l.vectors;
         let paired =
             l.block.ffn == Ffn::Routed && self.fusion.for_rows(rows) != Fusion::Off && !self.ggml;
+        (self.carry.x, self.carry.q) = (false, false);
+        if paired && apart && self.fold_pair(l, e, rows)? {
+            return Ok(true);
+        }
         if paired {
             let groups = bounds::dual_read_groups(rows, e).ok_or("invalid dual read shape")?;
             self.op(
@@ -1568,11 +1580,12 @@ impl Engine {
         let e = d.width as u32;
         let v = &l.vectors;
         let routed = l.block.ffn == Ffn::Routed;
+        let alone = incoming.is_none() && helpers.is_empty() && self.alone(l);
         let paired = if self.carry.fed.take() == Some(l.block.id) {
             true
         } else {
             self.carry = Carry::default();
-            self.read_mixer(l, e, rows)?
+            self.read_mixer(l, e, rows, alone)?
         };
         if self.taps.is_some() && draft::speculate::BLOCKS.contains(&l.block.id) {
             let x = self.read_floats(s.x, (rows * e) as usize)?;
@@ -1606,7 +1619,6 @@ impl Engine {
             ];
             return self.end_block(next, rows, write, helpers.is_empty());
         }
-        let alone = incoming.is_none() && helpers.is_empty() && self.alone(l);
         match self.beside() {
             Some(own) if routed && alone => {
                 self.both_chains(
@@ -1739,7 +1751,10 @@ impl Engine {
         mixer?;
         let (a, b) = (chain, experts?);
         let wide = self.gpu.gfx1201(r9700::TIMES);
-        for (i, j) in beside::plan(&beside::costs(&a, wide), &beside::costs(&b, wide)) {
+        // The measured share goes with `fold` until both are qualified.
+        let share = if self.gpu.gfx1201(r9700::FOLD) { 3 } else { 1 };
+        let (ours, theirs) = (beside::costs(&a, wide), beside::costs(&b, wide));
+        for (i, j) in beside::plan(&ours, &theirs, share) {
             let calls = [i.map(|i| &a[i]), j.map(|j| &b[j])];
             for (n, c) in calls.into_iter().flatten().enumerate() {
                 let (name, arena) = (&c.name, c.arena);

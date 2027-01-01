@@ -73,6 +73,7 @@ async fn a_code_lives_for_a_limited_time() {
         state: a.0.clone(),
         listen: Address { host: "127.0.0.1".into(), port: 0 },
         ttl: Duration::from_millis(700),
+        upgrade: true,
     };
     let set = LocalSet::new();
     set.spawn_local(server::serve(options, move |port| tx.send(port).unwrap()));
@@ -174,7 +175,7 @@ impl Aged {
         platform::private_dir(&folder(&a.0).join("workers")).unwrap();
         let member = Member { certificate: cert(theirs), secret: secret.text(), address: None };
         let path = record_path(&a.0, crypto::code(&spki));
-        save(&path, &Record { request: request.clone(), member: Some(member), farewell: None }).unwrap();
+        save(&path, &Record { request: request.clone(), member: Some(member), farewell: None, upgraded: None }).unwrap();
         Self { ours: a, its: b, id, request, secret }
     }
 }
@@ -186,7 +187,7 @@ async fn renewal(mine: i64, theirs: i64, read_only: bool, end: impl Fn([i64; 2],
     let set = LocalSet::new();
     let (tx, rx) = oneshot::channel();
     let listen = Address { host: "127.0.0.1".into(), port: 0 };
-    let options = server::Options { state: a.0.clone(), listen, ttl: Duration::from_secs(1) };
+    let options = server::Options { state: a.0.clone(), listen, ttl: Duration::from_secs(1), upgrade: true };
     set.spawn_local(server::serve(options, move |port| tx.send(port).unwrap()));
     let days = set.run_until(async {
         // A way in between that counts the connections.
@@ -298,7 +299,7 @@ async fn a_silent_expired_worker_is_dropped() {
     let set = LocalSet::new();
     let (tx, rx) = oneshot::channel();
     let listen = Address { host: "127.0.0.1".into(), port: 0 };
-    let options = server::Options { state: old.ours.0.clone(), listen, ttl: Duration::from_secs(1) };
+    let options = server::Options { state: old.ours.0.clone(), listen, ttl: Duration::from_secs(1), upgrade: true };
     set.spawn_local(server::serve(options, move |port| tx.send(port).unwrap()));
     let test = set.run_until(async {
         let server = Address { host: "127.0.0.1".into(), port: rx.await.unwrap() };
@@ -331,7 +332,7 @@ async fn a_certificate_can_expire_during_a_connection() {
     let set = LocalSet::new();
     let (tx, rx) = oneshot::channel();
     let listen = Address { host: "127.0.0.1".into(), port: 0 };
-    let options = server::Options { state: old.ours.0.clone(), listen, ttl: Duration::from_secs(1) };
+    let options = server::Options { state: old.ours.0.clone(), listen, ttl: Duration::from_secs(1), upgrade: true };
     set.spawn_local(server::serve(options, move |port| tx.send(port).unwrap()));
     let test = set.run_until(async {
         let server = Address { host: "127.0.0.1".into(), port: rx.await.unwrap() };

@@ -4,7 +4,7 @@
 use crate::{
     class::{self, Format, Way},
     crypto,
-    link::call,
+    link::{self, call},
     offer::{self, Assignment, File, Offer, Speed},
     plan::{self, Card, Link, Remote},
     platform,
@@ -316,11 +316,13 @@ pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) 
                 continue;
             }
             Err(e) if e.is::<Final>() => return Err(e),
-            Err(e) => eprintln!("moenet_session,failed,{e}"),
-        }
-        failures = if began.elapsed() > STABLE { 1 } else { failures + 1 };
-        if failures >= TRIES {
-            return Err(format!("{TRIES} starts in a row failed").into());
+            Err(e) => {
+                eprintln!("moenet_session,failed,{e}");
+                failures = if began.elapsed() > STABLE { 1 } else { failures + 1 };
+                if failures >= TRIES {
+                    return Err(format!("{TRIES} starts in a row failed, the last one: {e}").into());
+                }
+            }
         }
         let ms = pause(failures, u32::from_ne_bytes(crypto::random()?));
         tokio::select! {
@@ -364,14 +366,19 @@ async fn once(
     let log = child.stderr.take().ok_or("no log from the engine")?;
     let broken = Arc::new(Broken::default());
     let serving = Arc::new(AtomicBool::new(false));
-    let log = tokio::spawn(follow(log, broken.clone(), serving.clone()));
+    let failed = Arc::new(Mutex::new(None));
+    let log = tokio::spawn(follow(log, broken.clone(), failed.clone(), serving.clone()));
     let next = tokio::select! {
         r = child.wait() => {
             let _ = timeout(Duration::from_secs(5), log).await;
+            let mut why = format!("the engine ended with {}", r?);
             if !serving.load(Ordering::Relaxed) {
-                chosen.by(&broken).for_each(|id| doubts.add(id, 1));
+                if let Some(id) = &*failed.lock().unwrap() {
+                    doubts.add(id, 1);
+                    why += &format!(", because the part of worker {id} failed. Its log says why");
+                }
             }
-            return Err(format!("the engine ended with {}", r?).into());
+            return Err(why.into());
         }
         _ = stop.wait_for(|s| *s) => None,
         c = replacement(folder, s, &chosen, &broken, doubts) => Some(c),
@@ -399,9 +406,9 @@ type Broken = Mutex<BTreeMap<u32, u32>>;
 /// old links again once it can.
 async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broken, doubts: &Doubts) -> Chosen {
     let mut since = None;
-    let mut said = String::new();
+    let (mut said, mut pause) = (String::new(), LOOK);
     loop {
-        sleep(LOOK).await;
+        sleep(pause).await;
         // The engine opens links only for a request. So the first message
         // says that a link ended. Another one says that for 30 s it couldn't
         // open it again, whether the worker is connected or not.
@@ -428,13 +435,15 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             // Loading everything again for the same chain helps nobody.
             Ok(c) if c.chain() != chosen.chain() => return c,
             Ok(_) => eprintln!("moenet_waiting,there is no better chain than the present one"),
-            // Others may be connecting again right now.
+            // Others may be connecting again right now. Each look measures
+            // their links, so the pauses grow.
             Err(e) => {
                 let e = e.to_string();
                 if e != said {
                     eprintln!("moenet_waiting,{e}");
                     said = e;
                 }
+                pause = (pause * 2).min(AWAY);
                 continue;
             }
         }
@@ -504,7 +513,12 @@ async fn finish(child: &mut Child, stdin: Option<ChildStdin>, serving: bool) -> 
 }
 
 /// The engine's log goes to ours. Long lines are cut.
-async fn follow(log: impl tokio::io::AsyncRead + Unpin, broken: Arc<Broken>, serving: Arc<AtomicBool>) {
+async fn follow(
+    log: impl tokio::io::AsyncRead + Unpin,
+    broken: Arc<Broken>,
+    failed: Arc<Mutex<Option<String>>>,
+    serving: Arc<AtomicBool>,
+) {
     let mut log = BufReader::new(log);
     let mut line = vec![];
     while let Ok(1..) = (&mut log).take(4096).read_until(b'\n', &mut line).await {
@@ -519,6 +533,9 @@ async fn follow(log: impl tokio::io::AsyncRead + Unpin, broken: Arc<Broken>, ser
             *broken.lock().unwrap().entry(first).or_default() += 1;
         } else if let Some(first) = text.strip_prefix("remote_back,").and_then(first) {
             broken.lock().unwrap().remove(&first);
+        } else if let Some(id) = text.strip_prefix(link::PART).and_then(|t| t.split(',').next()) {
+            // The engine ends after the first one, and that breaks the others.
+            failed.lock().unwrap().get_or_insert_with(|| id.into());
         }
         line.clear();
     }

@@ -9,6 +9,7 @@ mod client;
 mod crypto;
 mod door;
 mod farewell;
+mod former;
 mod limit;
 mod link;
 mod modules;
@@ -45,7 +46,7 @@ impl std::error::Error for Final {}
 
 const USAGE: &str = "\
 On the coordinator:
-  moenet-net serve   --state DIR --listen IP:PORT
+  moenet-net serve   --state DIR --listen IP:PORT [--upgrade no]
   moenet-net enrol   --state DIR [--minutes 10]
   moenet-net list    --state DIR
   moenet-net approve --state DIR --worker CODE
@@ -112,11 +113,16 @@ async fn run(args: Vec<String>) -> Result<()> {
     };
     match command.as_str() {
         "serve" => {
-            let mut f = Flags::parse(rest, &["state", "listen"])?;
+            let mut f = Flags::parse(rest, &["state", "listen", "upgrade"])?;
             let options = server::Options {
                 state: f.path("state")?,
                 listen: f.address("listen")?,
                 ttl: Duration::from_secs(300),
+                upgrade: match f.0.remove("upgrade").as_deref() {
+                    Some("no") => false,
+                    Some("yes") | None => true,
+                    _ => return Err(USAGE.into()),
+                },
             };
             server::serve(options, |_| ()).await
         }
