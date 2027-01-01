@@ -12,11 +12,7 @@ pub(crate) struct Borders {
 
 impl Stage {
     pub(crate) fn border_owner(&self) -> Result<(&str, &str)> {
-        let path = self
-            .device
-            .path
-            .as_deref()
-            .ok_or("missing border matrix path")?;
+        let path = self.device.path();
         if !matches!(path, "auto" | "matrix") {
             return Err("unsupported border projection path".into());
         }

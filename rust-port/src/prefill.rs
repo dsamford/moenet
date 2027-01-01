@@ -1044,6 +1044,13 @@ mod tests {
         for tail in 1..16 {
             assert_eq!(reply_span(tail, 0, tail, 7), Some((0, tail * 7)));
             assert_eq!(reply_span(32, 0, tail, 7), None);
+            // The last frame of a tile that a coordinator named can be short.
+            let total = 32 + tail;
+            assert_eq!(
+                reply_span(total, 32, tail, 7),
+                Some((32 * 7, total * 7))
+            );
+            assert_eq!(reply_span(total, 16, 16, 7), Some((16 * 7, 32 * 7)));
             assert!(!can_append(4, 16, 20, tail, 32, 4096));
         }
         assert!(!can_append(4, 16, 19, 16, 32, 4096));

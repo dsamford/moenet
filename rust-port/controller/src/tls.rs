@@ -171,7 +171,7 @@ impl ServerCertVerifier for Pinned {
 }
 
 const PIN: &str = "this coordinator doesn't have the identity that you pinned";
-const VERSION: &str = "the coordinator has another moenet version or other algorithms";
+pub const VERSION: &str = "the coordinator has another moenet version or other algorithms";
 
 pub fn client(pin: Digest, member: Option<&Credentials>) -> Result<Arc<ClientConfig>> {
     let provider = crypto::provider();

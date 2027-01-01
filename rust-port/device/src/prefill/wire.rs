@@ -1,6 +1,7 @@
 //! The local residual protocol uses little-endian MSG1/MSG2 and optional
 //! EXS1 marks. Validate a whole frame before publishing it to the executor.
 use super::{slots::Slots, Settings};
+use crate::stage::remote_wire::control::{Control, Guard};
 use moenet_reference::border::{Batch, Message, Receiver};
 use moenet_reference::{Result, Window};
 use std::sync::Arc;
@@ -24,10 +25,20 @@ pub(super) struct Frame {
     pub rows: u32,
     pub action: Action,
     pub join: bool,
+    /// Inside a tile: the rows that still miss after this frame.
+    pub tile: Option<u32>,
+    /// The reply has no features.
+    pub plain: bool,
     pub data: Vec<f32>,
     pub ready: Instant,
     pub received: Instant,
     pub incoming: Option<Message>,
+}
+
+/// One message for the executor. A control message gives the buffer back.
+pub(super) enum Input {
+    Frame(Frame),
+    Control(Control, Vec<f32>),
 }
 
 impl Frame {
@@ -53,6 +64,7 @@ pub(super) struct Reader<R> {
     marked: bool,
     require_reset: bool,
     prefill: bool,
+    guard: Option<Guard>,
 }
 
 fn header(input: &mut impl Read) -> Result<Option<[u8; 16]>> {
@@ -97,6 +109,7 @@ impl<R: Read> Reader<R> {
             marked: false,
             require_reset: true,
             prefill: false,
+            guard: settings.offer.map(Guard::new),
         }
     }
 
@@ -119,12 +132,27 @@ impl<R: Read> Reader<R> {
         self.prefill = false;
         Ok(())
     }
-    pub fn next(&mut self, mut data: Vec<f32>) -> Result<Option<Frame>> {
+    /// A state or tile message. True: the executor must see it.
+    fn control(&mut self, seq: u32, c: Control) -> Result<bool> {
+        let guard = self.guard.as_mut().ok_or("unnegotiated control message")?;
+        if seq <= self.last {
+            return Err("invalid control sequence".into());
+        }
+        self.last = seq;
+        guard.control(c, (!self.require_reset).then_some(self.state.end))?;
+        if let Control::Restore { pos, .. } = c {
+            let s = self.settings;
+            self.state = Window::seek(pos, s.capacity, s.rollback);
+            self.prefill = false;
+        }
+        Ok(!matches!(c, Control::Tile { .. }))
+    }
+    pub fn next(&mut self, mut data: Vec<f32>) -> Result<Option<Input>> {
         let s = self.settings;
         loop {
             let Some(header) = header(&mut self.input)? else {
-                return if self.marked {
-                    Err("unfinished marked stream".into())
+                return if self.marked || self.guard.as_ref().is_some_and(Guard::open) {
+                    Err("unfinished stream or tile".into())
                 } else {
                     Ok(None)
                 };
@@ -134,7 +162,13 @@ impl<R: Read> Reader<R> {
                 self.mark(seq, block, packed)?;
                 continue;
             }
-            #[cfg(feature = "qualification")]
+            if let Some(c) = Control::parse(fields(&header)) {
+                let (seq, c) = c?;
+                if self.control(seq, c)? {
+                    return Ok(Some(Input::Control(c, data)));
+                }
+                continue;
+            }
             let magic = match s.remote {
                 Some(c) => c.canonical_magic(magic)?,
                 None => magic,
@@ -165,19 +199,21 @@ impl<R: Read> Reader<R> {
             } else {
                 Action::Append
             };
+            let tile = match &mut self.guard {
+                Some(g) => g.frame(rows, action == Action::Reset, action == Action::Append)?,
+                None => None,
+            };
             if !self.state.append(pos, rows) {
                 return Err("invalid frame progression".into());
             }
             // Once verification, a short tail or a rollback begins, even a
             // later full-width verification remains a single invocation.
             self.prefill &= rows == s.tile && pos + rows <= self.prompt;
-            let join = self.prefill && s.tile == 16 && s.cap > 16;
+            let join = tile.is_some() || self.prefill && s.tile == 16 && s.cap > 16;
             self.last = seq;
             self.previous = pos;
             let words = (rows * s.stride) as usize;
-            #[cfg(feature = "qualification")]
             let compressed = s.remote.filter(|c| c.packed());
-            #[cfg(feature = "qualification")]
             if let Some(c) = compressed {
                 if self.slots.is_some() || self.border.is_some() {
                     return Err("incompatible packed frame".into());
@@ -187,10 +223,7 @@ impl<R: Read> Reader<R> {
                     return Err("invalid packed stream width".into());
                 }
             }
-            #[cfg(feature = "qualification")]
             let raw = compressed.is_none();
-            #[cfg(not(feature = "qualification"))]
-            let raw = true;
             if raw {
                 data.resize(words, 0.);
                 // SAFETY: initialized binary32 storage, no padding or invalid bit
@@ -234,7 +267,7 @@ impl<R: Read> Reader<R> {
                     )
                 })
                 .transpose()?;
-            return Ok(Some(Frame {
+            return Ok(Some(Input::Frame(Frame {
                 received,
                 incoming,
                 header,
@@ -243,9 +276,11 @@ impl<R: Read> Reader<R> {
                 rows,
                 action,
                 join,
+                tile: tile.map(|t| t.0),
+                plain: tile.is_some_and(|t| t.1),
                 data,
                 ready: Instant::now(),
-            }));
+            })));
         }
     }
 }

@@ -37,6 +37,10 @@ pub(crate) const PACK: u32 = 131072;
 pub(crate) const MANY: u32 = 1 << 18;
 // Choose what runs at the same time with times that grow with the rows. Same bits, opt-in until qualified.
 pub(crate) const TIMES: u32 = 1 << 23;
+// Short batches: a product or read packs its own result for the next product. Same bits, opt-in until qualified.
+pub(crate) const FOLD: u32 = 1 << 24;
+// Two half-width cards: fetch only the other card's half, all at once. Same bits, opt-in until qualified.
+pub(crate) const HALVES: u32 = 1 << 25;
 pub(crate) const MANY_ROWS: u32 = 64;
 // One pass over the residual from the end of a block to the start of the next. Same bits.
 pub(crate) const TURN: u32 = 1 << 20;
@@ -77,6 +81,8 @@ fn items(value: &str) -> Option<u32> {
             "near" => NEAR,
             "gate" => GATE,
             "times" => TIMES,
+            "fold" => FOLD,
+            "halves" => HALVES,
             _ => return None,
         };
         (flags & bit == 0).then_some(flags | bit)
@@ -105,10 +111,13 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
                     | TURN
                     | NEAR
                     | GATE
-                    | TIMES)
+                    | TIMES
+                    | FOLD
+                    | HALVES)
                 == 0)
                 .then_some(ALL | extra)
                 .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0)
+                .filter(|bits| bits & FOLD == 0 || bits & AHEAD != 0)
                 .filter(|bits| bits & TIMES == 0 || bits & BESIDE != 0)
         }
         _ => items(value)
@@ -123,6 +132,9 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
             .filter(|bits| bits & NEAR == 0 || bits & INDEX != 0)
             .filter(|bits| bits & SCAN == 0 || bits & RECURRENT != 0)
             .filter(|bits| bits & GATE == 0 || bits & ROUTER != 0)
+            .filter(|bits| {
+                bits & FOLD == 0 || bits & (AHEAD | EXPERTS | DENSE) == AHEAD | EXPERTS | DENSE
+            })
             .filter(|bits| bits & TIMES == 0 || bits & BESIDE != 0),
     }
 }
@@ -136,7 +148,7 @@ pub(crate) fn pack_requested() -> Result<bool, String> {
     #[cfg(feature = "hip")]
     {
         initialize()?;
-        Ok(matches!(PROFILE.get(),Some(Ok((flags, _))) if flags & (PACK | MANY) != 0))
+        Ok(matches!(PROFILE.get(),Some(Ok((flags, _))) if flags & (PACK | MANY | FOLD) != 0))
     }
     #[cfg(not(feature = "hip"))]
     Ok(false)
@@ -273,6 +285,9 @@ mod tests {
         assert_eq!(parse_profile("index,near"), Some(INDEX | NEAR));
         assert_eq!(parse_profile("near"), None);
         assert_eq!(parse_profile("all,turn"), Some(ALL | TURN));
+        assert_eq!(parse_profile("all,fold"), None);
+        assert_eq!(parse_profile("all,ahead,fold"), Some(ALL | AHEAD | FOLD));
+        assert_eq!(parse_profile("all,halves"), Some(ALL | HALVES));
         assert_eq!(parse_profile("all,pack,many"), Some(ALL | PACK | MANY));
         assert_eq!(parse_profile("many"), None);
         assert_eq!(parse_profile("all,gate"), Some(ALL | GATE));
@@ -297,7 +312,9 @@ mod tests {
                 | NEAR
                 | TURN
                 | GATE
-                | TIMES),
+                | TIMES
+                | FOLD
+                | HALVES),
             0
         );
         for invalid in [

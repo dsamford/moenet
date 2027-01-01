@@ -10,6 +10,8 @@ use std::io::{Read, Write};
 #[allow(clippy::question_mark)]
 #[path = "../../remote_bounds.rs"]
 mod bounds;
+#[path = "remote_control.rs"]
+pub(crate) mod control;
 #[path = "remote_int8.rs"]
 mod int8;
 pub(crate) use bounds::window_end;
@@ -243,6 +245,22 @@ impl Contract {
         )
         .map(|n| n as usize)
         .ok_or_else(|| "invalid remote frame geometry".into())
+    }
+    /// For the tiles whose features nobody needs.
+    pub fn plain(self) -> Self {
+        Self {
+            mask: 0,
+            residual_only: true,
+            feature_format: FeatureFormat::Float32,
+            ..self
+        }
+    }
+    /// Bytes of a reply whose features are those in this header.
+    pub fn announced(self, tap_header: &[u8], rows: u32) -> Result<usize> {
+        match tap_header[24..28] {
+            [0, 0, 0, 0] => self.plain().reply_size(rows),
+            _ => self.reply_size(rows),
+        }
     }
     pub fn parse(
         self,

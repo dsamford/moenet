@@ -1,0 +1,25 @@
+[package]
+name="moenet-cuda-bounds"
+version="0.1.0"
+edition="2021"
+publish=false
+license="MIT"
+description="Runs the CUDA kernels on the CPU and checks every memory access. For tests only."
+
+[lib]
+name="cuda"
+crate-type=["cdylib","rlib"]
+
+[dependencies]
+sha2 = "=0.10.9"
+serde_json="=1.0.149"
+
+[build-dependencies]
+syn={version="=2.0.119",features=["full","visit-mut"]}
+quote="=1.0.47"
+
+[profile.release]
+debug=1
+panic="abort"
+
+[workspace]
