@@ -139,6 +139,36 @@ const tests = {
     await s.stop();
   },
 
+  async 'after a denial nobody moves without a yes'() {
+    const other = folder('denied');
+    cpSync(state, other, {recursive: true});
+    const begin = async () => {
+      const s = start('serve', '--state', other, '--listen', host + ':' + port);
+      await s.line('moenet_listening,');
+      return s;
+    };
+    const list = async () => JSON.parse(await run('list', '--state', other)).older.map(w => w.status);
+    let s = await begin();
+    assert.deepEqual(new Set(await list()), new Set(['can move']));
+    await run('enrol', '--state', other, '--minutes', '5');
+    const j = start('join', '--state', folder('stranger'), '--server', host + ':' + port, '--pin', (await s.line('moenet_pin,')).split(',')[1], '--name', 'somebody');
+    const id = (await j.line('moenet_code,')).split(',')[1].slice(0, 32);
+    await s.line('moenet_pending,' + id);
+    await run('approve', '--state', other, '--worker', ids.a);
+    assert.ok((await list()).includes('approved'));
+    assert.match(await run('deny', '--state', other, '--worker', id), /none of them moves without your yes/);
+    await j.done;
+    for (let i = 0; i < 2; i++) {
+      assert.deepEqual(new Set(await list()), new Set(['needs approval']));
+      const w = work(folder('a'));
+      await w.line('has to approve this worker first, under its older code ' + ids.a);
+      await w.end();
+      await run('stop', '--state', other);
+      assert.equal((await s.done).code, 0);
+      if (!i) s = await begin();
+    }
+  },
+
   async 'a worker moves once, keeps its name and logs in with its new key only'() {
     const s = await serve();
     await s.line('moenet_upgrades,8 workers');
@@ -174,7 +204,7 @@ const tests = {
       c.on('secureConnect', () => { open = c.alpnProtocol; c.write(Buffer.from([0, 0, 0, 2, 0x7b, 0x7d])); });
       c.on('data', () => r('data')).on('error', e => r(e.code ?? e.message)).on('close', () => r('closed ' + open));
     });
-    assert.notEqual(await talk('moenet-tunnel/2', tls('b')), 'data');
+    assert.notEqual(await talk('moenet-tunnel/3', tls('b')), 'data');
     assert.notEqual(await talk('moenet-enrol/2', tls('b')), 'data');
     for (const alpn of ['moenet-worker/1', 'moenet-enroll/1']) assert.match(await talk(alpn, tls('b')), /ALERT|ALPN/i);
     // The upgrade itself: no certificate, a stranger's, another key exchange,
@@ -319,6 +349,10 @@ const tests = {
     await old.close();
     const s = await serve(), w = work(folder('a')), c = work(folder('c'));
     await online(s, 'gpu-a');
+    // gpu-later moved here and was revoked. This could be the same person.
+    await c.line('has to approve this worker first, under its older code ' + ids.c);
+    assert.equal(await member(s, 'gpu-c'), undefined);
+    await run('approve', '--state', state, '--worker', ids.c);
     await c.line('moenet_upgraded,' + ids.c);
     await online(s, 'gpu-c');
     await w.end();
@@ -329,7 +363,7 @@ const tests = {
   async 'somebody who was revoked here does not come back with an old key'() {
     const s = await serve();
     const status = async name => (await s.list()).older.find(w => w.name === 'gpu-' + name)?.status;
-    assert.deepEqual([await status('twin'), await status('shut')], ['can move', 'can move']);
+    assert.deepEqual([await status('twin'), await status('shut')], ['needs approval', 'needs approval']);
     // Joins again in a new folder, although its old approval is still valid.
     await run('enrol', '--state', state, '--minutes', '5');
     const enrol = async (dir, name) => {
@@ -342,7 +376,6 @@ const tests = {
     const j = await enrol('new-twin', 'gpu-twin');
     await tell('approve', j.id);
     assert.equal((await j.done).code, 0);
-    assert.deepEqual([await status('twin'), await status('shut')], ['needs approval', 'can move']);
     // Whoever gets a no could have an older approval. The owner learns that.
     const d = await enrol('other', 'somebody');
     assert.match(await tell('deny', d.id), new RegExp(`${ids.twin} gpu-twin`));

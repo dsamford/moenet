@@ -48,7 +48,7 @@ const make=(...changes)=>changes.map(c=>JSON.stringify({...line,text:now.get('on
 
 test('a changed kernel text, a missing kernel and a planted error never count as checked',()=>{
   assert.deepEqual(coverage(parse('amd',make({})),one(now)).missing,['two']);
-  const changed=coverage(parse('amd',make({})),one(builtKernels('amd','#define N 2\n'+hip)));
+  const changed=coverage(parse('amd',make({})),one(builtKernels('amd','typedef int N;\n'+hip)));
   assert.deepEqual([changed.stale,changed.missing],[['one'],['one','two']]);
   const plant=make({planted:true,result:'reads 4 bytes at 64',buffers:[{name:'weights',bytes:64,last:67,access:'r'}]});
   assert.equal(coverage(parse('amd',plant),one(now)).found.size,0);
@@ -99,4 +99,16 @@ MN_ENTRY void one(x) {\n  mid(1);\n}\nMN_ENTRY void two(x) {\n  other(${c}); /* 
   assert.deepEqual([...base.keys()],['one','two']);
   assert.deepEqual([differ(cl(2,1,1)),differ(cl(1,2,1)),differ(cl(1,1,2)),differ(cl(1,1,1))],[['one'],['two'],['two'],[]]);
   assert.throws(()=>builtKernels('amd','MN_ENTRY void one(x) {\n'));
+});
+
+test('an OpenCL kernel is tied to the macros it can reach',()=>{
+  const cl=(n,m,v,f)=>builtKernels('amd',`#define N ${n}\n#define M(x) \\\n ((x) * N + ${m})\n#if defined(V)\n#define V ${v}\n#endif
+static inline int low(int x){ return ${f}; }\n#define CALL(x) low(x)
+MN_ENTRY void one(x) {\n  M(1);\n}\nMN_ENTRY void two(x) {\n  CALL(1);\n}\nMN_ENTRY void three(x) {\n}\n`);
+  const base=cl(1,1,1,1), differ=k=>[...base.keys()].filter(n=>base.get(n)!==k.get(n));
+  assert.deepEqual([differ(cl(2,1,1,1)),differ(cl(1,2,1,1)),differ(cl(1,1,1,2))],[['one'],['one'],['two']]);
+  // A condition on a macro holds for all kernels.
+  assert.deepEqual(differ(cl(1,1,2,1)),['one','two','three']);
+  const guarded=x=>builtKernels('amd',`#if defined(${x})\nMN_ENTRY void four(x) {\n}\n#endif\nMN_ENTRY void five(x) {\n}\n`).get('five');
+  assert.equal(guarded('A'),guarded('B'));
 });

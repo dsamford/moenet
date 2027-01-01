@@ -25,29 +25,39 @@ export function builtKernels(maker,text){
     for(const m of text.matchAll(/^(?:\.visible |\.weak )?\.entry ([A-Za-z0-9_$]+)[\s\S]*?^\}/gm)) out.set(m[1],hash(m[0].replace(numbered,'$1')));
     return out;
   }
-  // A kernel's digest covers itself, every function it can reach, and all text
-  // outside functions. A change elsewhere leaves its earlier runs valid.
-  const {functions,shared}=split(text), kernel=/^\s*(?:MN_ENTRY|__kernel) void ([a-z0-9_]+)/;
-  // Macros may call functions, so those named in the shared text count for all.
-  const words=s=>(s.match(/\w+/g)??[]).filter(w=>functions.has(w));
+  // A kernel's digest covers itself, every function and macro it can reach, and
+  // all other text outside functions. A change elsewhere leaves its earlier
+  // runs valid.
+  const {functions,macros,shared}=split(text), kernel=/^\s*(?:MN_ENTRY|__kernel) void ([a-z0-9_]+)/;
+  // A macro may name functions and macros, and so may the shared text.
+  const part=w=>[functions.get(w),macros.get(w)].filter(x=>x!==undefined);
+  const words=s=>(s.match(/\w+/g)??[]).filter(w=>functions.has(w)||macros.has(w));
   for(const [name,body] of functions) if(kernel.test(body)){
     const reached=new Set([name,...words(shared)]);
-    for(const f of reached) for(const word of words(functions.get(f))) reached.add(word);
-    out.set(name,hash([shared,...[...reached].sort().map(f=>functions.get(f))].join('\n')));
+    for(const f of reached) for(const x of part(f)) for(const word of words(x)) reached.add(word);
+    out.set(name,hash([shared,...[...reached].sort().flatMap(part)].join('\n')));
   }
   return out;
 }
 
-/** Top-level functions by name, and everything else. Works on OpenCL C and C++. */
+/** Top-level functions and macros by name, and everything else. OpenCL C and C++. */
 export function split(text){
-  const functions=new Map(), shared=[];
-  let chunk=[], depth=0, directive=false;
+  const functions=new Map(), macros=new Map(), shared=[];
+  let chunk=[], depth=0, directive=false, macro, empty=false;
   for(const raw of text.replace(/\/\*[\s\S]*?\*\//g,' ').split('\n')){
     const line=raw.replace(/\/\/.*/,'').trim();
     if(!line) {directive=false; continue;}
     const was=directive||line.startsWith('#');
     directive=was&&line.endsWith('\\');
-    if(was&&!depth&&!chunk.length) {shared.push(line); continue;}
+    if(was&&!depth&&!chunk.length){
+      // An #undef or a second definition under #if belongs to the same name.
+      if(line.startsWith('#')) macro=/^#\s*(?:define|undef)\s+(\w+)/.exec(line)?.[1];
+      if(macro) {macros.set(macro,macros.has(macro)?`${macros.get(macro)}\n${line}`:line); empty=false;}
+      // A condition that only guards functions says nothing about the others.
+      else if(line.startsWith('#endif')&&empty) {shared.pop(); empty=false;}
+      else {shared.push(line); empty=/^#\s*if/.test(line)&&!line.endsWith('\\');}
+      continue;
+    }
     chunk.push(line);
     if(was) continue;
     depth+=(line.match(/\{/g)??[]).length-(line.match(/\}/g)??[]).length;
@@ -56,12 +66,12 @@ export function split(text){
     const all=chunk.join('\n'), name=/^[^;={]*?(\w+)\s*\([^;]*\{/.exec(all)?.[1];
     chunk=[];
     if(/^static inline [^{=]*\);$/.test(all)) continue; // a prototype
-    if(!name||/^(typedef|struct)\b/.test(all)) shared.push(all);
+    if(!name||/^(typedef|struct)\b/.test(all)) {shared.push(all); empty=false;}
     // Variants under #if carry the same name, so they belong together.
     else functions.set(name,functions.has(name)?`${functions.get(name)}\n${all}`:all);
   }
   if(depth||chunk.length) throw Error('unfinished function at the end');
-  return {functions,shared:shared.join('\n')};
+  return {functions,macros,shared:shared.join('\n')};
 }
 
 export function parse(maker,text){
