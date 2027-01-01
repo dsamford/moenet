@@ -866,7 +866,7 @@ const cases = {
     // If it has to take part, the reason names it.
     const named = await plan({required: [ids[2]]}).done;
     assert.equal(named.code, 1);
-    assert.match(named.log, new RegExp(`5 starts in a row failed, the last one: .*the part of worker ${ids[2]} failed`));
+    assert.match(named.log, new RegExp(`the part of worker ${ids[2]} failed 2 times while it loaded, and no chain without it`));
 
     // Sessions that can't work end with a reason.
     for (const [change, why] of [[{device: {budget_mib: 8000}}, /5 starts in a row/], [{device: {budget_mib: 5000}}, /insufficient device budget/],
