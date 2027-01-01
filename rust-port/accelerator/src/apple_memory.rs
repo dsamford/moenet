@@ -49,20 +49,20 @@ pub(super) fn budget(recommended: u64, allocated: u64, available: u64, total: u6
 
 /// Bytes that macOS can give to programs now, without any reserve. None if
 /// the system does not say.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", apple_emulated))]
 pub fn system_available() -> Option<u64> {
     Some(system()?.0)
 }
 
 /// What a program should leave of it for macOS and the others. None if the
 /// system does not say how much memory the machine has.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", apple_emulated))]
 pub fn system_reserve() -> Option<u64> {
     Some(reserve(system()?.1))
 }
 
 /// Available bytes, and the memory of the whole machine.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", apple_emulated))]
 pub(super) fn system() -> Option<(u64, u64)> {
     use std::{
         ffi::{c_char, c_int, c_void},
