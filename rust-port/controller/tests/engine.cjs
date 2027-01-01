@@ -137,6 +137,14 @@ async function serve(file) {
   const flash = plan.family === 'flash';
   let stopping = false;
   const fail = why => { console.error('stand-in: ' + why); process.exit(1); };
+  // The sizes of 'reach'. A drafter's whole budget has to be free beside them.
+  const draft = config.draft?.device;
+  if (draft) {
+    const free = json('cards.json').cards[draft.index].free / 2 ** 20 - 2048 - (draft.backend === 'hip' ? 384 : 0) - draft.budget_mib;
+    const used = plan.stages.map((t, i, all) => t.device.backend === draft.backend && t.device.index === draft.index
+      ? (i + 1 === all.length ? 7024 : 1024) + 1700 * count(t.first, remote[0] && i + 1 === all.length ? remote[0].first : t.end) : 0).reduce((a, b) => a + b);
+    if (used > free) return fail("the target needs " + used + " MiB on the draft's card, " + free + ' are left beside the draft budget');
+  }
   let links = [], lost;
   const gone = (r, why) => { console.error(`remote_lost,${r.first},${r.end},${why}`); return r; };
   const connect = () => remote.map(r => {

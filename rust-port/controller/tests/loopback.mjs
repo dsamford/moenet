@@ -1052,10 +1052,10 @@ const cases = {
     await ready(s, id);
 
     const config = folder('session') + '.json', device = (budget_mib, change) => ({device: {budget_mib, ...change}});
-    const run = stages => {
+    const run = (stages, draft) => {
       writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layer_ms: {prompt: 0.8, answer: 0.6},
         network: 'lan', timeout_ms: 15_000, skip_selftest: true, required: [id], serve: {plan: {family: 'nano', capacity: 32768, tokens: [], logits: true,
-          shards: [{file: model, sha256: target}], stages}, listen: '127.0.0.1:1'}}));
+          shards: [{file: model, sha256: target}], stages}, draft, listen: '127.0.0.1:1'}}));
       return start('session', '--state', s.state, '--plan', config);
     };
     for (const [stages, why] of [[[], /one stage for each card/], [Array(9).fill(device(1)), /one stage for each card/],
@@ -1074,6 +1074,20 @@ const cases = {
     assert.ok(here[1].first < part.stage.first);
     r.kill('SIGTERM');
     assert.equal((await r.done).code, 0);
+
+    // A drafter on a card here leaves the target less of it than its budget.
+    // The engine refuses a chain that doesn't respect that.
+    const first = [];
+    for (const index of [undefined, 1, 0]) {
+      await ready(s, id);
+      const on = i => ({...device(28_000, {backend: 'hip', index: i}).device});
+      const q = run([{device: on(0)}], index === undefined ? undefined : {strategy: 'mtp', depth: 3, device: {...on(index), budget_mib: 5000}});
+      await q.line('answered,3');
+      first.push(JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json'))).remote[0].first);
+      q.kill('SIGTERM');
+      assert.equal((await q.done).code, 0);
+    }
+    assert.ok(first[0] === first[1] && first[2] < first[0], first.join());
 
     // Cuts outside of the range or through a layer, none, or too many.
     const good = {version: 1, family: 'nano', target_sha256: target, first: 17, end: 38, cuts: [25], capacity: 32768, network: 'lan', readouts: false, path: 'auto'};

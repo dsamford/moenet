@@ -327,9 +327,7 @@ impl Session {
         let p = &self.serve["plan"];
         let (family, shards) = (self.family()?, self.shards()?);
         let mut stages = p["stages"].as_array().cloned().unwrap_or_default();
-        if family == Family::Flash {
-            self.leave_draft(&mut stages).await?;
-        }
+        self.leave_draft(&mut stages).await?;
         let (last, mut cards) = (stages.len() - 1, vec![]);
         for (i, stage) in stages.into_iter().enumerate() {
             let place = Place::Coordinator { front: i == 0, tail: i == last };
