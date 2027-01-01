@@ -161,9 +161,63 @@ fn encoding(b: &[u8]) -> Result<Format> {
     }
 }
 
+/// What a block tensor of the engine is made of: a stored tensor of the
+/// block's mixer or feed-forward sublayer, or values that are computed.
+enum Origin {
+    Mixer(&'static str),
+    Ffn(&'static str),
+    Computed(DType),
+}
+
+fn origin(name: &str) -> Option<Origin> {
+    use Origin::*;
+    Some(match name {
+        "hc_attn_mix.weight" | "hc_ffn_mix.weight" => Computed(DType::BF16),
+        "ssm_a.weight" | "hc_moe_read.weight" => Computed(DType::F32),
+        "hc_attn_read.weight" | "hc_ffn_read.weight" => Computed(DType::F32),
+        "hc_attn_write.weight" | "hc_ffn_write.weight" => Computed(DType::F32),
+        "attn_norm.weight" => Mixer("attn_read_norm.weight"),
+        "attn_gate.weight" => Mixer("gdp_in.weight"),
+        "ssm_alpha.weight" | "ssm_beta.weight" => Mixer("gdp_ab.weight"),
+        "ssm_conv1d.weight" => Mixer("gdp_conv1d.weight"),
+        "ssm_dt.bias" => Mixer("gdp_dt.bias"),
+        "ssm_norm.weight" => Mixer("gdp_norm.weight"),
+        "indexer.attn_k.weight" | "indexer.proj.weight" => Mixer("attn_idx_wkw.weight"),
+        "indexer.attn_q_b.weight" => Mixer("attn_idx_wq_b.weight"),
+        "indexer.k_norm.weight" => Mixer("attn_idx_knorm.weight"),
+        "indexer.k_norm.bias" => Mixer("attn_idx_knorm.bias"),
+        "indexer.q_norm.weight" => Mixer("attn_idx_qnorm.weight"),
+        "indexer.q_norm.bias" => Mixer("attn_idx_qnorm.bias"),
+        "ffn_norm.weight" => Ffn("ffn_read_norm.weight"),
+        "ffn_up.weight" => Ffn("ffn_up.weight"),
+        "ffn_down.weight" => Ffn("ffn_down.weight"),
+        "ffn_pre_exp_norm.weight" => Ffn("route_read_norm.weight"),
+        "ffn_gate_inp.weight" => Ffn("glm_router.weight"),
+        "exp_probs_b.bias" => Ffn("glm_router.correction"),
+        "ffn_latent_down.weight" => Ffn("ffn_latent_in.weight"),
+        "ffn_latent_up.weight" => Ffn("ffn_latent_out.weight"),
+        "ffn_routed_norm.weight" => Ffn("ffn_latent_norm.weight"),
+        "ffn_up_shexp.weight" => Ffn("ffn_up_shexp.weight"),
+        "ffn_down_shexp.weight" => Ffn("ffn_down_shexp.weight"),
+        "ffn_up_exps.weight" => Ffn("ffn_gate_up_exps.0.weight"),
+        "ffn_down_exps.weight" => Ffn("ffn_down_exps.0.weight"),
+        _ => return None,
+    })
+}
+
+/// Encoding and `[k, n, m]` of one tensor in the engine's layout.
+pub(crate) type Listing = BTreeMap<String, (DType, [usize; 3])>;
+
 impl Rad<File> {
     pub fn open(path: &Path) -> Result<Self> {
         Self::read(File::open(path).map_err(|_| "cannot open RAD file")?)
+    }
+
+    /// Whether a file starts like a RAD file.
+    pub fn magic(path: &Path) -> Result<bool> {
+        let mut head = [0; 4];
+        let mut file = File::open(path).map_err(|_| "cannot open model file")?;
+        Ok(file.read_exact(&mut head).is_ok() && u32::from_le_bytes(head) == MAGIC)
     }
 
     /// Hash every byte, then read the directory through the same handle. A
@@ -353,6 +407,53 @@ impl<R: Read + Seek> Rad<R> {
             }
         }
         Ok(blocks.into_iter().map(|b| b.0).collect())
+    }
+
+    /// Every trunk tensor under its GGUF name, without reading a payload.
+    pub(crate) fn listing(&self, family: Family) -> Result<Listing> {
+        let d = family.config();
+        let layers = self.model(family, &d)?;
+        let kind = |name: &str| {
+            self.tensors
+                .get(name)
+                .map(|e| e.format.kind())
+                .ok_or_else(|| format!("missing RAD tensor {name}"))
+        };
+        let mut out = Listing::new();
+        for (id, place) in layers.iter().enumerate() {
+            let b = family.block(id)?;
+            for t in d.shapes(b)? {
+                let from = match (t.name, b.mixer) {
+                    ("attn_output.weight", MixerKind::Recurrent) => Origin::Mixer("gdp_out.weight"),
+                    ("attn_output.weight", _) => Origin::Mixer(t.name),
+                    ("attn_q.weight" | "attn_k.weight" | "attn_v.weight", MixerKind::Recurrent) => {
+                        Origin::Mixer("gdp_in.weight")
+                    }
+                    ("attn_q.weight" | "attn_k.weight" | "attn_v.weight", _) => {
+                        Origin::Mixer("attn_qkv.weight")
+                    }
+                    _ => origin(t.name).ok_or_else(|| format!("no RAD source for {}", t.name))?,
+                };
+                let kind = match from {
+                    Origin::Computed(kind) => kind,
+                    Origin::Mixer(name) => kind(&format!("blk.{}.{name}", place.0))?,
+                    Origin::Ffn(name) => kind(&format!("blk.{}.{name}", place.1))?,
+                };
+                out.insert(format!("blk.{id}.{}", t.name), (kind, [t.k, t.n, t.m]));
+            }
+        }
+        for (name, n) in [
+            ("token_embd.weight", 262_144),
+            ("output.weight", 262_144),
+            ("output_norm.weight", 1),
+        ] {
+            out.insert(name.into(), (kind(name)?, [d.width, n, 1]));
+        }
+        out.insert(
+            "hc_head_read.weight".into(),
+            (DType::F32, [d.streams, 1, 1]),
+        );
+        Ok(out)
     }
 
     fn field(&self, name: &str) -> Result<&str> {

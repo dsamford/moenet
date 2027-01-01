@@ -132,7 +132,10 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     ] {
         load::global_bytes(&files, name, [k, n, 1])?;
     }
-    let head_bytes = load::global_bytes(&files, "output.weight", [cfg.width, VOCAB, 1])?;
+    let head_bytes = device_bytes(
+        load::global_kind(&files, "output.weight")?,
+        load::global_bytes(&files, "output.weight", [cfg.width, VOCAB, 1])?,
+    );
     let mut estimates = Vec::new();
     for (i, s) in p.stages.iter().enumerate() {
         let mut bytes = preflight(s, family, &files, limits)?;
@@ -153,7 +156,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     let read = load::global(&mut files, "hc_head_read.weight", 1 << 20)?.floats()?;
     let norm = load::global(&mut files, "output_norm.weight", 1 << 20)?.floats()?;
     let head = load::global(&mut files, "output.weight", 4 << 30)?;
-    let kind = dtype(head.kind())?;
+    let (kind, head_rows) = device_rows(&head)?;
     let shape = Shape {
         name: "output.weight",
         k: cfg.width,
@@ -182,7 +185,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         .last_mut()
         .unwrap()
         .ctx
-        .upload(&shape, kind, head.encoded(), None)?;
+        .upload(&shape, kind, &head_rows, None)?;
     Segment::connect(&mut stages)?;
     let mut draft = draft
         .map(|o| {

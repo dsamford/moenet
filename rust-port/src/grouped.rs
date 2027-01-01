@@ -45,7 +45,7 @@ pub(crate) fn rotate(x: &mut [f32; GROUP]) {
 }
 
 /// INT8 codes and one step per group. Ties go to even, a zero group has step 0.
-pub(crate) fn quantize(x: &[f32], rotated: bool) -> Result<(Vec<i8>, Vec<f32>)> {
+pub fn quantize(x: &[f32], rotated: bool) -> Result<(Vec<i8>, Vec<f32>)> {
     let (groups, tail) = x.as_chunks::<GROUP>();
     if groups.is_empty() || !tail.is_empty() {
         return Err("expected whole blocks of 128 activations".into());

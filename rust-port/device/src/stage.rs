@@ -11,7 +11,7 @@ use moenet_reference::{
     binding::Pci,
     gguf::Gguf,
     load::{self, Limits},
-    weights::DType,
+    weights::{DType, Weight},
     Block, Config, Family, Ffn, MixerKind, Result, Window,
 };
 use serde::Deserialize;
@@ -43,6 +43,7 @@ mod split;
 #[path = "../../upload_bounds.rs"]
 mod upload_bounds;
 use split::Split;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
@@ -205,8 +206,9 @@ struct Layer {
     persistent: [u32; 3],
     vectors: BTreeMap<&'static str, u32>,
     matrices: BTreeMap<&'static str, Matrix>,
-    /// The mixer products of one input as one matrix, in output order.
-    joined: Option<Matrix>,
+    /// The first mixer products of one input as one matrix, in output
+    /// order, and their number.
+    joined: Option<(Matrix, usize)>,
 }
 /// Recurrent mixer products in the order of their columns in a mixed row.
 const RECURRENT_MIXER: [&str; 6] = [
@@ -410,8 +412,9 @@ fn plan_segment(
                 .iter()
                 .find(|file| file.tensor_bytes(&name).is_ok())
                 .ok_or("missing planned tensor")?;
-            let size = file.tensor_bytes(&name)?;
-            dtype(file.tensor_shape(&name)?.0)?;
+            let kind = file.tensor_shape(&name)?.0;
+            let size = device_bytes(kind, file.tensor_bytes(&name)?);
+            dtype(kind)?;
             if !size.is_multiple_of(t.m as u64) || !(size / t.m as u64).is_multiple_of(4) {
                 return Err("invalid native weight alignment".into());
             }
@@ -468,8 +471,52 @@ fn dtype(t: DType) -> Result<u32> {
         DType::BF16 => Ok(30),
         DType::Q8_0 => Ok(8),
         DType::MxFp4 => Ok(39),
+        DType::Int8Rotated => Ok(ROTATED),
+        DType::Int8Group => Ok(GROUPED + 1),
         _ => Err("unsupported native matrix".into()),
     }
+}
+/// Kinds from here on have one BF16 scale per 128 columns, stored with each of
+/// their four 32-column blocks. See proj_scale in projection.rs.
+const GROUPED: u32 = 40;
+/// Its input is rotated. The next kind, for the output matrix, is not.
+const ROTATED: u32 = GROUPED;
+
+/// Kinds in the block layout of Q8_0, with products in the same kernels.
+fn is_int8(kind: u32) -> bool {
+    kind == 8 || kind >= GROUPED
+}
+
+/// Device bytes of `bytes` in the file.
+fn device_bytes(t: DType, bytes: u64) -> u64 {
+    match t {
+        DType::Int8Rotated | DType::Int8Group => bytes / 130 * 136,
+        _ => bytes,
+    }
+}
+
+/// Encoded rows as the kernels read them. Only the repeated scale is new, no
+/// code and no scale changes.
+fn device_rows(w: &Weight) -> Result<(u32, Cow<'_, [u8]>)> {
+    let kind = dtype(w.kind())?;
+    let data = w.encoded();
+    if kind < GROUPED {
+        return Ok((kind, Cow::Borrowed(data)));
+    }
+    let (groups, rest) = data.as_chunks::<130>();
+    if !rest.is_empty() {
+        return Err("incomplete group of 128 columns".into());
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(groups.len() * 136)
+        .map_err(|_| "cannot allocate device rows")?;
+    for g in groups {
+        for codes in g[2..].as_chunks::<32>().0 {
+            out.extend(&g[..2]);
+            out.extend(codes);
+        }
+    }
+    Ok((kind, Cow::Owned(out)))
 }
 fn raw(x: &[f32]) -> &[u8] {
     // SAFETY: binary32 has no padding. The borrowed bytes never escape x.
@@ -542,7 +589,8 @@ impl Engine {
     }
     /// One packed matrix instead of the mixer products that share an input,
     /// so that they need one launch. Encoded columns are only placed after
-    /// each other. None keeps the separate matrices.
+    /// each other. It ends before the first one in another encoding. None
+    /// keeps the separate matrices.
     fn join(
         &mut self,
         block: usize,
@@ -550,12 +598,12 @@ impl Engine {
         shapes: &[Shape],
         files: &mut [Gguf],
         limits: Limits,
-    ) -> Result<Option<Matrix>> {
+    ) -> Result<Option<(Matrix, usize)>> {
         if !self.matrix || self.ggml || !self.gpu.gfx1201(crate::driver::r9700::JOINED) {
             return Ok(None);
         }
         let mut data = Vec::new();
-        let (mut k, mut n) = (0, 0);
+        let (mut k, mut n, mut kind, mut count) = (0, 0, 0, 0);
         for &name in names {
             lifetime::boundary()?;
             // A border sender has no mixer.
@@ -567,15 +615,19 @@ impl Engine {
                 .iter_mut()
                 .find(|file| file.tensor_bytes(&name).is_ok())
                 .ok_or("missing planned tensor")?;
-            if dtype(file.tensor_shape(&name)?.0)? != 8 {
-                return Ok(None);
+            let next = dtype(file.tensor_shape(&name)?.0)?;
+            if !is_int8(next) || (count > 0 && next != kind) {
+                break;
             }
             let weight = file.load_tensor(&name, limits.max_bytes)?;
             if weight.shape() != (t.k, t.n, 1) || (n > 0 && t.k != k) {
                 return Err(format!("invalid shape for {name}"));
             }
-            data.extend_from_slice(weight.encoded());
-            (k, n) = (t.k, n + t.n);
+            data.extend_from_slice(&device_rows(&weight)?.1);
+            (k, n, kind, count) = (t.k, n + t.n, next, count + 1);
+        }
+        if count < 2 {
+            return Ok(None);
         }
         let t = Shape {
             name: "mixer.weight",
@@ -584,11 +636,11 @@ impl Engine {
             m: 1,
             linear: true,
         };
-        let m = self.upload(&t, 8, &data, None)?;
+        let m = self.upload(&t, kind, &data, None)?;
         if !m.amd_packed || m.banks.len() != 1 {
             return Err("joined mixer needs one packed bank".into());
         }
-        Ok(Some(m))
+        Ok(Some((m, count)))
     }
     fn upload(
         &mut self,
@@ -766,7 +818,8 @@ impl Segment {
             layer.joined = engines[0].join(layer.block.id, mixer, &shapes, files, limits)?;
             for t in shapes {
                 lifetime::boundary()?;
-                if layer.joined.is_some() && mixer.contains(&t.name) {
+                let joined = layer.joined.as_ref().map_or(0, |j| j.1);
+                if mixer[..joined].contains(&t.name) {
                     continue;
                 }
                 let name = format!("blk.{}.{}", layer.block.id, t.name);
@@ -799,8 +852,8 @@ impl Segment {
                     )?;
                     continue;
                 }
-                let kind = dtype(weight.kind())?;
-                let data = weight.encoded();
+                let (kind, data) = device_rows(&weight)?;
+                let data = &data[..];
                 if t.m == 512 {
                     if let Some(split) = &mut layer.split {
                         split.upload(&mut engines, &t, kind, data)?;
@@ -1416,3 +1469,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "grouped_tests.rs"]
+mod grouped_tests;

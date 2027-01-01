@@ -50,10 +50,11 @@ impl Fusion {
 // pack_codes depends only on the contiguous 32-value blocks, not on the
 // weight format. Float projections neither read nor change codes/scales.
 // Keep this local to a batch: the next tile can overwrite the same offsets.
+// The codes of a rotated matrix share the buffers and differ in `form`.
 struct ProjectionInput {
     base: u32,
     rows: u32,
-    packed: Option<(u32, u32)>,
+    packed: Option<(u32, u32, u32)>,
 }
 
 impl ProjectionInput {
@@ -65,8 +66,8 @@ impl ProjectionInput {
         }
     }
 
-    fn needs_pack(&mut self, rows: u32, k: u32) -> bool {
-        self.packed.replace((rows, k)) != Some((rows, k))
+    fn needs_pack(&mut self, rows: u32, k: u32, form: u32) -> bool {
+        self.packed.replace((rows, k, form)) != Some((rows, k, form))
     }
 }
 
@@ -200,7 +201,7 @@ impl Engine {
         let mut src = ProjectionInput {
             base: 0,
             rows,
-            packed: Some((rows, m.k)),
+            packed: Some((rows, m.k, 0)),
         };
         self.project_input(m, &mut src, output, m.n, mode, act)
     }
@@ -231,7 +232,12 @@ impl Engine {
         let s = self.s;
         let input = src.base;
         let rows = src.rows;
-        let coded = matches!(m.kind, 8 | 39);
+        let int8 = is_int8(m.kind);
+        let coded = int8 || m.kind == 39;
+        let rotated = m.kind >= GROUPED;
+        if rotated && (self.ggml || !m.k.is_multiple_of(128)) {
+            return Err("invalid product with 128-wide groups".into());
+        }
         let jobs = if mode == 0 { rows } else { rows * 10 };
         let input_rows = if mode == 2 { jobs } else { rows };
         let wide_expert = self.ggml && m.kind == 39 && jobs > 80;
@@ -244,7 +250,11 @@ impl Engine {
                 && mode == 0
                 && m.kind == 8
                 && (rows > 8 || (rows >= 5 && m.k >= 2048 && m.k.is_multiple_of(512))));
-        if coded && src.needs_pack(input_rows, m.k | (u32::from(mmq) << 31)) {
+        let form = if rotated { m.kind } else { u32::from(mmq) };
+        let pack = coded && src.needs_pack(input_rows, m.k, form);
+        if pack && rotated {
+            self.pack_input(m, input, input_rows)?;
+        } else if pack {
             let blocks = input_rows * (m.k / 32);
             self.op(
                 if mx120 {
@@ -284,14 +294,8 @@ impl Engine {
                 s.groups,
                 0,
             ];
-            if m.amd_packed && m.kind == 8 {
-                if !self.matrix
-                    || self.ggml
-                    || mode != 0
-                    || m.kind != 8
-                    || bank.first != 0
-                    || bank.end != 1
-                {
+            if m.amd_packed && int8 {
+                if !self.matrix || self.ggml || mode != 0 || bank.first != 0 || bank.end != 1 {
                     return Err("invalid packed Q8 projection".into());
                 }
                 if self.gpu.gfx1201(r9700::SHORT) {
@@ -440,15 +444,18 @@ impl Engine {
         self.project(m, input, output, m.n, rows, 0, false)
     }
     fn mixer(&mut self, pieces: &[(&Matrix, u32)], rows: u32, stride: u32) -> Result<()> {
-        let s = self.s;
         #[cfg(feature = "cuda")]
         if self.matrix && matches!(self.gpu, Gpu::Cuda(_)) && (1..=6).contains(&pieces.len()) {
-            let k = pieces[0].0.k;
+            let s = self.s;
+            // Products with other weights, such as BF16, follow separately.
+            let (k, kind) = (pieces[0].0.k, pieces[0].0.kind);
+            let same = pieces.iter().take_while(|(m, _)| m.kind == kind).count();
+            let (bundle, rest) = pieces.split_at(same);
             if k > 0
                 && k.is_multiple_of(32)
-                && pieces.iter().all(|(m, _)| {
+                && is_int8(kind)
+                && bundle.iter().all(|(m, _)| {
                     m.k == k
-                        && m.kind == 8
                         && m.n.is_multiple_of(8)
                         && m.banks.len() == 1
                         && m.banks[0].first == 0
@@ -458,8 +465,9 @@ impl Engine {
                 let mut p = [0u32; 32];
                 let mut handles = [0; 6];
                 p[1..6].copy_from_slice(&[stride, s.codes, s.scales, k, rows]);
+                p[7] = kind;
                 let mut groups = 0;
-                for (i, &(m, dst)) in pieces.iter().enumerate() {
+                for (i, &(m, dst)) in bundle.iter().enumerate() {
                     groups += crate::matrix_bounds::matrix_grid(m.n, rows, 0, 64, 128)
                         .ok_or("invalid dense projection bundle")?;
                     p[0] += m.n.div_ceil(64);
@@ -467,22 +475,21 @@ impl Engine {
                     p[9 + i * 4] = dst;
                     handles[i] = m.banks[0].buffer;
                 }
-                let blocks = rows * (k / 32);
-                self.op(
-                    "pack_codes",
-                    blocks.div_ceil(8),
-                    &[s.x, s.codes, s.scales, blocks],
-                )?;
+                self.pack_input(pieces[0].0, s.x, rows)?;
                 self.gpu.cuda_mut().ok_or("mixer device changed")?.mixer(
                     self.arena,
-                    &handles[..pieces.len()],
+                    &handles[..same],
                     groups,
                     p,
                 )?;
                 self.dispatches += 1;
-                return Ok(());
+                return self.pieces(rest, rows, stride);
             }
         }
+        self.pieces(pieces, rows, stride)
+    }
+    fn pieces(&mut self, pieces: &[(&Matrix, u32)], rows: u32, stride: u32) -> Result<()> {
+        let s = self.s;
         let mut x = ProjectionInput::new(s.x, rows);
         for &(m, dst) in pieces {
             self.project_input(
@@ -496,7 +503,23 @@ impl Engine {
         }
         Ok(())
     }
-    /// Four products of s.x as one matrix. Each output is dense at its own
+    /// The input codes of an int8 matrix, in the buffers and the layout that
+    /// every product reads.
+    fn pack_input(&mut self, m: &Matrix, input: u32, rows: u32) -> Result<()> {
+        let s = self.s;
+        let (name, units) = if m.kind >= GROUPED {
+            ("pack_rotated", rows * (m.k / 128))
+        } else {
+            ("pack_codes", rows * (m.k / 32))
+        };
+        let rotate = u32::from(m.kind == ROTATED);
+        self.op(
+            name,
+            units.div_ceil(8),
+            &[input, s.codes, s.scales, units, rotate],
+        )
+    }
+    /// Up to four products of s.x as one matrix. Each output is dense at its own
     /// place, with the column ends given in the order of the matrix.
     fn project_joined(
         &mut self,
@@ -512,14 +535,9 @@ impl Engine {
         let reuse = rows > 16 && self.gpu.gfx1201(r9700::REUSE);
         let groups = crate::matrix_bounds::packed_grid(m.n, rows, reuse)
             .ok_or("invalid packed Q8 extent")?;
-        let blocks = rows * (m.k / 32);
-        self.op(
-            "pack_codes",
-            blocks.div_ceil(8),
-            &[s.x, s.codes, s.scales, blocks],
-        )?;
+        self.pack_input(m, s.x, rows)?;
         let mut p = [0; 28];
-        p[..7].copy_from_slice(&[s.x, 0, s.codes, s.scales, m.k, m.n, 0]);
+        p[..8].copy_from_slice(&[s.x, 0, s.codes, s.scales, m.k, m.n, 0, m.kind]);
         p[13] = rows;
         p[19] = if reuse { 32 } else { 16 };
         p[20..24].copy_from_slice(&ends);
@@ -538,24 +556,28 @@ impl Engine {
         let v = &l.vectors;
         let h = d.rnn_heads as u32;
         let stride = h * 772;
-        if let Some(m) = &l.joined {
-            // The six outputs of a row are adjacent. One matrix with all
-            // columns writes the same words with the same arithmetic.
-            if m.n != stride {
-                return Err("joined projection layout mismatch".into());
-            }
-            self.project(m, s.x, s.mix, stride, rows, 0, false)?;
-        } else {
-            let mut off = 0;
-            let pieces = RECURRENT_MIXER.map(|name| {
+        // The six outputs of a row are adjacent. One matrix with the first
+        // columns writes the same words with the same arithmetic.
+        let (mut off, mut joined) = (0, 0);
+        if let Some((m, count)) = &l.joined {
+            (off, joined) = (m.n, *count);
+        }
+        let pieces: Vec<_> = RECURRENT_MIXER[joined..]
+            .iter()
+            .map(|name| {
                 let m = &l.matrices[name];
                 let dst = s.mix + off;
                 off += m.n;
                 (m, dst)
-            });
-            if off != stride {
-                return Err("recurrent projection layout mismatch".into());
-            }
+            })
+            .collect();
+        if off != stride {
+            return Err("recurrent projection layout mismatch".into());
+        }
+        if let Some((m, _)) = &l.joined {
+            self.project(m, s.x, s.mix, stride, rows, 0, false)?;
+        }
+        if !pieces.is_empty() {
             self.mixer(&pieces, rows, stride)?;
         }
         let p = [
@@ -655,16 +677,24 @@ impl Engine {
         let e = d.width as u32;
         let [q, k, value, ik, iq, iw] = s.attn;
         let [kc, vc, ic] = l.persistent;
-        if let Some(m) = &l.joined {
+        let mut skip = usize::from(commit_only);
+        if let Some((m, count)) = &l.joined {
             let ends = [h * 256, h * 256 + 256, h * 256 + 512, h * 256 + 640];
-            self.project_joined(m, rows, ends, [q, k, value, ik])?;
-        } else {
-            let mut i = 0;
-            let pieces = ATTENTION_MIXER.map(|name| {
-                i += 1;
-                (&l.matrices[name], s.attn[i - 1])
-            });
-            self.mixer(&pieces[usize::from(commit_only)..], rows, 0)?;
+            if ends[count - 1] != m.n {
+                return Err("joined projection layout mismatch".into());
+            }
+            // The end of a product that isn't part of it repeats the last.
+            self.project_joined(m, rows, ends.map(|n| n.min(m.n)), [q, k, value, ik])?;
+            skip = *count;
+        }
+        let pieces: Vec<_> = ATTENTION_MIXER
+            .iter()
+            .zip(s.attn)
+            .skip(skip)
+            .map(|(name, dst)| (&l.matrices[name], dst))
+            .collect();
+        if !pieces.is_empty() {
+            self.mixer(&pieces, rows, 0)?;
         }
         let held = pos + rows;
         let top = 2048;
@@ -1111,12 +1141,12 @@ mod tests {
                 let mut x = ProjectionInput {
                     base: 0,
                     rows,
-                    packed: Some((rows, k)),
+                    packed: Some((rows, k, 0)),
                 };
-                assert!(!x.needs_pack(rows, k));
-                assert!(x.needs_pack(rows, k | (1 << 31)));
-                assert!(x.needs_pack(rows, k));
-                assert!(x.needs_pack(rows * 10, k));
+                assert!(!x.needs_pack(rows, k, 0));
+                assert!(x.needs_pack(rows, k, 1));
+                assert!(x.needs_pack(rows, k, 0));
+                assert!(x.needs_pack(rows * 10, k, 0));
             }
         }
     }
@@ -1126,16 +1156,16 @@ mod tests {
         for rows in [1, 7, 11, 16] {
             for width in [3072, 5632] {
                 let mut x = ProjectionInput::new(64, rows);
-                assert!(x.needs_pack(rows, width));
+                assert!(x.needs_pack(rows, width, 0));
                 for _ in 1..6 {
-                    assert!(!x.needs_pack(rows, width));
+                    assert!(!x.needs_pack(rows, width, 0));
                 }
-                assert!(x.needs_pack(rows * 10, width));
-                assert!(x.needs_pack(rows, width));
-                assert!(x.needs_pack(rows, width / 2));
-                assert!(x.needs_pack(rows, width));
+                assert!(x.needs_pack(rows * 10, width, 0));
+                assert!(x.needs_pack(rows, width, 0));
+                assert!(x.needs_pack(rows, width / 2, 0));
+                assert!(x.needs_pack(rows, width, 0));
                 let mut next = ProjectionInput::new(64, rows);
-                assert!(next.needs_pack(rows, width));
+                assert!(next.needs_pack(rows, width, 0));
             }
         }
     }

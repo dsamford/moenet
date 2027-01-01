@@ -835,3 +835,50 @@ fn real_two_bit_head_follows_the_output_matrix() {
     );
     assert!(good / n > 0.8 && zero / n < 0.7 && high / n < 0.7);
 }
+
+#[test]
+fn every_engine_tensor_has_a_source() {
+    let d = Family::Nano.config();
+    for id in 0..Family::Nano.blocks() {
+        for t in d.shapes(Family::Nano.block(id).unwrap()).unwrap() {
+            let by_mixer = ["attn_q", "attn_k", "attn_v", "attn_output"]
+                .iter()
+                .any(|n| t.name.strip_suffix(".weight") == Some(n));
+            assert!(by_mixer != origin(t.name).is_some(), "{}", t.name);
+        }
+    }
+}
+
+/// Budgets and placements read the directory, uploads the tensors.
+#[test]
+#[ignore = "requires the published IQ8R file"]
+fn real_directory_names_what_loading_returns() {
+    let path = std::path::PathBuf::from(std::env::var_os("MOENET_RAD").expect("MOENET_RAD"));
+    let family = Family::Nano;
+    let mut file = Gguf::from_rad(Rad::open(&path).unwrap(), family).unwrap();
+    assert!(Gguf::from_rad(Rad::open(&path).unwrap(), Family::Flash).is_err());
+    let limits = Limits {
+        capacity: 4096,
+        max_rows: 16,
+        max_rollback: 7,
+        max_bytes: u64::MAX,
+    };
+    let files = std::slice::from_ref(&file);
+    let bytes = crate::load::segment_bytes(family, files, 0..family.blocks(), limits).unwrap();
+    assert!(crate::load::segment_bytes(Family::Flash, files, 0..1, limits).is_err());
+    println!("trunk and state: {bytes} bytes");
+    for id in [0, 3, 4, 39] {
+        let block = family.block(id).unwrap();
+        for t in family.config().shapes(block).unwrap() {
+            let name = format!("blk.{id}.{}", t.name);
+            // The reader compares encoding and shape with the directory.
+            let w = file.load_tensor(&name, u64::MAX).unwrap();
+            assert_eq!(w.shape(), (t.k, t.n, t.m), "{name}");
+            assert_eq!(w.encoded().len() as u64, file.tensor_bytes(&name).unwrap());
+        }
+    }
+    for name in ["token_embd", "output", "output_norm", "hc_head_read"] {
+        file.load_tensor(&format!("{name}.weight"), u64::MAX)
+            .unwrap();
+    }
+}

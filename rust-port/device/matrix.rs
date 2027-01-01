@@ -120,10 +120,20 @@ struct Operands {
 }
 
 impl Thread {
+    // Binary16 in Q8_0, BF16 in the kinds of proj_scale.
+    #[inline(always)]
+    unsafe fn int8_scale<const KIND: u32>(&self, v: u16) -> f32 {
+        if KIND == 8 {
+            self.float(v as u32)
+        } else {
+            f32::from_bits((v as u32) << 16)
+        }
+    }
+
     // Both packed forms retain vector alignment across tile boundaries.
     // Defer PRMT expansion until after issuing the independent reads.
     #[inline(always)]
-    unsafe fn matrix_read<const MX: bool, const HALF: bool>(
+    unsafe fn matrix_read<const KIND: u32, const HALF: bool>(
         &self,
         tile: usize,
         other: usize,
@@ -133,7 +143,7 @@ impl Thread {
     ) -> Operands {
         let lane = (self.id() & 31) as usize;
         let g = lane / 4;
-        let (a, d) = if HALF && MX {
+        let (a, d) = if HALF && KIND == 39 {
             let scale = |i| mx_d(*self.weights.cast::<u8>().add(i * 136 + 128 + g) as u32);
             (
                 [
@@ -146,10 +156,11 @@ impl Thread {
             )
         } else if HALF {
             let load = |i| self.weights.add(i * 68 + lane * 2).cast::<Pair>().read();
-            let scale = |i| self.float(*self.weights.cast::<u16>().add(i * 136 + 128 + g) as u32);
+            let scale =
+                |i| self.int8_scale::<KIND>(*self.weights.cast::<u16>().add(i * 136 + 128 + g));
             let (p, q) = (load(tile), load(other));
             ([p.0, q.0, p.1, q.1], [scale(tile), scale(other)])
-        } else if MX {
+        } else if KIND == 39 {
             let p = self.weights.add(tile * 68 + lane * 2).cast::<Pair>().read();
             let s = self.weights.cast::<u8>().add(tile * 272 + 256 + g);
             ([p.0, p.1, 0, 0], [mx_d(*s as u32), mx_d(*s.add(8) as u32)])
@@ -162,7 +173,10 @@ impl Thread {
             let s = self.weights.cast::<u16>().add(tile * 272 + 256 + g);
             (
                 [q.0, q.1, q.2, q.3],
-                [self.float(*s as u32), self.float(*s.add(8) as u32)],
+                [
+                    self.int8_scale::<KIND>(*s),
+                    self.int8_scale::<KIND>(*s.add(8)),
+                ],
             )
         };
         Operands {
@@ -177,8 +191,8 @@ impl Thread {
     }
 
     #[inline(always)]
-    unsafe fn matrix_dot<const MX: bool>(&self, q: Operands, acc: &mut [f32; 4]) {
-        let [a0, a1, a2, a3] = if MX {
+    unsafe fn matrix_dot<const KIND: u32>(&self, q: Operands, acc: &mut [f32; 4]) {
+        let [a0, a1, a2, a3] = if KIND == 39 {
             [
                 expand_mx(q.a[0]),
                 expand_mx(q.a[1]),
@@ -206,7 +220,7 @@ impl Thread {
     }
 
     #[inline(always)]
-    unsafe fn matrix_run<const MX: bool, const HALF: bool>(
+    unsafe fn matrix_run<const KIND: u32, const HALF: bool>(
         &self,
         blocks: u32,
         tile: u32,
@@ -228,20 +242,20 @@ impl Thread {
         // Independent memory requests can overlap. Arithmetic stays in
         // increasing K order, including the final one to three blocks.
         let load =
-            |j| self.matrix_read::<MX, HALF>(tile + j, other + j, code + j * 8, s0 + j, s1 + j);
+            |j| self.matrix_read::<KIND, HALF>(tile + j, other + j, code + j * 8, s0 + j, s1 + j);
         while b + 4 <= blocks {
             let w = load(b);
             let x = load(b + 1);
             let y = load(b + 2);
             let z = load(b + 3);
-            self.matrix_dot::<MX>(w, &mut acc);
-            self.matrix_dot::<MX>(x, &mut acc);
-            self.matrix_dot::<MX>(y, &mut acc);
-            self.matrix_dot::<MX>(z, &mut acc);
+            self.matrix_dot::<KIND>(w, &mut acc);
+            self.matrix_dot::<KIND>(x, &mut acc);
+            self.matrix_dot::<KIND>(y, &mut acc);
+            self.matrix_dot::<KIND>(z, &mut acc);
             b += 4;
         }
         while b < blocks {
-            self.matrix_dot::<MX>(load(b), &mut acc);
+            self.matrix_dot::<KIND>(load(b), &mut acc);
             b += 1;
         }
         acc
@@ -280,7 +294,7 @@ impl Thread {
             )
         } else {
             let off = block * 34;
-            let d = self.float(self.proj_word(off) & 65535);
+            let d = self.proj_scale(self.proj_word(off));
             (
                 self.proj_word(off + 2 + part * 4),
                 self.proj_word(off + 18 + part * 4),
@@ -314,6 +328,16 @@ pub unsafe extern "ptx-kernel" fn matrix_vocab16(arena: *mut u32, weights: *cons
         weights,
         args,
     };
+    if t.param(7) == 8 {
+        vocab16::<8>(t)
+    } else {
+        vocab16::<40>(t)
+    }
+}
+
+#[inline(always)]
+unsafe fn vocab16<const KIND: u32>(t: Thread) {
+    let arena = t.arena;
     let blocks = (t.param(4) / 32) as usize;
     let warp = t.group() * 4 + (t.id() >> 5);
     let tile = warp as usize * blocks;
@@ -324,7 +348,7 @@ pub unsafe extern "ptx-kernel" fn matrix_vocab16(arena: *mut u32, weights: *cons
     let load = |j: usize| {
         let c = code + j * 8;
         let s = scale + j;
-        let lo = t.matrix_read::<false, false>(tile + j, 0, c, s, s + blocks);
+        let lo = t.matrix_read::<KIND, false>(tile + j, 0, c, s, s + blocks);
         let c = c + 8 * blocks * 8;
         let s = s + 8 * blocks;
         let hi = Operands {
@@ -348,8 +372,8 @@ pub unsafe extern "ptx-kernel" fn matrix_vocab16(arena: *mut u32, weights: *cons
         let z = load(b + 3);
         // An array iterator makes NVPTX allocate a private stack frame.
         let mut consume = |(lo, hi)| {
-            t.matrix_dot::<false>(lo, &mut lower);
-            t.matrix_dot::<false>(hi, &mut upper);
+            t.matrix_dot::<8>(lo, &mut lower);
+            t.matrix_dot::<8>(hi, &mut upper);
         };
         consume(w);
         consume(x);
@@ -424,20 +448,20 @@ pub unsafe extern "ptx-kernel" fn matrix_project(arena: *mut u32, weights: *cons
     let codes = t.param(2) + src * blocks * 8 + part;
     let [y00, y01, y10, y11] = if n % 16 == 0 {
         let tile = ((row + start) / 16) * blocks;
-        if t.param(7) == 39 {
-            t.matrix_run::<true, false>(blocks, tile, 0, codes, scales0, scales1)
-        } else {
-            t.matrix_run::<false, false>(blocks, tile, 0, codes, scales0, scales1)
+        match t.param(7) {
+            39 => t.matrix_run::<39, false>(blocks, tile, 0, codes, scales0, scales1),
+            8 => t.matrix_run::<8, false>(blocks, tile, 0, codes, scales0, scales1),
+            _ => t.matrix_run::<40, false>(blocks, tile, 0, codes, scales0, scales1),
         }
     } else if n % 8 == 0 {
         // For the final half-tile read the same eight rows twice. Stores
         // above n are predicated out by matrix_write.
         let tile = (row + start) / 8 * blocks;
         let other = (row + (start + 8).min(n - 8)) / 8 * blocks;
-        if t.param(7) == 39 {
-            t.matrix_run::<true, true>(blocks, tile, other, codes, scales0, scales1)
-        } else {
-            t.matrix_run::<false, true>(blocks, tile, other, codes, scales0, scales1)
+        match t.param(7) {
+            39 => t.matrix_run::<39, true>(blocks, tile, other, codes, scales0, scales1),
+            8 => t.matrix_run::<8, true>(blocks, tile, other, codes, scales0, scales1),
+            _ => t.matrix_run::<40, true>(blocks, tile, other, codes, scales0, scales1),
         }
     } else {
         // Odd widths keep the native row-major path. Never read padding
@@ -452,7 +476,7 @@ pub unsafe extern "ptx-kernel" fn matrix_project(arena: *mut u32, weights: *cons
                 b: [t.bits(codes + b * 8), t.bits(codes + b * 8 + 4)],
                 x: [t.get(scales0 + b), t.get(scales1 + b)],
             };
-            t.matrix_dot::<false>(q, &mut acc);
+            t.matrix_dot::<8>(q, &mut acc);
         }
         acc
     };
