@@ -16,6 +16,10 @@ mod limit;
 mod link;
 mod modules;
 mod offer;
+mod peer_link;
+#[path = "../../peer_bounds.rs"]
+mod peer_rules;
+mod peers;
 mod plan;
 mod platform;
 mod report;
@@ -58,6 +62,7 @@ On the coordinator:
   moenet-net deny    --state DIR --worker CODE
   moenet-net revoke  --state DIR --worker CODE
   moenet-net why     --state DIR --worker CODE
+  moenet-net direct  --state DIR --workers CODE,CODE[,...]
   moenet-net stop    --state DIR
   moenet-net session --state DIR --plan SESSION.json
   moenet-net links   --state DIR      (also on a worker, and to change the owner's rules)
@@ -66,6 +71,7 @@ On a worker:
   moenet-net join --state DIR --server HOST:PORT --pin SHA256 [--name NAME] [--devices Vulkan0,Vulkan1]
   moenet-net work --state DIR --exe FILE --exe-sha256 SHA256 --plan FILE --plan-sha256 SHA256 [--once yes]
   moenet-net work --state DIR --offer OFFER.json [--once yes]
+    both with [--direct no|internet|home] [--direct-address HOST:PORT [--direct-listen PORT]]
 For the engine:
   moenet-net LINK.json";
 
@@ -175,6 +181,11 @@ async fn run(args: Vec<String>) -> Result<()> {
             }
             Ok(())
         }
+        "direct" => {
+            let mut f = Flags::parse(rest, &["state", "workers"])?;
+            println!("{}", peers::try_out(&f.path("state")?, &f.take("workers")?).await?);
+            Ok(())
+        }
         "report" => {
             print!("{}", report::show(&Flags::parse(rest, &["state"])?.path("state")?)?);
             Ok(())
@@ -193,9 +204,12 @@ async fn run(args: Vec<String>) -> Result<()> {
             Ok(())
         }
         "work" => {
-            let names = ["state", "exe", "exe-sha256", "plan", "plan-sha256", "offer", "once"];
+            let names = ["state", "exe", "exe-sha256", "plan", "plan-sha256", "offer", "once", "direct", "direct-address", "direct-listen"];
             let mut f = Flags::parse(rest, &names)?;
+            let named = f.0.contains_key("direct-address").then(|| f.address("direct-address")).transpose()?;
+            let direct = peers::Options::parse(f.take("direct").ok(), named, f.take("direct-listen").ok())?;
             let w = client::Work {
+                direct,
                 state: f.path("state")?,
                 plan: match f.path("offer") {
                     Ok(_) if f.0.keys().any(|k| !["state", "once"].contains(&k.as_str())) => return Err(USAGE.into()),

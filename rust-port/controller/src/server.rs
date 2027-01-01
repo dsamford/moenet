@@ -13,6 +13,7 @@ use crate::{
     link, modules::{self, Desk},
     report,
     offer::Offer,
+    peers,
     plan::Link,
     platform,
     rules::{same, Digest, Gate, Registry, Word},
@@ -27,7 +28,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     future::Future,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     rc::Rc,
     sync::{atomic::Ordering, Arc},
@@ -584,17 +585,18 @@ impl Drop for Seat {
 
 /// Everything here has passed the door: a signed request, or a certificate
 /// of this authority.
-async fn receive(hub: &Shared, arrivals: &mut mpsc::Receiver<(Arrival, IpAddr)>) -> Result<()> {
+async fn receive(hub: &Shared, arrivals: &mut mpsc::Receiver<(Arrival, SocketAddr)>) -> Result<()> {
     loop {
-        let (a, ip) = arrivals.recv().await.ok_or("the thread of the open port ended")?;
-        let hub = hub.clone();
+        let (a, from) = arrivals.recv().await.ok_or("the thread of the open port ended")?;
+        let (hub, ip) = (hub.clone(), from.ip());
         spawn_local(async move {
             let result = async {
                 match a {
                     Arrival::Enrol { request, spki, go } => enrol(&hub, go, request, spki, ip).await,
                     Arrival::Login { code, identity, hello, tls } => match hello.purpose {
                         Purpose::Work => worker(&hub, tls, code, identity, &hello.proof, ip).await,
-                        Purpose::Notes => notes(&hub, tls, code, identity, &hello.proof, ip).await,
+                        Purpose::Notes => notes(&hub, tls, code, identity, &hello.proof, ip, None).await,
+                        Purpose::Observe => notes(&hub, tls, code, identity, &hello.proof, ip, Some(from)).await,
                     },
                     Arrival::Move { shown, request, spki, tls } => move_in(&hub, tls, shown, request, spki, ip).await,
                 }
@@ -833,7 +835,7 @@ async fn worker(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proo
 
 /// The same checks as for work, apart from the registry: it counts sessions.
 /// A new connection replaces an old one, which may be dead already.
-async fn notes(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proof: &str, ip: IpAddr) -> Result<()> {
+async fn notes(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proof: &str, ip: IpAddr, observe: Option<SocketAddr>) -> Result<()> {
     tls.get_mut().0.move_here()?;
     let (desk, proof) = {
         let h = hub.borrow();
@@ -851,6 +853,12 @@ async fn notes(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proof
         let _ = timeout(STEP, tls.shutdown()).await;
         return Ok(());
     };
+    if let Some(from) = observe {
+        put(&mut tls, &Welcome { accepted: true, proof: Some(proof), reason: None }).await?;
+        timeout(STEP, peers::tell(&desk, &mut tls, code, from)).await.map_err(|_| "silent")??;
+        let _ = timeout(STEP, tls.shutdown()).await;
+        return Ok(());
+    }
     // Before any wait, so that `revoke` finds it.
     let ends = Ends { here: tls.get_ref().0.here(), there: Some(ip) };
     let place = desk.enter(code, ends)?;

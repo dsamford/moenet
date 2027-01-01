@@ -220,19 +220,53 @@ The program also turns off crash files, and keeps secrets in memory that is wipe
 
 ## Notes between the sides
 
-Each worker keeps a second connection for small messages, also during a session. It needs the same certificate and the same proof. A note names its module and has at most 64 KiB. A new feature is a file of its own and one line in `src/modules.rs`. The first module: the worker says whether its session ended in order, was stopped by its owner, or failed.
+Each worker keeps a second connection for small messages, also during a session. It needs the same certificate and the same proof. A note names its module and has at most 64 KiB. A new feature is a file of its own and one line in `src/modules.rs`. The modules tell whether a worker's session ended in order, was stopped by its owner, or failed, agree on the kind of each link, prepare direct links, and share the report.
+
+## Direct links
+
+Two workers that follow each other in a chain can send their data directly to each other, so it doesn't make the detour through the coordinator's home. Both owners have to allow it:
+
+```
+moenet-net work ... --direct internet
+```
+
+`home` also allows addresses in the own network, for two workers in one home. Without `--direct`, a worker never opens a socket for this. **With it, the owner of a neighbouring worker can learn this computer's public address.** No program writes a neighbour's address into its log.
+
+The coordinator only introduces the two and never sees the data of a direct link:
+
+1. Each worker makes a key and a certificate for this session. Its lasting enrolment key signs them together with the session's number.
+2. Each one asks the coordinator, from a new port, how that port looks from outside. This is a separate connection with the full login.
+3. Both dial each other from these ports at the same moment. That opens most home routers, without any setting in them. IPv6 comes first, then IPv4.
+4. Both check the exact certificate of the other side, and then that both mean the same session, workers and connection. Only then the link counts, and only after both reported it may it be used.
+
+A missed meeting gets a second try from new ports. A wrong certificate or session is final. Everything else ends at the relay through the coordinator, which always works. A link that is lost during a session ends the session: nothing is sent twice or moved to another way.
+
+Some routers use a new port for each destination. Two workers behind such routers, or one behind such a router and one behind an ordinary one, need an open port on one side. That owner forwards it in the router and names it: `--direct-address HOST:PORT`, and `--direct-listen PORT` if the port in the home is another one.
+
+The coordinator's owner can try it out, outside a session:
+
+```
+moenet-net direct --state DIR --workers CODE,CODE
+```
+
+Each worker prints its own lasting fingerprint, and that of each neighbour. A dishonest coordinator could introduce itself as a neighbour. **Only comparing these fingerprints once with the other owner, over another channel, rules that out.** The program doesn't remember yet that you compared them.
+
+Links are not used by sessions yet. [`src/peers.rs`](src/peers.rs) offers them to the engine's pipeline: `introduce_chain` and `release` beside the coordinator, `take` on a worker.
 
 ## Report of a session
 
 Each start of the coordinator's engine with one plan is a session, and each session gets one report with the same bytes at every site, also after a fault. `moenet-net report --state DIR` shows the newest one, on the coordinator and on a worker. The files are in `enrolment-2/reports`, the newest 100 stay.
 
-- **Contents.** The coordinator's part has the answers, tokens, times and drafts, one line for each of the newest answers (200 or more), and per worker the measured round trip and speed of the link and how often it was lost. A worker's part has its blocks, its card's product name, start, end and reason for the end, the number of connections, the bytes in both directions, and the memory, loading time, batches, rows and card time that its engine printed. The bytes include frame headers and signs of life, but not TLS. A field is `null` if the engine didn't print it.
+- **Contents.** The coordinator's part has the answers, tokens, times and drafts, one line for each of the newest answers (200 or more), and per worker the number format, the measured round trip and speed of the link, and how often it was lost. A worker's part has its blocks, its card's product name, start, end and reason for the end, the number of connections, the bytes in both directions, and the memory, loading time, batches, rows and card time that its engine printed. The bytes include frame headers and signs of life, but not TLS. A field is `null` if the engine didn't print it.
 - **Not in it.** Codes, names of computers, addresses, paths, PCI addresses, model names, prompts and error texts. Sites only have a number, in the order of the chain. Everything is a whole number or a word from a fixed list, except the product names, which have at most 128 printable ASCII characters.
 - **How it gets everywhere.** `session` gives its program's part to `serve` every 10 seconds and at the end. A worker sends its part as a note, and again until the report comes, also after a restart. `serve` joins them once all have ended, or 8 seconds after the coordinator's end. A worker without a part is then listed as `no-answer`. If the `session` program disappears, `serve` closes the report after 60 seconds. The next session doesn't wait for any of this.
 - **Without `serve`.** If `serve` itself stops before the end, there is no common report. Each worker keeps its own part, marked `incomplete`, for at most seven days and eight sessions. A fixed plan (`work --plan`) never has more than this part.
 - **Trust.** Only the workers of a session can add to its report, each only its own blocks. They can write wrong numbers about themselves. A worker refuses a report that changes its own part, and reports of sessions in which it had no part. Sums stop at 2^53 - 1. Verus proves that, and that a full report fits into one note as long as its parts keep the sizes that a test measures (`report_bounds.rs`).
 
 ## Limits
+
+- The coordinator names the addresses that a worker dials for a direct link, and a member names its own IPv6 address. So a dishonest one can make a worker with `--direct` try connections to other public addresses, and learns whether they answer. With `--direct home` this includes **every address in the worker's own network**. Only addresses of the computer itself are always refused. A worker takes part in 20 sessions per hour, 4 of them at once, with at most 7 attempts of a few seconds per neighbour.
+- Direct links were tested with simulated routers only, never between real homes. Two workers behind one router need `--direct home` on both sides. If the coordinator's program is killed, unused links close after 30 minutes at most.
 
 - 16 requests may wait, 2 per address or IPv6 /48, and 256 workers may be members, revoked ones included. While enrolment is open, 8 strange addresses can take all places for requests. Close it, or open it for a short time only.
 - About 16 or more attacking addresses can keep out a member **whose address has just changed**. Members at their last address have places of their own. An attacker in the same home or behind the same provider's shared address also gets them.
@@ -247,7 +281,7 @@ Each start of the coordinator's engine with one plan is a session, and each sess
 
 ## Checks
 
-The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, move here from an older enrolment (valid, not revoked, with its exact certificate, once, and only with the owner's yes after any worker was revoked), connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. The rules in [`class_bounds.rs`](../class_bounds.rs) are proven as well: both sides call a link local or internet alike, and nobody overrules an owner who says internet. What fits on a card comes from the engine's own memory plan. That plan, TLS, files, JSON and timing are outside the proofs.
+The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, move here from an older enrolment (valid, not revoked, with its exact certificate, once, and only with the owner's yes after any worker was revoked), connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. The rules in [`class_bounds.rs`](../class_bounds.rs) are proven as well: both sides call a link local or internet alike, and nobody overrules an owner who says internet. So are those in [`peer_bounds.rs`](../peer_bounds.rs): at most two neighbours and a few attempts each, a refusal is final, a link can be used once and only after both sides confirmed the same values, and which addresses a worker may dial. What fits on a card comes from the engine's own memory plan. That plan, TLS, files, JSON and timing are outside the proofs.
 
 ```
 cargo +1.97.1 test --locked --manifest-path rust-port/controller/Cargo.toml
@@ -257,6 +291,8 @@ node rust-port/controller/tests/upgrade.mjs PATH/moenet-net      # also OpenSSL 
 ```
 
 The first script contains a second worker, written with OpenSSL, that follows the description above. It also tries wrong secrets, reflected and recorded proofs, older algorithms, and a flood of handshakes during a session. The second one lets the older program make its own state, moves its workers, and then runs the older program again on the same files.
+
+[`tests/peers.py`](tests/peers.py) runs the program in homes behind simulated routers, in a container without a network. Its first lines say how.
 
 `cargo test` also runs `moenet-check`. It needs no Node, model or card: joining, sessions, a killed coordinator, stops, and rights of files, with real processes. [`package/build.sh`](../package/build.sh) builds one folder per system with the programs, the licences and their SHA-256 values. The same commit gives the same files.
 
