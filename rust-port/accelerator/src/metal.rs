@@ -469,7 +469,7 @@ impl Device {
         }
     }
 
-    fn matrix_pipeline(&self, source: &str) -> Result<(Matrix, (Owned, usize))> {
+    fn matrix_pipeline(&self, source: &str) -> Result<(Matrix, (Owned, usize), Owned)> {
         // Preserve the fork's second native tile when MPP rejects height 8.
         // A failed tensor request never silently runs the direct kernels.
         match self.matrix_tile(source, 8) {
@@ -481,7 +481,7 @@ impl Device {
         }
     }
 
-    fn matrix_tile(&self, source: &str, rows: u32) -> Result<(Matrix, (Owned, usize))> {
+    fn matrix_tile(&self, source: &str, rows: u32) -> Result<(Matrix, (Owned, usize), Owned)> {
         let (family, info) = if self.apple10 {
             (10, ("tensor-int8", 64, 32))
         } else {
@@ -502,7 +502,7 @@ impl Device {
         if self.apple10 {
             eprintln!("Metal MPP tile={rows}x64x32 active_rows=8");
         }
-        Ok((info, pipeline))
+        Ok((info, pipeline, library))
     }
 
     /// Bytes that this process has allocated on the GPU, and Metal's limit.
@@ -645,6 +645,8 @@ pub(super) struct Host {
     busy: bool,
     device: Device,
     matrix: Option<Matrix>,
+    /// The library that also holds the kernels with tensor operations.
+    tensors: Option<Owned>,
     index: BTreeMap<String, usize>,
     entries: Vec<(Owned, usize)>,
     buffers: Vec<Buffer>,
@@ -676,6 +678,7 @@ impl Host {
             busy: false,
             device,
             matrix: None,
+            tensors: None,
             index: BTreeMap::new(),
             entries: vec![],
             buffers: vec![],
@@ -683,8 +686,9 @@ impl Host {
             line: Line::new(),
         };
         match host.device.matrix_pipeline(source) {
-            Ok((info, pipeline)) => {
+            Ok((info, pipeline, library)) => {
                 host.matrix = Some(info);
+                host.tensors = Some(library);
                 host.index.insert(MATRIX_PROJECT.into(), 0);
                 host.entries.push(pipeline);
                 eprintln!(
@@ -702,9 +706,15 @@ impl Host {
             return Ok(i);
         }
         let _pool = Pool::new()?;
+        // Kernels with tensor operations are in the library of the matrix path.
+        let library = if name.ends_with("_tensor") {
+            self.tensors.as_ref().ok_or("Metal tensors unavailable")?
+        } else {
+            &self.device.library
+        };
         let i = self.entries.len();
         self.entries
-            .push(self.device.pipeline(&self.device.library, name)?);
+            .push(self.device.pipeline(library, name)?);
         self.index.insert(name.to_string(), i);
         Ok(i)
     }
