@@ -95,11 +95,11 @@ Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is th
 ```json
 {"engine":{"file":"/opt/moenet/moenet-gpu","sha256":"..."},
  "serve":{"plan":{"family":"nano","capacity":65536,"stages":[...]},"listen":"127.0.0.1:8600"},
- "layer_ms":{"prompt":0.8,"answer":0.6},"network":"wan","timeout_ms":300000,
+ "layer_ms":{"prompt":0.8,"answer":0.6},"timeout_ms":300000,
  "required":["CODE"]}
 ```
 
-`serve` is the engine's own configuration, with one stage for all 40 blocks and without `remote`. The `budget_mib` of its device limits everything on this card except a drafter, which has its own. Without `tile` in the plan, prompts are read 512 rows at a time. `network` is `wan` (8-bit values between machines) or `lan` (32-bit values). Workers in `required` have to take part. Others are used if that helps. If `serve.draft` names no `strategy`, a DFlash2 file is used before an MTP checkpoint, on both sides of each link. Each owner also decides which kernels may calculate: the `path` of the stage's device (`auto`, if it isn't set) has to be one of the worker's `paths`.
+`serve` is the engine's own configuration, with one stage for all 40 blocks and without `remote`. The `budget_mib` of its device limits everything on this card except a drafter, which has its own. Without `tile` in the plan, prompts are read 512 rows at a time. Each link uses the number format for its kind of network, see [below](#local-network-or-internet). `"network":"wan"` (8-bit values) or `"lan"` (32-bit values) sets one for all links. Workers in `required` have to take part. Others are used if that helps. If `serve.draft` names no `strategy`, a DFlash2 file is used before an MTP checkpoint, on both sides of each link. Each owner also decides which kernels may calculate: the `path` of the stage's device (`auto`, if it isn't set) has to be one of the worker's `paths`.
 
 1. The program asks each waiting worker for its offer, and measures round trip and speed with about 4 MB in each direction.
 2. It looks for the chain with the best mix of prompt and answer speed. Which layers fit is calculated, not estimated: each engine says so for its own card, for every context and every first layer. The coordinator's engine counts the blocks around the routed layers and the output matrix too. `moenet-gpu reach` reads only the header of the model file for that.
@@ -122,6 +122,30 @@ Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because
 Two limits showed up. Answers over loopback took 22-24 ms per token instead of 16 ms. And with a worker, each request reads its whole prompt again: a continued chat of 6,000 tokens took 28 s to its first new token instead of 4 s.
 
 Not tried yet: a real internet connection, a limited bandwidth, more than one real worker, other cards than the R9700, and a card that fails in the middle of an answer. Two workers, lost connections and refusals are tested with [a stand-in](tests/engine.cjs) without model and card.
+
+## Local network or internet
+
+```
+moenet-net links --state DIR                                    # show the rules, and on the coordinator each worker's link
+moenet-net links --state DIR --internet-mbps 50                 # limit what this machine sends over the internet
+moenet-net links --state DIR --local 192.168.1.0/24 --internet CODE
+```
+
+Each owner can do this, on the coordinator and on a worker. The running program reads the rules when it starts. `auto` clears a setting.
+
+For each worker both sides decide whether the way between them is a local network or the internet, and always come to the same result:
+
+1. **An owner's choice** comes first. `--local` and `--internet` take codes, addresses, subnets or `all`, and the most exact entry counts. `--local-address` and `--internet-address` set an address of this machine aside for one kind of network. A choice beats what the other side found. If one owner chose "internet", nobody can overrule it.
+2. Otherwise it is local only if both sides see private addresses at both ends and measure at most 5 ms there and back.
+3. In every other case, and until both sides have answered, it is the internet.
+
+They tell each other only the result and one of five reasons, never an address. The code of the coordinator is the first half of its pin.
+
+**Limits.** `--internet-mbps` and `--local-mbps` are for everything that the program sends over its session connections, headers included. All connections share them. In the test, 50 Mbit/s came out as 50.0. Signs of life, short messages and the end of a session don't wait. If only the other owner calls a link local, your limit for the internet still applies.
+
+**Formats.** `--local-format` and `--internet-format` are for the coordinator's owner: `float32` or `int8`, or two of them for prompt and answer. The default is `float32` on a local network and `int8` over the internet. The engine can't use two different ones on a link yet.
+
+None of this changes encryption, approval or what a worker's owner allows.
 
 ## What protects a connection
 
@@ -213,7 +237,7 @@ Each worker keeps a second connection for small messages, also during a session.
 
 ## Checks
 
-The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, move here from an older enrolment (valid, not revoked, with its exact certificate, once, and only with the owner's yes after any worker was revoked), connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. What fits on a card comes from the engine's own memory plan. That plan, TLS, files, JSON and timing are outside the proofs.
+The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, move here from an older enrolment (valid, not revoked, with its exact certificate, once, and only with the owner's yes after any worker was revoked), connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. The rules in [`class_bounds.rs`](../class_bounds.rs) are proven as well: both sides call a link local or internet alike, and nobody overrules an owner who says internet. What fits on a card comes from the engine's own memory plan. That plan, TLS, files, JSON and timing are outside the proofs.
 
 ```
 cargo +1.97.1 test --locked --manifest-path rust-port/controller/Cargo.toml
