@@ -93,12 +93,11 @@ Run with commit 374bbe1 on two R9700s, which has the same split code except for 
 * a reset, a second prompt, save and restore, serial and overlapped: the same bytes as new stages
 * whole Nano with MTP through `serve`, 32 chat prompts, with and without overlap: all answers equal those of an earlier version
 
-With the limit raised to 1,024 rows, blocks 3-9 gave the same bytes on two R9700s with 16, 128 and 1,024 rows per batch, and blocks 3-4 with 1,100 rows in batches of 16 and 1,024. That was without `online,precise`.
+With the limit raised to 1,024 rows, blocks 3-9 gave the same bytes on two R9700s with 16, 128 and 1,024 rows per batch, and blocks 3-4 with 1,100 rows in batches of 16 and 1,024. With `fold`, `halves` and `online,precise`, blocks 3-9 gave the same bytes with 1, 4, 16, 512 and 1,024 rows per batch. In the whole model, 32 chat prompts with MTP gave the tokens of the earlier version, and documents of 16K and 124K tokens, read 1,024 rows at a time, gave the same 16 answers whether they were kept or read again. Peak memory was 28.2 and 29.0 GiB.
 
 Not run yet in this version:
 
 * two split stages, or a split stage next to whole blocks, on real cards. Both pass on the stand-in
-* a whole model with more than 128 rows per batch
 * DFlash2, which is refused
 * IQ8R files on real cards. On the CPU stand-in, blocks 3 and 4 of such a file pass: a reset, a second prompt, save and restore, and overlap all give the bytes of new stages. Compared with whole layers, 22 rows differ by a median of 0.06% (worst 0.33%). Changing the last bit of the input moves whole layers by 0.35%
 
