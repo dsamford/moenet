@@ -363,7 +363,7 @@ const cases = {
       assert.equal(await t.next(), null);
     }
     // The same proof for notes. Another module, and no proof.
-    const part = {first: 3, end: 4, product: 'x', tested: 'passed', started_s: 1, ended_s: 2, reason: 'done', links: 1, sent_bytes: 1,
+    const part = {first: 3, end: 4, product: 'x', tested: {verdict: 'passed', kernels: 'matrix'}, kernels: 'matrix', attention: null, started_s: 1, ended_s: 2, reason: 'done', links: 1, sent_bytes: 1,
       received_bytes: 1, load_us: null, device_bytes: null, peak_bytes: null, frames: null, rows: null, gpu_us: null};
     const reports = {
       'a path': {part: {session: '0'.repeat(32), part: {...part, file: '/etc/passwd'}}},
@@ -608,7 +608,7 @@ const cases = {
       const file = folder('offer') + '.json';
       writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
         device: {backend: 'hip', index, product: 'Test card', pci: cards.cards[index].pci, budget_mib: 24_000, paths: ['auto', 'direct']},
-        capacity: 65536, available_mib: 4096, ...change}));
+        capacity: 65536, available_mib: 4096, skip_selftest: true, ...change}));
       return ['--offer', file];
     };
     const states = [folder('worker'), folder('worker'), folder('worker')], ids = [];
@@ -616,6 +616,10 @@ const cases = {
     // One link is local and the other one isn't, so their formats differ.
     await start('links', '--state', states[0], '--local', 'all').done;
     await start('links', '--state', states[1], '--internet', 'all').done;
+    // Without the owner's word, a card that can't be tested isn't used.
+    const untested = work(states[2], {args: allow(2, {skip_selftest: false})});
+    const failed = await untested.done;
+    assert.ok(failed.code && /this card failed its self-test/.test(failed.log), failed.log);
     const running = states.slice(0, 2).map((w, i) => work(w, {args: allow(i)}));
     // The third one has another model.
     running.push(work(states[2], {args: allow(2, {model: {file: model, sha256: '1'.repeat(64)}})}));
@@ -624,7 +628,7 @@ const cases = {
     const plan = ({device = {}, ...change} = {}) => {
       const file = folder('session') + '.json';
       writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha},
-        layer_ms: {prompt: 0.8, answer: 0.6}, network: 'wan', timeout_ms: 15_000, required: ids.slice(0, 2),
+        layer_ms: {prompt: 0.8, answer: 0.6}, network: 'wan', timeout_ms: 15_000, skip_selftest: true, required: ids.slice(0, 2),
         serve: {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
           stages: [{first: 0, end: 40, device: {budget_mib: 22_000, ...device}}]}, listen: '127.0.0.1:1'}, ...change}));
       return start('session', '--state', s.state, '--plan', file);
@@ -637,7 +641,13 @@ const cases = {
       const text = readFileSync(file(s.state), 'utf8');
       for (const w of sites) assert.equal(readFileSync(file(w), 'utf8'), text);
       for (const secret of [...ids, ...cards.cards.map(c => c.pci), host, root, 'gpu-', target]) assert.ok(!text.includes(secret), secret);
-      return JSON.parse(text);
+      const all = JSON.parse(text);
+      for (const site of [all.coordinator, ...all.workers.map(w => w.part).filter(Boolean)]) {
+        assert.deepEqual(site.tested, {verdict: 'skipped', kernels: null});
+        assert.equal(site.kernels, 'matrix');
+        assert.equal(site.attention, 'exact');
+      }
+      return all;
     };
     let run = plan();
     await run.line('moenet_serving,127.0.0.1:1');
@@ -953,10 +963,11 @@ const cases = {
     const cards = {session: 2, cards: [0, 1].map(i => ({backend: 'hip', product: 'Test card ' + i, pci: pci(i), free: 32 * GiB}))};
     const set = () => writeFileSync(join(root, 'cards.json'), JSON.stringify(cards));
     set();
+    let skip_selftest = true;
     const offer = (...device) => {
       const file = folder('offer') + '.json';
       writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
-        device, capacity: 32768, available_mib: 4096, layer_ms: {prompt: 0.8, answer: 0.6}}));
+        device, capacity: 32768, available_mib: 4096, skip_selftest, layer_ms: {prompt: 0.8, answer: 0.6}}));
       return {args: ['--offer', file]};
     };
     const card = (i, change = {}) => ({backend: 'hip', index: i, product: 'Test card ' + i, pci: pci(i), budget_mib: 20_000, ...change});
@@ -966,13 +977,18 @@ const cases = {
       const r = await work(state, offer(...list)).done;
       assert.ok(r.code === 1 && why.test(r.log), r.log);
     }
+    // Every card is tested, and one that fails keeps the worker out.
+    skip_selftest = false;
+    const untested = await work(state, offer(card(0), card(1))).done;
+    assert.ok(untested.code && /this card failed its self-test/.test(untested.log), untested.log);
+    skip_selftest = true;
     const w = work(state, offer(card(0), card(1, {layer_ms: {prompt: 1.6, answer: 1.2}})));
     await ready(s, id);
 
     const config = folder('session') + '.json', device = (budget_mib, change) => ({device: {budget_mib, ...change}});
     const run = stages => {
       writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layer_ms: {prompt: 0.8, answer: 0.6},
-        network: 'lan', timeout_ms: 15_000, required: [id], serve: {plan: {family: 'nano', capacity: 32768, tokens: [], logits: true,
+        network: 'lan', timeout_ms: 15_000, skip_selftest: true, required: [id], serve: {plan: {family: 'nano', capacity: 32768, tokens: [], logits: true,
           shards: [{file: model, sha256: target}], stages}, listen: '127.0.0.1:1'}}));
       return start('session', '--state', s.state, '--plan', config);
     };
@@ -1037,13 +1053,13 @@ const cases = {
     const model = join(root, 'model.gguf'), file = folder('offer') + '.json', target = sha('the model');
     writeFileSync(model, '');
     writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
-      device: {backend: 'hip', index: 0, product: 'Test card', pci: 'x', budget_mib: 24_000}, capacity: 65536, available_mib: 4096}));
+      device: {backend: 'hip', index: 0, product: 'Test card', pci: 'x', budget_mib: 24_000}, capacity: 65536, available_mib: 4096, skip_selftest: true}));
     const w = work(worker, {args: ['--offer', file]});
     await ready(s, id);
     const config = folder('session') + '.json';
     // Too little memory here, so it only asks and measures.
     writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layer_ms: {prompt: 1, answer: 1},
-      network: 'wan', timeout_ms: 15_000, serve: {plan: {family: 'nano', capacity: 32768, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40, device: {budget_mib: 7100}}]}}}));
+      network: 'wan', timeout_ms: 15_000, skip_selftest: true, serve: {plan: {family: 'nano', capacity: 32768, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40, device: {budget_mib: 7100}}]}}}));
     const run = start('session', '--state', s.state, '--plan', config);
     const [, , , ms, to, back] = (await run.line('moenet_offer,')).split(',').map(parseFloat);
     console.log('  ' + ms + ' ms, ' + to + ' Mbit/s to the worker, ' + back + ' back');

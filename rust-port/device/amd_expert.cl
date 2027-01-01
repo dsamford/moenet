@@ -88,19 +88,17 @@ MN_ENTRY void amd_expert_many(__global uint *a, __global const uint *w, mn_param
 #define MANY_WEIGHTS(s, v, e) \
     _Pragma("unroll") for (uint b = 0u; b < 2u; ++b) { \
         v[b] = vload2(lane, own + ((s) * 2u + b) * 68u); \
-        e[b] = own[((s) * 2u + b) * 68u + 64u + c / 4u]; \
+        e[b] = vload2(h, own + ((s) * 2u + b) * 68u + 64u); \
     }
-#define MANY_SCALE(k) as_float(__builtin_amdgcn_update_dpp(0, as_int(dx), 0x150 + k, 15, 15, true))
-#define MANY_ADD(k) \
-    acc[j][k] = fma(as_float(dot[k]) - 12582912.0f, d * MANY_SCALE(k), acc[j][k])
+#define MANY_ADD(k) acc[j][k] = fma(as_float(dot[k]) - as_float(start[k]), dx, acc[j][k])
 
-    float8 acc[4];
+    float8 acc[4]; // [16 jobs][8 columns], a lane has one job of each tile
 #pragma unroll
     for (uint j = 0u; j < 4u; ++j) acc[j] = (float8)(0.0f);
     uint4 x;
     float dx0;
     uint2 now[2], next[2];
-    uint e_now[2], e_next[2];
+    uint2 e_now[2], e_next[2];
     MANY_FETCH(0u, x, dx0);
     MANY_PUT(0u, x, dx0);
     MANY_FETCH(min(1u, steps - 1u), x, dx0);
@@ -116,19 +114,25 @@ MN_ENTRY void amd_expert_many(__global uint *a, __global const uint *w, mn_param
         for (uint b = 0u; b < 2u; ++b) {
             int2 w0 = as_int2((uint2)(amd_many_mx(now[b].x), amd_many_mx(now[b].y)));
             int2 w1 = as_int2((uint2)(amd_many_mx(now[b].x >> 4), amd_many_mx(now[b].y >> 4)));
-            uint e = (e_now[b] >> (8u * (c & 3u))) & 255u;
-            float d = as_float(e < 2u ? 2097152u << e : (e - 1u) << 23);
+            // A weight scale is a power of two, 2^(e - 128) for half units. In
+            // the exponent of the sum's start value it scales the sum exactly
+            // and for free, so that each lane multiplies by one input scale.
+            // 2^104 and more would overflow; no weight has such a scale.
+            int8 start;
+#pragma unroll
+            for (uint k = 0u; k < 8u; ++k)
+                start[k] = MANY_BIAS + (((int)(e_now[b][k / 4u] >> (8u * (k & 3u)) & 255u) - 128) << 23);
 #pragma unroll
             for (uint j = 0u; j < 4u; ++j) {
                 if (j * 16u >= count) break;
-                // Lane c holds job c; the dots of job h*8+k return in dot[k].
+                // Lane c holds job c; the sum of column h*8+k returns in dot[k].
                 __local const uint *row = codes[t] + (j * 16u + c) * MANY_PITCH + b * 8u + h * 2u;
                 int2 x0 = as_int2(vload2(0, row)), x1 = as_int2(vload2(2, row));
-                float dx = scales[t][b * 64u + j * 16u + h * 8u + (c & 7u)];
+                float dx = scales[t][b * 64u + j * 16u + c];
                 int8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                    true, x0, true, w0, (int8)(MANY_BIAS), false);
+                    true, w0, true, x0, start, false);
                 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                    true, x1, true, w1, dot, false);
+                    true, w1, true, x1, dot, false);
                 MANY_ADD(0); MANY_ADD(1); MANY_ADD(2); MANY_ADD(3);
                 MANY_ADD(4); MANY_ADD(5); MANY_ADD(6); MANY_ADD(7);
             }
@@ -147,14 +151,18 @@ MN_ENTRY void amd_expert_many(__global uint *a, __global const uint *w, mn_param
 #undef MANY_ADD
     if (p[22] == 0u) {
 #pragma unroll
-        for (uint j = 0u; j < 4u; ++j)
+        for (uint j = 0u; j < 4u; ++j) {
+            uint i = j * 16u + c;
+            if (i >= count) continue;
+            float8 v = acc[j];
+            if (p[12] != 0u) {
 #pragma unroll
-            for (uint k = 0u; k < 8u; ++k) {
-                uint i = j * 16u + h * 8u + k;
-                if (i >= count) continue;
-                float v = p[12] == 0u ? acc[j][k] : mn_act(acc[j][k]);
-                a[p[1] + job_ids[i] * p[6] + left + wave * 16u + c] = as_uint(v);
+                for (uint k = 0u; k < 8u; ++k) v[k] = mn_act(v[k]);
             }
+            uint to = p[1] + job_ids[i] * p[6] + left + wave * 16u + h * 8u;
+            vstore4(as_uint4(v.lo), 0, a + to);
+            vstore4(as_uint4(v.hi), 1, a + to);
+        }
         return;
     }
     // The input codes are no longer needed. Sixteen jobs at a time pass
@@ -165,9 +173,11 @@ MN_ENTRY void amd_expert_many(__global uint *a, __global const uint *w, mn_param
     for (uint j = 0u; j < 4u; ++j) {
         if (j * 16u >= count) break;
         barrier(CLK_LOCAL_MEM_FENCE);
+        float8 v;
 #pragma unroll
-        for (uint k = 0u; k < 8u; ++k)
-            values[(h * 8u + k) * MANY_COLS + wave * 16u + c] = mn_act(acc[j][k]);
+        for (uint k = 0u; k < 8u; ++k) v[k] = mn_act(acc[j][k]);
+        vstore4(v.lo, 0, values + c * MANY_COLS + wave * 16u + h * 8u);
+        vstore4(v.hi, 1, values + c * MANY_COLS + wave * 16u + h * 8u);
         barrier(CLK_LOCAL_MEM_FENCE);
 #pragma unroll
         for (uint i = wave; i < 64u; i += 8u) {

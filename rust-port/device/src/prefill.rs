@@ -1,5 +1,6 @@
 //! One persistent residual worker. The caller owns network negotiation and
 //! supplies the authenticated local plan. Never infer a prompt from its width.
+use crate::driver::r9700::{self, Attention};
 use crate::{open_shards, stage, Artifact, Segment, Stage};
 use moenet_reference::{
     load::Limits,
@@ -79,6 +80,9 @@ struct Admission {
     /// Host memory for the attention rows of its waiting chats. Without it, a
     /// quarter of the free memory, at most 4 GiB.
     chats_mib: Option<usize>,
+    /// Which attention kernels this worker has to run, for a remote
+    /// coordinator. None: what the environment of this process selects.
+    attention: Option<Attention>,
 }
 fn states_mib() -> u64 {
     1024
@@ -284,6 +288,10 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     let (family, window, mut settings, layers) =
         plan.negotiate(setting("MOENET_PREFILL_QUEUE_MIB")?.unwrap_or(2048))?;
     let remote = plan.readout_contract(family)?;
+    if let Some(kind) = plan.attention {
+        plan.attention_fits(kind, family, remote)?;
+        r9700::attention(kind)?;
+    }
     let cap = setting::<u32>("MOENET_GPU_JOIN_ROWS")?;
     let spare = setting::<u64>("MOENET_PREFILL_SPARE_BYTES")?;
     for (key, expected) in [
@@ -438,6 +446,13 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     let mut states = Vec::new();
     let mut parked = Parked::default();
     if remote.is_some() {
+        let precise = gpu.precise()?;
+        if plan
+            .attention
+            .is_some_and(|kind| precise != (kind == Attention::Precise))
+        {
+            return Err("this card can't run the attention in the plan".into());
+        }
         settings.flags |= stage::remote_wire::FLAG;
         let room = plan.states_mib.saturating_mul(1 << 20)
             / gpus.iter().map(Segment::saved_bytes).sum::<u64>().max(1);
@@ -449,10 +464,14 @@ pub(super) fn serve(path: &Path) -> Result<()> {
             tile: width,
             slots: room.min(u64::from(control::MAX_SLOTS)) as u32,
             chunks: parked.chunks as u32,
+            precise,
         };
         eprintln!(
-            "remote_offer,rows,{},states,{},chunks,{}",
-            offer.tile, offer.slots, offer.chunks
+            "remote_offer,rows,{},states,{},chunks,{},attention,{}",
+            offer.tile,
+            offer.slots,
+            offer.chunks,
+            Attention::label(precise)
         );
         states.resize_with(offer.slots as usize, || None);
         settings.offer = Some(offer);
@@ -470,8 +489,10 @@ pub(super) fn serve(path: &Path) -> Result<()> {
             .and_then(|_| stdout.flush())
             .map_err(|_| "cannot write readout handshake")?;
     }
+    // A frame keeps its place until its reply is out. The coordinator of a
+    // pipeline fills the whole window.
     let depth = if width > settings.tile {
-        window.depth.min(2 * width / settings.tile)
+        window.depth
     } else {
         1
     };
@@ -587,6 +608,26 @@ fn keep(
 }
 
 impl Admission {
+    /// The weights aren't checked here: the coordinator allows `precise` only
+    /// for a Q8_0 file, and the contract pins that file's hash.
+    fn attention_fits(
+        &self,
+        kind: Attention,
+        family: Family,
+        remote: Option<stage::remote_wire::Contract>,
+    ) -> Result<()> {
+        let contract = remote.ok_or("attention needs a pinned remote target")?;
+        if kind == Attention::Exact {
+            return Ok(());
+        }
+        if family != Family::Nano || !self.stage.scored() {
+            return Err("precise attention needs Nano with whole layers on R9700s".into());
+        }
+        if contract.packed() {
+            return Err("precise attention needs float32 links".into());
+        }
+        Ok(())
+    }
     fn readout_contract(&self, family: Family) -> Result<Option<stage::remote_wire::Contract>> {
         let Some(sha) = &self.dflash2_target_sha256 else {
             if self.residual_only

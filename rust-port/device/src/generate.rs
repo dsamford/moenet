@@ -16,6 +16,7 @@ use std::{
 };
 #[path = "answer.rs"]
 pub(crate) mod answer;
+use crate::driver::r9700::Attention;
 pub(crate) use answer::{remote, sampling};
 
 #[derive(Deserialize)]
@@ -37,6 +38,8 @@ struct Request {
     prompt_ids: Vec<u32>,
     /// A grammar or JSON schema for the answer.
     constraint: Option<Spec>,
+    /// Attention kernels. With remote layers both ends have to name the same.
+    attention: Option<Attention>,
 }
 use crate::device_bounds::generation_fits as valid;
 
@@ -60,6 +63,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         prompt,
         prompt_ids,
         constraint,
+        attention,
     } = serde_json::from_reader(input.take(16 << 20)).map_err(|e| e.to_string())?;
     if let Some(options) = sampling {
         options.validate()?;
@@ -101,6 +105,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
             state_bytes: 0,
             chat_bytes: 0,
             many: false,
+            attention,
         },
         files,
         &tok,
