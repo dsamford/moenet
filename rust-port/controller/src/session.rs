@@ -169,6 +169,29 @@ impl Session {
         if !stage["expert_slots"].is_null() && stage["expert_slots"].as_u64().is_none_or(|n| !(1..=512).contains(&n)) {
             return Err("invalid Flash stage.expert_slots".into());
         }
+        if stage["transfer"] == "peer" {
+            return Err("the first Flash stage has no incoming peer".into());
+        }
+        let draft = &serve["draft"];
+        if !draft.is_null() {
+            let card = &draft["device"];
+            let cuda = card["backend"] == "cuda";
+            if !draft["expert_slots"].is_null()
+                && (!cuda || draft["expert_slots"].as_u64().is_none_or(|n| !(1..=512).contains(&n)))
+            {
+                return Err("Flash draft.expert_slots needs CUDA and 1 to 512 slots".into());
+            }
+            if (draft["target_head"] == true || draft["host_embeddings"] == true)
+                && !cuda && card["backend"] != "hip"
+            {
+                return Err("host_embeddings and target_head need HIP or CUDA".into());
+            }
+            if draft["target_head"] == true
+                && (stage["device"]["backend"] != card["backend"] || stage["device"]["index"] != card["index"])
+            {
+                return Err("Flash target_head requires the target and MTP on the same card".into());
+            }
+        }
         self.local_minimum()?;
         Ok(())
     }
@@ -520,10 +543,7 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
 /// The two sides agree within a few round trips after they connect. If the
 /// connection for notes is lost again and again, the last result counts.
 async fn way(folder: &Path, s: &Session, id: &str, old: &[Candidate]) -> Result<Way> {
-    let fixed = |class| {
-        let w = Way::of(class, class::Rules::open(folder)?.formats(class))?;
-        Ok(Way { format: s.link_format.unwrap_or(w.format), ..w })
-    };
+    let fixed = |class| Way::of(class, class::Rules::open(folder)?.formats(class), s.link_format);
     match s.network.as_deref() {
         Some("lan") => return fixed(Class::Local),
         Some(_) => return fixed(Class::Internet),
@@ -532,8 +552,8 @@ async fn way(folder: &Path, s: &Session, id: &str, old: &[Candidate]) -> Result<
     let asked = json!({"command": "module", "module": class::NAME, "body": {"id": id}});
     for _ in 0..20 {
         if let Ok((_, v)) = call(folder, asked.clone()).await {
-            if let Some(w) = Way::read(&v)? {
-                return Ok(Way { format: s.link_format.unwrap_or(w.format), ..w });
+            if let Some(w) = Way::read(&v, s.link_format)? {
+                return Ok(w);
             }
         }
         sleep(Duration::from_millis(250)).await;
@@ -588,6 +608,11 @@ fn write(folder: &Path, s: &Session, chosen: &Chosen, session: &str) -> Result<P
         let link = json!({"file": file, "sha256": file_digest(&file)?});
         let mut peer = json!({"first": r.first, "end": r.end, "network": w.network(), "residual_only": !readouts,
             "endpoint": {"transport": transport, "link": link, "timeout_ms": s.timeout_ms}});
+        if a.family == Family::Flash {
+            // The first reply waits for all three shard checks and the cold
+            // load. Keep the owner's shorter deadline for ongoing traffic.
+            peer["endpoint"]["startup_timeout_ms"] = 600_000.into();
+        }
         if let Some(format) = a.link_format {
             peer["link_format"] = json!(format);
         }

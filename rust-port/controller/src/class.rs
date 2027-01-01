@@ -114,15 +114,18 @@ pub struct Way {
 impl Way {
     /// From the answer to `command` with an `id`. None while the two sides
     /// haven't agreed yet.
-    pub fn read(v: &Value) -> Result<Option<Self>> {
+    pub fn read(v: &Value, session: Option<Format>) -> Result<Option<Self>> {
         if v["agreed"] != true {
             return Ok(None);
         }
         let class: Class = serde_json::from_value(v["class"].clone())?;
-        Self::of(class, serde_json::from_value(v["formats"].clone())?).map(Some)
+        Self::of(class, serde_json::from_value(v["formats"].clone())?, session).map(Some)
     }
 
-    pub fn of(class: Class, f: Formats) -> Result<Self> {
+    pub fn of(class: Class, defaults: Formats, session: Option<Format>) -> Result<Self> {
+        // The session selects one format for both phases. Only the effective
+        // pair has to fit an engine that cannot switch during a session.
+        let f = session.map_or(defaults, Formats::both);
         if f.prompt != f.answer {
             return Err(Final("this engine can't use two formats on one link. Set one with `moenet-net links`".into()).into());
         }

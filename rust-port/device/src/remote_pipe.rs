@@ -24,9 +24,20 @@ pub(crate) struct Endpoint {
     transport: Artifact,
     link: Artifact,
     timeout_ms: u64,
+    /// Only the first readiness record includes authentication and loading
+    /// the checkpoint. Once open, use the regular operation timeout.
+    startup_timeout_ms: Option<u64>,
 }
 impl Endpoint {
+    pub(super) fn startup(&self) -> Result<Duration> {
+        let ms = self.startup_timeout_ms.unwrap_or(self.timeout_ms);
+        if !(1..=600_000).contains(&ms) {
+            return Err("invalid remote startup timeout".into());
+        }
+        Ok(Duration::from_millis(ms))
+    }
     pub fn validate(&self) -> Result<()> {
+        self.startup()?;
         if !(1..=600000).contains(&self.timeout_ms) {
             return Err("invalid remote operation timeout".into());
         }
@@ -163,11 +174,15 @@ impl Pipe {
             .try_send(b)
             .map_err(|_| "dialer unavailable or stalled".into())
     }
-    fn receive(&self, check: impl Fn() -> Result<()>) -> Result<Option<Vec<u8>>> {
+    fn receive(
+        &self,
+        timeout: Duration,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Option<Vec<u8>>> {
         let start = Instant::now();
         loop {
             check()?;
-            let left = self.timeout.saturating_sub(start.elapsed());
+            let left = timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
                 return Err("remote worker response timeout".into());
             }
@@ -182,7 +197,10 @@ impl Pipe {
         }
     }
     pub fn read(&self) -> Result<Vec<u8>> {
-        self.receive(lifetime::boundary)?
+        self.read_within(self.timeout)
+    }
+    pub(super) fn read_within(&self, timeout: Duration) -> Result<Vec<u8>> {
+        self.receive(timeout, lifetime::boundary)?
             .ok_or("premature remote EOF".into())
     }
     /// The next reply, if it is here.
@@ -222,7 +240,7 @@ impl Pipe {
         self.writer.take();
         // No batch is open. A stop signal is the usual reason to be here, so
         // it must not end the wait for the worker's own end.
-        if self.receive(|| Ok(()))?.is_some() {
+        if self.receive(self.timeout, || Ok(()))?.is_some() {
             return Err("extra remote reply".into());
         }
         self.wait(self.timeout)
@@ -238,6 +256,25 @@ impl Drop for Pipe {
             let _ = self.child.wait();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cold_start_deadline_does_not_extend_frame_waits() -> Result<()> {
+    let pin = json!({"file":"test","sha256":"00".repeat(32)});
+    let mut e: Endpoint = serde_json::from_value(json!({
+        "transport":pin, "link":pin, "timeout_ms":15000
+    }))
+    .unwrap();
+    assert_eq!(e.startup()?, Duration::from_secs(15));
+    e.startup_timeout_ms = Some(600_000);
+    assert_eq!(e.startup()?, Duration::from_secs(600));
+    assert_eq!(e.timeout_ms, 15_000);
+    for invalid in [0, 600_001, u64::MAX] {
+        e.startup_timeout_ms = Some(invalid);
+        assert!(e.startup().is_err());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

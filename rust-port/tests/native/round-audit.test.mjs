@@ -144,11 +144,20 @@ test('Flash budgets all three residual streams with WAN defaults and an exact ov
     residual_only:true,feature_bytes:0,link_format:'int8',residual_bytes_each_way:68*19008};
   result.remote=[r];
   audit(request,result,'');
+  r.tile=64;
+  result.coordinatorRows=256;
+  const q={first:3,end:50,frame_rows:16,worker_tile_rows:64,effective_tile_rows:64,window_frames:1,
+    tile_window_frames:4,attention:'exact',link_format:'int8',feature_format:'float32',residual_only:true};
+  result.remote_prompt=[q];
+  audit(request,result,'');
+  for(const bad of [{attention:'precise'},{tile_window_frames:1},{effective_tile_rows:256},{frame_rows:64}])
+    assert.throws(()=>audit(request,{...result,remote_prompt:[{...q,...bad}]},''));
   for(const bad of [{residual_bytes_each_way:68*10368},{feature_bytes:1},{tap_mask:1},{residual_only:false},
     {residual_bytes_each_way:undefined}])assert.throws(()=>audit(request,{...result,remote:[{...r,...bad}]},''));
   request.remote[0].link_format='float32';
   assert.throws(()=>audit(request,result,''));
   Object.assign(r,{link_format:'float32',residual_bytes_each_way:68*67584});
+  q.link_format='float32';
   audit(request,result,'');
   request.remote[0]={first:3,end:50,residual_only:true};
   audit(request,result,'');

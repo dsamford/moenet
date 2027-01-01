@@ -59,7 +59,11 @@ fn split(stages: &[Segment], window: u32, tile: usize) -> Result<(Vec<Work>, Vec
             }
             if let Some(r) = s.remote.get(peer) {
                 // A machine starts a tile once it is whole.
-                let most = (r.depth as u32).min(window).max(tile.div_ceil(16) as u32);
+                let most = wire::tile_credits(
+                    (r.depth as u32).min(window),
+                    tile.try_into().map_err(|_| "remote tile too large")?,
+                )
+                .ok_or("invalid remote frame window")?;
                 places.push(Place::Remote(most));
                 work.push(Work::Peer { stage, peer });
             }

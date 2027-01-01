@@ -5,6 +5,33 @@ use vstd::prelude::*;
 
 verus! {
 
+/// No packed stream, including the optional Nano tap stream, may be paired
+/// with the alternate attention reduction. Flash only admits exact kernels.
+#[inline]
+pub fn needs_exact(flash: bool, residual_int8: bool, features_int8: bool) -> (exact: bool)
+    ensures !exact <==> !flash && !residual_int8 && !features_int8,
+{
+    flash || residual_int8 || features_int8
+}
+
+/// A worker cannot return a named tile before receiving all its frames.
+/// Grant exactly the larger of the negotiated window and a single tile.
+pub fn tile_credits(depth: u32, tile: u32) -> (out: Option<u32>)
+    ensures
+        out.is_some() <==> (1 <= depth <= 128 && 1 <= tile <= 1024),
+        out.is_some() ==> (
+            depth <= out.unwrap() <= 128 &&
+            tile <= 16 * out.unwrap() &&
+            (out.unwrap() == depth || 16 * (out.unwrap() - 1) < tile)
+        ),
+{
+    if depth == 0 || depth > 128 || tile == 0 || tile > 1024 {
+        return None;
+    }
+    let frames = (tile + 15) / 16;
+    Some(if depth < frames { frames } else { depth })
+}
+
 /// Return the MSG tag and packed position/row word. MSG1's 16-bit
 /// position is used through 65,535. MSG2 encodes rows minus one.
 /// Both layouts round-trip and reject ranges outside the model context.

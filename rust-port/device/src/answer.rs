@@ -447,7 +447,8 @@ impl Loaded {
         };
         let head = load::global_kind(&files, "output.weight")?;
         let fits = scored(family, head, &p.stages);
-        match attention {
+        let exact = remote.iter().any(|peer| peer.needs_exact(family));
+        match attention.or_else(|| exact.then_some(Attention::Exact)) {
             None if fits && remote.is_empty() => r9700::scored_session()?,
             None => {}
             Some(Attention::Precise) if !fits => {
@@ -455,7 +456,7 @@ impl Loaded {
                     "precise attention needs Nano in Q8_0 with whole layers on R9700s".into(),
                 );
             }
-            Some(Attention::Precise) if remote.iter().any(remote::Peer::packed) => {
+            Some(Attention::Precise) if exact => {
                 return Err("precise attention needs float32 links".into());
             }
             Some(kind) => r9700::attention(kind)?,

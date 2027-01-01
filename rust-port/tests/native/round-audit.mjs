@@ -101,6 +101,9 @@ export function audit(plan, result, log) {
       assert.equal(q.link_format,link);
       assert.equal(q.feature_format,features);
       assert.equal(q.residual_only,residual_only);
+      assert(['exact','precise'].includes(q.attention));
+      assert.equal(q.attention,result.remote_prompt[0].attention);
+      if(flash||link==='int8'||features==='int8')assert.equal(q.attention,'exact');
     }else assert(r.depth<=(result.pipeline??1));
     assert(integer(r.rows) && integer(r.frames) && r.frames<=r.rows && r.rows<=16*r.frames);
     assert(Number.isSafeInteger(r.rewound)&&r.rewound>=0);

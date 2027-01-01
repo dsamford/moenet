@@ -1,5 +1,7 @@
 //! CPU-only checks with the runner's actual requests and the service's tokenizer.
-//! Set MOENET_PILOT_VOCAB to an absolute Nano GGUF path with full vocabulary.
+//! Set MOENET_PILOT_VOCAB to the Nano GGUF or the first calibrated Flash
+//! shard. Set MOENET_PILOT_FAMILY=flash for the latter. Both are checked
+//! against the frozen token counts. Do not silently replace those counts.
 //! cargo +1.97.1 test --locked --offline --release --manifest-path rust-port/device/Cargo.toml
 //!   --target-dir .cache/pilot-requests --features intel --bin moenet-gpu
 //!   -- --ignored pilot_requests --nocapture
@@ -17,13 +19,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn family() -> String {
+    let family = env::var("MOENET_PILOT_FAMILY").unwrap_or_else(|_| "nano".into());
+    assert!(matches!(family.as_str(), "nano" | "flash"));
+    family
+}
+
 fn vocabulary() -> Arc<Tokenizer> {
     let vocab = env::var_os("MOENET_PILOT_VOCAB").expect("set MOENET_PILOT_VOCAB");
-    Arc::new(Tokenizer::open(Path::new(&vocab)).expect("Nano tokenizer"))
+    Arc::new(Tokenizer::open(Path::new(&vocab)).expect("pilot tokenizer"))
 }
 
 #[test]
-#[ignore = "requires the local Nano vocabulary"]
+#[ignore = "requires the local Nano or Flash vocabulary"]
 fn all_pilot_requests_fit() {
     let tok = vocabulary();
     let limits = ask::Limits {
@@ -112,7 +120,7 @@ fn loopback(slots: usize) -> (Listener, Shared, mpsc::Receiver<Job>) {
             output: 256_000,
         },
         model: "pilot".into(),
-        family: "nano".into(),
+        family: family(),
         session: "a".repeat(32),
         remote_count: 2,
         jobs,
@@ -139,7 +147,7 @@ fn exercise(
     let origin = format!("http://{}", listener.address());
     thread::scope(|scope| {
         let task = scope.spawn(move || {
-            let condition = json!({"model":"pilot","family":"nano","remoteCount":2,
+            let condition = json!({"model":"pilot","family":family(),"remoteCount":2,
                 "timeoutMs":60_000,"routeUsdPerHour":30});
             let service = client::service(&origin, &condition).unwrap();
             action(&origin, &condition, &service)
@@ -170,7 +178,7 @@ fn exercise(
 }
 
 #[test]
-#[ignore = "requires the local Nano vocabulary and loopback sockets"]
+#[ignore = "requires the local Nano or Flash vocabulary and loopback sockets"]
 fn counting_uses_the_advertised_session_without_starting_an_answer() {
     let (listener, shared, queue) = loopback(0);
     exercise(&listener, &shared, |origin, condition, service| {
@@ -192,7 +200,7 @@ fn counting_uses_the_advertised_session_without_starting_an_answer() {
 }
 
 #[test]
-#[ignore = "requires the local Nano vocabulary and loopback sockets"]
+#[ignore = "requires the local Nano or Flash vocabulary and loopback sockets"]
 fn dispatcher_receives_256000_ids_from_the_native_answer_sink() {
     use super::{Delta, Event, Live, Reply, Sink, Usage};
 
@@ -220,16 +228,27 @@ fn dispatcher_receives_256000_ids_from_the_native_answer_sink() {
         live.send(rest, &[]);
         let (reasoning, visible) = live.reply.counts();
         assert_eq!((reasoning, visible), (0, ask.cap));
-        let usage = Usage {
-            prompt: ask.prompt.len(),
-            reused: 0,
-            output: ask.cap,
-            reasoning,
-            visible,
-            prefill: Duration::from_secs(1),
-            decode: Duration::from_secs(2),
-            rows: [16, 16, 1],
-        };
+        let usage =
+            Usage {
+                prompt: ask.prompt.len(),
+                reused: 0,
+                output: ask.cap,
+                reasoning,
+                visible,
+                prefill: Duration::from_secs(1),
+                decode: Duration::from_secs(2),
+                rows: [16, 16, 1],
+                remote: if family() == "flash" {
+                    [(3, 27), (27, 50)].map(|(first, end)| json!({
+                    "first":first, "end":end, "frame_rows":16, "worker_tile_rows":256,
+                    "effective_tile_rows":16, "window_frames":8, "tile_window_frames":8,
+                    "link_format":"int8", "residual_only":true, "feature_format":"float32",
+                    "attention":"exact"
+                })).to_vec()
+                } else {
+                    vec![]
+                },
+            };
         job.events
             .send(Event::Done {
                 finish: "length",
@@ -259,6 +278,12 @@ fn dispatcher_receives_256000_ids_from_the_native_answer_sink() {
         assert_eq!(saved[0]["call"], *call);
         assert_eq!(call["id"], "chatcmpl-1-0");
         assert_eq!(call["finish"], "length");
+        if family() == "flash" {
+            let peers = call["remotePrompt"].as_array().unwrap();
+            assert_eq!(peers.len(), 2);
+            assert_eq!(peers[0]["link_format"], "int8");
+            assert_eq!(peers[1]["end"], 50);
+        }
         assert_eq!(call["generated"], 256_000);
         assert_eq!(call["prefillMs"], 1_000.);
         assert_eq!(call["decodeMs"], 2_000.);

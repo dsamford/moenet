@@ -14,7 +14,7 @@ mod bounds;
 pub(crate) mod control;
 #[path = "remote_int8.rs"]
 mod int8;
-pub(crate) use bounds::window_end;
+pub(crate) use bounds::{needs_exact, tile_credits, window_end};
 
 pub(crate) const WIDTH: usize = 3072;
 const FLASH_WIDTH: usize = 5632;
@@ -178,6 +178,15 @@ impl Contract {
     }
     pub fn packed(self) -> bool {
         self.link_format == FeatureFormat::Int8
+    }
+    /// Wire compression and kernel arithmetic are independent. A lossy
+    /// link must never also opt in to the alternative attention reduction.
+    pub fn needs_exact(self) -> bool {
+        needs_exact(
+            self.family == Family::Flash,
+            self.packed(),
+            self.feature_format == FeatureFormat::Int8,
+        )
     }
     pub fn request_size(self, rows: u32) -> Result<usize> {
         match self.family {

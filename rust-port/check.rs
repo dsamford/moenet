@@ -1407,6 +1407,16 @@ fn check_native_tiles() {
 }
 
 fn check_int8_replies() {
+    for flags in 0..8 {
+        assert_eq!(remote_bounds::needs_exact(flags & 4 != 0, flags & 2 != 0, flags & 1 != 0), flags != 0);
+    }
+    for depth in (0u32..=129).chain([u32::MAX]) {
+        for tile in (0u32..=1025).chain([u32::MAX]) {
+            let expected = ((1..=128).contains(&depth) && (1..=1024).contains(&tile))
+                .then(|| depth.max(tile.div_ceil(16)));
+            assert_eq!(remote_bounds::tile_credits(depth, tile), expected);
+        }
+    }
     for host in (0..=2049).chain([u32::MAX]) {
         for requested in [0u32, 8, 16, 17, 32, 48, 64, 128, 256, 512, 1024, 2048, u32::MAX] {
             let expected = if requested.is_power_of_two() && (16..=1024).contains(&requested)

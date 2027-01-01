@@ -285,7 +285,7 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     let remote = settings.remote;
     let attention = plan
         .attention
-        .or_else(|| (remote.is_some() && family == Family::Flash).then_some(Attention::Exact));
+        .or_else(|| remote.filter(|c| c.needs_exact()).map(|_| Attention::Exact));
     if let Some(kind) = attention {
         plan.attention_fits(kind, family, remote)?;
         r9700::attention(kind)?;
@@ -596,7 +596,7 @@ impl Admission {
         if family != Family::Nano || !self.stage.scored() {
             return Err("precise attention needs Nano with whole layers on R9700s".into());
         }
-        if contract.packed() {
+        if contract.needs_exact() {
             return Err("precise attention needs float32 links".into());
         }
         Ok(())

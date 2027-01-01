@@ -31,9 +31,13 @@ pub(crate) struct Peer {
 }
 
 impl Peer {
-    /// Whether rows lose bits on this link.
-    pub(super) fn packed(&self) -> bool {
-        self.link_format.packed(self.network)
+    /// Cover both residuals and independently packed Nano draft features.
+    pub(super) fn needs_exact(&self, family: Family) -> bool {
+        wire::needs_exact(
+            family == Family::Flash,
+            self.link_format.packed(self.network),
+            !self.residual_only && self.feature_format.packed(self.network),
+        )
     }
     fn contract(&self, family: Family, pin: &str, dflash2: bool) -> Result<Contract> {
         Contract::for_family(family, self.first, self.end, pin)?
@@ -154,6 +158,7 @@ fn admit(
         || flags != wire::READY
         || (lo | hi) == 0
         || !(1..=128).contains(&window)
+        || (c.family == Family::Flash && window < 2)
         || !(1..=128).contains(&depth)
         || (declared != 0 && Some(declared as usize) != prompt)
         || c.hello(declared, window) != b[24..88]
@@ -161,8 +166,8 @@ fn admit(
         return Err("remote readiness, checkpoint, prompt or interval mismatch".into());
     }
     let offer = Offer::parse(pipe::fields(&b[88..]))?;
-    if c.family == Family::Flash && offer.precise {
-        return Err("Flash requires exact attention".into());
+    if c.needs_exact() && offer.precise {
+        return Err("Flash and INT8 links require exact attention".into());
     }
     Ok((window.min(depth) as usize, offer))
 }
@@ -222,7 +227,8 @@ impl Link {
     fn open(&self, capacity: usize, prompt: Option<usize>, depth: u32) -> Result<Session> {
         let c = self.contract;
         let io = self.endpoint.open(c)?;
-        let (depth, offer) = admit(&io.read()?, c, capacity, prompt, depth)?;
+        let ready = io.read_within(self.endpoint.startup()?)?;
+        let (depth, offer) = admit(&ready, c, capacity, prompt, depth)?;
         if offer.precise != self.precise {
             let [there, here] = [offer.precise, self.precise].map(Attention::label);
             return Err(format!(
@@ -263,6 +269,9 @@ impl Links {
         let target = pin(plan, family)?;
         for p in peers {
             let contract = p.contract(family, &target, dflash2)?;
+            if precise && contract.needs_exact() {
+                return Err("Flash and INT8 links require exact attention".into());
+            }
             p.endpoint.validate()?;
             links.push(Link {
                 stage: plan
@@ -368,7 +377,8 @@ impl Links {
                 let c = r.contract;
                 json!({"first":c.first,"end":c.end,"frame_rows":16,
                        "worker_tile_rows":r.offer.tile,"effective_tile_rows":tile,
-                       "window_frames":r.depth,"tile_window_frames":r.tile_window(tile),
+                       "window_frames":r.depth,"tile_window_frames":wire::tile_credits(r.depth as u32, tile as u32),
+                       "attention":Attention::label(r.offer.precise),
                        "link_format":c.link_format.label(),"residual_only":c.residual_only,
                        "feature_format":c.feature_format.label()})
             })
@@ -426,11 +436,6 @@ impl Drop for Session {
     }
 }
 impl Session {
-    /// A named tile has to arrive in full before the first reply. Depth has
-    /// already been capped by both the worker and the coordinator at admit().
-    fn tile_window(&self, tile: usize) -> usize {
-        self.depth.max(tile.div_ceil(16))
-    }
     fn new(contract: Contract, io: pipe::Pipe, depth: usize, offer: Offer, room: usize) -> Self {
         Self {
             contract,
@@ -931,6 +936,12 @@ mod tests {
         bytes.extend(OFFER.bytes());
         let check = |b: &[u8]| admit(b, c, 65536, None, 1);
         assert_eq!(check(&bytes)?, (1, OFFER));
+        let mut insufficient = bytes.clone();
+        insufficient[24..88].copy_from_slice(&c.hello(0, 1));
+        assert!(
+            check(&insufficient).is_err(),
+            "worker queue needs two credits"
+        );
         for j in [0, 4, 24, 28, 32, 36, 40, 52, 56, 87, 103] {
             bytes[j] ^= 1;
             assert!(check(&bytes).is_err(), "bad Flash startup field at {j}");
@@ -946,6 +957,33 @@ mod tests {
         assert!(pin(&p, f).is_err());
         Ok(())
     }
+    #[test]
+    fn nano_rejects_precise_if_any_wire_stream_is_int8() -> Result<()> {
+        use wire::{FeatureFormat::*, Network::*};
+        let base = Contract::new(3, 38, &"ab".repeat(32))?;
+        for (network, link, taps, exact) in [
+            (Lan, Unset, Unset, false),
+            (Wan, Unset, Unset, true),
+            (Wan, Float32, Float32, false),
+            (Wan, Float32, Unset, true),
+            (Lan, Int8, Float32, true),
+            (Lan, Float32, Int8, true),
+        ] {
+            let c = base.formats(network, link, taps)?;
+            assert_eq!(c.needs_exact(), exact);
+            for precise in [false, true] {
+                let mut bytes = wire::words([0x33474452, c.layers(), 4096, wire::READY, 1, 0]);
+                bytes.extend(c.hello(64, 4));
+                bytes.extend(Offer { precise, ..OFFER }.bytes());
+                assert_eq!(
+                    admit(&bytes, c, 4096, Some(64), 4).is_ok(),
+                    !precise || !exact
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn feature_suppression_is_pinned_even_for_intervals_without_taps() {
         for (first, end) in [(3, 38), (7, 12)] {

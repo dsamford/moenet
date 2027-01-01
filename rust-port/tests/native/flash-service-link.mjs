@@ -3,12 +3,15 @@
 import {spawn} from 'node:child_process';
 import {mkdirSync, readFileSync, writeFileSync, openSync, closeSync, writeSync} from 'node:fs';
 import {request} from 'node:http';
+import {cpus} from 'node:os';
 import {join, resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 import {withTransport} from '../../transport/tests/fixture.mjs';
 
 const [base, launcher, worker, template, admission, output, reference] = process.argv.slice(2);
 const read = path => JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+const snapshot = () => cpus().reduce(([idle,total], {times:t}) =>
+  [idle+t.idle,total+t.idle+t.user+t.sys+t.nice+t.irq], [0,0]);
 let phase = 'inputs';
 function check(ok, what) {
   if (!ok) { phase = what; throw Error(); }
@@ -70,7 +73,7 @@ async function main() {
       phase = 'coordinator and worker startup';
       fd = openSync(join(out, 'coordinator.log'), 'wx', 0o600);
       const ready = Promise.withResolvers();
-      const begin = performance.now();
+      const begin = performance.now(), [idle,total] = snapshot();
       child = spawn(exe, ['serve', service], {windowsHide:true, stdio:['pipe','ignore','pipe']});
       child.stdin.on('error', () => {});
       ended = new Promise(done => {
@@ -111,7 +114,7 @@ async function main() {
         check(peers?.length === 1, 'one remote worker');
         const m = peers[0];
         check(m.first === first && m.end === end && m.frame_rows === 16 && m.link_format === 'int8' &&
-          m.residual_only === true && Number.isInteger(m.worker_tile_rows) && m.worker_tile_rows >= 16 &&
+          m.attention === 'exact' && m.residual_only === true && Number.isInteger(m.worker_tile_rows) && m.worker_tile_rows >= 16 &&
           m.worker_tile_rows <= (site.tile_rows ?? 512) && m.worker_tile_rows % 16 === 0 &&
           m.effective_tile_rows === Math.min(plan.tile, m.worker_tile_rows) &&
           Number.isInteger(m.window_frames) && m.window_frames >= 2 && m.window_frames <= pipeline,
@@ -125,7 +128,9 @@ async function main() {
       ids.forEach((id,i) => bytes.writeUInt32LE(id, 4*i));
       const tokenSha = sha(bytes);
       if (fp32) check(fp32.prompt_tokens === runs[0].prompt, 'FP32 prompt count');
-      summary = {loadMs, worker:gpu.sha256, transport:transport.sha256, request:sha(readFileSync(template)),
+      const [i,t] = snapshot();
+      summary = {loadMs, hostBusyPct:t>total?100*(1-(i-idle)/(t-total)):null,
+        worker:gpu.sha256, transport:transport.sha256, request:sha(readFileSync(template)),
         admission:config.plan_sha256, chatCount:count.prompt_tokens, runs, negotiated, tokenSha,
         identical:true, matchesFp32:fp32 ? fp32.token_sha256 === tokenSha : null};
       phase = 'shutdown';

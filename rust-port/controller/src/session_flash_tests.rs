@@ -56,6 +56,32 @@ fn flash_mtp_and_undrafted_widths_are_resolved_before_reach() {
 }
 
 #[test]
+fn reject_incompatible_flash_draft_residency_before_loading() {
+    let dir = Folder::new();
+    let mut v = fixture();
+    v["serve"]["plan"]["stages"][0]["transfer"] = "peer".into();
+    assert!(open(&dir, &v).is_err());
+    v["serve"]["plan"]["stages"][0]["transfer"] = "staged".into();
+    v["serve"]["draft"]["target_head"] = true.into();
+    v["serve"]["draft"]["expert_slots"] = 64.into();
+    assert!(open(&dir, &v).is_ok());
+    v["serve"]["draft"]["expert_slots"] = 0.into();
+    assert!(open(&dir, &v).is_err());
+    v["serve"]["draft"]["expert_slots"] = 64.into();
+    v["serve"]["draft"]["device"]["index"] = 1.into();
+    assert!(open(&dir, &v).is_err());
+    v["serve"]["draft"]["target_head"] = false.into();
+    assert!(open(&dir, &v).is_ok());
+    v["serve"]["draft"]["device"]["backend"] = "hip".into();
+    assert!(open(&dir, &v).is_err());
+    v["serve"]["draft"]["expert_slots"] = Value::Null;
+    assert!(open(&dir, &v).is_ok());
+    v["serve"]["draft"]["host_embeddings"] = true.into();
+    v["serve"]["draft"]["device"]["backend"] = "intel".into();
+    assert!(open(&dir, &v).is_err());
+}
+
+#[test]
 fn target_quotes_leave_the_drafter_its_budget_on_the_same_card_only() {
     for (backend, expect) in [("cuda", 18432), ("hip", 18048)] {
         let mut card = json!({"backend":backend,"index":0,"budget_mib":20000});
@@ -112,11 +138,15 @@ async fn flash_two_workers_receive_ordered_ranges_and_the_same_format_as_the_eng
             assert_eq!(peer["network"], network);
             assert_eq!(peer["link_format"], expected);
             assert_eq!(peer["residual_only"], true);
+            assert_eq!(peer["endpoint"]["timeout_ms"], s.timeout_ms);
+            assert_eq!(peer["endpoint"]["startup_timeout_ms"], 600_000);
             let pin = &peer["endpoint"]["link"];
             let file = Path::new(pin["file"].as_str().unwrap());
             assert_eq!(pin["sha256"], file_digest(file).unwrap());
             let link: Value = state::load(file).unwrap();
             assert_eq!(link["protocol"], "moenet-prefill/2");
+            assert_eq!(link["timeout_ms"], s.timeout_ms);
+            assert!(link.get("startup_timeout_ms").is_none());
             let assignment = link["assignment"].as_str().unwrap();
             assert_eq!(link["plan_sha256"], crypto::text(crypto::sha(assignment.as_bytes())));
             let owner = json!({"family":"flash","engine":v["engine"],"model":v["serve"]["plan"]["shards"],"available_mib":8192,
@@ -166,4 +196,97 @@ fn helper_lists_reserve_their_real_flash_ordinal() {
     assert_eq!(open(&dir, &v).unwrap().local_minimum().unwrap(), 0);
     v["serve"]["plan"]["stages"][0]["helpers"][0]["blocks"] = json!({"3":[1],"12":[5]});
     assert_eq!(open(&dir, &v).unwrap().local_minimum().unwrap(), 8);
+}
+
+#[tokio::test]
+async fn explicit_format_overrides_split_defaults_for_fixed_and_negotiated_links() {
+    let dir = Folder::new();
+    let state_dir = state::folder(&dir.0);
+    platform::private_dir(&state_dir).unwrap();
+    let pair = json!({"prompt":"float32","answer":"int8"});
+    state::save(&state_dir.join("links.json"), &json!({"internet_formats":pair,"local_formats":pair})).unwrap();
+    let mut s = open(&dir, &fixture()).unwrap();
+    for (network, class, local) in [("wan", Class::Internet, false), ("lan", Class::Local, true)] {
+        s.network = Some(network.into());
+        s.link_format = None;
+        let reply = json!({"agreed":true,"class":class,"formats":pair});
+        assert!(way(&dir.0, &s, "peer", &[]).await.is_err());
+        assert!(Way::read(&reply, None).is_err());
+        for format in [Format::Float32, Format::Int8] {
+            s.link_format = Some(format);
+            let want = Way { local, format };
+            assert_eq!(way(&dir.0, &s, "peer", &[]).await.unwrap(), want);
+            assert_eq!(Way::read(&reply, s.link_format).unwrap(), Some(want));
+            assert_eq!(Way::read(&json!({"agreed":false}), s.link_format).unwrap(), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_local_and_internet_workers_share_exact_attention_without_changing_link_formats() {
+    let dir = Folder::new();
+    for family in [Family::Nano, Family::Flash] {
+        let mut v = fixture();
+        v["network"] = Value::Null;
+        v["timeout_ms"] = 30_000.into();
+        let flash = family == Family::Flash;
+        if !flash {
+            v["serve"]["plan"]["family"] = "nano".into();
+            v["serve"]["plan"]["shards"].as_array_mut().unwrap().truncate(1);
+            v["serve"]["plan"]["stages"][0]["end"] = 40.into();
+            v["serve"]["draft"]["dflash2"] = v["serve"]["draft"]["checkpoint"].clone();
+        }
+        let s = open(&dir, &v).unwrap();
+        let n = family.routed().len();
+        let remote: Offer = serde_json::from_value(json!({"family":offer::family::name(family),
+            "engine_sha256":s.engine.sha256,"session":2,"flash_remote":flash.then_some(1),
+            "model_sha256":s.target().unwrap(),"product":"test","budget_mib":20000,"capacity":131072,
+            "paths":["auto"],"reach":vec![vec![n;n];6],"attention":if flash {"exact"} else {"precise"}}))
+        .unwrap();
+        let remote = remote.check().unwrap();
+        let all = [("a", Class::Local), ("b", Class::Internet)].map(|(id, class)| {
+            let reply = json!({"agreed":true,"class":class,"formats":class::Rules::default().formats(class)});
+            Candidate {
+                id: id.repeat(32),
+                fingerprint: id.repeat(64),
+                offer: remote.clone(),
+                way: Way::read(&reply, s.link_format).unwrap().unwrap(),
+                link: Link { rtt_ms: 42., up_mbps: 265., down_mbps: 265. },
+            }
+        });
+        let (first, cut, end) = if flash { (3, 27, 50) } else { (4, 17, 38) };
+        let ranges = vec![plan::Range { worker: 0, first, end: cut }, plan::Range { worker: 1, first: cut, end }];
+        let mut chosen = Chosen {
+            all: all.into(),
+            local_ends: vec![n; n],
+            plan: plan::Plan { ranges, round_ms: 0., batch_ms: 0. },
+            best: if flash { s.attention().await.unwrap() } else { Some(Ok(())) },
+            doubted: vec![],
+        };
+        assert_eq!(chosen.attention().0, Attention::Exact);
+        let config: Value = state::load(&write(&dir.0, &s, &chosen, &report::session().unwrap()).unwrap()).unwrap();
+        assert_eq!(config["attention"], "exact");
+        for (i, network, format) in [(0, "lan", Format::Float32), (1, "wan", Format::Int8)] {
+            let peer = &config["remote"][i];
+            assert_eq!(peer["network"], network);
+            assert_eq!(peer["endpoint"]["timeout_ms"], 30_000);
+            let file = Path::new(peer["endpoint"]["link"]["file"].as_str().unwrap());
+            let link: Value = state::load(file).unwrap();
+            let a: Assignment = serde_json::from_str(link["assignment"].as_str().unwrap()).unwrap();
+            assert_eq!(a.network, network);
+            assert_eq!(a.attention, Attention::Exact);
+            assert_eq!(a.readouts, !flash);
+            assert_eq!(a.link_format, flash.then_some(format));
+            if flash {
+                assert_eq!(peer["link_format"], json!(format));
+                assert_eq!(peer["endpoint"]["startup_timeout_ms"], 600_000);
+            } else {
+                assert!(peer.get("link_format").is_none());
+                assert!(peer["endpoint"].get("startup_timeout_ms").is_none());
+            }
+        }
+        // A Nano chain with only 32-bit links can still select precise.
+        chosen.all[1].way.format = Format::Float32;
+        assert_eq!(chosen.attention().0, if flash { Attention::Exact } else { Attention::Precise });
+    }
 }
