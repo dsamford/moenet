@@ -1,6 +1,6 @@
 //! What a worker's owner allows, and how a coordinator's request becomes the
 //! engine's start file. Only the owner names programs, files and cards.
-use crate::{crypto, report, selftest::Subject, session_rules, state, wire::LIMITS, Result};
+use crate::{crypto, report, selftest::Subject, session_rules, speed, state, wire::LIMITS, Result};
 use moenet_reference::Family;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -13,7 +13,7 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 /// What the engine keeps free on every card.
-const HEADROOM: u64 = 2 << 30;
+pub const HEADROOM: u64 = 2 << 30;
 const PROBE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -222,6 +222,9 @@ pub struct Allowed {
     /// "exact" keeps the faster attention kernels out.
     #[serde(default)]
     pub attention: Option<Attention>,
+    /// For cards without the owner's `layer_ms`.
+    #[serde(skip)]
+    pub known: speed::Known,
 }
 
 impl Allowed {
@@ -394,7 +397,11 @@ fn layer(block: usize) -> Option<usize> {
 
 impl Allowed {
     pub fn open(path: &Path) -> Result<Self> {
-        let a: Self = state::load(path)?;
+        state::load::<Self>(path)?.check()
+    }
+
+    pub fn check(self) -> Result<Self> {
+        let a = self;
         a.engine.check()?;
         a.model.check()?;
         a.layer_ms.map(Speed::check).transpose()?;
@@ -505,7 +512,7 @@ impl Allowed {
             all.push(card);
             let reach = self.reach(&stage, &contexts).await?;
             let budget_mib = stage["device"]["budget_mib"].as_u64().unwrap_or_default();
-            cards.push(Card { product: d.product.clone(), budget_mib, layer_ms: d.layer_ms.or(self.layer_ms), helpers: d.helpers.len(), reach });
+            cards.push(Card { product: d.product.clone(), budget_mib, layer_ms: self.known.speed(d, self.layer_ms), helpers: d.helpers.len(), reach });
         }
         let path = paths.iter().find(|p| *p != "direct").map_or("direct", String::as_str);
         let attention = attention(&all, path, self.attention()).unwrap_or_default();

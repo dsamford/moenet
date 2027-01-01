@@ -23,6 +23,7 @@ use std::{
 
 mod edge;
 mod queue;
+mod request;
 mod slots;
 #[cfg(test)]
 mod tests;

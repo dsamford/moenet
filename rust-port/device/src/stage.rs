@@ -49,6 +49,8 @@ mod resident;
 pub(crate) mod serve;
 #[path = "split.rs"]
 mod split;
+#[path = "timing.rs"]
+pub(crate) mod timing;
 #[allow(clippy::manual_is_multiple_of)]
 #[path = "../../upload_bounds.rs"]
 mod upload_bounds;

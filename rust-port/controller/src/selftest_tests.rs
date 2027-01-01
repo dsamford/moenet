@@ -24,7 +24,7 @@ fn every_kind_of_attention_is_tested() {
 
 #[test]
 fn planted_errors_are_found() {
-    let x = inputs();
+    let x = inputs(ROWS);
     let rms = (x.iter().map(|v| f64::from(v * v)).sum::<f64>() / x.len() as f64).sqrt();
     assert!((0.99..1.01).contains(&rms), "{rms}");
     // The blocks' change is a quarter of the input, as measured.

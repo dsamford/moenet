@@ -9,7 +9,7 @@ use crate::{
     offer::{self, Allowed, Assignment},
     report::{self, Counted, Outbox, Part, Reason, Running, Shared, Tested},
     rules::{pause, Digest},
-    selftest,
+    selftest, speed,
     server::{collect, message, ticker},
     share,
     state::{self, Credentials, Enrolment, Lock},
@@ -235,6 +235,11 @@ async fn sessions(w: &Work, notes: &mut Option<Notes>, mut stop: watch::Receiver
         Plan::Fixed(..) => Some(vec![]),
     };
     let Some(tested) = tested else { return Ok(()) };
+    if let Plan::Offer(a) = &w.plan {
+        if !speed::worker(&w.state, a, &stop).await? {
+            return Ok(());
+        }
+    }
     let mut failures = 0;
     loop {
         if *stop.borrow() {
@@ -477,7 +482,14 @@ async fn session(
                 let _running = share::running(&w.state);
                 let (running, part) = begin(w, asked.as_ref(), &notes.here.reports);
                 let log = part.clone();
-                let line = move |l: &str| report::lock(&log).line(l);
+                let mut learner = match (&w.plan, &asked) {
+                    (Plan::Offer(a), Some(asked)) => speed::Learner::new(&w.state, a, asked),
+                    _ => None,
+                };
+                let line = move |l: &str| {
+                    report::lock(&log).line(l);
+                    learner.iter_mut().for_each(|n| n.line(l));
+                };
                 let socket = Counted(io::join(r, out), part);
                 return Ok(End::Session(worker::run(&engine, socket, timing, grace, line).await, running));
             }

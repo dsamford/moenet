@@ -116,6 +116,8 @@ async function prefill(file) {
     process.stdout.write(Buffer.concat([h, answer(state, body)]));
   }
   console.error('segment_total,' + [batches, all, 1000 * batches, 0]);
+  // Two requests, as fast as the numbers in the tests' session files.
+  for (let i = 0; i < 2; i++) console.error(`segment_request,4:40:${600 * count(first, end)},512:9:${25600 * count(first, end)}`);
   appendFileSync('events', JSON.stringify({end: {first, batches, resets, tiles, controls}}) + '\n');
 }
 

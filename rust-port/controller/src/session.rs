@@ -11,6 +11,7 @@ use crate::{
     report::{self, Kernels, Own, Reason, Shared, Teller, Tested},
     rules::pause,
     selftest::{self, Subject},
+    speed,
     state, Final, Result,
 };
 use moenet_reference::{gguf::Gguf, weights::DType, Family};
@@ -40,7 +41,8 @@ struct Session {
     engine: File,
     /// The engine's own configuration for `serve`, without `remote`.
     serve: Value,
-    layer_ms: Speed,
+    /// The owner's number for every card without one. It isn't measured then.
+    layer_ms: Option<Speed>,
     /// Without it, each link uses what its two sides agreed on, see class.rs.
     /// "wan" makes all of them internet links, "lan" local ones.
     network: Option<String>,
@@ -61,6 +63,9 @@ struct Session {
     skip_selftest: bool,
     #[serde(skip)]
     tested: Option<Tested>,
+    /// Of each stage's card.
+    #[serde(skip)]
+    speeds: Vec<Speed>,
 }
 
 const FAMILY: &str = "nano";
@@ -91,7 +96,7 @@ impl Session {
             // The engine and the workers' links have to agree on it.
             s.serve["draft"]["strategy"] = name.into();
         }
-        s.layer_ms.check()?;
+        s.layer_ms.map(Speed::check).transpose()?;
         offer::check_timeout(s.timeout_ms)?;
         for id in &s.required {
             crypto::parse_code(id)?;
@@ -201,7 +206,7 @@ impl Session {
             let place = Place::Coordinator { front: i == 0, tail: i + 1 == self.stages().len() };
             let mut all = offer::reach(&self.engine.file, Path::new(model), stage.clone(), &[self.capacity()?], self.rows(), place).await?;
             let ends = all.pop().ok_or("no answer from the engine")?;
-            cards.push(Card { ends, speed: self.layer_ms });
+            cards.push(Card { ends, speed: *self.speeds.get(i).ok_or("a card without a speed")? });
         }
         Ok(cards)
     }
@@ -533,6 +538,10 @@ pub async fn run(folder: PathBuf, path: &Path, stop: watch::Receiver<bool>) -> R
     if s.tested.is_none() {
         return Ok(());
     }
+    let Some(speeds) = speed::coordinator(&folder, (&s.engine, &model), s.stages(), s.attention, (s.layer_ms, s.skip_selftest), &stop).await? else {
+        return Ok(());
+    };
+    s.speeds = speeds;
     let mut last = None;
     let result = engines(&folder, &s, stop, &mut last).await;
     if let Some(session) = last {
@@ -921,7 +930,7 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
             let ends = c.offer.ends(capacity).filter(|_| !out).unwrap_or_default();
             let card = |(i, card): (usize, &offer::Card)| {
                 let ends = ends.get(i).map(|e| e.to_vec()).unwrap_or_default();
-                Card { ends, speed: card.layer_ms.unwrap_or(s.layer_ms) }
+                Card { ends, speed: card.layer_ms.or(s.layer_ms).unwrap_or_else(|| speed::slowest(&s.speeds)) }
             };
             Remote { cards: c.offer.cards.iter().enumerate().map(card).collect(), link: c.link, way: c.way, required }
         });

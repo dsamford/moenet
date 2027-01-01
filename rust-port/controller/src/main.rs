@@ -13,6 +13,7 @@ mod former;
 #[cfg(any(windows, test))]
 mod framed;
 mod limit;
+mod inventory;
 mod link;
 mod modules;
 mod offer;
@@ -34,6 +35,7 @@ mod share;
 mod share_rules;
 mod share_files;
 mod session;
+mod speed;
 #[path = "../../session_bounds.rs"]
 mod session_rules;
 mod state;
@@ -83,6 +85,8 @@ On a worker:
     both with [--share DIR --share-model MODEL [--share-parts PARTS] [--share-max-mbps N] [--share-during-sessions yes]]
     which lets the coordinator's owner fetch these files while this program runs
   moenet-net selftest --state DIR --offer OFFER.json   (`work` does it by itself)
+  moenet-net cards --engine FILE [--model FILE --write OFFER.json]
+    lists this computer's cards, and writes a file for --offer with all of them
 On either side:
   moenet-net fetch --state DIR --model MODEL --to DIR [--parts PARTS] [--during-sessions yes] [--verify yes]
     gets model files from the coordinator. On the coordinator add --worker CODE
@@ -298,6 +302,16 @@ async fn run(args: Vec<String>) -> Result<()> {
                 once: f.yes("once"),
             };
             client::work(w, stopping()).await
+        }
+        "cards" => {
+            let mut f = Flags::parse(rest, &["engine", "model", "write"])?;
+            let to = match (f.path("model"), f.path("write")) {
+                (Ok(model), Ok(to)) => Some((model, to)),
+                (Err(_), Err(_)) => None,
+                _ => return Err(format!("--model and --write belong together\n{USAGE}").into()),
+            };
+            println!("{}", inventory::run(&f.path("engine")?, to).await?);
+            Ok(())
         }
         "selftest" => {
             let mut f = Flags::parse(rest, &["state", "offer"])?;
