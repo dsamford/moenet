@@ -1,7 +1,7 @@
 //! Choice between the CUDA kernels that take several heads, state rows or
 //! positions per warp and the one-vector kernels they replace. Both write the
-//! same bits. Unset, SM89 takes them, except attention and packing of a single
-//! row, where they were slower. `MOENET_CUDA_KERNELS` is `all`, `off` or a
+//! same bits. Unset, SM89 takes each of them from the row count on at which it
+//! was faster. `MOENET_CUDA_KERNELS` is `all`, `off` or a
 //! comma-separated subset for every card, read once per process.
 use std::sync::OnceLock;
 
@@ -52,7 +52,15 @@ pub(super) fn initialize() -> Result<(), String> {
 
 /// The measured choice. The RTX 4090 is the only card timed so far.
 fn measured(bit: u8, rows: u32, capability: (i32, i32)) -> bool {
-    capability == (8, 9) && (rows > 1 || bit & (ATTENTION | PACK) == 0)
+    // First row count at which the kernel was faster in the traces.
+    let from = match bit {
+        PACK => 1,
+        ATTENTION | RECURRENT => 4,
+        DENSE => 17,
+        ROUTER => 32,
+        _ => return false,
+    };
+    capability == (8, 9) && rows >= from
 }
 
 pub(crate) fn selected(bit: u8, rows: u32, capability: (i32, i32)) -> bool {
@@ -78,12 +86,20 @@ mod tests {
     #[test]
     fn automatic_choice_is_the_measured_one() {
         for (_, bit) in NAMES {
-            assert!(measured(bit, 4, (8, 9)));
-            assert!(!measured(bit, 4, (12, 0)));
+            assert!(measured(bit, 32, (8, 9)));
+            assert!(!measured(bit, 32, (12, 0)));
         }
-        assert!(!measured(ATTENTION, 1, (8, 9)));
-        assert!(!measured(PACK, 1, (8, 9)));
-        assert!(measured(RECURRENT, 1, (8, 9)));
+        let at = |rows| {
+            NAMES
+                .iter()
+                .filter(|(_, bit)| measured(*bit, rows, (8, 9)))
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(at(1), ["pack"]);
+        assert_eq!(at(4), ["attention", "recurrent", "pack"]);
+        assert_eq!(at(16), at(4));
+        assert_eq!(at(17), ["attention", "recurrent", "dense", "pack"]);
     }
     #[test]
     fn selection_is_explicit() {

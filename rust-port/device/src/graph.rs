@@ -535,7 +535,7 @@ impl Engine {
                 #[cfg(feature = "cuda")]
                 if matches!(&self.gpu, Gpu::Cuda(_)) {
                     let (name, tile) =
-                        if jobs >= 32 && self.wide(crate::cuda::kernels::ROUTER, jobs) {
+                        if jobs >= 32 && self.wide(crate::cuda::kernels::ROUTER, rows) {
                             ("router_project_eight", 8)
                         } else {
                             ("router_project", 4)
