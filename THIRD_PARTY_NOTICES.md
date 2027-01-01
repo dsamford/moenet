@@ -42,6 +42,10 @@ The 8-bit products in `runtime/backend/metal/tensor.metal` follow the structure 
 MIT-licensed kernels: [Strata](https://github.com/Niko1221/Strata) keeps the recurrent state in registers and reads the inputs through local memory, and
 [Basalt](https://github.com/jesdga95/basalt) takes all products of a row from the state before it.
 
+## rustls-pure
+
+`rust-port/tls/src/exchange.rs` and `record.rs` are cut down from [rustls-pure 0.15.6](https://docs.rs/crate/rustls-pure/0.15.6), Copyright (c) 2025 Furnace Contributors, licensed under the [MIT License](rust-port/tls/LICENSE-rustls-pure).
+
 ## Prebuilt runtime packages
 
 The Windows and Linux downloads contain modified llama.cpp and GGML binaries built for this trial, the [Node.js v22.23.2 distribution](https://nodejs.org/dist/v22.23.2/) and a copy of each upstream notice. The Windows download uses the GGML Vulkan backend from [llama.cpp b13735](https://github.com/ggml-org/llama.cpp/releases/tag/b13735) and includes the [MSYS2 UCRT64 OpenSSL package](https://repo.msys2.org/mingw/ucrt64/), version 4.1.1-3. The Linux server uses the host OpenSSL CLI to issue certificates.

@@ -161,6 +161,8 @@ impl Device {
         if len == 0 {
             return Err("empty CUDA peer transfer".into());
         }
+        self.submit()?;
+        src.submit()?;
         self.ctx.run(|api| {
             if !self.peer.link(api, &self.library, src)? {
                 return Ok(false);

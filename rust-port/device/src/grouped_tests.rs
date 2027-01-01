@@ -97,7 +97,6 @@ pub(super) fn engine(max_rows: usize) -> Result<Engine> {
         arena,
         dummy,
         s: plan.s,
-        #[cfg(feature = "qualification")]
         taps: None,
         ggml: false,
         dispatches: 0,

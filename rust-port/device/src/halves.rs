@@ -324,6 +324,8 @@ impl Twin {
         let before = a.dispatches + b.dispatches;
         for (i, layer) in layers.iter().enumerate() {
             lifetime::boundary()?;
+            #[cfg(feature = "qualification")]
+            checkpoint::planted_failure()?;
             let to = self.slots();
             #[cfg(feature = "qualification")]
             self.feed.mark();

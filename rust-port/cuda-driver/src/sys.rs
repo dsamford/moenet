@@ -3,6 +3,16 @@ use libloading::Library;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::OnceLock;
 
+#[cfg(feature = "bounds")]
+#[path = "bounds.rs"]
+mod bounds;
+#[cfg(feature = "bounds")]
+#[path = "guard.rs"]
+pub mod guard;
+#[cfg(all(test, feature = "bounds"))]
+#[path = "bounds_tests.rs"]
+mod bounds_tests;
+
 pub type Handle = *mut c_void;
 type Status = i32;
 
@@ -37,14 +47,23 @@ macro_rules! driver {
                 let lib=library()?;
                 // SAFETY: the listed signatures use the exact exported names and
                 // calling convention. The library guard outlives all calls.
-                unsafe {
-                    Ok(Self{
+                let driver = unsafe {
+                    Self{
                         $($name:*lib.get::<unsafe extern "system" fn($($param),*)->Status>(
                             stringify!($symbol).as_bytes()
                         ).map_err(|_|concat!("missing CUDA driver symbol ",stringify!($symbol)))?,)*
                         _module:lib,
-                    })
-                }
+                    }
+                };
+                #[cfg(feature = "bounds")]
+                let driver = if guard::armed() {
+                    let (mut driver, lib) = (driver, library()?);
+                    guard::wrap(&mut driver, &lib)?;
+                    driver
+                } else {
+                    driver
+                };
+                Ok(driver)
             }
         }
     };

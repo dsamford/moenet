@@ -1,0 +1,1024 @@
+//! One loaded target with its drafter, and the single loop that reads a
+//! prompt and generates from it. `generate` answers one request with it and
+//! exits, `serve` answers many. A later request continues from a saved tile
+//! boundary of the sequence on the cards, or starts from an empty history. In
+//! both cases it runs the same tiles as a new process, so an answer never
+//! depends on earlier requests.
+use super::*;
+use crate::{topology, Plan, VOCAB};
+use line::{Line, Point};
+use moenet_reference::prefill::CoordinatorBatch;
+use moenet_reference::{readout, tokenizer::Tokenizer};
+use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
+#[path = "limited.rs"]
+pub(crate) mod limited;
+#[path = "line.rs"]
+mod line;
+#[path = "remote.rs"]
+pub(crate) mod remote;
+#[path = "sampling.rs"]
+pub(crate) mod sampling;
+#[path = "target_prefill.rs"]
+mod target_prefill;
+
+/// Limits the tokens of one answer, for example to a grammar. The object
+/// belongs to one request. It sees only tokens of the answer, in order.
+pub(crate) trait Rule {
+    /// How many of the drafter's guesses to verify, from the first one.
+    fn keep(&mut self, guesses: &[u32]) -> Result<usize>;
+    /// Confirm or replace the free choice for one row. `position` is the
+    /// absolute position of the chosen token, as in `sampling::Options`.
+    /// `scores` copies the complete row of scores from the card.
+    fn choose(
+        &mut self,
+        picked: u32,
+        position: usize,
+        scores: &mut dyn FnMut() -> Result<Vec<u8>>,
+    ) -> Result<u32>;
+    /// A token became part of the answer.
+    fn accept(&mut self, token: u32) -> Result<()>;
+}
+/// A rule's own error ends one answer. An error of the card while the rule
+/// reads scores is a fault of the worker.
+pub(crate) struct Checked<'a> {
+    rule: &'a mut dyn Rule,
+    failed: Option<String>,
+}
+impl<'a> Checked<'a> {
+    pub(crate) fn new(rule: &'a mut dyn Rule) -> Self {
+        Self { rule, failed: None }
+    }
+    fn note<T>(&mut self, result: Result<T>) -> Option<T> {
+        result.map_err(|e| self.failed = Some(e)).ok()
+    }
+    /// The checked token, or None after an error of the rule.
+    fn choose(
+        &mut self,
+        picked: u32,
+        position: usize,
+        mut scores: impl FnMut() -> Result<Vec<u8>>,
+    ) -> Result<Option<u32>> {
+        let mut fault = None;
+        let chosen = self.rule.choose(picked, position, &mut || {
+            scores().inspect_err(|e| fault = Some(e.clone()))
+        });
+        if let Some(e) = fault {
+            return Err(e);
+        }
+        let chosen = chosen.and_then(|id| {
+            if id as usize >= VOCAB {
+                return Err("rule chose no token of the vocabulary".into());
+            }
+            Ok(id)
+        });
+        Ok(self.note(chosen))
+    }
+}
+
+/// Receives an answer while it grows.
+pub(crate) trait Sink {
+    /// New tokens of the answer, at least one. False ends the answer.
+    fn tokens(&mut self, new: &[u32]) -> bool;
+    /// Asked between tiles and rounds only, where the cards are idle.
+    fn cancelled(&mut self) -> bool;
+}
+/// For a caller that reads the whole answer at the end.
+pub(crate) struct Quiet;
+impl Sink for Quiet {
+    fn tokens(&mut self, _: &[u32]) -> bool {
+        true
+    }
+    fn cancelled(&mut self) -> bool {
+        false
+    }
+}
+
+pub(crate) struct Turn<'a> {
+    pub(crate) prompt: &'a [u32],
+    pub(crate) cap: usize,
+    pub(crate) sampling: Option<sampling::Options>,
+    pub(crate) rule: Option<Checked<'a>>,
+    /// Hash the scores of every checkpoint and of every kept token.
+    pub(crate) audit: bool,
+    /// Where the newest message begins. A state is then saved before it and at
+    /// the end of the prompt. None saves nothing.
+    pub(crate) newest: Option<usize>,
+    pub(crate) cuts: Cuts<'a>,
+    /// Start of all reported times.
+    pub(crate) clock: Instant,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    Eog,
+    Cap,
+    /// The sink had enough.
+    Sink,
+    Cancelled,
+    /// The rule could not go on. Its own message.
+    Rule(String),
+}
+pub(crate) struct Answer {
+    pub(crate) tokens: Vec<u32>,
+    pub(crate) stop: Stop,
+    /// Prompt rows that were not read again.
+    pub(crate) reused: usize,
+    /// Rows in the target's history at the end.
+    pub(crate) end: usize,
+    pub(crate) prefilled: Duration,
+    pub(crate) decoded: Duration,
+    /// Position, rows, start and duration of each serial tile.
+    pub(crate) tiles: Option<Vec<(usize, usize, u128, u128)>>,
+    pub(crate) prefixes: Vec<(usize, u32, String)>,
+    pub(crate) decode_logits: String,
+}
+
+/// What the plan decides before anything is loaded.
+pub(crate) struct Setup {
+    pub(crate) plan: Plan,
+    pub(crate) remote: Vec<remote::Peer>,
+    pub(crate) draft: Option<draft::speculate::Options>,
+    pub(crate) pipeline: Option<u32>,
+    /// Longest expected prompt, for the automatic tile.
+    pub(crate) longest: usize,
+    /// Host bytes for saved states.
+    pub(crate) state_bytes: usize,
+    /// More than one answer, of any length.
+    pub(crate) many: bool,
+}
+
+struct Head {
+    matrix: Matrix,
+    read: Vec<f32>,
+    norm: Vec<f32>,
+    eps: f32,
+}
+impl Head {
+    fn readout(&self, rows: &[f32]) -> Result<Vec<f32>> {
+        readout(rows, &self.read, &self.norm, self.eps)
+    }
+}
+
+pub(crate) struct Loaded {
+    pub(crate) capacity: usize,
+    pub(crate) automatic: bool,
+    policy: target_prefill::Prompt,
+    pub(crate) estimates: Vec<u64>,
+    stages: Vec<Segment>,
+    draft: Option<draft::speculate::Coordinator>,
+    embedding: moenet_reference::weights::Weight,
+    head: Head,
+    eog: Vec<u32>,
+    stride: usize,
+    tile: usize,
+    overlapped: bool,
+    x: Vec<f32>,
+    line: Line,
+    links: remote::Links,
+}
+
+pub(crate) fn option(name: &str) -> Result<Option<String>> {
+    std::env::var_os(name)
+        .map(|s| s.into_string().map_err(|_| format!("invalid {name}")))
+        .transpose()
+}
+
+/// A target that ends early, for tests of the program on a slow device. Its
+/// text has no meaning.
+pub(crate) fn shortened() -> bool {
+    cfg!(feature = "qualification") && std::env::var_os("MOENET_TEST_SHORT_TARGET").is_some()
+}
+
+fn greedy(logits: &[u8]) -> Result<u32> {
+    if logits.len() != VOCAB * 4 {
+        return Err("incomplete target logits".into());
+    }
+    let mut best = f32::NEG_INFINITY;
+    let mut id = 0u32;
+    for (j, word) in logits.chunks_exact(4).enumerate() {
+        let z = f32::from_le_bytes(word.try_into().unwrap());
+        if !z.is_finite() {
+            return Err("nonfinite target logit".into());
+        }
+        if z > best {
+            best = z;
+            id = j as u32;
+        }
+    }
+    Ok(id)
+}
+
+/// Bytes of every stage on its owner and helpers, checked against their
+/// budgets. The last owner also holds the vocabulary head.
+fn price(
+    stages: &[Stage],
+    family: Family,
+    files: &[Gguf],
+    limits: Limits,
+    head: u64,
+) -> Result<Vec<Vec<u64>>> {
+    let mut estimates = Vec::new();
+    for (i, s) in stages.iter().enumerate() {
+        let mut bytes = footprint(s, family, files, limits)?;
+        if i + 1 == stages.len() {
+            bytes[0] = bytes[0]
+                .checked_add(head)
+                .ok_or("target head budget overflow")?;
+        }
+        if bytes[0] > s.device.budget()? {
+            return Err(format!(
+                "target including vocabulary requires {} bytes on stage {i}",
+                bytes[0]
+            ));
+        }
+        estimates.push(bytes);
+    }
+    Ok(estimates)
+}
+
+pub(crate) fn family(plan: &Plan) -> Result<Family> {
+    match plan.family.as_str() {
+        "nano" => Ok(Family::Nano),
+        "flash" => Ok(Family::Flash),
+        _ => Err("unsupported target".into()),
+    }
+}
+
+/// Tokens that end a message, and the fewest rows between two cuts.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Cuts<'a> {
+    pub(crate) ends: &'a [u32],
+    pub(crate) least: usize,
+}
+/// Where the tiles of a prompt end, from a boundary on. A tile also ends with
+/// a message, so that the next turn can continue there. Each boundary follows
+/// from the tokens before it alone: a prompt and its continuation share them.
+fn bounds(prompt: &[u32], from: usize, tile: usize, cuts: Cuts) -> Vec<usize> {
+    let (mut at, mut bounds) = (from, vec![]);
+    while at < prompt.len() {
+        let most = (at + tile).min(prompt.len());
+        let mut ends = at + cuts.least.max(1)..=most;
+        at = ends
+            .find(|&e| cuts.ends.contains(&prompt[e - 1]))
+            .unwrap_or(most);
+        bounds.push(at);
+    }
+    bounds
+}
+/// Whether a longer prompt would also have the last boundary.
+fn lasting(prompt: &[u32], start: usize, tile: usize, cuts: Cuts) -> bool {
+    let rows = prompt.len() - start;
+    rows == tile || rows >= cuts.least && prompt.last().is_some_and(|t| cuts.ends.contains(t))
+}
+/// Boundaries of a prompt to save: the last one before its newest message, and
+/// the last one that leaves a row for the first decision.
+fn marks(bounds: &[usize], total: usize, newest: usize) -> Vec<usize> {
+    let last = total.saturating_sub(1);
+    let before = |most: usize| bounds.iter().copied().rfind(|&n| n <= most);
+    let mut marks: Vec<_> = before(newest.min(last))
+        .into_iter()
+        .chain(before(last))
+        .collect();
+    marks.dedup();
+    marks
+}
+
+impl Loaded {
+    /// Load once. `files` are the plan's own shards, already authenticated.
+    pub(crate) fn open(setup: Setup, mut files: Vec<Gguf>, tok: &Tokenizer) -> Result<Self> {
+        let Setup {
+            plan: mut p,
+            remote,
+            mut draft,
+            pipeline,
+            longest,
+            state_bytes,
+            many,
+        } = setup;
+        let family = family(&p)?;
+        if p.input.is_some() || (p.tile != 0 && p.tile < 8) || !p.logits {
+            return Err("generation requires a complete target, logits and an 8+ row tile".into());
+        }
+        let setting = option("MOENET_COORDINATOR_ROWS")?;
+        let local = target_prefill::Local::policy(
+            family,
+            remote.is_empty() && pipeline.is_none() && setting.is_none(),
+            &p.stages,
+            draft.as_ref().map(|d| d.backend()),
+        );
+        if p.tile >= 512 && draft.is_some() && local == target_prefill::Local::Frame {
+            return Err(
+                "512+ prompt rows with a draft require local Nano without a pipeline".into(),
+            );
+        }
+        let cfg = family.config();
+        let capacity = p.capacity;
+        let limits = |rows| Limits {
+            capacity,
+            max_rows: rows,
+            max_rollback: 7,
+            max_bytes: u64::MAX,
+        };
+        let head_bytes = device_bytes(
+            load::global_kind(&files, "output.weight")?,
+            load::global_bytes(&files, "output.weight", [cfg.width, VOCAB, 1])?,
+        );
+        let automatic = p.tile == 0;
+        let shared = match &draft {
+            Some(d) if (automatic && local != target_prefill::Local::Frame) || p.tile >= 512 => {
+                d.room(&p.stages)?
+            }
+            _ => None,
+        };
+        if automatic {
+            if local == target_prefill::Local::Cuda {
+                for stage in &mut p.stages {
+                    stage.limit_cuda_prefill()?;
+                }
+            }
+            let mut admit = |rows| -> Result<()> {
+                let target = price(&p.stages, family, &files, limits(rows), head_bytes)?;
+                if let Some(d) = &mut draft {
+                    if let Some(room) = shared {
+                        d.beside(&p.stages, &target, room)?;
+                    }
+                    d.fits(family, &files, p.capacity, rows as u32)?;
+                }
+                Ok(())
+            };
+            p.tile = target_prefill::choose(local.ceiling(longest), |rows| {
+                admit(rows)
+                    .inspect_err(|e| eprintln!("prompt_rows_refused,{rows},{e}"))
+                    .is_ok()
+            });
+            if local != target_prefill::Local::Frame && p.tile == 16 {
+                admit(16)?;
+            }
+            eprintln!("prompt_rows,{},automatic", p.tile);
+        }
+        let policy = target_prefill::Prompt::new(family, p.tile, pipeline, setting.as_deref())?;
+        // 1: a card takes its next tile once its last one has left. 2: both wait
+        // on the card, so that it never stands still. The bits are the same.
+        let overlapped = match option("MOENET_LOCAL_OVERLAP")?.as_deref() {
+            None | Some("0") => false,
+            Some("1" | "2") if policy.width == policy.frame => true,
+            Some("1" | "2") => return Err("overlapped prefill has no wider coordinator".into()),
+            _ => return Err("invalid MOENET_LOCAL_OVERLAP".into()),
+        };
+        if shortened() {
+            p.logits = false;
+            p.shards.truncate(1);
+        }
+        topology(&p, family)?;
+        remote::place(&mut p, family, &remote)?;
+        let limits = limits(policy.width as usize);
+        for (name, k, n) in [
+            ("token_embd.weight", cfg.width, VOCAB),
+            ("hc_head_read.weight", cfg.streams, 1),
+            ("output_norm.weight", cfg.width, 1),
+        ] {
+            load::global_bytes(&files, name, [k, n, 1])?;
+        }
+        let estimates = price(&p.stages, family, &files, limits, head_bytes)?;
+        if let Some(d) = &mut draft {
+            // Also for a width from the user: refuse before the target loads.
+            if !automatic {
+                if let Some(room) = shared {
+                    d.beside(&p.stages, &estimates, room)?;
+                }
+            }
+            d.fits(family, &files, p.capacity, policy.width)?;
+        }
+        let estimates: Vec<_> = estimates.iter().map(|bytes| bytes[0]).collect();
+        eprintln!("generation_allocations,{estimates:?}");
+        let embedding = load::global(&mut files, "token_embd.weight", 4 << 30)?;
+        let read = load::global(&mut files, "hc_head_read.weight", 1 << 20)?.floats()?;
+        let norm = load::global(&mut files, "output_norm.weight", 1 << 20)?.floats()?;
+        let head = load::global(&mut files, "output.weight", 4 << 30)?;
+        let (kind, head_rows) = device_rows(&head)?;
+        let shape = Shape {
+            name: "output.weight",
+            k: cfg.width,
+            n: VOCAB,
+            m: 1,
+            linear: true,
+        };
+        if head.encoded().len()
+            != moenet_reference::weights::row_bytes(head.kind(), cfg.width)? * VOCAB
+            || limits.max_rows * 10 * cfg.expert_width < VOCAB
+        {
+            return Err("invalid target head".into());
+        }
+        let mut stages = vec![];
+        let mut used = BTreeSet::new();
+        for s in &p.stages {
+            stages.push(Segment::new(
+                s,
+                family,
+                &mut files,
+                limits,
+                p.stages.len() > 1 || !s.helpers.is_empty(),
+                &mut used,
+            )?);
+        }
+        let last = &mut stages.last_mut().unwrap().ctx;
+        let matrix = last.upload(&shape, kind, &head_rows, None)?;
+        Segment::connect(&mut stages)?;
+        let width = policy.width;
+        let draft = draft
+            .map(|o| {
+                draft::speculate::Coordinator::open(
+                    o,
+                    family,
+                    &mut files,
+                    &mut stages,
+                    &matrix,
+                    capacity,
+                    width,
+                )
+            })
+            .transpose()?;
+        let known = (!many).then_some(p.tokens.len());
+        let links = remote::Links::open(&p, &mut stages, remote, policy.depth, known)?;
+        let stride = cfg.width * cfg.streams;
+        Ok(Self {
+            capacity,
+            automatic,
+            policy,
+            estimates,
+            stages,
+            draft,
+            embedding,
+            head: Head {
+                matrix,
+                read,
+                norm,
+                eps: cfg.rms_eps,
+            },
+            eog: tok.eog().to_vec(),
+            stride,
+            tile: limits.max_rows,
+            overlapped,
+            x: vec![0f32; stride * limits.max_rows],
+            line: Line::new(state_bytes),
+            links,
+        })
+    }
+
+    /// Frame rows, coordinator rows and pipeline depth.
+    pub(crate) fn rows(&self) -> [u32; 3] {
+        [self.policy.frame, self.policy.width, self.policy.depth]
+    }
+    pub(crate) fn draft_report(&self) -> Option<serde_json::Value> {
+        self.draft.as_ref().map(|c| c.report())
+    }
+    pub(crate) fn close(&mut self) -> Result<Vec<serde_json::Value>> {
+        let exchanges = remote::close(&mut self.stages)?;
+        for stage in &self.stages {
+            stage.audit()?;
+        }
+        Ok(exchanges)
+    }
+
+    /// Answer one request. After an error the sequence on the cards counts as
+    /// unknown, and the next answer begins with an empty history.
+    pub(crate) fn answer(&mut self, turn: Turn, sink: &mut dyn Sink) -> Result<Answer> {
+        if !crate::device_bounds::generation_fits(turn.prompt.len(), turn.cap, self.capacity) {
+            return Err("reserve the complete generation window".into());
+        }
+        if turn.prompt.iter().any(|&id| id as usize >= VOCAB) {
+            return Err("prompt ID outside the vocabulary".into());
+        }
+        // Nothing counts as known while tiles run. An early return or an
+        // unwinding panic leaves the empty line.
+        let line = self.line.take();
+        if !self.links.ready(&mut self.stages, || sink.cancelled())? {
+            return Ok(Answer {
+                tokens: vec![],
+                stop: Stop::Cancelled,
+                reused: 0,
+                end: 0,
+                prefilled: Duration::ZERO,
+                decoded: turn.clock.elapsed(),
+                tiles: None,
+                prefixes: vec![],
+                decode_logits: String::new(),
+            });
+        }
+        match self.attempt(turn, line, sink) {
+            Ok((answer, line)) => {
+                self.line = line;
+                Ok(answer)
+            }
+            Err(e) => {
+                remote::Links::drop_all(&mut self.stages);
+                Err(e)
+            }
+        }
+    }
+
+    fn attempt(
+        &mut self,
+        turn: Turn,
+        mut line: Line,
+        sink: &mut dyn Sink,
+    ) -> Result<(Answer, Line)> {
+        let Turn {
+            prompt,
+            cap,
+            sampling,
+            mut rule,
+            audit,
+            newest,
+            cuts,
+            clock: start,
+        } = turn;
+        let Self {
+            policy,
+            stages,
+            draft,
+            embedding,
+            head,
+            eog,
+            stride,
+            tile,
+            overlapped,
+            x,
+            links,
+            ..
+        } = self;
+        let (stride, tile, total) = (*stride, *tile, prompt.len());
+        // An audit covers every prompt row.
+        let from = match if audit { None } else { line.find(prompt) } {
+            Some(point) => {
+                for (stage, saved) in stages.iter_mut().zip(&point.stages) {
+                    stage.restore(saved)?;
+                }
+                if let (Some(c), Some(saved)) = (draft.as_mut(), &point.draft) {
+                    c.restore(saved)?;
+                }
+                point.pos
+            }
+            None => {
+                for stage in stages.iter_mut() {
+                    stage.clear()?;
+                }
+                if let Some(c) = draft {
+                    c.reset()?;
+                }
+                0
+            }
+        };
+        line.cut(from);
+        if let Some(c) = draft {
+            c.listen(stages);
+        }
+        // The state of a remote interval stays with its worker, which cannot
+        // save it yet. Its prompts are read in full.
+        let newest = newest.filter(|_| links.is_empty());
+        let plain = links.is_empty() && !policy.framed();
+        let cuts = if plain { cuts } else { Cuts::default() };
+        let bounds = bounds(prompt, from, tile, cuts);
+        let marks = newest.map_or(vec![], |n| marks(&bounds, total, n));
+        let last = bounds.iter().rev().nth(1).copied().unwrap_or(from);
+        // A continued chat then reads only the last answer and what is new.
+        let mut keep_end = newest.is_some() && lasting(prompt, last, tile, cuts);
+        let mut pos = from;
+        let mut residual: Vec<f32> = vec![];
+        let mut logits = vec![];
+        let mut prefixes = Vec::new();
+        let mut tiles = None;
+        macro_rules! finish {
+            ($tokens:expr, $stop:expr, $prefilled:expr, $sha:expr) => {
+                return Ok((
+                    Answer {
+                        tokens: $tokens,
+                        stop: $stop,
+                        reused: from,
+                        end: pos,
+                        prefilled: $prefilled,
+                        decoded: start.elapsed(),
+                        tiles,
+                        prefixes,
+                        decode_logits: $sha,
+                    },
+                    line,
+                ))
+            };
+        }
+        // Wall time at each 8,192 positions shows how the rate changes with context.
+        let progress = |before: usize, after: usize| {
+            if before / 8192 != after / 8192 || after == total {
+                eprintln!("prefill_progress,{after},{}", start.elapsed().as_millis());
+            }
+        };
+        let mut evaluate = |tokens: &[u32],
+                            stages: &mut [Segment],
+                            pos: usize,
+                            batch: Option<&CoordinatorBatch>|
+         -> Result<Vec<f32>> {
+            for (&id, row) in tokens.iter().zip(x.chunks_exact_mut(stride)) {
+                spread(&embedding.row(0, id as usize)?, row);
+            }
+            let input = &x[..stride * tokens.len()];
+            match batch {
+                Some(batch) => target_prefill::wide(stages, input, batch),
+                None => Segment::pipeline(stages, pos, input),
+            }
+        };
+        // Index draws by the next token position. Prefix checks and discarded
+        // candidate rows cannot advance a random stream or affect a later pick.
+        let decide = |ctx: &mut Engine,
+                      rows: &[f32],
+                      at: usize,
+                      logits: &mut Vec<u8>,
+                      check: Option<(&mut Checked, &[u32])>| {
+            let v = head.readout(rows)?;
+            sampling::project(ctx, &head.matrix, &v, at, sampling, audit, logits, check)
+        };
+        let save = |line: &mut Line,
+                    stages: &mut [Segment],
+                    draft: &mut Option<draft::speculate::Coordinator>,
+                    pos: usize|
+         -> Result<()> {
+            line.add(Point {
+                pos,
+                stages: stages
+                    .iter_mut()
+                    .map(Segment::save)
+                    .collect::<Result<_>>()?,
+                draft: draft.as_mut().map(|c| c.save(pos)).transpose()?,
+            })
+        };
+        if *overlapped {
+            // Whole tiles keep the serial boundaries. The serial loop below takes
+            // the last rows. For DFlash2 these fill its window and it captures
+            // their features. MTP gets every earlier tile as it leaves the cards.
+            let end = match &draft {
+                Some(c) => {
+                    let window = c.window().unwrap_or(1);
+                    target_prefill::overlap_end(&bounds, total, window).unwrap_or(from)
+                }
+                None => total,
+            };
+            for stop in marks.iter().copied().filter(|&n| n < end).chain([end]) {
+                if stop == pos {
+                    continue;
+                }
+                for stage in stages.iter_mut() {
+                    stage.ctx.taps = None;
+                }
+                let begin = pos;
+                let mut ends = bounds.iter().copied().filter(|&n| n > begin && n <= stop);
+                let mut fed = pos;
+                let still = audit || draft.is_some();
+                let next = |mut input: Vec<f32>| {
+                    // No new tile after a cancel. The cards then run dry.
+                    if sink.cancelled() {
+                        return Ok(None);
+                    }
+                    let Some(to) = ends.next() else {
+                        return Ok(None);
+                    };
+                    let (at, chunk) = (fed, &prompt[fed..to]);
+                    fed = to;
+                    input.resize(stride * chunk.len(), 0.);
+                    for (&id, row) in chunk.iter().zip(input.chunks_exact_mut(stride)) {
+                        spread(&embedding.row(0, id as usize)?, row);
+                    }
+                    Ok(Some((at, input)))
+                };
+                let done = |stage: &mut Segment, at: usize, rows: Vec<f32>| {
+                    let n = rows.len() / stride;
+                    if at != pos {
+                        return Err("overlapped tiles left their order".into());
+                    }
+                    if audit {
+                        for end in target_prefill::checkpoints(None, pos, n, total) {
+                            let to = (end - pos) * stride;
+                            let row = &rows[to - stride..to];
+                            let id = decide(&mut stage.ctx, row, end, &mut logits, None)?[0];
+                            prefixes.push((end, id, format!("{:x}", Sha256::digest(&logits))));
+                        }
+                    }
+                    let chunk = &prompt[pos..pos + n];
+                    if let Some(c) = draft.as_mut().filter(|c| c.window().is_none()) {
+                        // The earlier stages may be one tile ahead. MTP reads only
+                        // the last one's output.
+                        let last = head.readout(&rows)?;
+                        c.commit(std::slice::from_mut(stage), chunk, last, 0, 0)?;
+                    }
+                    progress(pos, pos + n);
+                    line.rows.extend_from_slice(chunk);
+                    pos += n;
+                    Ok(std::mem::replace(&mut residual, rows))
+                };
+                if super::run_ahead() && Segment::has_boxes(stages) {
+                    Segment::overlap_ahead(stages, still, next, done)?;
+                } else {
+                    Segment::overlap(stages, next, done)?;
+                }
+                if pos < stop {
+                    finish!(vec![], Stop::Cancelled, start.elapsed(), String::new());
+                }
+                if marks.contains(&pos) {
+                    save(&mut line, stages, draft, pos)?;
+                }
+            }
+            if let Some(c) = draft.as_mut().filter(|c| c.window().is_some()) {
+                if pos > from {
+                    c.skip(stages, pos, total)?;
+                }
+            }
+        }
+        // Keep the per-tile wall clock opt-in. Record into memory and serialize
+        // only after decode, so a slow stderr reader cannot stall the GPU.
+        tiles = std::env::var_os("MOENET_GPU_TIMING")
+            .filter(|s| !s.is_empty())
+            .map(|_| Vec::with_capacity(bounds.len()));
+        let begin = pos;
+        for &to in bounds.iter().filter(|&&n| n > begin) {
+            let chunk = &prompt[pos..to];
+            if sink.cancelled() {
+                finish!(vec![], Stop::Cancelled, start.elapsed(), String::new());
+            }
+            if marks.contains(&pos) && !line.holds(pos) {
+                save(&mut line, stages, draft, pos)?;
+            }
+            let began = tiles.as_ref().map(|_| start.elapsed());
+            let batch = policy.batch(pos, chunk.len())?;
+            residual = evaluate(chunk, stages, pos, batch.as_ref())?;
+            if audit {
+                let ctx = &mut stages.last_mut().unwrap().ctx;
+                for at in target_prefill::checkpoints(batch.as_ref(), pos, chunk.len(), total) {
+                    let end = (at - pos) * stride;
+                    let row = &residual[end - stride..end];
+                    let id = decide(ctx, row, at, &mut logits, None)?[0];
+                    prefixes.push((at, id, format!("{:x}", Sha256::digest(&logits))));
+                }
+            }
+            if let Some(c) = draft.as_mut() {
+                if pos + chunk.len() != total {
+                    c.commit(stages, chunk, head.readout(&residual)?, 0, 0)?;
+                }
+            }
+            progress(pos, pos + chunk.len());
+            if let (Some(times), Some(at)) = (&mut tiles, began) {
+                times.push((
+                    pos,
+                    chunk.len(),
+                    at.as_nanos(),
+                    (start.elapsed() - at).as_nanos(),
+                ));
+            }
+            line.rows.extend_from_slice(chunk);
+            pos += chunk.len();
+        }
+        if audit
+            && (prefixes.len() != pos.div_ceil(64) || prefixes.last().map(|p| p.0) != Some(pos))
+        {
+            return Err("incomplete target prefix checkpoints".into());
+        }
+        let pending = match prefixes.last() {
+            Some(p) if rule.is_none() => p.1,
+            _ => decide(
+                &mut stages.last_mut().unwrap().ctx,
+                &residual[residual.len() - stride..],
+                pos,
+                &mut logits,
+                rule.as_mut().map(|r| (r, &[][..])),
+            )?[0],
+        };
+        let prefilled = start.elapsed();
+        let mut decode_logits = Sha256::new();
+        if audit {
+            decode_logits.update(&logits);
+        }
+        let failed = |rule: &mut Option<Checked>| rule.as_mut().and_then(|r| r.failed.take());
+        if let Some(r) = rule.as_mut().filter(|r| r.failed.is_none()) {
+            let taken = r.rule.accept(pending);
+            r.note(taken);
+        }
+        if let Some(e) = failed(&mut rule) {
+            finish!(vec![], Stop::Rule(e), prefilled, String::new());
+        }
+        let mut tokens = vec![pending];
+        let free = |stages: &[Segment]| {
+            let gpu = &stages.last().unwrap().ctx.gpu;
+            gpu.free_bytes().unwrap_or_default()
+        };
+        eprintln!(
+            "generation_progress,{pos},1,{},{}",
+            prefilled.as_millis(),
+            free(stages)
+        );
+        let mut input = &prompt[pos - residual.len() / stride..];
+        let mut kept = Vec::new();
+        let mut stop = None;
+        if eog.contains(&pending) {
+            stop = Some(Stop::Eog);
+        }
+        if !sink.tokens(&tokens) && stop.is_none() {
+            stop = Some(Stop::Sink);
+        }
+        while stop.is_none() && tokens.len() < cap {
+            if sink.cancelled() {
+                stop = Some(Stop::Cancelled);
+                break;
+            }
+            let anchor = *tokens.last().unwrap();
+            let mut batch = vec![anchor];
+            if let Some(c) = draft.as_mut() {
+                let last = head.readout(&residual)?;
+                let mut guesses = c.commit(stages, input, last, anchor, cap - tokens.len())?;
+                if let Some(r) = &mut rule {
+                    let keep = r.rule.keep(&guesses);
+                    guesses.truncate(r.note(keep).unwrap_or(0));
+                    if let Some(e) = failed(&mut rule) {
+                        stop = Some(Stop::Rule(e));
+                        break;
+                    }
+                }
+                batch.extend(guesses);
+            }
+            // Only now has the drafter read the whole prompt too.
+            if std::mem::take(&mut keep_end) {
+                save(&mut line, stages, draft, pos)?;
+            }
+            residual = evaluate(&batch, stages, pos, None)?;
+            let mut target = vec![];
+            let decisions = decide(
+                &mut stages.last_mut().unwrap().ctx,
+                &residual,
+                pos + 1,
+                &mut logits,
+                rule.as_mut().map(|r| (r, &batch[1..])),
+            )?;
+            if let Some(e) = failed(&mut rule) {
+                stop = Some(Stop::Rule(e));
+                break;
+            }
+            for (i, id) in decisions.into_iter().enumerate() {
+                target.push(id);
+                if audit {
+                    decode_logits.update(&logits[i * VOCAB * 4..(i + 1) * VOCAB * 4]);
+                }
+                if eog.contains(&id) {
+                    stop = Some(Stop::Eog);
+                }
+                if stop.is_some() || batch.get(i + 1) != Some(&id) {
+                    break;
+                }
+            }
+            let n = match draft.as_mut() {
+                Some(c) => c.verify(stages, &batch[1..], &target, pos)?,
+                None => 1,
+            };
+            if n != target.len() {
+                return Err("verification consumed an unconfirmed output".into());
+            }
+            kept.clear();
+            kept.extend_from_slice(&batch[..n]);
+            line.rows.extend_from_slice(&kept);
+            input = &kept;
+            residual.truncate(n * stride);
+            pos += n;
+            if let Some(r) = &mut rule {
+                let taken = target.iter().try_for_each(|&id| r.rule.accept(id));
+                r.note(taken);
+            }
+            let before = tokens.len();
+            tokens.extend_from_slice(&target);
+            if before / 128 != tokens.len() / 128 {
+                eprintln!(
+                    "generation_progress,{pos},{},{},{}",
+                    tokens.len(),
+                    start.elapsed().as_millis(),
+                    free(stages)
+                );
+            }
+            if let Some(e) = failed(&mut rule) {
+                stop = Some(Stop::Rule(e));
+            }
+            if !sink.tokens(&target) && stop.is_none() {
+                stop = Some(Stop::Sink);
+            }
+        }
+        let sha = format!("{:x}", decode_logits.finalize());
+        finish!(tokens, stop.unwrap_or(Stop::Cap), prefilled, sha)
+    }
+}
+
+/// Write an embedding to every stream of its residual row. The fixed width
+/// for three streams lets the compiler copy whole vectors.
+fn spread(row: &[f32], out: &mut [f32]) {
+    let streams = out.len() / row.len();
+    if streams == 3 {
+        for (v, dst) in row.iter().zip(out.as_chunks_mut::<3>().0) {
+            *dst = [*v; 3];
+        }
+    } else {
+        for (v, dst) in row.iter().zip(out.chunks_exact_mut(streams)) {
+            dst.fill(*v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audited_scores_need_every_token_and_no_nan() -> Result<()> {
+        let mut scores = vec![0u8; VOCAB * 4];
+        scores[20..24].copy_from_slice(&f32::MAX.to_le_bytes());
+        scores[48..52].copy_from_slice(&f32::MAX.to_le_bytes());
+        assert_eq!(greedy(&scores)?, 5);
+        assert!(greedy(&scores[..scores.len() - 4]).is_err());
+        scores[(VOCAB - 1) * 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(greedy(&scores).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn states_are_saved_at_tile_boundaries_that_leave_a_row() {
+        let marks = |total: usize, tile, newest| {
+            let prompt = vec![0; total];
+            super::marks(&bounds(&prompt, 0, tile, Cuts::default()), total, newest)
+        };
+        assert_eq!(marks(1000, 256, 700), [512, 768]);
+        // Both in one tile, and a prompt that ends with a full tile.
+        assert_eq!(marks(1000, 256, 900), [768]);
+        assert_eq!(marks(1024, 256, 1024), [768]);
+        assert_eq!(marks(1025, 256, 10), [1024]);
+        assert!(marks(256, 256, 0).is_empty());
+        assert!(marks(1, 16, 0).is_empty());
+    }
+
+    #[test]
+    fn a_continued_prompt_has_the_boundaries_of_a_full_read() {
+        let cuts = Cuts {
+            ends: &[1, 2],
+            least: 5,
+        };
+        // Message ends at many distances, some closer than `least`.
+        let mut seed = 7u32;
+        let prompt: Vec<u32> = std::iter::repeat_with(|| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) % 9
+        })
+        .take(400)
+        .collect();
+        let full = bounds(&prompt, 0, 16, cuts);
+        assert!(full.iter().any(|n| n % 16 != 0) && full.last() == Some(&400));
+        for total in 1..400 {
+            let part = bounds(&prompt[..total], 0, 16, cuts);
+            let start = part.iter().rev().nth(1).copied().unwrap_or(0);
+            let kept = lasting(&prompt[..total], start, 16, cuts);
+            assert_eq!(kept, full.contains(&total), "{total}");
+            for &n in part.iter().filter(|&&n| n < total || kept) {
+                assert!(full.contains(&n));
+                let rest: Vec<_> = full.iter().copied().filter(|&m| m > n).collect();
+                assert_eq!(bounds(&prompt, n, 16, cuts), rest);
+            }
+        }
+        // At most one tile, and no tile shorter than `least` but the last.
+        for pair in full.windows(2).take(full.len() - 2) {
+            assert!((5..=16).contains(&(pair[1] - pair[0])));
+        }
+    }
+
+    struct Only(u32);
+    impl Rule for Only {
+        fn keep(&mut self, guesses: &[u32]) -> Result<usize> {
+            Ok(guesses.iter().take_while(|&&g| g == self.0).count())
+        }
+        fn choose(
+            &mut self,
+            picked: u32,
+            _: usize,
+            scores: &mut dyn FnMut() -> Result<Vec<u8>>,
+        ) -> Result<u32> {
+            if picked != self.0 {
+                scores()?;
+            }
+            Ok(self.0)
+        }
+        fn accept(&mut self, _: u32) -> Result<()> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn a_rule_ends_its_answer_and_a_card_ends_the_attempt() {
+        let mut only = Only(7);
+        let mut c = Checked::new(&mut only);
+        assert_eq!(c.choose(7, 1, || panic!("not needed")), Ok(Some(7)));
+        assert_eq!(c.choose(8, 1, || Ok(vec![])), Ok(Some(7)));
+        assert!(c.choose(8, 1, || Err("read failed".into())).is_err());
+        assert!(c.failed.is_none());
+        let mut only = Only(u32::MAX);
+        let mut c = Checked::new(&mut only);
+        assert_eq!(c.choose(u32::MAX, 1, || Ok(vec![])), Ok(None));
+        assert!(c.failed.is_some());
+    }
+}

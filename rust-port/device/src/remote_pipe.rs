@@ -5,7 +5,7 @@ use crate::{verify, Artifact};
 use std::{
     io::{Read, Write},
     process::{Child, Command, Stdio},
-    sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
+    sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
@@ -156,10 +156,10 @@ impl Pipe {
             .try_send(b)
             .map_err(|_| "dialer unavailable or stalled".into())
     }
-    fn receive(&self) -> Result<Option<Vec<u8>>> {
+    fn receive(&self, check: impl Fn() -> Result<()>) -> Result<Option<Vec<u8>>> {
         let start = Instant::now();
         loop {
-            lifetime::boundary()?;
+            check()?;
             let left = self.timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
                 return Err("remote worker response timeout".into());
@@ -175,7 +175,13 @@ impl Pipe {
         }
     }
     pub fn read(&self) -> Result<Vec<u8>> {
-        self.receive()?.ok_or("premature remote EOF".into())
+        self.receive(lifetime::boundary)?
+            .ok_or("premature remote EOF".into())
+    }
+    /// Whether the link still stands and owes nothing. Only between answers.
+    pub fn idle(&mut self) -> bool {
+        matches!(self.replies.try_recv(), Err(TryRecvError::Empty))
+            && matches!(self.child.try_wait(), Ok(None))
     }
     fn wait(&mut self, timeout: Duration) -> Result<()> {
         let start = Instant::now();
@@ -196,7 +202,9 @@ impl Pipe {
     }
     pub fn finish(&mut self) -> Result<()> {
         self.writer.take();
-        if self.receive()?.is_some() {
+        // No batch is open. A stop signal is the usual reason to be here, so
+        // it must not end the wait for the worker's own end.
+        if self.receive(|| Ok(()))?.is_some() {
             return Err("extra remote reply".into());
         }
         self.wait(self.timeout)

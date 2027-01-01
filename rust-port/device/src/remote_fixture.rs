@@ -88,7 +88,7 @@ pub(crate) fn exercise(
     let output = child.stdin.take().unwrap();
     let worker = std::thread::spawn(move || serve(input, output, contract));
     let io = endpoint.open(contract).unwrap();
-    let depth = admit(&io.read().unwrap(), contract, 1048576, 64, 2).unwrap();
+    let depth = admit(&io.read().unwrap(), contract, 1048576, Some(64), 2).unwrap();
     assert_eq!(depth, 2);
     let mut r = Session {
         contract,
