@@ -384,13 +384,15 @@ fn begin(w: &Work, asked: Option<&Assignment>, here: &Outbox) -> (Option<Running
     let path = asked.map_or("", |a| a.path.as_str());
     let all = here.tested.get().map_or(&[][..], Vec::as_slice);
     let tested = all.iter().find(|(p, _)| p == path).map_or(Tested::UNKNOWN, |(_, t)| *t);
-    match here.begin(session, blocks, product, tested) {
+    let (running, part) = match here.begin(session, blocks, product, tested) {
         Ok(r) => (Some(r.clone()), r.part),
         Err(e) => {
             eprintln!("moenet_warning,no report: {e}");
             (None, Shared::new(report::part(blocks, product, tested).into()))
         }
-    }
+    };
+    report::lock(&part).attention = asked.map(|a| a.attention);
+    (running, part)
 }
 
 #[allow(clippy::too_many_arguments)]

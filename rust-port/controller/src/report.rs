@@ -4,6 +4,7 @@
 //! apart from the cards' product names. Nothing else may get in: no codes,
 //! addresses, paths, prompts or error texts.
 use crate::{
+    offer::Attention,
     crypto,
     link::call,
     modules::{Desk, Here},
@@ -135,6 +136,8 @@ pub struct Part {
     pub tested: Tested,
     /// The ones in this session.
     pub kernels: Option<Kernels>,
+    /// None: a fixed plan.
+    pub attention: Option<Attention>,
     /// Seconds since 1970, by this site's clock.
     pub started_s: u64,
     pub ended_s: u64,
@@ -226,6 +229,7 @@ pub struct Own {
     pub product: String,
     pub tested: Tested,
     pub kernels: Option<Kernels>,
+    pub attention: Option<Attention>,
     pub context: u32,
     pub started_s: u64,
     pub ended_s: u64,
@@ -623,7 +627,7 @@ pub async fn collect(desk: Rc<Desk>, state: PathBuf) {
 /// The coordinator's numbers at the start of a session.
 pub fn own(product: &str, tested: Tested, context: u32, ranges: Vec<Range>) -> Own {
     Own {
-        product: product.into(), tested, kernels: None, context, started_s: now(), ended_s: now(), reason: Reason::Running,
+        product: product.into(), tested, kernels: None, attention: None, context, started_s: now(), ended_s: now(), reason: Reason::Running,
         totals: Totals::default(), ranges, answers: vec![],
     }
 }
@@ -703,7 +707,7 @@ pub async fn wait(folder: &Path, session: &str) {
 /// A new part.
 pub fn part((first, end): (u32, u32), product: &str, tested: Tested) -> Part {
     Part {
-        first, end, product: product.into(), tested, kernels: None, started_s: now(), ended_s: now(), reason: Reason::Running, links: 0,
+        first, end, product: product.into(), tested, kernels: None, attention: None, started_s: now(), ended_s: now(), reason: Reason::Running, links: 0,
         sent_bytes: 0, received_bytes: 0, load_us: None, device_bytes: None, peak_bytes: None, frames: None, rows: None,
         gpu_us: None,
     }
@@ -946,14 +950,18 @@ impl std::fmt::Display for Part {
         if let (Some(n), Some(rows), Some(us)) = (self.frames, self.rows, self.gpu_us) {
             write!(f, "\n    {n} batches, {rows} rows, card busy for {:.1} s", us as f64 / 1e6)?;
         }
-        if let Some(k) = self.kernels {
-            write!(f, "\n    kernels: {}", word(&k))?;
-        }
+        write!(f, "{}", used(self.kernels, self.attention))?;
         if let Some(problem) = self.tested.problem(self.kernels) {
             write!(f, "\n    WARNING: {problem}")?;
         }
         Ok(())
     }
+}
+
+/// What calculated, as a line of its own.
+fn used(kernels: Option<Kernels>, attention: Option<Attention>) -> String {
+    let all: Vec<_> = kernels.map(|k| word(&k)).into_iter().chain(attention.map(|a| word(&a) + " attention")).collect();
+    if all.is_empty() { String::new() } else { format!("\n    kernels: {}", all.join(", ")) }
 }
 
 impl std::fmt::Display for Report {
@@ -966,7 +974,7 @@ impl std::fmt::Display for Report {
         if t.rounds > 0 {
             writeln!(f, "Drafts: {} rounds, {} of {} guesses accepted", t.rounds, t.accepted, t.guesses)?;
         }
-        writeln!(f, "Coordinator: {}{}", c.product, c.kernels.map_or(String::new(), |k| format!("\n    kernels: {}", word(&k))))?;
+        writeln!(f, "Coordinator: {}{}", c.product, used(c.kernels, c.attention))?;
         if let Some(problem) = c.tested.problem(c.kernels) {
             writeln!(f, "    WARNING: {problem}")?;
         }

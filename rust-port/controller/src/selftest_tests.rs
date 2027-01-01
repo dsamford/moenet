@@ -12,12 +12,13 @@ fn the_blocks_fit_the_file() {
 
 #[test]
 fn every_kind_of_attention_is_tested() {
-    let both = json!(["exact", "precise"]);
-    assert_eq!(choice(&both, false), [Some("exact"), Some("precise")]);
-    assert_eq!(choice(&json!(["exact"]), false), [Some("exact")]);
-    for (listed, chosen) in [(&both, true), (&Value::Null, false), (&json!([1, "other"]), false)] {
-        assert_eq!(choice(listed, chosen), [None]);
+    let both = json!({"attention": ["exact", "precise"]});
+    assert_eq!(kinds(&both, "auto", None), [Some("exact"), Some("precise")]);
+    for (path, owner) in [("direct", None), ("auto", Some(Attention::Exact))] {
+        assert_eq!(kinds(&both, path, owner), [Some("exact")]);
     }
+    assert_eq!(kinds(&json!({"attention": ["exact"]}), "auto", None), [Some("exact")]);
+    assert_eq!(kinds(&json!({}), "auto", None), [None]);
     assert!(attends(3) != attends(4));
 }
 

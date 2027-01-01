@@ -2,7 +2,7 @@
 //! of each kind of the owner's own model from made-up inputs, and the
 //! reference in Rust does the same on the CPU. A pass is kept for exactly this engine, model,
 //! card and driver. A failure isn't kept, and it ends the program.
-use crate::{crypto, offer::{self, Allowed}, platform, report::{self, Kernels, Tested, Verdict}, state, Final, Result};
+use crate::{crypto, offer::{self, Allowed, Attention}, platform, report::{self, Kernels, Tested, Verdict}, state, Final, Result};
 use moenet_reference::{
     gguf::Gguf,
     load::{load_segment, Limits},
@@ -53,6 +53,8 @@ pub struct Subject<'a> {
     pub model: &'a offer::File,
     /// As in the session's plan for the engine, also with the same path.
     pub device: Value,
+    /// The owner's choice of attention kernels.
+    pub attention: Option<Attention>,
     /// The owner's decision to go without.
     pub skip: bool,
 }
@@ -105,8 +107,8 @@ pub async fn check(folder: &Path, s: Subject<'_>, stop: watch::Receiver<bool>) -
         return passed(p);
     }
     let began = Instant::now();
-    eprintln!("moenet_selftest,{},first use with this version. It takes up to three minutes, longer with a slow disk, about 2 GiB on the card and 5 GiB of memory. It covers short contexts only, up to {} rows", text("product"), ROWS);
-    let pass = match examine(&dir, &s, &kinds(&card["attention"]), stop).await {
+    eprintln!("moenet_selftest,{},first use with this version. It takes up to two minutes, longer with a slow disk, about 2 GiB on the card and 5 GiB of memory. It covers short contexts only, up to {} rows", text("product"), ROWS);
+    let pass = match examine(&dir, &s, &kinds(&card, text("path"), s.attention), stop).await {
         Ok(Some(p)) => p,
         Ok(None) => return Ok(None),
         Err(e) => return Err(Final(format!("this card failed its self-test and isn't used: {e}. Its owner can use it anyway, with \"skip_selftest\": true, but its answers may be wrong")).into()),
@@ -127,7 +129,7 @@ fn identity(s: &Subject, card: &Value, system: &[String]) -> Result<String> {
         .filter(|(k, _)| ["MOENET_", "HSA_", "HIP_", "CUDA_", "SYCL_", "UR_", "ZE_"].iter().any(|p| k.starts_with(p)))
         .collect();
     names.sort();
-    let all = json!([VERSION, s.engine.sha256, s.model.sha256, s.device, card, names, system]);
+    let all = json!([VERSION, s.engine.sha256, s.model.sha256, s.device, s.attention, card, names, system]);
     Ok(crypto::text(crypto::sha(all.to_string().as_bytes())))
 }
 
@@ -172,17 +174,14 @@ fn attends(block: usize) -> bool {
     Family::Nano.block(block).is_ok_and(|b| b.mixer == MixerKind::Attention)
 }
 
-/// The attention kernels that a session can ask this card for, from the
-/// engine's answer. None: what this program's environment selects. A variable
-/// that names kernels also decides in a session.
-fn kinds(listed: &Value) -> Vec<Option<&str>> {
-    choice(listed, ["MOENET_GFX1201", "MOENET_KERNELS"].iter().any(|k| std::env::var_os(k).is_some()))
-}
-
-fn choice(listed: &Value, chosen: bool) -> Vec<Option<&str>> {
-    let all = listed.as_array().into_iter().flatten().filter_map(Value::as_str);
-    let all: Vec<_> = all.filter(|k| ["exact", "precise"].contains(k)).map(Some).collect();
-    if chosen || all.is_empty() { vec![None] } else { all }
+/// The attention kernels that a session can ask this card for. None: an engine
+/// that can't be told.
+fn kinds(card: &Value, path: &str, owner: Option<Attention>) -> Vec<Option<&'static str>> {
+    match offer::attention(card, path, owner) {
+        Some(Attention::Precise) => vec![Some("exact"), Some("precise")],
+        Some(Attention::Exact) => vec![Some("exact")],
+        None => vec![None],
+    }
 }
 
 fn open(model: &Path) -> moenet_reference::Result<Gguf> {
@@ -287,7 +286,7 @@ async fn examine(dir: &Path, s: &Subject<'_>, kinds: &[Option<&str>], mut stop: 
                 return Err("the reference failed".into());
             }
             for (_, kind, y) in results.iter().filter(|r| r.0 == *block) {
-                let name = kind.map_or(String::new(), |k| format!(" with {k} attention"));
+                let name = kind.filter(|_| attends(*block)).map_or(String::new(), |k| format!(" with {k} attention"));
                 let (middle, worst) = judge(&x, &right[..y.len().min(right.len())], y).map_err(|e| format!("block {block}{name}: {e}"))?;
                 eprintln!("moenet_selftest,tested,block {block}{name}, {} rows,error {middle:.1e} at most {worst:.1e}", y.len() / ROW);
                 errors = (f64::max(errors.0, middle), f64::max(errors.1, worst));
