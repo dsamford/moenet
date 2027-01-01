@@ -76,3 +76,65 @@ pub unsafe extern "ptx-kernel" fn router_project(arena: *mut u32, weights: *cons
         }
     }
 }
+
+// router_project for eight positions. One read of a weight serves all eight.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn router_project_eight(
+    arena: *mut u32,
+    weights: *const u32,
+    args: Args,
+) {
+    let t = Thread {
+        arena,
+        weights,
+        args,
+    };
+    let col = (t.group() % 128) * 4 + t.id() / 32;
+    let row = (t.group() / 128) * 8;
+    let lane = t.id() % 32;
+    let width = t.param(4);
+    let rows = t.param(13);
+    let x = |i: u32| t.param(0) + lane + (row + i).min(rows - 1) * width;
+    let x = [x(0), x(1), x(2), x(3), x(4), x(5), x(6), x(7)];
+    let w = col * width + lane;
+    let load = |j: u32| {
+        (
+            f32::from_bits(t.weight(w + j)),
+            [
+                t.get(x[0] + j),
+                t.get(x[1] + j),
+                t.get(x[2] + j),
+                t.get(x[3] + j),
+                t.get(x[4] + j),
+                t.get(x[5] + j),
+                t.get(x[6] + j),
+                t.get(x[7] + j),
+            ],
+        )
+    };
+    let mut acc = [0.0; 8];
+    let mut add = |(v, x): (f32, [f32; 8])| {
+        for i in 0..8 {
+            acc[i] = t.fma(v, x[i], acc[i]);
+        }
+    };
+    let mut k = 0;
+    while k < width {
+        let first = load(k);
+        let second = load(k + 32);
+        let third = load(k + 64);
+        let fourth = load(k + 96);
+        add(first);
+        add(second);
+        add(third);
+        add(fourth);
+        k += 128;
+    }
+    let dest = t.param(1) + row * 512 + col;
+    for i in 0..8 {
+        let y = t.sum(acc[i]);
+        if lane == 0 && row + (i as u32) < rows {
+            t.put(dest + i as u32 * 512, y);
+        }
+    }
+}

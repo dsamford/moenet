@@ -217,6 +217,70 @@ pub proof fn value_shared(q:int,slot:int,keys:int,chunk:int,i:int)
     }),
 {}
 
+/// Groups of attn_score_eight (eight warps, each eight heads by 64 keys)
+/// and attn_value_sixteen (one 64-key chunk of sixteen heads).
+#[allow(clippy::manual_div_ceil)]
+pub fn wide_grid(count:u32,heads:u32,end:u32) -> (out:Option<(u32,u32)>)
+    ensures
+        out.is_some() == (1<=count<=256 && (heads==16 || heads==32) && 1<=end<=1048576),
+        out.is_some() ==> {
+            let (score,value)=out.unwrap();
+            let chunks=(visible(end as int)+63)/64;
+            &&& value==count*(heads/16)*chunks && 1<=value<=16384
+            &&& score==(value*2+7)/8 && 1<=score<=4096
+        },
+{
+    if count==0 || count>256 || (heads!=16 && heads!=32) || end==0 || end>1048576 {
+        return None;
+    }
+    let keys=if end<2048 {end} else {2048};
+    let chunks=(keys+63)/64;
+    let sets=heads/16;
+    assert(1<=chunks<=32 && 1<=sets<=2);
+    assert(1<=count*sets<=512) by (nonlinear_arith) requires 1<=count<=256, 1<=sets<=2;
+    let rows=count*sets;
+    assert(1<=rows*chunks<=16384) by (nonlinear_arith) requires 1<=rows<=512, 1<=chunks<=32;
+    let value=rows*chunks;
+    Some(((value*2+7)/8,value))
+}
+
+/// Each score has one writer, the lane of this head in the warp that holds
+/// its eight heads and its 64 keys. Warps past the last row stay idle.
+pub proof fn wide_score_owner(count:int,heads:int,chunks:int,row:int,head:int,key:int)
+    requires 1<=count<=256, heads==16 || heads==32, 0<=row<count, 0<=head<heads,
+        1<=chunks<=32, 0<=key<chunks*64,
+    ensures ({
+        let sets=count*(heads/8);
+        let set=row*(heads/8)+head/8;
+        let warp=set*chunks+key/64;
+        &&& warp/chunks==set && warp%chunks==key/64
+        &&& set*8/heads==row && set*8+head%8==row*heads+head
+        &&& 0<=warp<sets*chunks && warp/8<(sets*chunks+7)/8
+    }),
+{
+    let sets=count*(heads/8);
+    let set=row*(heads/8)+head/8;
+    flatten(row,count,head/8,heads/8);
+    flatten(set,sets,key/64,chunks);
+    if heads==16 {
+        assert(set==row*2+head/8 && row*heads==row*16);
+    } else {
+        assert(set==row*4+head/8 && row*heads==row*32);
+    }
+    assert(set*8+head%8==row*heads+head);
+}
+
+/// Sixteen weights of a key lie side by side and fill the shared memory.
+pub proof fn wide_value_shared(i:int,head:int)
+    requires 0<=i<64, 0<=head<16,
+    ensures ({
+        let word=i*16+head;
+        let at=head*64+i;
+        &&& 0<=word<1024 && word/16==i && word%16==head
+        &&& 0<=at<1024 && at/64==head && at%64==i
+    }),
+{}
+
 /// Prompt recurrence uses one 32-lane warp per 128-word vector.
 /// Eight warps in each workgroup cover one query and three keys per
 /// head with no partial workgroup for either supported model, or for
@@ -319,6 +383,20 @@ pub proof fn rnn_value_suffix(rows:int,heads:int,row:int,step:int,unit:int)
 {
     flatten(step,3,unit,heads*64);
     flatten(row,rows,4*(heads*128)+step*(heads*64)+unit,heads*704);
+}
+
+/// rnn_update_eight runs heads*4 groups of two warps. Every state row and
+/// element has one owner: eight rows a warp, 32 lanes by four registers.
+pub proof fn rnn_eight_owner(heads:int,head:int,value:int,d:int)
+    requires heads==24 || heads==40, 0<=head<heads, 0<=value<64, 0<=d<128,
+    ensures ({
+        let unit=head*64+value;
+        let warp=unit/8;
+        let word=warp*1024+(unit%8)*128+(d/32)*32+d%32;
+        &&& 0<=warp/2<heads*4 && warp/8==head && warp*8+unit%8==unit
+        &&& 0<=d/32<4 && word==unit*128+d && word<heads*64*128
+    }),
+{
 }
 
 }

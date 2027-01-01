@@ -1,0 +1,265 @@
+//! Bit comparison of the two sets of CUDA mixer kernels on one card. Both
+//! entry points are launched directly, so the selection can't make them equal.
+use super::*;
+
+const TOP: u32 = 2048;
+
+struct Queue {
+    gpu: Device,
+    buffers: [u32; 2],
+}
+
+impl Queue {
+    fn launch(&mut self, name: &str, groups: u32, p: &[u32]) -> Result<()> {
+        self.gpu.launch(name, [groups, 1, 1], 256, &self.buffers, p)
+    }
+    fn write(&mut self, word: u32, bytes: &[u8]) -> Result<()> {
+        self.gpu.write(self.buffers[0], word as usize * 4, bytes)
+    }
+    fn read(&mut self, word: u32, count: u32) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; count as usize * 4];
+        self.gpu
+            .read(self.buffers[0], word as usize * 4, &mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+fn compare(stage: &str, mut run: impl FnMut(bool) -> Result<Vec<u8>>) -> Result<()> {
+    let (reference, candidate) = (run(false)?, run(true)?);
+    assert_eq!(candidate.len(), reference.len());
+    if let Some(i) = candidate.iter().zip(&reference).position(|(a, b)| a != b) {
+        return Err(format!("{stage} differs at word {}", i / 4));
+    }
+    Ok(())
+}
+
+// Finite signed FP32 values, then packed pairs of finite FP16 values.
+fn inputs(words: u32, packed: u32) -> Vec<u8> {
+    let mut seed = 971u32;
+    (0..words)
+        .flat_map(|i| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let bits = if i < packed {
+                0x3d00_0000 | (seed & 0x80ff_ffff)
+            } else {
+                0x3000_3000 | (seed & 0x83ff_83ff)
+            };
+            bits.to_le_bytes()
+        })
+        .collect()
+}
+
+fn attention(q: &mut Queue, heads: u32, pos: u32, rows: u32) -> Result<()> {
+    let index = heads / 4;
+    let end = pos + rows;
+    let keys = end.min(TOP);
+    let chunks = keys.div_ceil(64);
+    let units = rows * heads;
+    let mut p = [0u32; 21];
+    p[4] = units * 256;
+    p[5] = p[4] + rows * index * 128;
+    p[6] = p[5] + rows * index;
+    p[7] = p[6] + end * 128;
+    p[8] = p[7] + end * 128;
+    p[9] = p[8] + end * 64;
+    p[10] = p[9] + rows * end;
+    p[11] = p[10] + rows * TOP;
+    p[12] = p[11] + units * TOP;
+    p[13] = p[12] + units * chunks * 256;
+    p[14..].copy_from_slice(&[heads, index, pos, rows, end, TOP, chunks]);
+    q.write(0, &inputs(p[9], p[6]))?;
+    if end > TOP {
+        q.launch("attn_find", rows * end.div_ceil(8), &p)?;
+        q.launch("attn_pick", rows, &p)?;
+    }
+    compare(&format!("attention {heads} {pos} {rows}"), |wide| {
+        // Scores, partials and the output start from the same marks, so a
+        // write outside the live keys would show too.
+        q.write(
+            p[11],
+            &vec![0xa5; ((p[13] - p[11] + units * 256) * 4) as usize],
+        )?;
+        if wide {
+            let warps = units / 8 * keys.div_ceil(64);
+            q.launch("attn_score_eight", warps.div_ceil(8), &p)?;
+        } else {
+            q.launch("attn_score", units * keys.div_ceil(8), &p)?;
+        }
+        let mut bits = q.read(p[11], units * TOP)?;
+        q.launch("attn_softmax", units, &p)?;
+        if wide {
+            q.launch("attn_value_sixteen", units / 16 * chunks, &p)?;
+        } else {
+            q.launch("attn_value", units * chunks, &p)?;
+        }
+        if chunks > 1 {
+            let name = if wide {
+                "attn_gather_eight"
+            } else {
+                "attn_gather"
+            };
+            q.launch(name, units, &p)?;
+        }
+        bits.extend(q.read(p[11], p[13] - p[11] + units * 256)?);
+        Ok(bits)
+    })
+}
+
+fn recurrent(q: &mut Queue, h: u32, rows: u32, pos: u32, slots: u32) -> Result<()> {
+    let cols = rows + slots + 3;
+    let mut p = [0u32; 17];
+    p[1] = rows * h * 772;
+    p[2] = p[1] + cols * h * 704;
+    p[3] = p[2] + slots * h * 64 * 128;
+    p[4] = p[3] + rows * h * 704;
+    p[5] = p[4] + rows * h * 64;
+    p[6] = p[5] + rows * h * 64;
+    p[7] = p[6] + h * 704 * 4;
+    p[8] = p[7] + h;
+    p[9] = p[8] + h;
+    p[10..].copy_from_slice(&[h, rows, pos, cols, slots, h * 772, 0]);
+    let words = p[9] + h * 64;
+    let input = inputs(words, words);
+    compare(&format!("recurrence {h} {rows}"), |wide| {
+        q.write(0, &input)?;
+        q.launch("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
+        if wide || rows > 16 {
+            q.launch("rnn_prepare", rows * h / 2, &p)?;
+        }
+        if wide {
+            q.gpu
+                .launch("rnn_update_eight", [h * 4, 1, 1], 64, &q.buffers, &p)?;
+        } else {
+            q.launch("rnn_update", h * 8, &p)?;
+        }
+        // Every state slot, then the gated readout.
+        let mut bits = q.read(p[2], p[3] - p[2])?;
+        bits.extend(q.read(p[4], p[5] - p[4])?);
+        Ok(bits)
+    })
+}
+
+// Both dense kernels read the same device tiles, so random words will do.
+// Every half word is a finite FP16 value, so the scales are finite as well.
+fn dense(q: &mut Queue, rows: u32, k: u32, n: u32) -> Result<()> {
+    let blocks = k / 32;
+    let bank = inputs(n * blocks * 17 / 2, 0);
+    let weights = q.gpu.alloc(bank.len())?;
+    q.gpu.write(weights, 0, &bank)?;
+    let mut p = [0u32; 32];
+    p[1] = rows * blocks * 9;
+    p[3] = rows * blocks * 8;
+    p[4..8].copy_from_slice(&[k, n, n, 8]);
+    p[11] = 1;
+    p[13] = rows;
+    q.write(0, &inputs(p[1], p[1]))?;
+    compare(&format!("dense {rows} {k} {n}"), |wide| {
+        q.write(p[1], &vec![0xa5; (rows * n * 4) as usize])?;
+        let (name, batches) = if wide {
+            ("matrix_project_sixteen", rows.div_ceil(16))
+        } else {
+            ("matrix_project", rows.div_ceil(8))
+        };
+        let buffers = [q.buffers[0], weights];
+        q.gpu
+            .launch(name, [n.div_ceil(64) * batches, 1, 1], 128, &buffers, &p)?;
+        q.read(p[1], rows * n)
+    })
+}
+
+fn router(q: &mut Queue, rows: u32, k: u32) -> Result<()> {
+    let bank = inputs(512 * k, 512 * k);
+    let weights = q.gpu.alloc(bank.len())?;
+    q.gpu.write(weights, 0, &bank)?;
+    let mut p = [0u32; 32];
+    p[1] = rows * k;
+    p[4..7].copy_from_slice(&[k, 512, 512]);
+    p[11] = 1;
+    p[13] = rows;
+    q.write(0, &inputs(p[1], p[1]))?;
+    compare(&format!("router {rows} {k}"), |wide| {
+        q.write(p[1], &vec![0xa5; (rows * 512 * 4) as usize])?;
+        let (name, tiles) = if wide {
+            ("router_project_eight", rows.div_ceil(8))
+        } else {
+            ("router_project", rows.div_ceil(4))
+        };
+        let buffers = [q.buffers[0], weights];
+        q.gpu.launch(name, [tiles * 128, 1, 1], 128, &buffers, &p)?;
+        q.read(p[1], rows * 512)
+    })
+}
+
+fn pack(q: &mut Queue, blocks: u32) -> Result<()> {
+    let p = [0, blocks * 32, blocks * 40, blocks];
+    let mut x = inputs(blocks * 32, blocks * 32);
+    // Signed zeros, a tiny block and values halfway between two codes.
+    x[..128].fill(0);
+    x[3] = 0x80;
+    x[128..256].fill(0);
+    x[128] = 1; // the smallest subnormal
+    for (i, v) in x[256..384].chunks_exact_mut(4).enumerate() {
+        let value = if i == 0 { 127.0 } else { i as f32 - 16.5 };
+        v.copy_from_slice(&value.to_le_bytes());
+    }
+    q.write(0, &x)?;
+    compare(&format!("pack {blocks}"), |wide| {
+        q.write(p[1], &vec![0xa5; (blocks * 36) as usize])?;
+        let name = if wide {
+            "pack_codes_wide"
+        } else {
+            "pack_codes"
+        };
+        q.launch(name, blocks.div_ceil(8), &p)?;
+        q.read(p[1], blocks * 9)
+    })
+}
+
+#[test]
+#[ignore = "requires an available CUDA GPU"]
+fn cuda_wide_mixer_kernels() -> Result<()> {
+    let ordinal = std::env::var("MOENET_TEST_GPU_0")
+        .map_or(Ok(0), |s| s.parse())
+        .map_err(|_| "invalid ordinal")?;
+    let mut gpu = Device::open(
+        ordinal,
+        include_bytes!(concat!(env!("OUT_DIR"), "/segment.ptx")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/matrix.ptx")),
+    )?;
+    eprintln!("mixer kernels on {} {:?}", gpu.name(), gpu.capability());
+    let buffers = [gpu.alloc(256 << 20)?, gpu.alloc(4)?];
+    let mut q = Queue { gpu, buffers };
+    for (heads, pos, rows) in [
+        (16, 0, 1),
+        (16, 0, 9),
+        (32, 61, 17),
+        (16, 1000, 40),
+        (16, 2044, 11),
+        (32, 4088, 9),
+    ] {
+        attention(&mut q, heads, pos, rows)?;
+    }
+    for (heads, rows, pos, slots) in [
+        (24, 1, 7, 1),
+        (24, 16, 7, 8),
+        (40, 17, 31, 8),
+        (24, 130, 3, 8),
+    ] {
+        recurrent(&mut q, heads, rows, pos, slots)?;
+    }
+    for (rows, k, n) in [
+        (9, 3072, 1536),
+        (16, 768, 3072),
+        (37, 1536, 72),
+        (64, 5632, 512),
+    ] {
+        dense(&mut q, rows, k, n)?;
+    }
+    for (rows, k) in [(5, 3072), (16, 3072), (43, 5632)] {
+        router(&mut q, rows, k)?;
+    }
+    for blocks in [13, 24, 4096] {
+        pack(&mut q, blocks)?;
+    }
+    q.gpu.finish()
+}

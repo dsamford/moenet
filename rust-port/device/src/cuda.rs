@@ -252,6 +252,7 @@ fn load_image(api: &Driver, arch: (i32, i32), direct: &[u8], grouped: &[u8]) -> 
 
 impl Device {
     pub fn open(ordinal: usize, direct: &[u8], grouped: &[u8]) -> Result<Self> {
+        kernels::initialize()?;
         let ordinal = i32::try_from(ordinal).map_err(|_| "invalid CUDA ordinal")?;
         let mixer16 = match std::env::var_os("MOENET_CUDA_MIXER16") {
             None => false,
@@ -479,9 +480,11 @@ impl Device {
             .mixer16
             .then(|| vocab_bounds::mixer16(p[5], p[4], groups))
             .flatten();
-        let (name, grid) = match paired {
-            Some(n) => ("matrix_bundle16", n),
-            None => ("matrix_bundle", groups),
+        // Two kernels take 16 rows per tile. `paired` is the opt-in one.
+        let (name, grid) = match (paired, kernels::sixteen(p[0], p[5])) {
+            (Some(n), _) => ("matrix_bundle16", n),
+            (None, Some(n)) => ("matrix_bundle_sixteen", n),
+            (None, None) => ("matrix_bundle", groups),
         };
         self.launch(name, [grid, 1, 1], 128, &[arena, buffers[0]], &p)
     }
@@ -561,9 +564,11 @@ impl Device {
                     if matches!(
                         name,
                         "matrix_project"
+                            | "matrix_project_sixteen"
                             | "matrix_pack"
                             | "matrix_bundle"
                             | "matrix_bundle16"
+                            | "matrix_bundle_sixteen"
                             | "matrix_vocab16"
                     ) {
                         0
@@ -626,6 +631,11 @@ impl Drop for Device {
 #[cfg(test)]
 #[path = "cuda/index_tests.rs"]
 mod index_tests;
+#[path = "cuda/kernels.rs"]
+pub(crate) mod kernels;
+#[cfg(test)]
+#[path = "cuda/mixer_tests.rs"]
+mod mixer_tests;
 
 #[cfg(test)]
 mod tests {

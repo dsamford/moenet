@@ -161,6 +161,18 @@ impl Engine {
     fn reads_ahead(&self) -> bool {
         self.gpu.gfx1201(r9700::AHEAD | r9700::WIDE)
     }
+    // Whether this CUDA engine uses the wider of two equal kernels.
+    #[cfg(feature = "cuda")]
+    fn wide(&self, bit: u8) -> bool {
+        matches!(&self.gpu, Gpu::Cuda(_)) && crate::cuda::kernels::selected(bit)
+    }
+    fn pack_name(&self) -> &'static str {
+        #[cfg(feature = "cuda")]
+        if self.wide(crate::cuda::kernels::PACK) {
+            return "pack_codes_wide";
+        }
+        "pack_codes"
+    }
     pub(super) fn group(&mut self, rows: u32) -> Result<()> {
         self.group_ids(rows, self.s.ids)
     }
@@ -303,7 +315,7 @@ impl Engine {
                 } else if self.ggml {
                     "ggml_pack"
                 } else {
-                    "pack_codes"
+                    self.pack_name()
                 },
                 if src.expert_pack.is_some() {
                     bounds::expert_grid(blocks.div_ceil(8), 256)
@@ -444,13 +456,12 @@ impl Engine {
                 }
                 #[cfg(feature = "cuda")]
                 if matches!(&self.gpu, Gpu::Cuda(_)) {
-                    self.launch(
-                        "router_project",
-                        jobs.div_ceil(4) * 128,
-                        128,
-                        bank.buffer,
-                        &p,
-                    )?;
+                    let (name, tile) = if jobs >= 32 && self.wide(crate::cuda::kernels::ROUTER) {
+                        ("router_project_eight", 8)
+                    } else {
+                        ("router_project", 4)
+                    };
+                    self.launch(name, jobs.div_ceil(tile) * 128, 128, bank.buffer, &p)?;
                     continue;
                 }
             }
@@ -459,6 +470,21 @@ impl Engine {
                 if rows == 16 && mode == 0 && m.n == 262144 && matches!(&self.gpu, Gpu::Cuda(_)) {
                     if let Some((groups, threads)) = crate::cuda::vocab_bounds::grid(&p) {
                         self.launch("matrix_vocab16", groups, threads, bank.buffer, &p)?;
+                        continue;
+                    }
+                }
+                #[cfg(feature = "cuda")]
+                if mode == 0
+                    && m.kind == 8
+                    && m.n.is_multiple_of(8)
+                    && bank.first == 0
+                    && bank.end == 1
+                    && matches!(&self.gpu, Gpu::Cuda(_))
+                {
+                    if let Some(groups) = crate::cuda::kernels::sixteen(m.n.div_ceil(64), rows) {
+                        crate::matrix_bounds::wmma16_grid(m.n, rows)
+                            .ok_or("invalid dense dispatch")?;
+                        self.launch("matrix_project_sixteen", groups, 128, bank.buffer, &p)?;
                         continue;
                     }
                 }
@@ -578,7 +604,7 @@ impl Engine {
                 }
                 let blocks = rows * (k / 32);
                 self.op(
-                    "pack_codes",
+                    self.pack_name(),
                     blocks.div_ceil(8),
                     &[s.x, s.codes, s.scales, blocks],
                 )?;
@@ -704,7 +730,11 @@ impl Engine {
         ];
         self.op("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
         let paired = self.gpu.gfx1201(r9700::RECURRENT);
-        if paired || rows > 16 {
+        #[cfg(feature = "cuda")]
+        let eight = self.wide(crate::cuda::kernels::RECURRENT);
+        #[cfg(not(feature = "cuda"))]
+        let eight = false;
+        if paired || eight || rows > 16 {
             self.op("rnn_prepare", rows * h / 2, &p)?;
         }
         if paired {
@@ -714,6 +744,9 @@ impl Engine {
                 "amd_rnn_update"
             };
             self.op(name, h * 4, &p)?;
+        } else if eight {
+            // Two warps a group, so that even 24 heads spread over the card.
+            self.launch("rnn_update_eight", h * 4, 64, self.dummy, &p)?;
         } else {
             self.op("rnn_update", h * 8, &p)?;
         }
@@ -938,6 +971,18 @@ impl Engine {
                 )?;
                 self.op("attn_softmax", count * h, &tile)?;
                 self.op("amd_attn_value", count * h / 4, &tile)?;
+                continue;
+            }
+            #[cfg(feature = "cuda")]
+            if self.wide(crate::cuda::kernels::ATTENTION) {
+                let (score, value) =
+                    attention_bounds::wide_grid(count, h, end).ok_or("invalid attention grid")?;
+                self.op("attn_score_eight", score, &tile)?;
+                self.op("attn_softmax", count * h, &tile)?;
+                self.op("attn_value_sixteen", value, &tile)?;
+                if parts > 1 {
+                    self.op("attn_gather_eight", count * h, &tile)?;
+                }
                 continue;
             }
             let (score, value, units) = if rows > 16 {

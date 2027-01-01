@@ -47,6 +47,20 @@ Host load averaged **99.27% for Nano and 91.76% for Flash**. Both failed the bef
 
 The [archived vectors](tests/native/full-vectors.json) passed independent post-run verification. Each width and each warm arm checked every residual against the same reference. Both models scored 20 of 26 next-token predictions on this small prompt. This fixture tests numerical parity. It cannot establish answer quality, long-context behavior or the effects of lossy transmission.
 
+## CUDA mixer kernels
+
+Independent of fusion, `MOENET_CUDA_KERNELS` selects the mixer kernels of an NVIDIA card. It is read once per process. Unset means `all`, `off` keeps the earlier kernels, and a comma-separated subset isolates contributions. Every setting writes the same bits.
+
+| Name | Kernels | What one 32-lane warp holds |
+|---|---|---|
+| `attention` | [attn_score_eight, attn_value_sixteen, attn_gather_eight](device/src/attention_wide.rs) | Eight query heads for 64 keys. Values: 16 heads per thread. |
+| `recurrent` | [rnn_update_eight](device/src/recurrent_wide.rs), after `rnn_prepare` at every width | Eight state rows of one head. Sums take nine lane exchanges for eight rows instead of 40. |
+| `dense` | [matrix_bundle_sixteen, matrix_project_sixteen](device/matrix_wide.rs) from 256 groups | One 16 by 32 weight tile for 16 input rows. |
+| `router` | [router_project_eight](device/float_cuda.rs) from 32 rows | One router output for eight input rows. |
+| `pack` | [pack_codes_wide](device/src/packing_wide.rs) | One block of 32 codes, without shared memory or a barrier. |
+
+On a reserved card, `cuda::mixer_tests::cuda_wide_mixer_kernels` compares both sets, including every untouched word around the live scores and partial values.
+
 ## Reproduce
 
 Follow [device build instructions](DEVICE.md) with a fresh target and the [pinned CUDA reference](CUDA-RESULTS.md). Reserve the card, record CPU load and use new local output names. Generate one private case per family. Supply the three original Flash shards in order. In each generated case add `"tile":1` and `"fusion_sweep":true`. The sweep is optional and deliberately much more expensive than the primary run.
