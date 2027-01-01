@@ -303,8 +303,10 @@ fn short_head(k: u32) -> Result<()> {
     let n = 262144;
     let blocks = k / 32;
     let bytes = (n * blocks * 34) as usize;
-    let original = gpu.alloc_weight(bytes)?;
-    let packed = gpu.alloc_weight(bytes)?;
+    // Both heads and the staging area are filled in turns, which a weight
+    // bank doesn't allow.
+    let original = gpu.alloc(bytes)?;
+    let packed = gpu.alloc(bytes)?;
     let mut chunk = vec![0u8; (4096 * blocks * 34) as usize];
     let stage = gpu.alloc(chunk.len())?;
     let mut pack = [0; 32];
