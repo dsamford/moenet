@@ -49,6 +49,7 @@ mod resident;
 pub(crate) mod serve;
 #[path = "split.rs"]
 mod split;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[allow(clippy::manual_is_multiple_of)]
 #[path = "../../upload_bounds.rs"]
 mod upload_bounds;
