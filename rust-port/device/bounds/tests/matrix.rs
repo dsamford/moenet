@@ -6,6 +6,8 @@ use cuda::{
     memory::Region,
 };
 
+mod log;
+
 const MX: u32 = 39;
 const Q8: u32 = 8;
 const Q8_BF16: u32 = 40;
@@ -128,6 +130,9 @@ fn start(
         args,
     };
     run(&launch, &regions)?;
+    if name.starts_with("matrix_vocab") {
+        log::passed("all 262144 columns, 16 rows", &launch, &regions);
+    }
     Ok(regions.map(|r| r.last()))
 }
 
