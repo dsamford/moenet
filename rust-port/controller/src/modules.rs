@@ -6,6 +6,7 @@
 //! that ask again. Both sides treat each note as written by a stranger: a
 //! member can be broken or hostile.
 use crate::{
+    class::{self, Ends, Line, Links},
     client::{login, refused},
     crypto, farewell,
     rules::{pause, Digest},
@@ -42,12 +43,14 @@ pub struct Desk {
     places: RefCell<HashMap<u128, (u64, mpsc::Sender<Note>)>>,
     next: Cell<u64>,
     pub ends: RefCell<HashMap<u128, farewell::Last>>,
+    pub links: Links,
 }
 
 /// A note for the coordinator from the worker `code`. It must not wait.
 fn receive(desk: &Desk, code: u128, note: Note) -> Result<()> {
     match note.module.as_str() {
         farewell::NAME => farewell::receive(desk, code, note.body),
+        class::NAME => class::receive(desk, code, note.body),
         _ => Err("a note for an unknown module".into()),
     }
 }
@@ -56,6 +59,7 @@ fn receive(desk: &Desk, code: u128, note: Note) -> Result<()> {
 pub fn command(desk: &Desk, module: &str, body: Value) -> Result<Value> {
     match module {
         farewell::NAME => farewell::command(desk, body),
+        class::NAME => class::command(desk, body),
         _ => Err("unknown module".into()),
     }
 }
@@ -64,6 +68,7 @@ pub fn command(desk: &Desk, module: &str, body: Value) -> Result<Value> {
 pub struct Here {
     /// Weak, because the connection ends with its last sender.
     send: mpsc::WeakSender<Note>,
+    pub line: Arc<Line>,
 }
 
 impl Here {
@@ -76,13 +81,19 @@ impl Here {
 
 /// A note for this worker from its coordinator. It must not wait: longer work
 /// belongs into a task, which answers with `Here::send`.
-fn answer(_here: &Arc<Here>, _note: Note) -> Result<()> {
-    Err("a note for an unknown module".into())
+fn answer(here: &Arc<Here>, note: Note) -> Result<()> {
+    match note.module.as_str() {
+        class::NAME => class::answer(here, note.body),
+        _ => Err("a note for an unknown module".into()),
+    }
 }
 
 impl Desk {
+    pub fn new(links: Links) -> Self {
+        Self { links, ..Self::default() }
+    }
+
     /// False if this worker has no connection for notes, or a slow one.
-    #[allow(dead_code)] // the first module only listens
     pub fn send(&self, code: u128, module: &str, body: Value) -> bool {
         let note = Note { module: module.into(), body };
         self.places.borrow().get(&code).is_some_and(|(_, s)| s.try_send(note).is_ok())
@@ -102,12 +113,15 @@ impl Desk {
         self.places.borrow_mut().clear();
     }
 
-    pub fn enter(self: Rc<Self>, code: u128) -> Place {
+    pub fn enter(self: Rc<Self>, code: u128, ends: Ends) -> Result<Place> {
         let (send, out) = mpsc::channel(QUEUE);
         let id = self.next.replace(self.next.get() + 1);
         // The old one's task ends with its sender.
         self.places.borrow_mut().insert(code, (id, send));
-        Place { desk: self, code, id, out }
+        // Before any wait, so that an older connection can't come between.
+        let place = Place { desk: self, code, id, out };
+        class::start(&place.desk, code, ends)?;
+        Ok(place)
     }
 }
 
@@ -174,7 +188,7 @@ async fn carry(
 /// A worker's end, for its modules.
 pub struct Notes {
     send: mpsc::Sender<Note>,
-    here: Arc<Here>,
+    pub here: Arc<Here>,
     task: JoinHandle<()>,
 }
 
@@ -196,9 +210,11 @@ impl Notes {
 }
 
 /// Keeps the connection for notes until `close`.
-pub fn worker(state: PathBuf, server: Address, pin: Digest) -> Notes {
+pub fn worker(state: PathBuf, server: Address, pin: Digest) -> Result<Notes> {
     let (send, mut out) = mpsc::channel(QUEUE);
-    let here = Arc::new(Here { send: send.downgrade() });
+    // The coordinator's code is the first half of its pin, like a worker's.
+    let line = Links::open(&state)?.line(pin.hi);
+    let here = Arc::new(Here { send: send.downgrade(), line });
     let mine = here.clone();
     let task = tokio::spawn(async move {
         let mut failures = 0;
@@ -209,6 +225,9 @@ pub fn worker(state: PathBuf, server: Address, pin: Digest) -> Notes {
                 c.in_force()?;
                 let tls = login(&server, pin, &c, Purpose::Notes).await?.map_err(refused)?;
                 failures = 0;
+                let tcp = tls.get_ref().0;
+                let ends = Ends { here: tcp.local_addr().ok().map(|a| a.ip()), there: tcp.peer_addr().ok().map(|a| a.ip()) };
+                class::begin(&mine, ends)?;
                 carry(tls, &mut out, |note| answer(&mine, note)).await
             };
             if let Err(e) = result.await {
@@ -219,7 +238,7 @@ pub fn worker(state: PathBuf, server: Address, pin: Digest) -> Notes {
             sleep(Duration::from_millis(pause(failures, noise))).await;
         }
     });
-    Notes { send, here, task }
+    Ok(Notes { send, here, task })
 }
 
 #[cfg(test)]
@@ -236,7 +255,7 @@ mod tests {
         let desk = Rc::new(Desk::default());
         let tell = |first: Note| {
             let (a, mut b) = io::duplex(1 << 16);
-            let place = desk.clone().enter(7);
+            let place = desk.clone().enter(7, Ends::default()).unwrap();
             async move {
                 let _ = put(&mut b, &first).await;
                 // The other side's end of writing isn't a note.
@@ -250,10 +269,10 @@ mod tests {
         tell(note(farewell::NAME, "x\nmoenet_approved".into())).await;
         assert_eq!(desk.ends.borrow()[&7].end, farewell::End::Stopped);
         // `revoke` ends a quiet connection, and a newer place outlives an old one.
-        let (a, _b) = io::duplex(64);
-        let old = desk.clone().enter(7);
-        let (c, _d) = io::duplex(64);
-        let new = desk.clone().enter(7);
+        let (a, _b) = io::duplex(1 << 10);
+        let old = desk.clone().enter(7, Ends::default()).unwrap();
+        let (c, _d) = io::duplex(1 << 10);
+        let new = desk.clone().enter(7, Ends::default()).unwrap();
         timeout(Duration::from_secs(1), old.attend(a)).await.unwrap().unwrap();
         assert_eq!(desk.places.borrow().len(), 1);
         assert_eq!(desk.connected(), [7]);
