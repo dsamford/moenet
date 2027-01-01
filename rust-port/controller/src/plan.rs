@@ -1,6 +1,7 @@
 //! Which worker gets which layers. The search is the engine library's. Its
 //! result is checked by proven rules, and memory again by each engine.
 use crate::{
+    class::{self, Way},
     offer::{block, Speed},
     session_rules::{complete, Part},
     Result,
@@ -33,6 +34,7 @@ pub struct Card {
 pub struct Remote {
     pub card: Card,
     pub link: Link,
+    pub way: Way,
     pub required: bool,
 }
 
@@ -51,9 +53,7 @@ pub struct Plan {
 }
 
 /// The same input gives the same plan.
-pub fn choose(local: &Card, remotes: &[Remote], wan: bool) -> Result<Plan> {
-    let format = if wan { Format::Int8 } else { Format::Float32 };
-    let formats = Formats { prefill: format, decode: format };
+pub fn choose(local: &Card, remotes: &[Remote]) -> Result<Plan> {
     let card = |id: u32| if id == 0 { local } else { &remotes[id as usize - 1].card };
     let most = |c: &Card, first: usize| c.ends.get(first).copied().unwrap_or(0);
     let mut links = vec![];
@@ -61,7 +61,12 @@ pub fn choose(local: &Card, remotes: &[Remote], wan: bool) -> Result<Plan> {
     let mut required = vec![];
     for (id, r) in (1..).zip(remotes) {
         let Link { rtt_ms, up_mbps, down_mbps } = r.link;
-        links.push(Endpoint { id, local: !wan, rtt_ms, up_mbps, down_mbps, formats });
+        let format = match r.way.format {
+            class::Format::Int8 => Format::Int8,
+            class::Format::Float32 => Format::Float32,
+        };
+        let formats = Formats { prefill: format, decode: format };
+        links.push(Endpoint { id, local: r.way.local, rtt_ms, up_mbps, down_mbps, formats });
         machines.push(Machine { id, cards: 1, tail: false });
         if r.required {
             required.push(id);
