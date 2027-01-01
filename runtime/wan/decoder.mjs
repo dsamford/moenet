@@ -18,6 +18,7 @@ import {once} from 'node:events';
 import {extend,validateCost} from './net-cost.mjs';
 import {replayPrice,responsiveExtend} from './online-cost.mjs';
 import {frameLimit,maxPipeline,maxPrefillRows,pipelineDepth} from './lanes.mjs';
+import {checkIds,rebuildForPrompts} from './own-prompt.mjs';
 
 export const prompts={
   copy:'Copy the following record exactly. Record: north south east west frost mist rain sleet sun moon stars silver gold bronze red green blue black white. Copy: north south east',
@@ -384,7 +385,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   const closed=new Promise(res=>child.once('close',res));
   child.on('error',e=>{diag+=e.message;});
   child.stderr.on('data',b=>{diag=(diag+b).slice(-2000);});
-  let pendingDeadline,completed=0;
+  let pendingDeadline,completed=0,expected=prefixCheck;
   if(longCheck) createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
     if(strictDevice&&/^MOENET_(GPU_|WARMUP )/.test(line)) {
       observe?.(line);
@@ -393,7 +394,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     const match=/^MOENET_PREFILL (\d+)\/(\d+)$/.exec(line);
     if(!match) return;
     const pos=Number(match[1]),total=Number(match[2]);
-    if(prefixCheck===total&&pos===Math.min(total,completed+512)&&pos>completed) {
+    if(expected===total&&pos===Math.min(total,completed+512)&&pos>completed) {
       // Extend only a live staged request making forward progress.
       completed=pos;
       pendingDeadline?.refresh();
@@ -461,7 +462,8 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
       sha256:head?build.digest('hex'):undefined,warmupBatches:ready.warmupBatches,warmupPrefix:ready.warmupPrefix??0,
       pipeline:ready.pipeline??1,warmup:ready.warmup??false,warmupMs:ready.warmupMs??null,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
       headCacheBytes:ready.headCacheBytes,cpuProfile:ready.cpuProfile,close,
-      async run(workload,cap,k,profile,oracle,price,costFormat='float32') {
+      // `ids` replaces the built-in text by a list of token ids of any length.
+      async run(workload,cap,k,profile,oracle,price,costFormat='float32',ids) {
       const depth=maxDepth(k);
       const shadow=k==='prefix-replay'&&oracle?.shadowDraft===true;
       if(replayLab&&k!=='prefix-replay') throw Error('Replay probe requires a replay tape');
@@ -473,10 +475,17 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
          (head&&!strict&&(deep(k)||depth>mtp.width))||(aheadPattern(k)&&!sendAhead)||
          (!head&&typeof k!=='number')||
          !Number.isInteger(cap)||cap<2||cap>4096) throw Error('Invalid decoder request');
-      const instructed=inputs[workload].startsWith('[MODEL_SETTINGS]');
+      const instructed=!ids&&inputs[workload].startsWith('[MODEL_SETTINGS]');
       if(instructed&&ready.instructionTemplateVersion!==1) throw Error('Rebuild the decoder for Nano instruction templates');
+      if(ids) {
+        if(ready.promptIds!==1) throw Error(rebuildForPrompts);
+        if(!strict||!head||!checkIds(ids)||ids.length+cap>context||
+           (typeof k!=='number'&&!aheadPattern(k)&&!['wan','marginal','history','cost','extend'].includes(k)))
+          throw Error('Invalid token prompt request');
+      }
       busy=true;
       completed=0;
+      expected=ids?ids.length:prefixCheck;
       try{
         cluster?.begin(profile);
         const start=performance.now();
@@ -492,7 +501,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
         } else if(k==='prefix-replay') args=validateTape(oracle,cap,prefixCheck,context);
         else if(pattern) args=pattern.first+' '+pattern.next+' ';
         else if(k==='probe') args=oracle.join(' ')+' ';
-        const line=(shadow?'-11':command)+' '+cap+' '+args+inputs[workload]+'\n';
+        const line=(ids?'ids ':'')+(shadow?'-11':command)+' '+cap+' '+args+(ids?ids.length+' '+ids.join(' '):inputs[workload])+'\n';
         if(!child.stdin.write(line)) await once(child.stdin,'drain');
         const row=await read();
         if(k==='extend'&&row.extendPolicyVersion!==2) throw Error('Missing extension policy evidence');
@@ -506,10 +515,13 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
           row.eog=ready.eog;
         }
         row.hostMs=performance.now()-start;
+        if(ids&&(row.promptTokens!==ids.length||row.prefixes!==undefined)) throw Error('Native decoder used another prompt');
         const stats=k==='prefix-replay'?{diagnostic:replaySummary(oracle,row)}:validate(row,k,cap,maxDraft,returnHead,costFormat);
         const network=cluster?.end(row);
         const {hex,...metrics}=row;
-        return {...metrics,...stats,k,workload,cap,text:Buffer.from(hex,'hex').toString('utf8'),network};
+        // A cap can cut a character in half, so an answer file gets the bytes.
+        const answer=Buffer.from(hex,'hex');
+        return {...metrics,...stats,k,workload,cap,text:answer.toString('utf8'),...(ids&&{answer}),network};
       } finally {busy=false;}
     }};
   } catch(e) {await close();throw e;}

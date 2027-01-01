@@ -71,6 +71,8 @@ On Windows, wait for `ready` with `allowInference` set to true, then choose one 
 .\moenet.cmd run CODE --tokens 16384 --out gpu-16384.json
 ~~~
 
+To send your own text or token ids instead of the built-in trial, see [your own prompts](own-prompts.md).
+
 The control command schedules one trial. Use `list` to see its last status, then inspect the saved report for the outcome. By default the session closes at completion. Reconnect before the next trial or use resident mode below. Either site can abort by stopping its process. Only one trial runs on the coordinator at a time.
 
 After the request both hosts also save the same [run report](gpu-telemetry.md) with timings only. Print it on either host with `report`, or start a site with `--no-report` to turn it off.

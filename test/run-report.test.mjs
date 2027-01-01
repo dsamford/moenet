@@ -13,6 +13,7 @@ import {gunzipSync,gzipSync} from 'node:zlib';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {profiles,replySize,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {limit} from '../runtime/wan/peer.mjs';
+import {loadPrompt} from '../runtime/wan/own-prompt.mjs';
 import {RunRecorder,blame,checkPart,failures,measureLink,partKind,publicError,readPart,readParts,readReportHeader,reportFrame,frames,packPart,packParts,maxReportBytes} from '../runtime/wan/run-report.mjs';
 import {RunSampler,amdSensors,nvidiaLine,tcpLine,tcpSince} from '../runtime/wan/run-sampler.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
@@ -30,7 +31,7 @@ const sha=x=>createHash('sha256').update(x).digest('hex'),host='127.0.0.1',token
 const secret=103487,text='ORCHID LANTERN';
 const drafts=[[7,7],[7,2],[3,3],[3,0],[7,7],[4,1]];
 
-async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},requests=1,drafting=Array(requests).fill({draftMode:'adaptive'})}={}) {
+async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},hooks:extraHooks={},requests=1,drafting=Array(requests).fill({draftMode:'adaptive'})}={}) {
   t.mock.method(console,'error',()=>{});
   t.mock.method(console,'log',()=>{});
   const root=await mkdtemp(join(tmpdir(),'moenet-report-')),state=join(root,'server'),client=join(root,'worker'),dir=join(root,'model');
@@ -42,6 +43,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
     await writeFile(join(dir,file),String(i));
     manifest.banks.push({file,blocks:routed.slice(i*7,i*7+7),bytes:1,sha256:sha(String(i)),tensors:i===1?225:240});
   }
+  await writeFile(join(dir,'manifest.json'),JSON.stringify(manifest));
   const cards=site=>(site==='windows'?['Vulkan0']:['Vulkan0','Vulkan1']).map((id,i)=>({worker:site==='windows'?0:i+1,id,
     name:site==='windows'?'NVIDIA GeForce RTX 5090':'AMD Radeon AI PRO R9700 (RADV GFX1201)',freeBytes:32*2**30,totalBytes:32*2**30}));
   const check=async(config,n,_check,_cache,cap,limits)=>{
@@ -82,12 +84,13 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
     submit(0,16);await collect(16);submit(16,8);await collect(8);
     return {pid:process.pid,sha256:sha('decoder'),warmupMs:12,warmupBatches:hub.startupCalls,warmup:true,warmupPrefix:warmPrefix,pipeline:5,
       async close(){socket.end();},
-      async run(_name,cap,k) {
+      async run(_name,cap,k,_profile,_oracle,_price,_format,ids) {
+        const total=ids?.length??tokens,batches=Math.ceil(total/rows),width=i=>Math.min(rows,total-rows*i);
         hub.begin(profiles.loopback);
         const start=performance.now(),hash=sha('logits');
-        for(let i=0,sent=0;i<tokens/rows;i++) {
-          while(sent<tokens/rows&&sent-i<5) submit(rows*sent++,rows);
-          await collect(rows);
+        for(let i=0,sent=0;i<batches;i++) {
+          for(;sent<batches&&sent-i<5;sent++) submit(rows*sent,width(sent));
+          await collect(width(i));
         }
         const firstTokenMs=performance.now()-start,steps=[];
         const pattern=aheadPattern(k);
@@ -108,7 +111,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
           done.network=hub.end(done);
           return done;
         }
-        let pos=tokens,left=cap-1;
+        let pos=total,left=cap-1;
         for(let i=0;left;i++) {
           const [d,a]=drafts[i%drafts.length],draft=Math.min(d,left-1,typeof k==='number'?k:7),accepted=Math.min(a,draft);
           const t=performance.now();
@@ -121,15 +124,15 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
           pos+=accepted+1;left-=accepted+1;
         }
         const generated=Array(cap).fill(secret),wallMs=firstTokenMs+steps.reduce((s,x)=>s+x.ms,0);
-        const row={promptTokens:tokens,tokens:generated,logitHashes:generated.map(()=>hash),stop:'cap',k,steps,firstTokenMs,wallMs,hashMs:20,hostMs:wallMs,
-          generatedTokens:cap,drafted:0,accepted:0,trimmed:0,draftMs:1,syncMs:1,checkpointBytes:0,text,eog:[1],
-          prefixes:Array.from({length:tokens/64},(_,i)=>[64*(i+1),secret,hash])};
+        const row={promptTokens:total,tokens:generated,logitHashes:generated.map(()=>hash),stop:'cap',k,steps,firstTokenMs,wallMs,hashMs:20,hostMs:wallMs,
+          generatedTokens:cap,drafted:0,accepted:0,trimmed:0,draftMs:1,syncMs:1,checkpointBytes:0,text,eog:[1],...(ids?{answer:Buffer.from(text)}:{
+          prefixes:Array.from({length:tokens/64},(_,i)=>[64*(i+1),secret,hash])})};
         row.network=hub.end(row);
         return row;
       }};
   };
   const fakes={check,worker,decoder,inventory:async config=>cards(config.site)};
-  const hooks={log:()=>{},prepare:async cfg=>({reusedBytes:38292870976,verifyMs:1,async recheck(){}}),
+  const hooks={log:()=>{},...extraHooks,prepare:async cfg=>({reusedBytes:38292870976,verifyMs:1,async recheck(){}}),
     probe:async cfg=>cards(cfg.site).map(({id,freeBytes})=>({id,freeBytes})),
     receiveFiles:async()=>({transferredBytes:0,reusedBytes:0}),sendFiles:async()=>({transferredBytes:0,reusedBytes:0})};
   const failures=[];
@@ -315,6 +318,45 @@ test('the worker ends with an error when the connection is lost between two batc
 test('the worker ends without an error after its requests, with and without reports',async t=>{
   for(const options of [{requests:2},{server:{'no-report':true}},{worker:{'no-report':true}}])
     await t.test(JSON.stringify(options),async t=>assert.equal((await lab(t,options)).ended,null));
+});
+
+test('own prompts of any length share one session with the built-in one',async t=>{
+  const files=await mkdtemp(join(tmpdir(),'moenet-prompts-'));
+  t.after(()=>rm(files,{recursive:true,force:true}));
+  const ids=n=>Array.from({length:n},(_,i)=>1000+i),file=n=>join(files,'p'+n+'.json');
+  const lengths=[1001,7,4096];
+  for(const n of [...lengths,4097]) await writeFile(file(n),JSON.stringify(ids(n)));
+  const readPrompt=(o,model)=>loadPrompt(o,model,async(_model,pieces)=>({ids:pieces.map(p=>p[1])}));
+  const own=n=>({promptIds:file(n),tokens:undefined,answer:join(files,'a'+n+(n===7?'.json':'.txt'))});
+  const x=await lab(t,{hooks:{readPrompt},requests:4,drafting:[own(1001),own(7),{},own(4096)]});
+  assert.deepEqual(x.failures,[]);
+  assert.deepEqual(x.worker,x.coordinator);
+  const outs=await Promise.all([0,1,2,3].map(async i=>JSON.parse(await readFile(join(x.root,'out'+i+'.json'),'utf8'))));
+  assert.deepEqual(outs.map(o=>[o.kind,o.promptTokens,o.residency.reused]),[['moenet-own-prompt-v1',1001,false],['moenet-own-prompt-v1',7,true],
+    ['moenet-strict-gpu-v2',4096,true],['moenet-own-prompt-v1',4096,true]]);
+  for(const [i,n] of [[0,1001],[1,7],[3,4096]]) {
+    const o=outs[i];
+    assert.equal(o.promptSha256,sha(JSON.stringify(ids(n))));
+    assert.equal(o.steps[0].position,n);
+    assert.deepEqual([o.localParity,o.comparison,o.quality],[null,null,null]);
+    // Without an answer in the report, name neither its tokens nor the guesses.
+    for(const key of ['tokens','text','prefixes']) assert.ok(!Object.hasOwn(o,key),key);
+    assert.ok(!Object.hasOwn(o.steps[0],'proposals'));
+  }
+  assert.equal(await readFile(join(files,'a1001.txt'),'utf8'),text);
+  assert.deepEqual(JSON.parse(await readFile(join(files,'a7.json'),'utf8')),{tokens:Array(40).fill(secret),text,stop:'cap'});
+  const reports=x.coordinator.map(s=>JSON.parse(s)),main=r=>r.sites[0];
+  assert.deepEqual(reports.map(r=>[main(r).options.promptTokens,main(r).options.sessionTokens,main(r).result.checkpoints]),
+    [[1001,4096,null],[7,4096,null],[4096,null,64],[4096,4096,null]]);
+  for(const [i,r] of reports.entries()) {
+    const n=main(r).options.promptTokens;
+    assert.deepEqual([r.complete,r.status],[true,'ok']);
+    // Both sites split prompt and output at the real length.
+    for(const w of r.summary.workers) assert.equal(w.prompt.batches,Math.ceil(n/rows));
+    assert.equal(r.summary.rounds.partsRounds,r.summary.rounds.rounds);
+    // The other site gets the length, never the hash.
+    assert.ok(!x.coordinator[i].includes(outs[i].promptSha256));
+  }
 });
 
 test('a request chooses the link format without a reload, and both reports name it',async t=>{
