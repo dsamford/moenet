@@ -15,7 +15,9 @@ const texts={amd:['hip.cl'],intel:['intel.cl'],cuda:['segment.ptx','matrix.ptx',
 
 for(const maker of ['amd','cuda','intel']){
   const lines=load(directory,maker), files=texts[maker];
-  const there=build?files.filter(f=>existsSync(join(build,f))):[];
+  // Every build writes hip.cl. Only one with HIP targets has the AMD kernels in it.
+  const other=maker==='amd'&&build&&!existsSync(join(build,'hip_images.rs'));
+  const there=build&&!other?files.filter(f=>existsSync(join(build,f))):[];
   test(`${maker}: every kernel ran with checked memory, or is named as open`,{skip:!lines&&'no list yet'},t=>{
     const open=Object.keys(loadOpen(directory,maker)).sort();
     if(!there.length){

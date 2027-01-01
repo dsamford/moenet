@@ -542,6 +542,9 @@ fn plan_segment(
     if edges.active() && limits.max_rows > 16 {
         return Err("Flash borders require unjoined batches of at most 16 rows".into());
     }
+    if stage.expert_slots.is_some() && files.iter().any(Gguf::has_drafters) {
+        return Err("expert_slots does not support .rad files yet, use the MXFP4 GGUF file".into());
+    }
     let extra = usize::from(edges.outgoing.is_some());
     load::segment_bytes(f, files, stage.first..stage.end + extra, limits)?;
     if halves::requested(stage, f, edges)? {
@@ -569,8 +572,11 @@ fn plan_segment(
                 .find(|file| file.tensor_bytes(&name).is_ok())
                 .ok_or("missing planned tensor")?;
             let kind = file.tensor_shape(&name)?.0;
-            let size = device_bytes(kind, file.tensor_bytes(&name)?);
-            dtype(kind)?;
+            let mut size = device_bytes(kind, file.tensor_bytes(&name)?);
+            let id = dtype(kind)?;
+            if t.name == "ffn_gate_inp.weight" {
+                size += gate::norm_bytes(id, t.n);
+            }
             if !size.is_multiple_of(t.m as u64) || !(size / t.m as u64).is_multiple_of(4) {
                 return Err("invalid native weight alignment".into());
             }
