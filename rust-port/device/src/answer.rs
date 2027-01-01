@@ -509,7 +509,10 @@ impl Loaded {
         }
         if shortened() {
             p.logits = false;
-            p.shards.truncate(1);
+            // Flash is identified by all three.
+            if family == Family::Nano {
+                p.shards.truncate(1);
+            }
         }
         topology(&p, family)?;
         remote::place(&mut p, family, &remote)?;
