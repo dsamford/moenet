@@ -119,11 +119,6 @@ impl Link {
         Ok(Session::new(c, io, depth, capacity))
     }
 }
-impl Peer {
-    pub(crate) fn blocks(&self) -> std::ops::Range<usize> {
-        self.first..self.end
-    }
-}
 /// How to reach every remote interval, in layer order.
 pub(super) struct Links {
     links: Vec<Link>,

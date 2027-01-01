@@ -267,7 +267,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
     }
     let bytes = |mib: usize| mib.checked_mul(1 << 20).ok_or("memory limit overflow");
     let (body_bytes, state_bytes) = (bytes(config.body_mib)?, bytes(config.state_mib)?);
-    answer::check_halves(
+    answer::check_layout(
         &plan.stages,
         plan.tile,
         &config.remote,

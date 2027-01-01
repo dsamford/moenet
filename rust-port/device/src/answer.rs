@@ -244,23 +244,57 @@ pub(crate) fn family(plan: &Plan) -> Result<Family> {
     }
 }
 
-/// Refuse what the half-width layout can't do yet, before any file is read.
-pub(crate) fn check_halves(
+/// MOENET_LOCAL_OVERLAP. 1: a card takes its next tile once its last one has
+/// left. 2: both wait on the card, so that it never stands still. The bits
+/// are the same.
+fn overlap() -> Result<bool> {
+    match option("MOENET_LOCAL_OVERLAP")?.as_deref() {
+        None | Some("0") => Ok(false),
+        Some("1" | "2") => Ok(true),
+        _ => Err("invalid MOENET_LOCAL_OVERLAP".into()),
+    }
+}
+
+/// Refuse combinations that nobody has checked, before any file is read.
+pub(crate) fn check_layout(
     stages: &[Stage],
     tile: usize,
     remote: &[remote::Peer],
     draft: Option<&draft::speculate::Options>,
 ) -> Result<()> {
-    let mut halved = stages.iter().filter(|s| s.halved()).peekable();
-    if halved.peek().is_some() && draft.is_some_and(|d| d.taps_target()) {
-        return Err("half_width does not support DFlash2 yet, use the mtp drafter".into());
-    }
-    if halved.peek().is_some() {
+    admit_layout(stages, tile, remote, draft, overlap()?)
+}
+
+fn admit_layout(
+    stages: &[Stage],
+    tile: usize,
+    remote: &[remote::Peer],
+    draft: Option<&draft::speculate::Options>,
+    overlapped: bool,
+) -> Result<()> {
+    let known = stages.iter().all(|s| s.halved() || s.plain());
+    if stages.iter().any(Stage::halved) {
+        if draft.is_some_and(|d| d.taps_target()) {
+            return Err("half_width does not support DFlash2 yet, use the mtp drafter".into());
+        }
         crate::stage::halves::admit_rows(tile)?;
+        if !known {
+            return Err("half_width does not support stages with expert_slots or other helpers in the same plan yet".into());
+        }
+        if !remote.is_empty() {
+            return Err("half_width does not support remote blocks yet".into());
+        }
     }
-    let meets = |s: &Stage, p: &remote::Peer| p.blocks().start < s.end && s.first < p.blocks().end;
-    if halved.any(|s| remote.iter().any(|p| meets(s, p))) {
-        return Err("half_width does not support remote blocks in its stage yet".into());
+    if overlapped {
+        if !known {
+            return Err("MOENET_LOCAL_OVERLAP does not support expert_slots or helpers other than half_width yet".into());
+        }
+        if !remote.is_empty() {
+            return Err("MOENET_LOCAL_OVERLAP does not support remote blocks".into());
+        }
+        if stages.iter().skip(1).any(Stage::wants_peer) {
+            return Err("MOENET_LOCAL_OVERLAP needs \"transfer\":\"staged\"".into());
+        }
     }
     Ok(())
 }
@@ -379,14 +413,10 @@ impl Loaded {
             eprintln!("prompt_rows,{},automatic", p.tile);
         }
         let policy = target_prefill::Prompt::new(family, p.tile, pipeline, setting.as_deref())?;
-        // 1: a card takes its next tile once its last one has left. 2: both wait
-        // on the card, so that it never stands still. The bits are the same.
-        let overlapped = match option("MOENET_LOCAL_OVERLAP")?.as_deref() {
-            None | Some("0") => false,
-            Some("1" | "2") if policy.width == policy.frame => true,
-            Some("1" | "2") => return Err("overlapped prefill has no wider coordinator".into()),
-            _ => return Err("invalid MOENET_LOCAL_OVERLAP".into()),
-        };
+        let overlapped = overlap()?;
+        if overlapped && policy.width != policy.frame {
+            return Err("overlapped prefill has no wider coordinator".into());
+        }
         if shortened() {
             p.logits = false;
             p.shards.truncate(1);
@@ -446,6 +476,9 @@ impl Loaded {
         let last = &mut stages.last_mut().unwrap().ctx;
         let matrix = last.upload(&shape, kind, &head_rows, None)?;
         Segment::connect(&mut stages)?;
+        if overlapped {
+            Segment::admit_overlap(&stages)?;
+        }
         let width = policy.width;
         let draft = draft
             .map(|o| {
@@ -1011,7 +1044,7 @@ mod tests {
     }
 
     #[test]
-    fn halves_refuse_dflash2_and_their_own_remote_blocks_before_loading() -> Result<()> {
+    fn unchecked_layouts_are_refused_before_loading() -> Result<()> {
         use serde_json::{from_value, json};
         let read = |e: serde_json::Error| e.to_string();
         let card = |i| json!({"backend":"hip","path":"matrix","index":i,"product":"card","budget_mib":1,"pci":format!("0000:0{i}:00.0")});
@@ -1039,7 +1072,7 @@ mod tests {
                 from_value(json!([stage(0, 20, halved), stage(20, 40, false)])).map_err(read)?;
             let draft: Option<draft::speculate::Options> = from_value(draft).map_err(read)?;
             let remote: Vec<remote::Peer> = from_value(remote.into()).map_err(read)?;
-            Ok(check_halves(&stages, 16, &remote, draft.as_ref()).is_ok())
+            Ok(admit_layout(&stages, 16, &remote, draft.as_ref(), false).is_ok())
         };
         let none = serde_json::Value::Null;
         for (strategy, dflash2, fits) in [
@@ -1056,9 +1089,7 @@ mod tests {
             assert!(check(false, draft, vec![])?);
         }
         assert!(check(true, none.clone(), vec![])?);
-        assert!(check(true, none.clone(), vec![peer(20, 30)])?);
-        assert!(!check(true, none.clone(), vec![peer(19, 20)])?);
-        assert!(!check(true, none.clone(), vec![peer(20, 30), peer(0, 5)])?);
+        assert!(!check(true, none.clone(), vec![peer(20, 30)])?);
         assert!(check(false, none, vec![peer(0, 5)])?);
         for (halved, tile, fits) in [
             (true, 0, true),
@@ -1067,8 +1098,39 @@ mod tests {
             (false, 256, true),
         ] {
             let stages: Vec<Stage> = from_value(json!([stage(0, 40, halved)])).map_err(read)?;
-            assert_eq!(check_halves(&stages, tile, &[], None).is_ok(), fits);
+            assert_eq!(admit_layout(&stages, tile, &[], None, false).is_ok(), fits);
         }
+        let with = |mut s: serde_json::Value, key: &str, v: serde_json::Value| {
+            s[key] = v;
+            s
+        };
+        let paged = with(stage(20, 40, false), "expert_slots", 64.into());
+        let helped = with(
+            stage(20, 40, false),
+            "helpers",
+            json!([{"blocks":{"20":[1, 2]},"device":card(3)}]),
+        );
+        let peer_link = with(stage(20, 40, false), "transfer", "peer".into());
+        for (half, second, serial, overlapped) in [
+            (false, stage(20, 40, false), true, true),
+            (true, stage(20, 40, false), true, true),
+            (true, stage(20, 40, true), true, true),
+            (false, paged.clone(), true, false),
+            (false, helped.clone(), true, false),
+            (false, peer_link, true, false),
+            (true, paged, false, false),
+            (true, helped, false, false),
+        ] {
+            let stages: Vec<Stage> =
+                from_value(json!([stage(0, 20, half), second])).map_err(read)?;
+            for (on, fits) in [(false, serial), (true, overlapped)] {
+                let found = admit_layout(&stages, 16, &[], None, on);
+                assert_eq!(found.is_ok(), fits, "{half} {second} {on} {found:?}");
+            }
+        }
+        let stages: Vec<Stage> = from_value(json!([stage(0, 40, false)])).map_err(read)?;
+        let remote: Vec<remote::Peer> = from_value(json!([peer(0, 5)])).map_err(read)?;
+        assert!(admit_layout(&stages, 16, &remote, None, true).is_err());
         Ok(())
     }
 

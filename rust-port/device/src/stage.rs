@@ -794,6 +794,8 @@ struct Engine {
     /// Launches go here instead of to the device while a block is planned.
     chain: Option<Vec<beside::Call>>,
     carry: graph::Carry,
+    /// The batch whose input residual this card holds: position and rows.
+    fed: Option<(u32, u32)>,
 }
 impl Engine {
     fn open(card: &Card, plan: &Layout, multi: bool, pci: &mut BTreeSet<Pci>) -> Result<Self> {
@@ -843,6 +845,7 @@ impl Engine {
             matrix,
             chain: None,
             carry: Default::default(),
+            fed: None,
         })
     }
     /// One packed matrix instead of the mixer products that share an input,
@@ -1345,12 +1348,12 @@ impl Segment {
         Ok(())
     }
     // Both halves start a stage from the same residual.
-    fn upload_input(&mut self, input: &[f32]) -> Result<()> {
-        let (arena, offset) = self.residual();
-        self.ctx.gpu.write(arena, offset, raw(input))?;
-        if self.twin.is_some() {
-            let h = &mut self.helpers[0];
-            h.gpu.write(h.arena, offset, raw(input))?;
+    fn upload_input(&mut self, pos: usize, rows: usize, input: &[f32]) -> Result<()> {
+        let offset = self.residual().1;
+        let second = usize::from(self.twin.is_some());
+        for e in std::iter::once(&mut self.ctx).chain(self.helpers.iter_mut().take(second)) {
+            e.gpu.write(e.arena, offset, raw(input))?;
+            e.fed = Some((pos as u32, rows as u32));
         }
         Ok(())
     }
@@ -1541,6 +1544,20 @@ impl Segment {
         Ok(Self::border_pipeline(stages, pos, input, None)?.0)
     }
 
+    /// Whether the connected stages can take overlapped tiles.
+    pub(crate) fn admit_overlap(stages: &[Self]) -> Result<()> {
+        if stages.iter().enumerate().any(|(i, s)| {
+            s.family != stages[0].family
+                || s.borders.active()
+                || !s.remote.is_empty()
+                || s.ctx.taps.is_some()
+                || i > 0 && s.incoming != split::Transfer::Staged
+        }) {
+            return Err("overlapped prefill requires plain staged local links".into());
+        }
+        Ok(())
+    }
+
     /// Keep every stage busy during a long prompt. Stage i works on tile n
     /// while stage i + 1 works on tile n - 1. One thread owns all queues. Each
     /// residual buffer is rewritten only after its complete download, so the
@@ -1554,15 +1571,7 @@ impl Segment {
         let d = family.config();
         let stride = d.width * d.streams;
         let count = stages.len();
-        if stages.iter().enumerate().any(|(i, s)| {
-            s.family != family
-                || s.borders.active()
-                || !s.remote.is_empty()
-                || s.ctx.taps.is_some()
-                || i > 0 && s.incoming != split::Transfer::Staged
-        }) {
-            return Err("overlapped prefill requires plain staged local links".into());
-        }
+        Self::admit_overlap(stages)?;
         let mut flight: Vec<Option<(usize, usize)>> = vec![None; count];
         // Waiting for a card, and this thread's other work, in turn per stage.
         let begin = std::time::Instant::now();
@@ -1628,7 +1637,9 @@ impl Segment {
     /// Whether every stage had room for the boxes of `overlap_ahead`.
     pub(crate) fn has_boxes(stages: &[Self]) -> bool {
         let fit = stages.iter().all(|s| s.ctx.s.boxes.is_some());
-        if !fit {
+        if stages.iter().any(|s| s.twin.is_some()) {
+            eprintln!("overlap_ahead,half_width has no boxes,using overlap 1");
+        } else if !fit {
             eprintln!("overlap_ahead,no room for its boxes,using overlap 1");
         }
         fit
@@ -1657,6 +1668,7 @@ impl Segment {
                 || s.borders.active()
                 || !s.remote.is_empty()
                 || s.ctx.taps.is_some()
+                || s.twin.is_some() // its second card has no box
                 || s.ctx.s.boxes.is_none()
                 || !s.ctx.gpu.transfers_beside()
                 || i > 0 && s.incoming != split::Transfer::Staged
@@ -1802,8 +1814,7 @@ impl Segment {
     fn start(&mut self, pos: usize, input: &[f32], stride: usize) -> Result<()> {
         let rows = self.accepts(pos, input, stride)?;
         lifetime::boundary()?;
-        let (arena, offset) = self.residual();
-        self.ctx.gpu.write(arena, offset, raw(input))?;
+        self.upload_input(pos, rows, input)?;
         self.run_layers(pos, rows, None)
     }
 
@@ -1840,7 +1851,7 @@ impl Segment {
         stages[0].borders.check_message(rows, incoming)?;
         let bytes = std::mem::size_of_val(input);
         let (mut src, tail) = stages.split_first_mut().ok_or("missing stage")?;
-        src.upload_input(input)?;
+        src.upload_input(pos, rows, input)?;
         src.run_layers(pos, rows, incoming)?;
         for dst in tail {
             lifetime::boundary()?;
@@ -1859,7 +1870,7 @@ impl Segment {
                 }
                 split::Transfer::Staged => {
                     let host = src.download(input.len())?;
-                    dst.upload_input(&host)?;
+                    dst.upload_input(pos, rows, &host)?;
                     src.recycle(host);
                     dst.run_layers(pos, rows, None)?;
                 }
@@ -1970,6 +1981,7 @@ mod tests {
             fusion: super::graph::Fusion::All,
             chain: None,
             carry: Default::default(),
+            fed: None,
             matrix: false,
         };
         let x: Vec<_> = (0..16 * 128)
@@ -2166,6 +2178,13 @@ mod tests {
 mod grouped_tests;
 
 impl Stage {
+    /// Whether the stage runs whole blocks on one card.
+    pub(crate) fn plain(&self) -> bool {
+        self.helpers.is_empty() && self.expert_slots.is_none()
+    }
+    pub(crate) fn wants_peer(&self) -> bool {
+        self.transfer == split::Transfer::Peer
+    }
     /// Whether two cards share every block of this stage.
     pub(crate) fn halved(&self) -> bool {
         self.helpers.iter().any(|h| h.half_width)
