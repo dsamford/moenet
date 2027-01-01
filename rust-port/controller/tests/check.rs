@@ -538,8 +538,12 @@ fn main() {
         let times = args.get(4).map_or(20, |n| n.to_str().unwrap().parse().unwrap());
         rt.block_on(card(args[2].as_ref(), args[3].as_ref(), times, &root));
     } else {
-        let exe = args.get(1).map(PathBuf::from).or_else(|| option_env!("CARGO_BIN_EXE_moenet-net").map(PathBuf::from).filter(|p| p.exists()));
-        let exe = exe.unwrap_or_else(|| std::env::current_exe().unwrap().with_file_name(format!("moenet-net{}", std::env::consts::EXE_SUFFIX)));
+        let beside = std::env::current_exe().unwrap().with_file_name(format!("moenet-net{}", std::env::consts::EXE_SUFFIX));
+        let exe = match (args.get(1), option_env!("CARGO_BIN_EXE_moenet-net")) {
+            (Some(a), _) => a.into(),
+            (None, Some(built)) if !beside.exists() => built.into(),
+            _ => beside,
+        };
         sessions(&Net { exe: std::path::absolute(exe).unwrap(), root: root.clone() });
         rt.block_on(stop::tests());
         // The card test, with this program in the engine's place.
