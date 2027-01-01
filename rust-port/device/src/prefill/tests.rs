@@ -21,7 +21,6 @@ pub(super) fn settings() -> Settings {
         cap: 64,
         timing: false,
         flags: 0,
-        #[cfg(feature = "qualification")]
         remote: None,
     }
 }

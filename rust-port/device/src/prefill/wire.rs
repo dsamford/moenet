@@ -134,7 +134,6 @@ impl<R: Read> Reader<R> {
                 self.mark(seq, block, packed)?;
                 continue;
             }
-            #[cfg(feature = "qualification")]
             let magic = match s.remote {
                 Some(c) => c.canonical_magic(magic)?,
                 None => magic,
@@ -175,9 +174,7 @@ impl<R: Read> Reader<R> {
             self.last = seq;
             self.previous = pos;
             let words = (rows * s.stride) as usize;
-            #[cfg(feature = "qualification")]
             let compressed = s.remote.filter(|c| c.packed());
-            #[cfg(feature = "qualification")]
             if let Some(c) = compressed {
                 if self.slots.is_some() || self.border.is_some() {
                     return Err("incompatible packed frame".into());
@@ -187,10 +184,7 @@ impl<R: Read> Reader<R> {
                     return Err("invalid packed stream width".into());
                 }
             }
-            #[cfg(feature = "qualification")]
             let raw = compressed.is_none();
-            #[cfg(not(feature = "qualification"))]
-            let raw = true;
             if raw {
                 data.resize(words, 0.);
                 // SAFETY: initialized binary32 storage, no padding or invalid bit

@@ -21,7 +21,6 @@ use rough_head::RoughHead;
 #[cfg(unix)]
 #[path = "draft_pipe.rs"]
 mod draft_pipe;
-#[cfg(feature = "qualification")]
 #[path = "speculate.rs"]
 pub(crate) mod speculate;
 
@@ -284,11 +283,12 @@ impl Verification {
 }
 
 struct Session {
-    #[cfg(feature = "qualification")]
     device_bytes: u64,
     proposal: Option<Proposal>,
     fork_native_q8: bool,
     commit_limit: u32,
+    /// Widest commit of a prompt. A proposal narrows `commit_limit`.
+    prompt_rows: u32,
     state_digest: bool,
     ctx: Engine,
     helpers: Vec<Engine>,
@@ -529,11 +529,11 @@ impl Session {
             eprintln!("draft_prefill,rows,{},frame,{ROWS}", p.prompt_rows);
         }
         Ok(Self {
-            #[cfg(feature = "qualification")]
             device_bytes: bytes,
             proposal: None,
             fork_native_q8: p.fork_native_q8,
             commit_limit: p.prompt_rows,
+            prompt_rows: p.prompt_rows,
             state_digest: p.state_digest,
             ctx,
             helpers: engines,
@@ -549,6 +549,25 @@ impl Session {
             logits,
             rough,
         })
+    }
+    /// The last confirmed hidden state is the only thing that later rows
+    /// overwrite. The draft's K/V rows are addressed by absolute position.
+    fn save(&mut self) -> Result<Vec<u8>> {
+        self.read(self.carry, self.config.width as u32)
+    }
+    /// Continue at `pos`, or start anew at zero. Wide commits are allowed
+    /// again until the next proposal.
+    fn restore(&mut self, pos: u32, carry: &[u8]) -> Result<()> {
+        if carry.len() != self.config.width * 4 {
+            return Err("saved draft state of another plan".into());
+        }
+        self.ctx.settle()?;
+        for h in &mut self.helpers {
+            h.settle()?;
+        }
+        self.write(self.carry, carry)?;
+        (self.pos, self.proposal, self.commit_limit) = (pos, None, self.prompt_rows);
+        Ok(())
     }
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<()> {
         self.ctx

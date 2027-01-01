@@ -347,10 +347,10 @@ pub(super) struct Session {
     logits: u32,
     features: u32,
     scratch: u32,
-    #[cfg(feature = "qualification")]
     pub(super) device_bytes: u64,
     pub(super) pos: u32,
     pub(super) limit: u32,
+    prompt_rows: u32,
     capacity: u32,
     pub(super) proposal: Option<Proposal>,
     digest: bool,
@@ -574,12 +574,51 @@ impl Session {
             logits,
             pos: 0,
             limit: p.prompt_rows,
+            prompt_rows: p.prompt_rows,
             capacity: p.capacity,
             proposal: None,
-            #[cfg(feature = "qualification")]
             device_bytes: bytes,
             digest: p.state_digest,
         })
+    }
+
+    /// Ten arrays of 2,048 confirmed rows, each written at its position
+    /// modulo 2,048. The first `pos` rows are all that exist early on.
+    fn rings(&self, pos: u32) -> Vec<(usize, usize)> {
+        let bytes = pos.min(2048) as usize * 256 * 4;
+        let arrays = self.layers.iter().flat_map(|l| [l.key, l.value]);
+        arrays.map(|at| (at as usize * 4, bytes)).collect()
+    }
+    pub(super) fn save(&mut self) -> Result<Vec<u8>> {
+        self.ctx.gpu.finish()?;
+        let rings = self.rings(self.pos);
+        let mut data = vec![0u8; rings.iter().map(|r| r.1).sum()];
+        let mut rest = &mut data[..];
+        for (at, bytes) in rings {
+            let (part, next) = rest.split_at_mut(bytes);
+            self.ctx.gpu.read(self.ctx.arena, at, part)?;
+            rest = next;
+        }
+        Ok(data)
+    }
+    /// Continue at `pos`. Empty data leaves the confirmed rows undefined, so
+    /// the caller must then commit a full window before the next proposal.
+    pub(super) fn restore(&mut self, pos: u32, data: &[u8]) -> Result<()> {
+        self.ctx.settle()?;
+        if !data.is_empty() {
+            let rings = self.rings(pos);
+            if data.len() != rings.iter().map(|r| r.1).sum::<usize>() {
+                return Err("saved DFlash2 state of another plan".into());
+            }
+            let mut rest = data;
+            for (at, bytes) in rings {
+                let (part, next) = rest.split_at(bytes);
+                self.ctx.gpu.write(self.ctx.arena, at, part)?;
+                rest = next;
+            }
+        }
+        (self.pos, self.limit, self.proposal) = (pos, self.prompt_rows, None);
+        Ok(())
     }
 
     fn commit(&mut self, states: &[f32]) -> Result<()> {

@@ -35,6 +35,7 @@ pub use cpu_pool::CpuPool;
 mod experts;
 mod ggml_dot;
 pub mod gguf;
+pub mod grammar;
 pub mod grouped;
 mod iq2;
 #[path = "../iqdot.rs"]

@@ -1574,7 +1574,6 @@ impl Engine {
             self.carry = Carry::default();
             self.read_mixer(l, e, rows)?
         };
-        #[cfg(feature = "qualification")]
         if self.taps.is_some() && draft::speculate::BLOCKS.contains(&l.block.id) {
             let x = self.read_floats(s.x, (rows * e) as usize)?;
             if let Some(taps) = &mut self.taps {

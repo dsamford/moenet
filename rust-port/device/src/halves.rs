@@ -282,6 +282,8 @@ impl Twin {
         let shared = self.shared;
         for (i, layer) in layers.iter().enumerate() {
             lifetime::boundary()?;
+            #[cfg(feature = "qualification")]
+            checkpoint::planted_failure()?;
             let to = self.slots();
             a.half_mix(layer, &d, pos, rows, (shared[0], to[0]))?;
             b.half_mix(&self.layers[i], &d, pos, rows, (shared[1], to[1]))?;
