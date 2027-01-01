@@ -531,6 +531,7 @@ mod tests {
         };
         let stage = &p.stages[1];
         let local = layout_except(
+            0,
             12..22,
             Family::Nano,
             limits,

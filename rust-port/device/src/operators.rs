@@ -292,6 +292,7 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
         chain: None,
         carry: Default::default(),
         fed: None,
+        pool: None,
         gpu,
         arena,
         dummy,

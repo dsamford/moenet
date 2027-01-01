@@ -708,7 +708,8 @@ impl Loaded {
                 draft: draft.as_mut().map(|c| c.save(pos)).transpose()?,
             })
         };
-        if *overlapped {
+        let swept = Segment::sweeps(stages);
+        if *overlapped || swept {
             // Whole tiles keep the serial boundaries. The serial loop below takes
             // the last rows. For DFlash2 these fill its window and it captures
             // their features. MTP gets every earlier tile as it leaves the cards.
@@ -730,9 +731,11 @@ impl Loaded {
                 let mut ends = bounds.iter().copied().filter(|&n| n > begin && n <= stop);
                 let mut fed = pos;
                 let still = audit || draft.is_some();
+                let asked = std::cell::RefCell::new(&mut *sink);
+                let stopped = || asked.borrow_mut().cancelled();
                 let next = |mut input: Vec<f32>| {
                     // No new tile after a cancel. The cards then run dry.
-                    if sink.cancelled() {
+                    if stopped() {
                         return Ok(None);
                     }
                     let Some(to) = ends.next() else {
@@ -771,7 +774,9 @@ impl Loaded {
                     pos += n;
                     Ok(std::mem::replace(&mut residual, rows))
                 };
-                if super::run_ahead() && Segment::has_boxes(stages) {
+                if swept {
+                    Segment::sweep(stages, next, stopped, done)?;
+                } else if super::run_ahead() && Segment::has_boxes(stages) {
                     Segment::overlap_ahead(stages, still, next, done)?;
                 } else {
                     Segment::overlap(stages, next, done)?;
