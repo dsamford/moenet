@@ -299,15 +299,14 @@ struct Pipeline : Object { std::string name; emulated::Kernel f = nullptr; Pipel
 static size_t allocated = 0;
 struct Buffer : Object {
     // `own` is the CPU's view of all of it. `view` is the kernels' view of
-    // what lies between the driver's guard bytes, with unreadable pages.
-    static constexpr size_t FENCE = 256;
-    size_t length, whole = 0, start = 0;
+    // what lies between the driver's guard bytes, with unreadable pages. Only
+    // the small buffer of the keep-awake thread has no guard bytes.
+    size_t length, fence, whole = 0, start = 0;
     unsigned char *own = nullptr, *view = nullptr;
-    explicit Buffer(size_t n) : Object("Buffer"), length(n) {
+    explicit Buffer(size_t n) : Object("Buffer"), length(n), fence(n > 512 ? 256 : 0) {
         using emulated::PAGE;
-        if (n <= 2 * FENCE) stop("a buffer without guard bytes");
         static const bool front = !std::strcmp(setting("APPLE_EMULATED_SIDE", "end"), "start");
-        const size_t body = (n - 2 * FENCE + 15) / 16 * 16, span = (body + PAGE - 1) / PAGE * PAGE;
+        const size_t body = (n - 2 * fence + 15) / 16 * 16, span = (body + PAGE - 1) / PAGE * PAGE;
         start = PAGE + (front ? 0 : span - body);
         whole = span + 2 * PAGE;
         const int fd = memfd_create("apple", MFD_CLOEXEC);
@@ -324,9 +323,9 @@ struct Buffer : Object {
         munmap(view, whole);
         allocated -= length;
     }
-    void *contents() { return own + start - FENCE; }
+    void *contents() { return own + start - fence; }
     void *bound(size_t offset) {
-        if (offset != FENCE) stop("a buffer bound without its guard bytes");
+        if (offset != fence) stop("a buffer bound without its guard bytes");
         return view + start;
     }
 };
