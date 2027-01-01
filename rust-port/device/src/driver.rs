@@ -68,6 +68,26 @@ impl Gpu {
             _ => Ok(false),
         }
     }
+    /// One host buffer that kernels on both devices use in place, with its
+    /// id here and there. None when this pair cannot share memory.
+    pub fn shared_host(&mut self, other: &mut Self, bytes: usize) -> Result<Option<(u32, u32)>> {
+        match (self, other) {
+            #[cfg(feature = "hip")]
+            (Self::Other(a), Self::Other(b)) => a.shared_host(b, bytes),
+            #[allow(unreachable_patterns)]
+            _ => Ok(None),
+        }
+    }
+    /// Order earlier work on both devices before later work on both,
+    /// without a CPU wait. See `Device::exchange_fence` for slot reuse.
+    pub fn exchange_fence(&mut self, other: &mut Self) -> Result<bool> {
+        match (self, other) {
+            #[cfg(feature = "hip")]
+            (Self::Other(a), Self::Other(b)) => a.exchange_fence(b),
+            #[allow(unreachable_patterns)]
+            _ => Ok(false),
+        }
+    }
     pub fn open(backend: &str, ordinal: usize) -> Result<Self> {
         #[cfg(feature = "hip")]
         if backend == "hip" {

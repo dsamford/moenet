@@ -110,6 +110,9 @@ impl Tile<'_> {
     }
 
     fn run(&self, stage: &mut Segment, d: &Config) -> Result<()> {
+        if stage.twin.is_some() {
+            return Err("half_width stages do not support joined prefill yet".into());
+        }
         if !stage.remote.is_empty() {
             return super::remote::run(
                 stage,

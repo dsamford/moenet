@@ -69,6 +69,13 @@ trait Driver: std::any::Any {
     fn peer_copy(&mut self, _src: &mut dyn Driver, _copy: PeerCopy) -> Result<bool> {
         Ok(false)
     }
+    /// Add one zeroed host allocation to both devices' buffer lists.
+    fn shared_host(&mut self, _other: &mut dyn Driver, _bytes: usize) -> Result<bool> {
+        Ok(false)
+    }
+    fn exchange_fence(&mut self, _other: &mut dyn Driver) -> Result<bool> {
+        Ok(false)
+    }
     fn flush(&mut self) -> Result<()> {
         Ok(())
     }
@@ -260,13 +267,51 @@ impl Device {
             src: src_buf as usize,
             src_at: region(&src.sizes, src_buf, src_offset, len)?,
         };
-        if self.failed || src.failed {
+        self.both(src, |a, b| a.peer_copy(b, copy))
+    }
+    /// One zeroed, page-locked host buffer that kernels on both devices
+    /// read and write in place. Returns its id here and on `other`. Either
+    /// launch argument accepts it. Copies between devices do not.
+    /// None, before any allocation, when this pair cannot share memory.
+    pub fn shared_host(&mut self, other: &mut Self, bytes: usize) -> Result<Option<(u32, u32)>> {
+        if self.pending.is_some() || other.pending.is_some() {
+            return Err("incomplete device weight bank".into());
+        }
+        if bytes == 0 || bytes > isize::MAX as usize {
+            return Err("invalid allocation size".into());
+        }
+        let id = |d: &Self| u32::try_from(d.sizes.len()).map_err(|_| "too many GPU allocations");
+        let ids = (id(self)?, id(other)?);
+        if !self.both(other, |a, b| a.shared_host(b, bytes))? {
+            return Ok(None);
+        }
+        self.sizes.push(bytes);
+        other.sizes.push(bytes);
+        Ok(Some(ids))
+    }
+    /// Queued order between two devices, without a CPU wait: everything
+    /// launched on either device before this call completes, and its shared
+    /// writes are visible, before anything launched later on either device.
+    ///
+    /// Two generations per shared slot suffice when each device writes
+    /// generation k%2 of its own region between fences k-1 and k, and reads
+    /// the other region of that generation only between fences k and k+1.
+    pub fn exchange_fence(&mut self, other: &mut Self) -> Result<bool> {
+        self.both(other, |a, b| a.exchange_fence(b))
+    }
+    // An error can affect both queues. Neither may be used again.
+    fn both(
+        &mut self,
+        other: &mut Self,
+        submit: impl FnOnce(&mut dyn Driver, &mut dyn Driver) -> Result<bool>,
+    ) -> Result<bool> {
+        if self.failed || other.failed {
             return Err("GPU queue failed, recreate device".into());
         }
-        let result = self.driver.peer_copy(src.driver.as_mut(), copy);
+        let result = submit(self.driver.as_mut(), other.driver.as_mut());
         if result.is_err() {
             self.failed = true;
-            src.failed = true;
+            other.failed = true;
         }
         result
     }

@@ -164,6 +164,9 @@ impl Split {
     fn place(helpers: &[Helper], allowed: impl Fn(usize) -> bool) -> Result<BTreeMap<usize, Self>> {
         let mut splits = BTreeMap::new();
         for (i, h) in helpers.iter().enumerate() {
+            if h.half_width {
+                return Err("half_width is not available here".into());
+            }
             if h.blocks.is_empty() && !h.tensor_parallel {
                 return Err("empty helper plan".into());
             }

@@ -165,6 +165,20 @@ unsafe extern "C" fn read_or_write(dst: Ptr, src: *const c_void, n: usize, kind:
     0
 }
 
+unsafe extern "C" fn host_alloc(out: *mut Ptr, bytes: usize, flags: u32) -> i32 {
+    assert_eq!(flags, SHARED);
+    // Real memory, because the CPU reads and writes it directly.
+    let memory = Box::leak(vec![0xaau8; bytes].into_boxed_slice());
+    // SAFETY: the caller passes a valid output pointer.
+    unsafe { *out = memory.as_mut_ptr().cast() };
+    0
+}
+
+unsafe extern "C" fn host_free(_: Ptr) -> i32 {
+    TRACE.with_borrow_mut(|t| t.seen.push("release shared"));
+    0
+}
+
 fn device(ordinal: i32) -> Device {
     let mut api = Api::stub();
     api.wait_event = wait;
@@ -175,6 +189,8 @@ fn device(ordinal: i32) -> Device {
     api.destroy = release;
     api.copy = read_or_write;
     api.launch = launch;
+    api.host_alloc = host_alloc;
+    api.host_free = host_free;
     api.alloc = alloc;
     api.clear = clear;
     let mut watch = Watch::new().unwrap();
@@ -202,6 +218,7 @@ fn device(ordinal: i32) -> Device {
         verifier: verify::Verifier::default(),
         peer_access: BTreeMap::from([(1 - ordinal, true)]),
         image: vec![],
+        shared: vec![],
     };
     Device {
         driver: Box::new(host),
@@ -235,9 +252,13 @@ fn run(
 }
 
 fn check_release(seen: &[&str]) {
+    check_releases(seen, 7);
+}
+
+fn check_releases(seen: &[&str], count: usize) {
     let first = seen.iter().position(|s| *s == "release").unwrap();
     assert!(seen[..first].contains(&"source") && seen[..first].contains(&"destination"));
-    assert_eq!(seen.iter().filter(|&&s| s == "release").count(), 7);
+    assert_eq!(seen.iter().filter(|&&s| s == "release").count(), count);
 }
 
 #[test]
@@ -423,4 +444,103 @@ fn stale_or_missing_completion_can_never_pass_and_old_images_fail_before_dma() {
             .launch(verify::ENTRY, [1, 1, 1], 256, &[0, 0], &[0; 32])
             .is_err());
     });
+}
+
+unsafe extern "C" fn record(_: Ptr, _: Ptr) -> i32 {
+    TRACE.with_borrow_mut(|t| t.seen.push("record"));
+    0
+}
+
+#[test]
+fn fence_records_both_devices_before_either_waits() {
+    for source_first in [false, true] {
+        let seen = run(Trace::default(), source_first, |src, dst| {
+            for d in [&mut *src, &mut *dst] {
+                let host: &mut dyn std::any::Any = d.driver.as_mut();
+                host.downcast_mut::<Host>().unwrap().api.record_event = record;
+            }
+            for _ in 0..1000 {
+                assert!(dst.exchange_fence(src).unwrap());
+            }
+            TRACE.with_borrow_mut(|t| {
+                assert_eq!(t.seen.len(), 4000);
+                for fence in t.seen.chunks(4) {
+                    assert_eq!(fence, ["record", "record", "wait", "wait"]);
+                }
+                t.seen.clear();
+            });
+            // One drain covers both devices.
+            src.finish().unwrap();
+            TRACE.with_borrow(|t| assert_eq!(t.seen, ["source", "destination"]));
+        });
+        check_releases(&seen, 6);
+    }
+}
+
+#[test]
+fn fence_errors_stop_both_devices() {
+    for phase in 1..=2 {
+        let trace = Trace {
+            wait_error: phase,
+            ..Trace::default()
+        };
+        run(trace, false, |src, dst| {
+            assert!(dst
+                .exchange_fence(src)
+                .unwrap_err()
+                .contains("wait peer event"));
+            assert!(src.read(0, 0, &mut [0; 64]).is_err());
+            assert!(dst.write(0, 0, &[0; 64]).is_err());
+            assert!(src.exchange_fence(dst).is_err());
+        });
+    }
+}
+
+#[test]
+fn shared_host_is_cleared_checked_and_freed_once_by_its_last_user() {
+    for source_first in [false, true] {
+        let seen = run(Trace::default(), source_first, |src, dst| {
+            assert_eq!(dst.shared_host(src, 96).unwrap(), Some((1, 1)));
+            for d in [&mut *src, &mut *dst] {
+                let mut out = [1; 96];
+                d.read(1, 0, &mut out).unwrap();
+                assert_eq!(out, [0; 96]);
+                assert!(d.read(1, 1, &mut out).is_err());
+                assert!(d.write(1, 90, &[0; 7]).is_err());
+            }
+            TRACE.with_borrow_mut(|t| t.seen.clear());
+            src.write(1, 5, &[7, 8, 9]).unwrap();
+            let mut out = [0; 5];
+            dst.read(1, 4, &mut out).unwrap();
+            assert_eq!(out, [0, 7, 8, 9, 0]);
+            // Every CPU access first waits for both devices, each time.
+            TRACE.with_borrow(|t| {
+                assert_eq!(t.seen, ["source", "destination", "destination", "source"])
+            });
+            assert!(!dst.try_peer_copy(1, 0, src, 0, 0, 64).unwrap());
+            assert!(!dst.try_peer_copy(0, 0, src, 1, 0, 64).unwrap());
+            assert_eq!(dst.shared_host(src, 1).unwrap(), Some((2, 2)));
+            assert!(dst.shared_host(src, 0).is_err());
+        });
+        check_releases(&seen, 6);
+        assert_eq!(seen.iter().filter(|&&s| s == "release shared").count(), 2);
+        let first = seen.iter().position(|&s| s == "release shared").unwrap();
+        assert!(seen[..first].contains(&"source") && seen[..first].contains(&"destination"));
+    }
+}
+
+#[test]
+fn shared_host_survives_a_quarantined_user() {
+    for source_first in [false, true] {
+        let trace = Trace {
+            fault: Some(700),
+            ..Trace::default()
+        };
+        let seen = run(trace, source_first, |src, dst| {
+            assert!(dst.shared_host(src, 64).unwrap().is_some());
+            assert!(dst.exchange_fence(src).unwrap());
+            assert!(dst.finish().is_err());
+        });
+        assert!(!seen.contains(&"release shared"));
+    }
 }
