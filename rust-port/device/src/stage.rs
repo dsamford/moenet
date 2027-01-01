@@ -60,8 +60,10 @@ use std::collections::{BTreeMap, BTreeSet};
 const HEADROOM: u64 = 2 << 30;
 /// What the HIP runtime takes on a card beyond the bytes of the plan, from
 /// before the target opens until the draft beside it has opened. Measured on
-/// an R9700: 253 MB in three layouts. Other drivers have not been measured.
-const HIP_RUNTIME: u64 = 256 << 20;
+/// an R9700: 155 MB for the first engine, 4 MB for each further one, and 4 to
+/// 8 MB per block, so about 300 MB for 20 blocks of an IQ8R file. Other
+/// drivers have not been measured.
+const HIP_RUNTIME: u64 = 384 << 20;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
