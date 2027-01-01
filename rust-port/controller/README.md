@@ -1,0 +1,90 @@
+# moenet-net
+
+Joins computers for the Rust engine. The coordinator has one open port. Workers connect to it, so they need none. The owner of the coordinator approves every worker.
+
+**Not for the internet yet.** The TLS provider `rustls-pure` and the library `ml-dsa` have no independent audit. Until the provider's code is in this repository and reviewed, use it on your own network only.
+
+## Use
+
+On the coordinator:
+
+```
+moenet-net serve --state DIR --listen 0.0.0.0:18442
+```
+
+It prints the SHA-256 fingerprint of its certificate. Give that and the address to the worker's owner over a channel you trust. On the worker:
+
+```
+moenet-net join --state DIR --server HOST:18442 --pin SHA256 --name NAME --devices gpu0
+```
+
+It shows a code of 32 digits. The coordinator's owner compares it with the worker's owner and approves it within five minutes:
+
+```
+moenet-net list    --state DIR
+moenet-net approve --state DIR --worker CODE
+```
+
+Then the worker waits for sessions. Its owner names the engine worker and its plan with their SHA-256 values. The coordinator can't choose either.
+
+```
+moenet-net work --state DIR --exe FILE --exe-sha256 SHA256 --plan FILE --plan-sha256 SHA256
+```
+
+The engine starts `moenet-net LINK.json` for a remote part, and uses its standard input and output like those of [`moenet-transport`](../transport/README.md):
+
+```json
+{"direction":"dial","protocol":"moenet-prefill/2","plan_sha256":"...","peer_sha256":"...",
+ "state":"DIR","worker":"CODE","timeout_ms":60000}
+```
+
+`peer_sha256` is the worker's `fingerprint` in `list`. Further commands are `deny`, `revoke` and `stop`. Revoking ends a running session at once, and the engine worker still finishes its current batch.
+
+## What protects a connection
+
+| | |
+|---|---|
+| Version | TLS 1.3, without tickets or early data |
+| Key exchange | X25519MLKEM768 only |
+| Certificates and signatures | ML-DSA-65 only |
+| Cipher | AES-256-GCM with SHA-384 |
+| Codes, fingerprints, second proof | SHA-256 and HMAC-SHA-256 |
+
+There is no fallback. All of this is in [`src/crypto.rs`](src/crypto.rs). The enrolment record names the algorithms, and the protocol name and the folder `enrolment-2` carry the version. So other algorithms later mean a new enrolment, not a new program.
+
+### Enrolment and login, exactly
+
+`C` and `W` are the SHA-256 values of the coordinator's and the worker's certificate (DER), `0` is 32 zero bytes, `|` joins bytes. `X(label, context)` is 32 bytes from the TLS 1.3 exporter of this connection. `H` is HMAC-SHA-256. Messages are JSON after a 32-bit big-endian length, at most 12 KiB before approval and 64 KiB after it. Length 0 is a sign of life.
+
+Enrolment, protocol `moenet-enrol/2`. The worker checks `C` against the pinned fingerprint before it sends anything.
+
+1. Worker: the request and an ML-DSA-65 signature with context `moenet-enrol/2` over `X("EXPORTER-moenet-enrol-request/2", C | 0) | SHA-256(request)`. The digest covers the request's compact JSON with its fields in the given order.
+2. The owner approves the code, which is the first half of the SHA-256 of the worker's public key. The coordinator sends the worker's certificate and its authority.
+3. Both take `secret = X("EXPORTER-moenet-enrol-secret/2", C | W)`. It is never sent. Each saves it with mode 0600.
+4. With `x = X("EXPORTER-moenet-login/2", C | W)`, the worker sends `H(secret, "moenet-enrol/2 worker" | x)` once its files are saved. Only then does the coordinator save and admit it, and answers with `H(secret, "moenet-enrol/2 coordinator" | x)`.
+
+Login, protocol `moenet-tunnel/2`, with certificates on both sides:
+
+1. Worker: `H(secret, "moenet-login/2 worker" | x)`.
+2. Coordinator: `H(secret, "moenet-login/2 coordinator" | x)`, or a refusal. Nothing else is sent or accepted before.
+
+Proofs are compared in constant time. A proof from another connection, the other side or another step doesn't match. Revoking deletes the secret, and the same key can't enrol again.
+
+## Limits
+
+- 32 logins at a time, 4 per address, 10 seconds each. 16 requests may wait, 256 workers may be members, revoked ones included.
+- Many attackers together can keep new logins out. They can't end a connection that is already in use.
+- Certificates last 30 days. `list` shows the days left. Then enrol again in a new folder.
+- The Windows part has never been compiled or run.
+
+## Checks
+
+The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, connect and start a session, and all limits. TLS, files, JSON and timing are outside the proofs.
+
+```
+cargo +1.97.1 test --locked --manifest-path rust-port/controller/Cargo.toml
+cargo +1.97.1 build --release --locked --manifest-path rust-port/controller/Cargo.toml
+node rust-port/controller/tests/loopback.mjs PATH/moenet-net     # Node 24.8 or later
+```
+
+The last one contains a second worker, written with OpenSSL, that follows the description above. It also tries wrong secrets, reflected and recorded proofs, and older algorithms.

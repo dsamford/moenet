@@ -1,0 +1,163 @@
+#![forbid(unsafe_code)]
+
+//! moenet's network controller. Workers dial out, the coordinator has the one
+//! open port, and its owner decides who joins. See README.md.
+mod client;
+mod crypto;
+mod link;
+mod platform;
+#[path = "../../enrolment_bounds.rs"]
+mod rules;
+mod server;
+mod state;
+mod tls;
+mod wire;
+
+use serde_json::json;
+use std::{collections::HashMap, path::PathBuf, time::Duration};
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Trying again can't help.
+#[derive(Debug)]
+pub struct Final(pub String);
+
+impl std::fmt::Display for Final {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Final {}
+
+const USAGE: &str = "\
+On the coordinator:
+  moenet-net serve   --state DIR --listen IP:PORT
+  moenet-net list    --state DIR
+  moenet-net approve --state DIR --worker CODE
+  moenet-net deny    --state DIR --worker CODE
+  moenet-net revoke  --state DIR --worker CODE
+  moenet-net stop    --state DIR
+On a worker:
+  moenet-net join --state DIR --server HOST:PORT --pin SHA256 [--name NAME] [--devices Vulkan0,Vulkan1]
+  moenet-net work --state DIR --exe FILE --exe-sha256 SHA256 --plan FILE --plan-sha256 SHA256 [--once yes]
+For the engine:
+  moenet-net LINK.json";
+
+struct Flags(HashMap<String, String>);
+
+impl Flags {
+    fn parse(args: &[String], allowed: &[&str]) -> Result<Self> {
+        let mut all = HashMap::new();
+        for pair in args.chunks(2) {
+            let (Some(k), Some(v)) = (pair[0].strip_prefix("--"), pair.get(1)) else {
+                return Err(USAGE.into());
+            };
+            if !allowed.contains(&k) || all.insert(k.to_string(), v.clone()).is_some() {
+                return Err(format!("unexpected --{k}\n{USAGE}").into());
+            }
+        }
+        Ok(Self(all))
+    }
+
+    fn take(&mut self, k: &str) -> Result<String> {
+        self.0.remove(k).ok_or_else(|| format!("--{k} is missing\n{USAGE}").into())
+    }
+
+    fn path(&mut self, k: &str) -> Result<PathBuf> {
+        Ok(std::path::absolute(self.take(k)?)?)
+    }
+
+    fn address(&mut self, k: &str) -> Result<wire::Address> {
+        let s = self.take(k)?;
+        let (host, port) = s.rsplit_once(':').ok_or("expected HOST:PORT")?;
+        let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        Ok(wire::Address { host: host.into(), port: port.parse().map_err(|_| "expected HOST:PORT")? })
+    }
+}
+
+async fn run(args: Vec<String>) -> Result<()> {
+    let Some((command, rest)) = args.split_first() else {
+        return Err(USAGE.into());
+    };
+    match command.as_str() {
+        "serve" => {
+            let mut f = Flags::parse(rest, &["state", "listen"])?;
+            let options = server::Options {
+                state: f.path("state")?,
+                listen: f.address("listen")?,
+                ttl: Duration::from_secs(300),
+            };
+            server::serve(options, |_| ()).await
+        }
+        "list" | "stop" => {
+            let state = Flags::parse(rest, &["state"])?.path("state")?;
+            let (_, v) = link::call(&state, json!({"command": command})).await?;
+            match v.as_str() {
+                Some(s) => println!("{s}"),
+                None => println!("{}", serde_json::to_string_pretty(&v)?),
+            }
+            Ok(())
+        }
+        "approve" | "deny" | "revoke" => {
+            let mut f = Flags::parse(rest, &["state", "worker"])?;
+            let message = json!({"command": command, "id": f.take("worker")?});
+            let (_, v) = link::call(&f.path("state")?, message).await?;
+            println!("{}", v.as_str().unwrap_or_default());
+            Ok(())
+        }
+        "join" => {
+            let mut f = Flags::parse(rest, &["state", "server", "pin", "name", "devices"])?;
+            let devices = f.take("devices").unwrap_or_else(|_| "Vulkan0".into());
+            let j = client::Join {
+                state: f.path("state")?,
+                server: f.address("server")?,
+                pin: f.take("pin")?.to_lowercase(),
+                name: f.take("name").ok(),
+                devices: devices.split(',').map(String::from).collect(),
+            };
+            println!("{}", client::join(j).await?);
+            Ok(())
+        }
+        "work" => {
+            let names = ["state", "exe", "exe-sha256", "plan", "plan-sha256", "once"];
+            let mut f = Flags::parse(rest, &names)?;
+            let w = client::Work {
+                state: f.path("state")?,
+                worker: moenet_transport::Worker {
+                    exe: f.path("exe")?,
+                    sha256: f.take("exe-sha256")?,
+                    plan: f.path("plan")?,
+                },
+                plan_sha256: f.take("plan-sha256")?,
+                once: f.take("once").is_ok_and(|v| v == "yes"),
+            };
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            tokio::spawn(async move {
+                platform::stopped().await;
+                let _ = tx.send(true);
+                // A closed channel would end the worker's waits early.
+                std::future::pending::<()>().await
+            });
+            client::work(w, rx).await
+        }
+        path if rest.is_empty() && path.ends_with(".json") => link::run(path.as_ref()).await,
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn main() {
+    let args = std::env::args().skip(1).collect();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+    let result = rt.map_err(Error::from).and_then(|rt| {
+        let r = rt.block_on(run(args));
+        // A blocked read from standard input can't be cancelled.
+        rt.shutdown_background();
+        r
+    });
+    if let Err(e) = result {
+        eprintln!("moenet-net: {e}");
+        std::process::exit(1);
+    }
+}

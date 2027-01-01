@@ -1,6 +1,6 @@
 # Rust mutual TLS link
 
-`moenet-transport LINK.json` accepts **one authorized session** and exits after it ends. The listener can reject multiple candidates before granting that session. The device worker and reference engine keep independent Cargo lockfiles. Registration, route selection, NAT traversal, reconnect and request scheduling remain with the controller.
+`moenet-transport LINK.json` accepts **one authorized session** and exits after it ends. The listener can reject multiple candidates before granting that session. The device worker and reference engine keep independent Cargo lockfiles. Registration, route selection, NAT traversal, reconnect and request scheduling remain with the controller. [`moenet-net`](../controller/README.md) uses this crate's relay and worker launcher as a library, and covers registration and reconnects.
 
 ## Upgrade from 51a3d8b
 

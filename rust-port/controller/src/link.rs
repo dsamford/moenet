@@ -1,0 +1,72 @@
+//! `moenet-net LINK.json`: what the engine starts for a remote part. It gets a
+//! connected worker from the running coordinator and carries the session on
+//! standard input and output, like `moenet-transport` does on a dialled link.
+use crate::{
+    client::heartbeat,
+    platform,
+    state::{self, Control},
+    wire::{get, put, LIMITS, MEMBER, STEP},
+    Result,
+};
+use moenet_transport::relay;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::{io, time::timeout};
+
+/// direction, protocol and the two digests are what the engine checks.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    direction: String,
+    protocol: String,
+    plan_sha256: String,
+    /// The worker's certificate.
+    peer_sha256: String,
+    /// The coordinator's folder and the worker's code.
+    state: PathBuf,
+    worker: String,
+    timeout_ms: u64,
+}
+
+pub async fn call(folder: &Path, mut command: Value) -> Result<(platform::Stream, Value)> {
+    let none = "no running coordinator with this state folder";
+    let c: Control = state::load(&Control::path(folder)).map_err(|_| none)?;
+    command["token"] = json!(c.token);
+    let mut s = timeout(STEP, platform::connect(&c.pipe)).await.map_err(|_| none)?.map_err(|_| none)?;
+    put(&mut s, &command).await?;
+    let mut answer: Value = timeout(4 * STEP, get(&mut s, 16 * MEMBER))
+        .await
+        .map_err(|_| "the coordinator doesn't answer")??;
+    if let Some(e) = answer["error"].as_str() {
+        return Err(e.into());
+    }
+    Ok((s, answer["value"].take()))
+}
+
+pub async fn run(path: &Path) -> Result<()> {
+    let link: Link = state::load(path)?;
+    if link.direction != "dial" || link.protocol != "moenet-prefill/2" {
+        return Err("expected direction dial and protocol moenet-prefill/2".into());
+    }
+    if !LIMITS.contains(&link.timeout_ms) {
+        return Err("timeout_ms must be between 1000 and 600000".into());
+    }
+    let (socket, _) = call(
+        &link.state,
+        json!({
+            "command": "open",
+            "id": link.worker,
+            "peer_sha256": link.peer_sha256,
+            "plan_sha256": link.plan_sha256,
+            "timeout_ms": link.timeout_ms,
+        }),
+    )
+    .await?;
+    let idle = Duration::from_millis(link.timeout_ms);
+    let timing = relay::Timing { idle, heartbeat: Some(heartbeat(idle)) };
+    relay::run(socket, io::stdin(), io::stdout(), timing, None).await
+}
