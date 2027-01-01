@@ -558,6 +558,30 @@ fn gfx1201_recorded_index() -> Result<()> {
             if quick {
                 continue;
             }
+            // Back to back, at the clock of a real prompt.
+            let mut steady = Vec::new();
+            for (name, groups) in [
+                ("amd_idx_near", rows / 32 * held.div_ceil(512)),
+                ("amd_idx_take", rows),
+                ("amd_attn_online", rows * heads / 16 + 1),
+            ] {
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    q.gpu.finish()?;
+                    for _ in 0..64 {
+                        q.launch(name, groups, &p)?;
+                    }
+                    q.gpu.finish()?;
+                    let t = std::time::Instant::now();
+                    for _ in 0..64 {
+                        q.launch(name, groups, &p)?;
+                    }
+                    q.gpu.finish()?;
+                    best = best.min(t.elapsed().as_secs_f64() * 1e3 / 64.);
+                }
+                steady.push(format!("{name} {best:.3}"));
+            }
+            eprintln!("index_steady_ms,{layer},{held},{}", steady.join(", "));
             // Short batches, as in the output. The last rows of the recording.
             for few in [1u32, 4, 16] {
                 let mut p = p;
