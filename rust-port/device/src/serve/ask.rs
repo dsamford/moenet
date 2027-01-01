@@ -273,7 +273,35 @@ pub(super) fn parse(
     })
 }
 
+/// Lists and objects inside each other in one request. Checked before the
+/// parser runs, so that its use of the stack does not depend on the client.
+const DEPTH: usize = 64;
+
+fn too_deep(body: &[u8]) -> bool {
+    let (mut depth, mut inside, mut escaped) = (0_usize, false, false);
+    for &c in body {
+        if inside {
+            inside = escaped || c != b'"';
+            escaped = !escaped && c == b'\\';
+            continue;
+        }
+        match c {
+            b'"' => inside = true,
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth > DEPTH {
+            return true;
+        }
+    }
+    false
+}
+
 fn fields(body: &[u8], model: &str) -> Checked<Body> {
+    if too_deep(body) {
+        return refuse(400, "too many lists or objects inside each other");
+    }
     let b: Body = serde_json::from_slice(body).map_err(|e| {
         // The parser's own message can repeat a part of the request.
         let place = match e.line() {
@@ -390,5 +418,35 @@ mod tests {
             Some(3)
         );
         assert_eq!((room(json!({}), 100), room(json!({}), 0)), (None, None));
+    }
+
+    #[test]
+    fn deep_nesting_is_refused_before_it_is_parsed() {
+        let refused = |text: String| fields(text.as_bytes(), "nano").err().map(|e| e.0);
+        let nested = |n: usize, open: &str, close: &str| {
+            // `user` is a field that the service ignores, whatever it holds.
+            let (open, close) = (open.repeat(n), close.repeat(n));
+            format!("{{\"prompt\":\"a\",\"user\":{open}1{close}}}")
+        };
+        assert!(!too_deep(nested(DEPTH - 1, "[", "]").as_bytes()));
+        assert!(too_deep(nested(DEPTH, "[", "]").as_bytes()));
+        // The smallest thread that the service could have must survive these.
+        let small = std::thread::Builder::new().stack_size(256 << 10);
+        small
+            .spawn(move || {
+                for n in [DEPTH, 10_000, 2_000_000] {
+                    assert_eq!(refused(nested(n, "[", "]")), Some(400));
+                    assert_eq!(refused(nested(n, "{\"a\":", "}")), Some(400));
+                    assert_eq!(refused("[".repeat(n)), Some(400));
+                    let parts = format!("{{\"messages\":{}", "[{\"content\":".repeat(n));
+                    assert_eq!(refused(parts), Some(400));
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        // Brackets inside a text are text, also after escaped quotes.
+        let text = format!("\\\\\\\"{}", "[".repeat(5000));
+        assert!(!too_deep(format!("{{\"prompt\":\"{text}\"}}").as_bytes()));
     }
 }
