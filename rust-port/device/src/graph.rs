@@ -386,7 +386,7 @@ impl Engine {
                 s.groups,
                 0,
             ];
-            if m.intel_packed && m.kind == 8 {
+            if m.intel_packed && int8 {
                 if !self.matrix || self.ggml || mode != 0 || (bank.first, bank.end) != (0, 1) {
                     return Err("invalid packed Intel projection".into());
                 }
@@ -397,7 +397,7 @@ impl Engine {
                 continue;
             }
             if self.matrix
-                && m.kind == 8
+                && int8
                 && mode == 0
                 && !self.ggml
                 && !m.amd_packed

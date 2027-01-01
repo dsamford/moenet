@@ -69,7 +69,7 @@ impl Upload {
         let amd = amd_q8 || amd_mx;
         let intel_q8 = engine.matrix
             && engine.gpu.intel(crate::driver::intel::DENSE)
-            && kind == 8
+            && is_int8(kind)
             && !paging
             && t.m == 1
             && t.k > 0
