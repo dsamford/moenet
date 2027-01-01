@@ -7,7 +7,9 @@ use moenet_reference::Result;
 pub(crate) const DENSE: u8 = 1;
 pub(crate) const EXPERTS: u8 = 2;
 pub(crate) const ATTENTION: u8 = 4;
-const ALL: u8 = DENSE | EXPERTS | ATTENTION;
+pub(crate) const FLOAT: u8 = 8;
+pub(crate) const RECURRENT: u8 = 16;
+const ALL: u8 = DENSE | EXPERTS | ATTENTION | FLOAT | RECURRENT;
 /// Work items per group: two subgroups of 32 outputs each.
 pub(crate) const THREADS: u32 = 32;
 
@@ -15,10 +17,12 @@ fn parse(value: &str, qualified: bool) -> Option<u8> {
     match value {
         "auto" => Some(if qualified { ALL } else { 0 }),
         "off" => Some(0),
-        "all" | "dense,experts,attention" => Some(ALL),
+        "all" | "dense,experts,attention,float,recurrent" => Some(ALL),
         "dense" => Some(DENSE),
         "experts" => Some(EXPERTS),
         "attention" => Some(ATTENTION),
+        "float" => Some(FLOAT),
+        "recurrent" => Some(RECURRENT),
         _ => None,
     }
 }
@@ -34,7 +38,7 @@ pub(super) fn initialize() -> Result<()> {
             let value = value.to_str().ok_or("invalid MOENET_INTEL profile")?;
             let flags = [parse(value, false), parse(value, true)];
             let [Some(other), Some(tested)] = flags else {
-                return Err("MOENET_INTEL must be auto, off, all, dense, experts or attention".into());
+                return Err("MOENET_INTEL must be auto, off, all, dense, experts, attention, float or recurrent".into());
             };
             eprintln!("rust_intel,{value}");
             Ok([other, tested])
@@ -77,6 +81,17 @@ pub(crate) fn expert_grid(n: u32, records: u32) -> Option<u32> {
         return None;
     }
     let groups = (n / 32).checked_mul(records)?;
+    groups.checked_mul(THREADS).is_some().then_some(groups)
+}
+
+/// One subgroup computes 4 outputs for up to eight rows. None leaves the
+/// product to float_project.
+pub(crate) fn float_grid(k: u32, n: u32, rows: u32) -> Option<u32> {
+    if k == 0 || !k.is_multiple_of(32) || n == 0 || n > 262144 || rows == 0 || rows > 4096 {
+        return None;
+    }
+    let subgroups = n.div_ceil(4).checked_mul(rows.div_ceil(8))?;
+    let groups = subgroups.div_ceil(2);
     groups.checked_mul(THREADS).is_some().then_some(groups)
 }
 
