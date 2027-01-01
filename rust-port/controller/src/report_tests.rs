@@ -256,3 +256,13 @@ fn a_session_shows_which_kernels_were_tested() {
     assert_eq!(Kernels::named(&json!({"path": "direct"})), Some(Kernels::Direct));
     assert_eq!(Kernels::named(&json!({"path": "auto"})), None);
 }
+
+#[test]
+fn several_cards_give_one_verdict() {
+    let direct = Tested { kernels: Some(Kernels::Direct), ..PASSED };
+    assert_eq!(PASSED.and(PASSED), PASSED);
+    assert_eq!(PASSED.and(direct), Tested { kernels: None, ..PASSED });
+    for (a, b) in [(PASSED, Tested::SKIPPED), (Tested::UNKNOWN, PASSED)] {
+        assert_eq!(a.and(b).verdict, Verdict::Unknown);
+    }
+}

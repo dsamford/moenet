@@ -1,5 +1,6 @@
 //! The few Windows calls that the controller needs and that have no safe
-//! form: who may open a folder or a pipe, and a stop request for a program.
+//! form: who may open a folder or a pipe, the free space of a disk, and a stop
+//! request for a program.
 //! All unsafe code of the controller on Windows is in this file.
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -30,7 +31,7 @@ use windows_sys::Win32::{
         SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        GetDiskFreeSpaceExW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
     },
     System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent},
@@ -112,6 +113,17 @@ pub fn wine() -> bool {
     let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
     // SAFETY: both names end with 0, and ntdll is never unloaded.
     unsafe { GetProcAddress(GetModuleHandleW(ntdll.as_ptr()), c"wine_get_version".as_ptr().cast()).is_some() }
+}
+
+/// Bytes that this user may still write into this folder.
+pub fn free(dir: &Path) -> Result<u64> {
+    let dir = wide(dir)?;
+    let mut n = 0;
+    // The system reads a text that ends with zero, and writes one number.
+    if unsafe { GetDiskFreeSpaceExW(dir.as_ptr(), &mut n, null_mut(), null_mut()) } == 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(n)
 }
 
 /// Made up, see the feature's comment in Cargo.toml.
@@ -273,6 +285,12 @@ mod tests {
         assert!(text.split_once("D:").unwrap().1.matches('(').count() == 1, "{text}");
         assert!(protect(&dir, "nobody").is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_has_free_space() {
+        assert!(free(&std::env::temp_dir()).unwrap() > 0);
+        assert!(free(Path::new("C:\\moenet-no-such-folder")).is_err());
     }
 
     #[test]

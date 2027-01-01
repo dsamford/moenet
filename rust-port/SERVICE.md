@@ -83,6 +83,8 @@ The worker's owner sets three limits in its admission file:
 | `states_mib` | 1024 | Host memory for conversation states, at most 64 of them. With less than two states, every prompt is read in full |
 | `chats_mib` | a quarter of the free memory, at most 4096 | Host memory for the attention rows of waiting conversations. 0 turns them off for the whole service |
 
+A worker can use several cards of its computer. `stage` is the first one, and `more` lists those that follow, without a gap. Each has its own `device` with its own limit, and every batch passes them in this order, through the computer's memory. They share the connection and the three limits above, and `tile_rows` has to fit on all of them. The `GPU_US` of such a worker is the sum of its cards.
+
 `"attention": "exact"` or `"precise"`, at the top level of the service's configuration, of a `generate` request and of a worker's admission file, names the attention kernels of R9700s. `moenet-gpu probe` lists in `attention` what a card can run. Without the field, a service with all layers on its own R9700s chooses for itself ([KERNEL-SELECTION.md](KERNEL-SELECTION.md)), and one with remote layers runs `exact`. Every worker tells the coordinator at the start which kind it runs, and the coordinator refuses another kind than its own. `precise` needs Nano in Q8_0, whole layers on R9700s at both ends, and links with `"link_format": "float32"`. Setting `online,precise` in `MOENET_GFX1201` on every machine instead is for tests: it also runs over int8 links, which has not been scored. A program that can't run the kind in its file doesn't start, and `MOENET_GFX1201` can't contradict the file.
 
 The worker checks every message against these limits before it computes or allocates anything. A wrong one ends the session. After a lost connection all states are gone, and the next prompt is read in full.
@@ -96,7 +98,7 @@ Both programs need the same session version, which `moenet-gpu version` prints. 
  "capacities":[32768,65536],"rows":[512],"rollback":7}
 ```
 
-For each context, `ends` has one number per routed layer: where the longest range that begins there ends. It is the layer's own number if not even this layer fits.
+For each context, `ends` has one number per routed layer: where the longest range that begins there ends. It is the layer's own number if not even this layer fits. With `"front":true`, the card also holds the blocks before the routed layers, as the coordinator's first card does. With `"tail":true`, it also holds the blocks after them and the output matrix, and the layers in between are on other machines.
 
 ## Continued conversations
 

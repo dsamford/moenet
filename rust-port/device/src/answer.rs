@@ -276,18 +276,19 @@ fn head_bytes(files: &[Gguf], family: Family) -> Result<u64> {
 }
 
 /// Whether this one stage fits beside the output matrix, while the blocks
-/// `away` are on other machines.
+/// `away` are on other machines. Returns the bytes on each of its cards.
 pub(crate) fn fits_without(
     stage: &mut Stage,
     away: std::ops::Range<usize>,
     family: Family,
     files: &[Gguf],
     limits: Limits,
-) -> Result<()> {
+) -> Result<Vec<u64>> {
     let head = head_bytes(files, family)?;
     stage.later = head;
+    stage.keep_helpers(|b| !away.contains(&b));
     stage.offloaded = Some(away).filter(|a| !a.is_empty()).into_iter().collect();
-    price(std::slice::from_ref(stage), family, files, limits, head).map(drop)
+    price(std::slice::from_ref(stage), family, files, limits, head).map(|mut all| all.remove(0))
 }
 
 pub(crate) fn family(plan: &Plan) -> Result<Family> {
@@ -1231,6 +1232,46 @@ fn only_a_session_like_the_scored_one_takes_other_bits() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A planner that counts other memory than the engine either refuses what
+    /// fits or promises what doesn't.
+    #[test]
+    #[ignore = "requires MOENET_NANO, a Nano model file. Reads only its headers"]
+    fn the_planner_and_the_engine_count_the_same_for_helpers() -> Result<()> {
+        let file = std::env::var("MOENET_NANO").map_err(|_| "set MOENET_NANO")?;
+        let files = [Gguf::open(Path::new(&file))?];
+        let limits = Limits { capacity: 4096, max_rows: 256, max_rollback: 7, max_bytes: u64::MAX };
+        let card = |i: usize| json!({"backend":"hip","index":i,"product":"test","budget_mib":1 << 20});
+        let ids = |n: usize| (0..n).collect::<Vec<_>>();
+        let a = json!({"file":"test","sha256":"ab".repeat(32)});
+        let plan = || -> Plan {
+            serde_json::from_value(json!({
+                "family":"nano","tile":256,"capacity":4096,"shards":[a],"tokens":[1],"stages":[{
+                    "first":0,"end":40,"device":card(0),"helpers":[
+                        {"device":card(1),"blocks":{"3":ids(64),"12":ids(128),"25":ids(200)}},
+                        {"device":card(2),"blocks":{"33":ids(32),"37":ids(100)}}]}]
+            }))
+            .unwrap()
+        };
+        let mut seen = vec![];
+        for first in [3, 4, 13, 27, 34, 37] {
+            let mut real = plan();
+            let peer: remote::Peer = serde_json::from_value(json!({
+                "first":first,"end":38,"endpoint":{"transport":a,"link":a,"timeout_ms":1000}
+            }))
+            .unwrap();
+            remote::place(&mut real, Family::Nano, &[peer])?;
+            let engine = price(&real.stages, Family::Nano, &files, limits, head_bytes(&files, Family::Nano)?)?;
+            let mut asked = plan().stages.remove(0);
+            let planner = fits_without(&mut asked, first..38, Family::Nano, &files, limits)?;
+            assert_eq!(engine, [planner.clone()], "blocks {first} to 37 away");
+            seen.push((planner.len(), planner.iter().sum::<u64>()));
+        }
+        // No block with a helper, one, two, three, four of them.
+        assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), [1, 2, 2, 2, 3, 3]);
+        assert!(seen.windows(2).all(|w| w[0].1 < w[1].1), "{seen:?}");
+        Ok(())
+    }
 
     #[test]
     fn audited_scores_need_every_token_and_no_nan() -> Result<()> {

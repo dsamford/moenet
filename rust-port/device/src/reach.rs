@@ -19,10 +19,13 @@ struct Question {
     shards: Vec<PathBuf>,
     /// The card and its helpers. `first` and `end` are ignored.
     stage: Stage,
-    /// The coordinator's card: all blocks around the routed layers and the
-    /// output matrix stay on it, and only the first routed layers.
+    /// The coordinator's first card: routed layer 0 brings the blocks before it.
     #[serde(default)]
-    whole: bool,
+    front: bool,
+    /// The coordinator's last card: the blocks after the routed layers and the
+    /// output matrix stay on it. The other layers up to there are away.
+    #[serde(default)]
+    tail: bool,
     capacities: Vec<usize>,
     /// Most rows at once.
     rows: Vec<usize>,
@@ -51,7 +54,7 @@ fn ends(layers: usize, mut fits: impl FnMut(usize, usize) -> bool) -> Vec<usize>
 /// The question comes through standard input.
 pub(super) fn run() -> Result<()> {
     let text = io::stdin().take(1 << 20);
-    let mut q: Question =
+    let q: Question =
         serde_json::from_reader(text).map_err(|e| format!("invalid question: {e}"))?;
     let family = match q.family.as_str() {
         "nano" => Family::Nano,
@@ -81,32 +84,31 @@ pub(super) fn run() -> Result<()> {
                 max_bytes: u64::MAX,
             };
             let mut why = String::new();
-            if q.whole {
-                (q.stage.first, q.stage.end) = (0, family.blocks());
-                let n = (0..=routed.len()).rev().find(|&n| {
-                    let away = cut(n)..family.blocks() - 2;
-                    let fits = fits_without(&mut q.stage, away, family, &files, limits);
-                    fits.map_err(|e| why = e).is_ok()
-                });
-                let n = n.ok_or(why)?;
-                let ends: Vec<_> = (0..routed.len())
-                    .map(|l| if l == 0 { n } else { l })
-                    .collect();
-                all.push(serde_json::json!({"capacity": capacity, "rows": max_rows, "ends": ends}));
-                continue;
+            let mut fits = |first: usize, end: usize| {
+                let begin = if q.front && first == 0 { 0 } else { cut(first) };
+                let mut part = q.stage.clone();
+                part.first = begin;
+                let fits = if q.tail {
+                    part.end = family.blocks();
+                    part.keep_helpers(|b| b >= begin);
+                    let away = cut(end)..family.blocks() - 2;
+                    fits_without(&mut part, away, family, &files, limits).map(drop)
+                } else {
+                    part.end = cut(end);
+                    part.keep_helpers(|b| (begin..cut(end)).contains(&b));
+                    stage::preflight(&part, family, &files, limits).map(drop)
+                };
+                fits.map_err(|e| why = e).is_ok()
+            };
+            let ends = ends(routed.len(), &mut fits);
+            // Without any layer, the blocks around them may still fit.
+            if q.tail && ends.iter().enumerate().all(|(l, e)| l == *e) && !fits(0, 0) {
+                return Err(why);
             }
-            let ends = ends(routed.len(), |first, end| {
-                (q.stage.first, q.stage.end) = (cut(first), cut(end));
-                match stage::preflight(&q.stage, family, &files, limits) {
-                    Ok(_) => true,
-                    Err(e) => {
-                        why = e;
-                        false
-                    }
-                }
-            });
             // Not a question of memory, so the owner should read it.
-            if ends.iter().enumerate().all(|(l, e)| l == *e) && why != "insufficient device budget"
+            if ends.iter().enumerate().all(|(l, e)| l == *e)
+                && !q.tail
+                && why != "insufficient device budget"
             {
                 return Err(why);
             }
