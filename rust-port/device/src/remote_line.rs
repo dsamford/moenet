@@ -81,7 +81,13 @@ fn spans(ids: &[usize], cuts: impl Iterator<Item = usize>) -> Vec<(usize, Range<
         .collect()
 }
 
-/// Whether the prompt of this plan can run ahead.
+/// Whether layers on this card follow all of its remote ranges.
+fn ends_here(ids: &[usize], cuts: impl Iterator<Item = usize>) -> bool {
+    spans(ids, cuts).last().is_some_and(|s| !s.1.is_empty())
+}
+
+/// Whether the prompt of this plan can run ahead. Its last block must be on a
+/// card here, as in every whole model. A shortened plan can end on a machine.
 pub(in super::super) fn fits(stages: &[Segment]) -> bool {
     let whole = |s: &Segment| s.family == Family::Nano && !s.borders.active();
     stages.iter().any(|s| !s.remote.is_empty())
@@ -89,6 +95,10 @@ pub(in super::super) fn fits(stages: &[Segment]) -> bool {
         && stages[1..]
             .iter()
             .all(|s| s.incoming == split::Transfer::Staged)
+        && stages.last().is_some_and(|s| {
+            let ids: Vec<_> = s.layers.iter().map(|l| l.block.id).collect();
+            ends_here(&ids, s.remote.iter().map(|r| r.contract.first as usize))
+        })
 }
 
 /// Send the tiles of `next` through all cards and machines, and give `done` the
@@ -312,6 +322,16 @@ fn local_layers_fall_between_the_remote_ranges() {
         got,
         [(0, 0..10, true), (1, 10..10, false), (2, 10..10, false)]
     );
+}
+
+#[test]
+fn only_a_plan_that_ends_on_a_card_runs_ahead() {
+    let ids: Vec<_> = (0..3).chain(38..40).collect();
+    assert!(ends_here(&ids, [3].into_iter()));
+    assert!(ends_here(&ids, [].into_iter()));
+    assert!(!ends_here(&ids[..3], [3].into_iter()));
+    assert!(!ends_here(&ids, [3, 40].into_iter()));
+    assert!(!ends_here(&[], [0].into_iter()));
 }
 
 /// The same pipeline over real links and frames, with cards that only wait.
