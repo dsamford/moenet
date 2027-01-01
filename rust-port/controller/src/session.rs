@@ -2,7 +2,7 @@
 //! the layers, and keeps one engine running with that plan. The interface
 //! between this program and the engine is described in README.md.
 use crate::{
-    class::{self, Format, Way},
+    class::{self, Class, Format, Way},
     crypto,
     link::{self, call},
     offer::{self, Assignment, File, Offer, Speed},
@@ -40,8 +40,11 @@ struct Session {
     serve: Value,
     layer_ms: Speed,
     /// Without it, each link uses what its two sides agreed on, see class.rs.
-    /// "wan" sends 8-bit values on all links, "lan" sends 32-bit values.
+    /// "wan" makes all of them internet links, "lan" local ones.
     network: Option<String>,
+    /// What all links send in both directions, whatever the owner has set for
+    /// their kind.
+    link_format: Option<Format>,
     timeout_ms: u64,
     /// Codes of workers that have to take part. Others may.
     #[serde(default)]
@@ -199,6 +202,13 @@ impl Chosen {
         for (id, first, end) in self.chain() {
             eprintln!("moenet_range,{id},{first},{end}");
         }
+        let uses = |f| self.plan.ranges.iter().any(|r| self.all[r.worker].way.format == f);
+        if uses(Format::Float32) {
+            eprintln!("moenet_format,float32");
+        }
+        if uses(Format::Int8) {
+            eprintln!("moenet_format,int8,not yet proven by the 840 questions in this engine");
+        }
         eprintln!("moenet_estimate,{:.0} ms per round,{:.1} ms per 16 prompt rows", self.plan.round_ms, self.plan.batch_ms);
     }
 
@@ -317,16 +327,20 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
 /// The two sides agree within a few round trips after they connect. If the
 /// connection for notes is lost again and again, the last result counts.
 async fn way(folder: &Path, s: &Session, id: &str, old: &[Candidate]) -> Result<Way> {
+    let fixed = |class| {
+        let w = Way::of(class, class::Rules::open(folder)?.formats(class))?;
+        Ok(Way { format: s.link_format.unwrap_or(w.format), ..w })
+    };
     match s.network.as_deref() {
-        Some("lan") => return Ok(Way { local: true, format: Format::Float32 }),
-        Some(_) => return Ok(Way { local: false, format: Format::Int8 }),
+        Some("lan") => return fixed(Class::Local),
+        Some(_) => return fixed(Class::Internet),
         None => (),
     }
     let asked = json!({"command": "module", "module": class::NAME, "body": {"id": id}});
     for _ in 0..20 {
         if let Ok((_, v)) = call(folder, asked.clone()).await {
             if let Some(w) = Way::read(&v)? {
-                return Ok(w);
+                return Ok(Way { format: s.link_format.unwrap_or(w.format), ..w });
             }
         }
         sleep(Duration::from_millis(250)).await;
@@ -335,7 +349,7 @@ async fn way(folder: &Path, s: &Session, id: &str, old: &[Candidate]) -> Result<
         return Ok(c.way);
     }
     eprintln!("moenet_warning,{id} hasn't agreed on its kind of link. It counts as internet");
-    Ok(Way { local: false, format: Format::Int8 })
+    fixed(Class::Internet)
 }
 
 fn skipped(quiet: bool, id: &str, why: &str) {

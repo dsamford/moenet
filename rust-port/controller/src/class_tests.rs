@@ -136,6 +136,10 @@ fn the_owners_file() {
     let dir = std::env::temp_dir().join(format!("moenet-links-{}", crypto::hex(&crypto::random::<8>().unwrap())));
     let set = |pairs: &[(&str, &str)]| change(&dir, &pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect());
     assert_eq!(set(&[]).unwrap(), Rules::default());
+    // 8-bit values aren't proven yet.
+    for c in [Class::Local, Class::Internet] {
+        assert_eq!(Rules::default().formats(c), Formats::both(Format::Float32));
+    }
     assert!(set(&[("local", "all")]).is_err());
     std::fs::create_dir_all(state::folder(&dir)).unwrap();
     set(&[("local", "192.168.1.0/24, FD00::/8"), ("internet-mbps", "50"), ("internet-address", "192.168.1.7")]).unwrap();
