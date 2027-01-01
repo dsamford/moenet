@@ -56,9 +56,11 @@ macro_rules! driver {
                     }
                 };
                 #[cfg(feature = "bounds")]
-                let driver = {
+                let driver = if guard::armed() {
                     let (mut driver, lib) = (driver, library()?);
                     guard::wrap(&mut driver, &lib)?;
+                    driver
+                } else {
                     driver
                 };
                 Ok(driver)

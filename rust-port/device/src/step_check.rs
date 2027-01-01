@@ -70,6 +70,8 @@ fn read_plan(plan: &Path) -> Result<Plan> {
 }
 
 pub(crate) fn run(path: &Path) -> Result<()> {
+    #[cfg(feature = "bounds")]
+    crate::cuda::guard::off();
     let model = path.extension().is_some_and(|x| x == "gguf");
     let p = if model {
         plan_for(path)?

@@ -5,6 +5,7 @@ use super::{
     Driver, Handle, Status,
 };
 use libloading::Library;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{c_char, c_void, CStr, CString},
@@ -89,6 +90,16 @@ fn state() -> Locked {
 pub fn violation() -> Option<String> {
     state().violation.take()
 }
+static OFF: AtomicBool = AtomicBool::new(false);
+/// Leaves the kernels as they are, for a timing. Only before the driver is
+/// opened for the first time.
+#[allow(dead_code)]
+pub fn off() {
+    OFF.store(true, Ordering::Relaxed);
+}
+pub(super) fn armed() -> bool {
+    !OFF.load(Ordering::Relaxed)
+}
 /// Launches with checks so far.
 #[allow(dead_code)]
 pub fn launches() -> u64 {
@@ -133,6 +144,9 @@ fn parts(bytes: usize) -> Vec<(u64, u64)> {
 }
 
 pub(super) fn wrap(d: &mut Driver, library: &Library) -> Result<(), String> {
+    if std::env::var_os("MOENET_CUDA_GRAPH").is_some_and(|v| v != "off") {
+        return Err("bounds checks don't cover recorded graphs, unset MOENET_CUDA_GRAPH".into());
+    }
     // SAFETY: names and signatures as in cuda.h, the library stays loaded.
     let (current, global) = unsafe {
         (
