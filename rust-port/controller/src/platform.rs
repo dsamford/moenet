@@ -249,6 +249,21 @@ fn private_sddl(text: &str, user: &str, folder: bool) -> bool {
         })
 }
 
+/// Keeps a Mac from going to sleep by itself during a session, as long as this
+/// exists. Other systems are left as their owners set them.
+#[must_use]
+pub struct Awake {
+    #[cfg(target_os = "macos")]
+    _asked: Option<moenet_macos::Awake>,
+}
+
+pub fn awake() -> Awake {
+    Awake {
+        #[cfg(target_os = "macos")]
+        _asked: moenet_macos::Awake::new().map_err(|e| eprintln!("moenet_warning,{e}. The Mac may go to sleep during the session")).ok(),
+    }
+}
+
 pub use moenet_transport::stop::{engine, one_engine, Stop};
 pub use system::*;
 

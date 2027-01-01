@@ -21,6 +21,8 @@
 //   APPLE_EMULATED_BATTERY  not on mains power
 //   APPLE_EMULATED_POWER    a file with the word battery, low or hot, which may change
 //   APPLE_EMULATED_NO_RESIDENCY  refuse residency sets
+//   APPLE_EMULATED_EDIT     OLD=>NEW, changes the first OLD in the kernels: for
+//                           planted errors, to see that the tests find them
 //   APPLE_EMULATED_TRACE    print every launch
 #define MN_RUNTIME
 #include "msl.hpp"
@@ -676,7 +678,7 @@ ON(Device, "newLibraryWithSource:options:completionHandler:", void, String *sour
     auto *copy = (Block *) std::malloc(block->size[1]);
     std::memcpy(copy, block, block->size[1]);
     std::memset((void *) block, 0x7f, block->size[1]);  // it dies with its function
-    std::thread([text = source->text, o = *options, copy] {
+    std::thread([text = source->text, o = *options, copy]() mutable {
         void *so = nullptr;
         std::string why;
         const auto has = [&](const char *s) { return text.find(s) != std::string::npos; };
@@ -686,6 +688,12 @@ ON(Device, "newLibraryWithSource:options:completionHandler:", void, String *sour
                 if (o.language < 4u << 16) throw std::runtime_error("tensors need Metal 4");
                 if (std::getenv("APPLE_EMULATED_NO_TENSORS")) throw std::runtime_error("tensors refused by the test");
                 if (std::getenv("APPLE_EMULATED_TILE16") && has("#define MOENET_MPP_ROWS 8\n")) throw std::runtime_error("8 rows refused by the test");
+            }
+            const std::string edit = setting("APPLE_EMULATED_EDIT", "");
+            if (const size_t arrow = edit.find("=>"); arrow != edit.npos && !has("moenet_count")) {
+                const size_t at = text.find(edit.substr(0, arrow));
+                if (at == text.npos) stop("APPLE_EMULATED_EDIT isn't in the kernels");
+                text.replace(at, arrow, edit.substr(arrow + 2));
             }
             so = compile(text, o);
         } catch (const std::exception &e) { why = e.what(); }

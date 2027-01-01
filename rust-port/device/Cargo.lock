@@ -189,6 +189,7 @@ dependencies = [
  "libc",
  "libloading",
  "moenet-accelerator",
+ "moenet-macos",
  "moenet-reference",
  "quote",
  "rayon",
@@ -198,6 +199,10 @@ dependencies = [
  "syn",
  "vstd",
 ]
+
+[[package]]
+name = "moenet-macos"
+version = "0.1.0"
 
 [[package]]
 name = "moenet-private-file"
