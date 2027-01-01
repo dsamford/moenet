@@ -246,17 +246,29 @@ impl Engine {
                 && (rows > 8 || (rows >= 5 && m.k >= 2048 && m.k.is_multiple_of(512))));
         if coded && src.needs_pack(input_rows, m.k | (u32::from(mmq) << 31)) {
             let blocks = input_rows * (m.k / 32);
-            self.op(
-                if mx120 {
-                    "ggml_mx120_pack"
-                } else if self.ggml {
-                    "ggml_pack"
-                } else {
-                    "pack_codes"
-                },
-                blocks.div_ceil(8),
-                &[input, s.codes, s.scales, blocks, u32::from(mmq)],
-            )?;
+            if self.matrix && !self.ggml && self.gpu.intel(crate::driver::intel::DENSE) {
+                let threads = crate::driver::intel::THREADS;
+                let p = [input, s.codes, s.scales, blocks];
+                self.launch(
+                    "intel_pack_codes",
+                    blocks.div_ceil(32),
+                    threads,
+                    self.dummy,
+                    &p,
+                )?;
+            } else {
+                self.op(
+                    if mx120 {
+                        "ggml_mx120_pack"
+                    } else if self.ggml {
+                        "ggml_pack"
+                    } else {
+                        "pack_codes"
+                    },
+                    blocks.div_ceil(8),
+                    &[input, s.codes, s.scales, blocks, u32::from(mmq)],
+                )?;
+            }
         }
         let (name, g) = if self.ggml && (coded || m.kind == 0) {
             ("ggml_project", m.n)
@@ -293,6 +305,20 @@ impl Engine {
                 let threads = crate::driver::intel::THREADS;
                 self.launch("intel_dense", groups, threads, bank.buffer, &p)?;
                 continue;
+            }
+            if self.matrix
+                && m.kind == 8
+                && mode == 0
+                && !self.ggml
+                && !m.amd_packed
+                && (bank.first, bank.end) == (0, 1)
+                && self.gpu.intel(crate::driver::intel::DENSE)
+            {
+                if let Some(groups) = crate::driver::intel::narrow_grid(m.k, m.n, rows) {
+                    let threads = crate::driver::intel::THREADS;
+                    self.launch("intel_narrow", groups, threads, bank.buffer, &p)?;
+                    continue;
+                }
             }
             if m.intel_packed && m.kind == 39 {
                 if !self.matrix || self.ggml || mode == 0 {
@@ -750,6 +776,12 @@ impl Engine {
                         count.div_ceil(8) * end.div_ceil(8),
                         &tile,
                     )?;
+                } else if self.matrix
+                    && matches!(g, 4 | 8)
+                    && self.gpu.intel(crate::driver::intel::ATTENTION)
+                {
+                    let groups = count.div_ceil(8) * end.div_ceil(64);
+                    self.launch("intel_find", groups, 128, self.dummy, &tile)?;
                 } else {
                     self.op("attn_find", count * end.div_ceil(8), &tile)?;
                 }
