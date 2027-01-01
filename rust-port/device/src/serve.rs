@@ -315,7 +315,12 @@ pub(crate) fn run(path: &Path) -> Result<()> {
     let address = listener.address();
     let accepting = shared.clone();
     std::thread::spawn(move || accept(&listener, &accepting));
-    let chat_bytes = chats::budget(config.chats_mib, 16)?;
+    // Check explicit limits before opening a card. Automatic limits depend
+    // on how much host memory is left after loading all stages.
+    let chat_bytes = config
+        .chats_mib
+        .map(|mib| chats::budget(Some(mib), 16))
+        .transpose()?;
     let mut loaded = Loaded::open(
         Setup {
             longest: plan.capacity,

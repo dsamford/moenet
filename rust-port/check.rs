@@ -2,6 +2,8 @@
 //! Only the verus! regions carry machine-checked specifications.
 mod admission;
 mod attention_bounds;
+mod attention_reuse_bounds;
+mod recurrence_bounds;
 mod border_bounds;
 mod vocab_bounds;
 mod amd_vocab_bounds;
@@ -909,6 +911,17 @@ fn check_trace_tiles() {
 }
 
 fn check_device_bounds() {
+    for free in [0, (8u64<<30)-1, 8<<30, (8<<30)+4095, (8<<30)+4096, 64<<30, u64::MAX] {
+        for commit in [0, 8<<30, (8<<30)+8191, 16<<30, u64::MAX] {
+            for limit in [0, 4095, 4096, 49152<<20, u64::MAX] {
+                for page in [0,1,4096,65536,u64::MAX] {
+                    let room = free.min(commit).saturating_sub(8<<30).min(limit);
+                    assert_eq!(device_bounds::pin_budget(free,commit,limit,page),
+                        room.checked_div(page).unwrap_or(0)*page);
+                }
+            }
+        }
+    }
     use device_bounds::{bank_chunk, history, proj_mx, reserve};
     // Word offsets include alignment slack. The oracle uses u128 to catch
     // even a maliciously large length that would wrap a u64 addition.
@@ -1026,6 +1039,16 @@ fn check_rnn_prepare() {
 
 fn check_attention() {
     use attention_bounds::attention_window;
+    for heads in [24u32,40] {
+        for rows in 1..=4096 {
+            let prep=recurrence_bounds::prepare_grid(rows,heads).unwrap();
+            let scan=recurrence_bounds::recurrence_grid(rows,heads).unwrap();
+            assert_eq!(prep*512,rows*heads*704);
+            assert_eq!(scan*2,heads*64);
+        }
+        assert_eq!(recurrence_bounds::prepare_grid(4097,heads),None);
+        assert_eq!(recurrence_bounds::recurrence_grid(0,heads),None);
+    }
     let mut windows=0;
     let mut scores=0;
     let mut values=0;
@@ -1040,6 +1063,16 @@ fn check_attention() {
                     covered+=count;
                     assert_eq!(end,pos+covered);
                     assert_eq!(parts,end.min(2048).div_ceil(64));
+                    let reuse=attention_reuse_bounds::attention_reuse_grid(count,heads,end.min(2048));
+                    // The generic window supports eight heads, the CUDA reuse
+                    // dispatch deliberately leaves that shape on the original path.
+                    if heads==8 {
+                        assert_eq!(reuse,None);
+                    } else {
+                        let (score,value)=reuse.unwrap();
+                        assert_eq!(value*4,count*heads);
+                        assert_eq!(score,value*parts);
+                    }
                     windows+=1;
                 }
                 assert_eq!(covered,rows);

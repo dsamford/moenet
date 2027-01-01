@@ -3,6 +3,10 @@
 #[allow(dead_code)]
 #[path = "../src/cuda.rs"]
 mod cuda;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../../device_bounds.rs"]
+mod device_bounds;
 #[path = "../../tests/native/peer_roundtrip.rs"]
 mod peer_roundtrip;
 use cuda::Device;

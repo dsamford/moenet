@@ -35,6 +35,8 @@ pub use cpu_pool::CpuPool;
 mod experts;
 mod ggml_dot;
 pub mod gguf;
+#[cfg(all(feature = "mapped", windows, target_pointer_width = "64"))]
+pub use moenet_checkpoint_map::PinGuard;
 pub mod grammar;
 pub mod grouped;
 mod iq2;

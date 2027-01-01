@@ -184,6 +184,21 @@ impl Engine {
         matches!(&self.gpu, Gpu::Cuda(d)
             if crate::cuda::kernels::selected(bit, rows, d.capability()))
     }
+    /// Whether CUDA scores the index in FP16 first, see attention_near.rs.
+    /// Shorter searches were slower that way on an RTX 4090.
+    fn near(&self, rows: u32, end: u32, heads: u32, keys: u32) -> bool {
+        #[cfg(feature = "cuda")]
+        return (end >= 65_536 || rows >= 32 && end * rows >= 1 << 19)
+            && matches!(heads, 4 | 8)
+            && keys.is_multiple_of(4)
+            && self.gpu.matrix_info().is_some()
+            && self.wide(crate::cuda::kernels::INDEX, rows);
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (rows, end, heads, keys);
+            false
+        }
+    }
     fn pack_name(&self, rows: u32) -> &'static str {
         #[cfg(feature = "cuda")]
         if self.wide(crate::cuda::kernels::PACK, rows) {
@@ -893,19 +908,36 @@ impl Engine {
         ];
         let paired = self.gpu.gfx1201(r9700::RECURRENT);
         let scan = paired && rows >= r9700::SCAN_ROWS && self.gpu.gfx1201(r9700::SCAN);
-        if !scan {
+        #[cfg(feature = "cuda")]
+        let cuda_scan = self.matrix
+            && !self.ggml
+            && matches!(h, 24 | 40)
+            && matches!(&self.gpu, Gpu::Cuda(g) if g.capability().0 >= 8 && g.experiments.recurrence);
+        #[cfg(not(feature = "cuda"))]
+        let cuda_scan = false;
+        // Both scan paths own convolution and Q/K preparation.
+        if !scan && !cuda_scan {
             self.op("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
         }
         #[cfg(feature = "cuda")]
         let eight = self.wide(crate::cuda::kernels::RECURRENT, rows);
         #[cfg(not(feature = "cuda"))]
         let eight = false;
-        if !scan && (paired || eight || rows > 16) {
+        if !scan && !cuda_scan && (paired || eight || rows > 16) {
             self.op("rnn_prepare", rows * h / 2, &p)?;
         }
         if scan {
             // One group a head, which also does the convolution.
             self.op("amd_rnn_scan", h, &p)?;
+        } else if cuda_scan {
+            #[cfg(feature = "cuda")]
+            {
+                use crate::cuda::recurrence_bounds::{prepare_grid, recurrence_grid};
+                let prep = prepare_grid(rows, h).ok_or("invalid CUDA convolution grid")?;
+                let update = recurrence_grid(rows, h).ok_or("invalid CUDA scan grid")?;
+                self.launch("cuda_rnn_conv", prep, 128, self.dummy, &p)?;
+                self.launch("cuda_rnn_update", update, 64, self.dummy, &p)?;
+            }
         } else if paired {
             self.op("amd_rnn_update", h * 4, &p)?;
         } else if eight {
@@ -1067,6 +1099,16 @@ impl Engine {
             tile[16] += start;
             tile[17] = count;
             tile[20] = parts;
+            // Use the live window, including a possible short tail. Its
+            // absolute end determines which rows require sparse selection.
+            #[cfg(feature = "cuda")]
+            let reuse = count >= 16
+                && self.matrix
+                && !self.ggml
+                && matches!(h, 16 | 32)
+                && matches!(&self.gpu, Gpu::Cuda(g) if g.capability().0 >= 8 && g.experiments.attention);
+            #[cfg(not(feature = "cuda"))]
+            let reuse = false;
             if end > top && self.gpu.gfx1201(r9700::NEAR) && matches!(g, 4 | 8) {
                 let mut p = [0u32; 23];
                 p[..21].copy_from_slice(&tile);
@@ -1078,11 +1120,22 @@ impl Engine {
                     &p,
                 )?;
                 self.op("amd_idx_take", count, &p)?;
+            } else if end > top && self.near(count, end, g, tile[8]) {
+                // Warps of a group share keys once the rows fill them.
+                let warps = count.div_ceil(32 / g).next_power_of_two().min(8);
+                let mut p = [0u32; 25];
+                p[..21].copy_from_slice(&tile);
+                p[21] = v["indexer.k_norm.weight"];
+                p[22] = v["indexer.k_norm.bias"];
+                p[24] = warps;
+                let groups = count.div_ceil(warps * 32 / g) * end.div_ceil(4096 / warps);
+                self.op("attn_near", groups, &p)?;
+                self.op("attn_take", count, &p)?;
             } else if end > top {
                 #[cfg(feature = "cuda")]
                 let wide = matches!(&self.gpu, Gpu::Cuda(_))
                     && self.gpu.matrix_info().is_some()
-                    && end >= 4096;
+                    && (end >= 4096 || reuse);
                 #[cfg(not(feature = "cuda"))]
                 let wide = false;
                 let amd = self.gpu.gfx1201(r9700::INDEX);
@@ -1090,6 +1143,8 @@ impl Engine {
                     self.op(
                         if amd {
                             "amd_attn_find"
+                        } else if reuse {
+                            "attn_find_reuse"
                         } else {
                             "attn_find_eight"
                         },
@@ -1151,6 +1206,19 @@ impl Engine {
                     groups + u32::from((253..=256).contains(&groups)),
                     &p,
                 )?;
+                continue;
+            }
+            #[cfg(feature = "cuda")]
+            if reuse {
+                let (score, value) = crate::cuda::attention_reuse_bounds::attention_reuse_grid(
+                    count,
+                    h,
+                    end.min(top),
+                )
+                .ok_or("invalid CUDA attention tile")?;
+                self.launch("attn_score_reuse", score, 128, self.dummy, &tile)?;
+                self.op("attn_softmax", count * h, &tile)?;
+                self.launch("attn_value_reuse", value, 128, self.dummy, &tile)?;
                 continue;
             }
             if self.gpu.gfx1201(r9700::ATTENTION) && count >= 8 {

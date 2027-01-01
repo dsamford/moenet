@@ -3,7 +3,7 @@
 //! cross the host link. Helper-sharded layers retain static placement.
 use super::*;
 use moenet_reference::gguf::DeviceBank;
-use std::cell::RefCell;
+use std::{cell::RefCell, time::Instant};
 
 const UP: &str = "ffn_up_exps.weight";
 const DOWN: &str = "ffn_down_exps.weight";
@@ -225,24 +225,73 @@ struct Source {
     size: usize,
     matrix: Matrix,
     upload: Upload,
+    /// Host block with the first experts in the card's layout, and how many.
+    kept: Option<(u32, usize)>,
 }
 
 impl Source {
     fn fill(&self, engine: &mut Engine, id: usize, slot: u32, scratch: &mut Vec<u8>) -> Result<()> {
-        let bank = self
-            .matrix
+        self.fill_into(&self.matrix, engine, id, slot, scratch)
+    }
+
+    fn fill_into(
+        &self,
+        matrix: &Matrix,
+        engine: &mut Engine,
+        id: usize,
+        slot: u32,
+        scratch: &mut Vec<u8>,
+    ) -> Result<()> {
+        let bank = matrix
             .banks
             .iter()
             .find(|b| b.first <= slot && slot < b.end)
             .ok_or("missing physical expert slot")?;
+        let offset = (slot - bank.first) as usize * self.size;
+        #[cfg(feature = "cuda")]
+        if let (Some((block, kept)), Some(gpu)) = (self.kept, engine.gpu.cuda_mut()) {
+            if id < kept {
+                return gpu.store_load((bank.buffer, offset), (block, id * self.size), self.size);
+            }
+        }
         let data = self.file.encoded(id, scratch)?;
         if data.len() != self.size {
             return Err("wrong encoded expert extent".into());
         }
         let bytes = (bank.end - bank.first) as usize * self.size;
-        let offset = (slot - bank.first) as usize * self.size;
         self.upload
             .write(engine, bank.buffer, bytes, offset, data)?;
+        Ok(())
+    }
+
+    /// Pass the experts through the slots once and keep what the card made
+    /// of them. The slots stay untagged.
+    #[cfg(feature = "cuda")]
+    fn keep(&mut self, engine: &mut Engine) -> Result<()> {
+        let Some(gpu) = engine.gpu.cuda_mut() else {
+            return Ok(());
+        };
+        let Some((block, count)) = gpu.store(512, self.size)? else {
+            return Ok(());
+        };
+        let slots = self.matrix.banks.last().ok_or("missing expert slots")?.end as usize;
+        let mut scratch = Vec::new();
+        for first in (0..count).step_by(slots) {
+            lifetime::boundary()?;
+            let n = slots.min(count - first);
+            for slot in 0..n {
+                self.fill(engine, first + slot, slot as u32, &mut scratch)?;
+            }
+            let gpu = engine.gpu.cuda_mut().ok_or("missing CUDA device")?;
+            for bank in &self.matrix.banks {
+                let (a, b) = (bank.first as usize, (bank.end as usize).min(n));
+                if a < b {
+                    let at = (first + a) * self.size;
+                    gpu.store_save((bank.buffer, 0), (block, at), (b - a) * self.size)?;
+                }
+            }
+        }
+        self.kept = Some((block, count));
         Ok(())
     }
 }
@@ -254,6 +303,8 @@ struct Cache {
     waves: u64,
     hits: u64,
     misses: u64,
+    /// Nanoseconds until the routes arrived, for uploads and for launches.
+    spent: [u64; 3],
 }
 
 impl Cache {
@@ -268,6 +319,7 @@ impl Cache {
             waves: 0,
             hits: 0,
             misses: 0,
+            spent: [0; 3],
         })
     }
 
@@ -355,6 +407,70 @@ impl Cache {
     }
 }
 
+/// Every expert of one layer at a time. Prompt tiles pass through that layer
+/// before the pool takes the next one.
+pub(super) struct Pool {
+    matrices: [Matrix; 2],
+    cache: RefCell<Cache>,
+    layer: Option<usize>,
+}
+
+impl Pool {
+    /// Whether the pool's slots have the shape of this layer's experts.
+    pub(super) fn serves(&self, r: &Resident) -> bool {
+        let same = |(a, b): (&Matrix, &Source)| {
+            (a.k, a.n, a.kind, a.amd_packed, a.intel_packed)
+                == (
+                    b.matrix.k,
+                    b.matrix.n,
+                    b.matrix.kind,
+                    b.matrix.amd_packed,
+                    b.matrix.intel_packed,
+                )
+        };
+        r.pair()
+            .is_ok_and(|pair| self.matrices.iter().zip(pair).all(same))
+    }
+
+    /// Give the pool to a layer, or back. What it held belongs to another.
+    pub(super) fn assign(&mut self, layer: Option<usize>) {
+        let cache = self.cache.get_mut();
+        cache.tags.fill(ABSENT);
+        cache.last.fill(0);
+        self.layer = layer;
+    }
+
+    pub(super) fn audit(&self) {
+        let x = self.cache.borrow();
+        let [_, uploads, launches] = x.spent;
+        eprintln!(
+            "expert_pool,tiles,{},hits,{},misses,{},uploads_us,{},launches_us,{}",
+            x.waves,
+            x.hits,
+            x.misses,
+            uploads / 1000,
+            launches / 1000
+        );
+    }
+}
+
+/// Mutable banks must accept out-of-order writes, including on backends that
+/// enforce full contiguous static weight uploads.
+fn banks(engine: &mut Engine, size: usize, slots: u32) -> Result<Vec<Bank>> {
+    let mut banks = vec![];
+    let mut first = 0;
+    while first < slots {
+        let room = engine.gpu.max_allocation() as u64;
+        let (count, bytes) = bank_chunk(size as u64, slots - first, room)
+            .ok_or("unsupported expert slot allocation")?;
+        let end = first + count;
+        let buffer = engine.gpu.alloc(bytes as usize)?;
+        banks.push(Bank { buffer, first, end });
+        first = end;
+    }
+    Ok(banks)
+}
+
 pub(super) struct Resident {
     sources: BTreeMap<&'static str, Source>,
     cache: RefCell<Cache>,
@@ -403,37 +519,27 @@ impl Resident {
             banks: vec![],
         };
         let slots = self.cache.get_mut().tags.len() as u32;
-        let mut first = 0;
-        while first < slots {
-            let (count, bytes) = bank_chunk(
-                size as u64,
-                slots - first,
-                engine.gpu.max_allocation() as u64,
-            )
-            .ok_or("unsupported expert slot allocation")?;
-            let end = first + count;
-            // Mutable banks must accept out-of-order writes, including on
-            // backends that enforce full contiguous static weight uploads.
-            let buffer = engine.gpu.alloc(bytes as usize)?;
-            matrix.banks.push(Bank { buffer, first, end });
-            first = end;
-        }
-        self.sources.insert(
-            t.name,
-            Source {
-                file: file.device_bank(name)?,
-                size,
-                matrix,
-                upload,
-            },
-        );
+        matrix.banks = banks(engine, size, slots)?;
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+        let mut source = Source {
+            file: file.device_bank(name)?,
+            size,
+            matrix,
+            upload,
+            kept: None,
+        };
+        #[cfg(feature = "cuda")]
+        source.keep(engine)?;
+        self.sources.insert(t.name, source);
         Ok(())
     }
 
     pub(super) fn run(&self, engine: &mut Engine, rows: u32) -> Result<()> {
         let offset = engine.s.ids as usize * 4;
         let mut input = vec![0; rows as usize * 10 * 4];
+        let began = Instant::now();
         engine.gpu.read_output(engine.arena, offset, &mut input)?;
+        self.cache.borrow_mut().spent[0] += began.elapsed().as_nanos() as u64;
         let ids: Vec<_> = input
             .chunks_exact(4)
             .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
@@ -460,6 +566,28 @@ impl Resident {
         self.run_ids(engine, rows, &ids, Some(&jobs))
     }
 
+    fn pair(&self) -> Result<[&Source; 2]> {
+        let up = self.sources.get(UP).ok_or("missing paged expert up")?;
+        let down = self.sources.get(DOWN).ok_or("missing paged expert down")?;
+        Ok([up, down])
+    }
+
+    /// Slots for all experts of a layer like this one.
+    pub(super) fn pool(&self, engine: &mut Engine) -> Result<Pool> {
+        let mut matrices = vec![];
+        for s in self.pair()? {
+            matrices.push(Matrix {
+                banks: banks(engine, s.size, 512)?,
+                ..s.matrix
+            });
+        }
+        Ok(Pool {
+            matrices: matrices.try_into().map_err(|_| "incomplete expert pool")?,
+            cache: RefCell::new(Cache::new(512)?),
+            layer: None,
+        })
+    }
+
     fn run_ids(
         &self,
         engine: &mut Engine,
@@ -467,12 +595,32 @@ impl Resident {
         ids: &[u32],
         jobs: Option<&[usize]>,
     ) -> Result<()> {
-        let up = self.sources.get(UP).ok_or("missing paged expert up")?;
-        let down = self.sources.get(DOWN).ok_or("missing paged expert down")?;
-        let mapped_ids = if engine
-            .expert_pack_layout(&up.matrix, &down.matrix, rows)
-            .is_some()
-        {
+        // A pass keeps the layer's own slots as they are.
+        let pool = engine.pool.take_if(|p| p.layer.is_some());
+        let result = match &pool {
+            Some(p) => self.run_in(engine, rows, ids, jobs, p.matrices.each_ref(), &p.cache),
+            None => {
+                let own = self.pair()?.map(|s| &s.matrix);
+                self.run_in(engine, rows, ids, jobs, own, &self.cache)
+            }
+        };
+        if pool.is_some() {
+            engine.pool = pool;
+        }
+        result
+    }
+
+    fn run_in(
+        &self,
+        engine: &mut Engine,
+        rows: u32,
+        ids: &[u32],
+        jobs: Option<&[usize]>,
+        [up, down]: [&Matrix; 2],
+        cache: &RefCell<Cache>,
+    ) -> Result<()> {
+        let sources = self.pair()?;
+        let mapped_ids = if engine.expert_pack_layout(up, down, rows).is_some() {
             engine
                 .s
                 .expert
@@ -484,12 +632,16 @@ impl Resident {
         let offset = mapped_ids as usize * 4;
         let mut scratch = Vec::new();
         let mut masked = Vec::new();
-        self.cache.borrow_mut().submit(ids, |fills, mapped| {
-            for source in [up, down] {
+        let (mut filling, mut launching) = (0, 0);
+        cache.borrow_mut().submit(ids, |fills, mapped| {
+            let began = Instant::now();
+            for (source, matrix) in sources.into_iter().zip([up, down]) {
                 for &(id, slot) in fills {
-                    source.fill(engine, id, slot, &mut scratch)?;
+                    source.fill_into(matrix, engine, id, slot, &mut scratch)?;
                 }
             }
+            filling += began.elapsed().as_nanos() as u64;
+            let began = Instant::now();
             // Keep the original job ordinal. Every wave writes only its
             // selected products, followed by a single ordered combine.
             let route = if let Some(indices) = jobs {
@@ -502,8 +654,14 @@ impl Resident {
                 mapped
             };
             engine.gpu.write(engine.arena, offset, route)?;
-            engine.experts_with_ids(&up.matrix, &down.matrix, rows, mapped_ids)
-        })
+            let result = engine.experts_with_ids(up, down, rows, mapped_ids);
+            launching += began.elapsed().as_nanos() as u64;
+            result
+        })?;
+        let spent = &mut cache.borrow_mut().spent;
+        spent[1] += filling;
+        spent[2] += launching;
+        Ok(())
     }
 
     pub(super) fn audit(&self, block: usize) {
@@ -516,6 +674,18 @@ impl Resident {
             x.hits,
             x.misses,
             x.misses.saturating_mul(bytes)
+        );
+        let [routes, uploads, launches] = x.spent;
+        let kept: Vec<_> = self
+            .sources
+            .values()
+            .map(|s| s.kept.map_or(0, |k| k.1))
+            .collect();
+        eprintln!(
+            "expert_paging_us,block,{block},kept,{kept:?},routes,{},uploads,{},launches,{}",
+            routes / 1000,
+            uploads / 1000,
+            launches / 1000
         );
     }
 }

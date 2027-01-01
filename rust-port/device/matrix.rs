@@ -110,6 +110,7 @@ fn mx_d(e: u32) -> f32 {
 #[repr(C, align(8))]
 struct Pair(u32, u32);
 #[repr(C, align(16))]
+#[derive(Copy, Clone)]
 struct Quad(u32, u32, u32, u32);
 
 struct Operands {
