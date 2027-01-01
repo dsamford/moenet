@@ -43,6 +43,7 @@ calculation to 3e-8.
 | `MNB_DEVICE` | Native device index for each Vulkan number, for example `1,0`. Required when the backend sees more than one card |
 | `MNB_DEVICE_PCI` | The launcher sets this to the HIP worker's PCI address. The worker verifies its own card and any same-backend helper selected by number before the first memory query. It checks other helpers against their own backend before opening each helper. An address mismatch stops loading without printing the address. |
 | `HIP_VISIBLE_DEVICES` | Linux launcher, for HIP cards, also as helpers of a worker of another maker: the helpers of the worker's experts and then its own card, by unique id (`GPU-...`) or by number. The numbers in `MNB_DEVICE` and in the worker's report count only these cards. The launcher first runs `moenet-segment-native --devices` with this choice and starts the worker only if every card shows its approved PCI address. Your own `HIP_VISIBLE_DEVICES`, `CUDA_VISIBLE_DEVICES` or `GPU_DEVICE_ORDINAL` stays and gets the same check |
+| `MOENET_HIP_RECURRENT` | `new` (default) or `old`, only for the HIP library. `old` keeps the recurrent kernels from before the read-ahead, for comparisons. Both give the same output bits. Anything else is an error |
 
 Vulkan and native device numbers can differ, and the JavaScript side starts every worker with the same environment, so
 `MNB_DEVICE` lists all cards. The mapping must be checked on each machine before live use. `moenet-segment-native

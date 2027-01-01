@@ -510,6 +510,14 @@ struct mnb_segment {
         const auto &O=l.at("attn_output.weight");
         linear(rows,{{&O,to,O.n,o.f(),{}}});
     }
+    // MOENET_HIP_RECURRENT=old keeps the kernels from before the read-ahead, for comparisons. Both give the same bits.
+    static bool reads_ahead() {
+        const char *v=std::getenv("MOENET_HIP_RECURRENT");
+        if(!v || std::strcmp(v,"new")==0) return true;
+        need(std::strcmp(v,"old")==0,"MOENET_HIP_RECURRENT must be old or new");
+        return false;
+    }
+    const bool ahead=reads_ahead();
     // Leaves the codes of its result in own(), if the heads are whole blocks of 32.
     void update(const Layer &l,uint32_t pos,uint32_t rows) const {
         const mk::Rnn r{d.rnn_heads,d.rnn_key,d.rnn_value,d.rnn_steps,d.rnn_conv,uint32_t(U),rows,pos,base,columns,slots,d.max_rollback};
@@ -519,8 +527,8 @@ struct mnb_segment {
             const uint32_t kept=std::min(rows,d.max_rollback+d.rnn_conv);
             launch(mk::ring_kernel,blocks(uint64_t(kept)*U),256,u.f(),l.ring.f(),r,kept);
         }
-        launch(mk::unit_kernel,blocks(uint64_t(rows)*r.H*(1+r.R)),256,m.f(),r);
-        if(mk::ahead_fits(r.D,r.V,r.R)) launch(mk::state_ahead_kernel,dim3(r.H*(r.V/mk::AHEAD_ROWS)),mk::AHEAD_THREADS,m.f(),gate.f(),alpha.f(),beta.f(),
+        launch(mk::unit_kernel,blocks(uint64_t(rows)*r.H*(1+r.R)),256,m.f(),r,ahead);
+        if(ahead && mk::ahead_fits(r.D,r.V,r.R)) launch(mk::state_ahead_kernel,dim3(r.H*(r.V/mk::AHEAD_ROWS)),mk::AHEAD_THREADS,m.f(),gate.f(),alpha.f(),beta.f(),
                l.f("ssm_a.weight"),l.f("ssm_dt.bias"),l.state.f(),o.f(),r,d.decay_min);
         else launch(mk::state_kernel,dim3((r.H*r.V*(r.D/mk::PART)+mk::STATE_THREADS-1)/mk::STATE_THREADS),mk::STATE_THREADS,m.f(),gate.f(),alpha.f(),beta.f(),
                l.f("ssm_a.weight"),l.f("ssm_dt.bias"),l.state.f(),o.f(),r,d.decay_min);
