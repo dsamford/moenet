@@ -125,8 +125,9 @@ impl Card {
     /// Free bytes that a budget may use now, when the driver reports them.
     fn room(&self) -> Result<Option<u64>> {
         let free = Gpu::open(&self.backend, self.index)?.free_bytes();
-        if self.backend == "cuda" && free.is_none() {
-            return Err("CUDA free memory unavailable for prefill".into());
+        if matches!(self.backend.as_str(), "cuda" | "metal") && free.is_none() {
+            let name = self.backend.to_uppercase();
+            return Err(format!("{name} free memory unavailable for prefill").into());
         }
         Ok(free.map(|n| n.saturating_sub(HEADROOM)))
     }
@@ -247,7 +248,8 @@ impl Stage {
         let mut live = None;
         if probe {
             let gpu = self.device.open(false, &mut BTreeSet::new())?;
-            budget = budget.min(gpu.free_bytes().unwrap_or(0).saturating_sub(2 << 30));
+            let free = gpu.free_bytes().ok_or("the driver gives no free memory")?;
+            budget = budget.min(free.saturating_sub(2 << 30));
             live = Some(Probe {
                 backend: self.device.backend.clone(),
                 index: self.device.index,
