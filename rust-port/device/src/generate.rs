@@ -295,10 +295,12 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     };
     let mut logits = vec![];
     let mut prefixes = Vec::new();
+    // 1: a card takes its next tile once its last one has left. 2: both wait
+    // on the card, so that it never stands still. The bits are the same.
     let overlapped = match option("MOENET_LOCAL_OVERLAP")?.as_deref() {
         None | Some("0") => false,
-        Some("1") if policy.width == policy.frame => true,
-        Some("1") => return Err("overlapped prefill has no wider coordinator".into()),
+        Some("1" | "2") if policy.width == policy.frame => true,
+        Some("1" | "2") => return Err("overlapped prefill has no wider coordinator".into()),
         _ => return Err("invalid MOENET_LOCAL_OVERLAP".into()),
     };
     // Wall time at each 8,192 positions shows how the rate changes with context.
@@ -324,44 +326,46 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         }
         let mut chunks = p.tokens[..end].chunks(limits.max_rows);
         let mut fed = 0;
-        Segment::overlap(
-            &mut stages,
-            |mut input| {
-                let Some(chunk) = chunks.next() else {
-                    return Ok(None);
-                };
-                let at = fed;
-                fed += chunk.len();
-                input.resize(stride * chunk.len(), 0.);
-                for (&id, row) in chunk.iter().zip(input.chunks_exact_mut(stride)) {
-                    for (v, dst) in embedding
-                        .row(0, id as usize)?
-                        .iter()
-                        .zip(row.chunks_exact_mut(cfg.streams))
-                    {
-                        dst.fill(*v);
-                    }
+        let still = audit || draft.is_some();
+        let next = |mut input: Vec<f32>| {
+            let Some(chunk) = chunks.next() else {
+                return Ok(None);
+            };
+            let at = fed;
+            fed += chunk.len();
+            input.resize(stride * chunk.len(), 0.);
+            for (&id, row) in chunk.iter().zip(input.chunks_exact_mut(stride)) {
+                for (v, dst) in embedding
+                    .row(0, id as usize)?
+                    .iter()
+                    .zip(row.chunks_exact_mut(cfg.streams))
+                {
+                    dst.fill(*v);
                 }
-                Ok(Some((at, input)))
-            },
-            |stage, at, rows| {
-                let n = rows.len() / stride;
-                if at != pos {
-                    return Err("overlapped tiles left their order".into());
+            }
+            Ok(Some((at, input)))
+        };
+        let done = |stage: &mut Segment, at: usize, rows: Vec<f32>| {
+            let n = rows.len() / stride;
+            if at != pos {
+                return Err("overlapped tiles left their order".into());
+            }
+            if audit {
+                for end in target_prefill::checkpoints(None, pos, n, p.tokens.len()) {
+                    let to = (end - pos) * stride;
+                    let id = decide(&mut stage.ctx, &rows[to - stride..to], end, &mut logits)?[0];
+                    prefixes.push((end, id, format!("{:x}", Sha256::digest(&logits))));
                 }
-                if audit {
-                    for end in target_prefill::checkpoints(None, pos, n, p.tokens.len()) {
-                        let to = (end - pos) * stride;
-                        let id =
-                            decide(&mut stage.ctx, &rows[to - stride..to], end, &mut logits)?[0];
-                        prefixes.push((end, id, format!("{:x}", Sha256::digest(&logits))));
-                    }
-                }
-                progress(pos, pos + n);
-                pos += n;
-                Ok(std::mem::replace(&mut residual, rows))
-            },
-        )?;
+            }
+            progress(pos, pos + n);
+            pos += n;
+            Ok(std::mem::replace(&mut residual, rows))
+        };
+        if super::run_ahead() {
+            Segment::overlap_ahead(&mut stages, still, next, done)?;
+        } else {
+            Segment::overlap(&mut stages, next, done)?;
+        }
         if let Some(c) = &mut draft {
             c.skip(&mut stages, pos, p.tokens.len())?;
         }

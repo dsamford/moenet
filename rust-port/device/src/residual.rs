@@ -100,6 +100,20 @@ fn ggml_rms(src: u32, width: u32) -> f32 {
     return fast_sqrt_inv(fast_div(total, width as f32) + 1.0e-5);
 }
 
+// [from, to, words]. Copy 4096 words per group. The ranges do not overlap.
+fn resid_move() {
+    let first: u32 = group() * 4096;
+    let mut end: u32 = param(2);
+    if first + 4096 < end {
+        end = first + 4096;
+    }
+    let mut i: u32 = first + id();
+    while i < end {
+        store(param(1) + i, bits(param(0) + i));
+        i += threads();
+    }
+}
+
 // [residual, row_status, stride]. One group per row. Check the exponent
 // bits exactly as the host does, even for signaling NaNs. The logits
 // scratch is dead once the final layer has written its residual.

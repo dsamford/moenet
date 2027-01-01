@@ -142,6 +142,10 @@ unsafe extern "C" fn query(stream: Ptr) -> i32 {
     })
 }
 
+unsafe extern "C" fn query_mark(_: Ptr) -> i32 {
+    TRACE.with_borrow(|t| t.fault.unwrap_or(0))
+}
+
 unsafe extern "C" fn release(_: Ptr) -> i32 {
     TRACE.with_borrow_mut(|t| t.seen.push("release"));
     0
@@ -170,6 +174,7 @@ fn device(ordinal: i32) -> Device {
     api.wait_event = wait;
     api.copy_peer = copy_peer;
     api.query = query;
+    api.query_event = query_mark;
     api.free = release;
     api.unload = release;
     api.destroy = release;
@@ -191,6 +196,9 @@ fn device(ordinal: i32) -> Device {
         ordinal,
         watch,
         queue: Queue::new(ordinal, handle),
+        side: null_mut(),
+        marks: VecDeque::new(),
+        marked: 0,
         module: handle,
         allocations: vec![std::ptr::without_provenance_mut(base)],
         arch: TARGETS[0],
@@ -317,6 +325,35 @@ fn delayed_fault_blocks_stale_read_and_every_free_in_both_drop_orders() {
             assert!(!seen.contains(&"host transfer"));
         }
     }
+}
+
+#[test]
+fn a_mark_that_fails_or_never_comes_blocks_every_read_and_free() {
+    for (fault, text) in [(700, "700"), (600, "timed out")] {
+        let trace = Trace {
+            fault: Some(fault),
+            ..Trace::default()
+        };
+        let seen = run(trace, false, |_, dst| {
+            let mark = dst.mark().unwrap();
+            assert!(dst.reach(mark).unwrap_err().contains(text));
+            let mut output = [0xaa; 64];
+            assert!(dst.read_beside(0, 0, &mut output).is_err());
+            assert_eq!(output, [0xaa; 64]);
+            assert!(dst.write_beside(0, 0, &[0; 64]).is_err());
+        });
+        // Only the other device, which had no work, lets go of its memory.
+        assert_eq!(seen.iter().filter(|&&s| s == "release").count(), 3);
+    }
+    run(Trace::default(), false, |_, dst| {
+        for want in 1..=3 {
+            assert_eq!(dst.mark().unwrap(), want);
+        }
+        dst.reach(2).unwrap();
+        dst.reach(1).unwrap();
+        dst.reach(3).unwrap();
+        assert!(dst.reach(4).unwrap_err().contains("unknown"));
+    });
 }
 
 #[test]

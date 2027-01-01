@@ -12,7 +12,7 @@ use fence::Queue;
 use libloading::Library;
 use std::rc::Rc;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ffi::{c_char, c_void, CStr, CString},
     ops::Range,
     ptr::{from_mut, null_mut},
@@ -108,6 +108,8 @@ hip_api! {
     alloc:hipMalloc(*mut Ptr,usize)->i32,
     free:hipFree(Ptr)->i32,
     copy:hipMemcpy(Ptr,*const c_void,usize,i32)->i32,
+    copy_on:hipMemcpyWithStream(Ptr,*const c_void,usize,i32,Ptr)->i32,
+    query_event:hipEventQuery(Ptr)->i32,
     can_peer:hipDeviceCanAccessPeer(*mut i32,i32,i32)->i32,
     enable_peer:hipDeviceEnablePeerAccess(i32,u32)->i32,
     copy_peer:hipMemcpyPeerAsync(Ptr,i32,*const c_void,i32,usize,Ptr)->i32,
@@ -215,6 +217,11 @@ pub(super) struct Host {
     name: String,
     module: Ptr,
     queue: Rc<Queue>,
+    /// For copies beside launches, opened at its first use.
+    side: Ptr,
+    /// Recorded events not yet waited for, the newest is number `marked`.
+    marks: VecDeque<Ptr>,
+    marked: u64,
     watch: Watch,
     threads: u32,
     groups: u32,
@@ -316,6 +323,9 @@ impl Host {
             name: String::new(),
             module: null_mut(),
             queue: Queue::new(ordinal, null_mut()),
+            side: null_mut(),
+            marks: VecDeque::new(),
+            marked: 0,
             watch,
             threads: 0,
             groups: 0,
@@ -430,6 +440,15 @@ impl Host {
             }
             if !self.module.is_null() {
                 self.api.check("unload", (self.api.unload)(self.module))?;
+            }
+            // Copies on the side stream block the host, so it is idle.
+            for event in self.marks.drain(..) {
+                self.api
+                    .check("destroy mark", (self.api.destroy_event)(event))?;
+            }
+            if !self.side.is_null() {
+                self.api
+                    .check("destroy side stream", (self.api.destroy)(self.side))?;
             }
             if !self.queue.stream.is_null() {
                 self.api
@@ -648,6 +667,80 @@ impl Driver for Host {
     fn enqueue_beside(&mut self, call: Launch<'_>) -> Result<()> {
         self.start(call, true)
     }
+    fn transfers_beside(&self) -> bool {
+        true
+    }
+    fn mark(&mut self) -> Result<u64> {
+        let _guard = self.watch.arm();
+        self.select()?;
+        let event = self.record(self.queue.stream)?;
+        self.marks.push_back(event);
+        self.marked += 1;
+        Ok(self.marked)
+    }
+    fn reach(&mut self, mark: u64) -> Result<()> {
+        if mark > self.marked {
+            return Err("unknown HIP mark".into());
+        }
+        if !self.queue.alone() {
+            // A peer may still read this device's buffers.
+            return self.finish();
+        }
+        let _guard = self.watch.arm();
+        // Marks complete in order, so drop every one up to this.
+        while self.marked - (self.marks.len() as u64) < mark {
+            self.select()?;
+            let event = self.marks[0];
+            self.queue.drain(
+                self.watch.timeout,
+                |q| {
+                    // SAFETY: a live event, recorded on this device's stream.
+                    fence::query_status(q.ordinal, unsafe { (self.api.query_event)(event) })
+                },
+                watch::cancelled,
+            )?;
+            self.marks.pop_front();
+            // SAFETY: a completed event with no other user.
+            self.api
+                .check("destroy mark", unsafe { (self.api.destroy_event)(event) })?;
+        }
+        self.queue.ready()
+    }
+    fn write_beside(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
+        let _guard = self.watch.arm();
+        self.select()?;
+        self.copy_beside(
+            self.allocations[id].wrapping_byte_add(region.start),
+            data.as_ptr().cast(),
+            data.len(),
+            1,
+        )?;
+        // The copy is complete. The wait makes later launches drop what
+        // the card's caches may still hold of the region.
+        let event = self.record(self.side)?;
+        // SAFETY: both streams belong to this device. HIP keeps an event
+        // that is still in use after its handle is destroyed.
+        unsafe {
+            let waits = self.api.check(
+                "wait for upload",
+                (self.api.wait_event)(self.queue.stream, event, 0),
+            );
+            waits.and(
+                self.api
+                    .check("destroy upload event", (self.api.destroy_event)(event)),
+            )
+        }
+    }
+    fn read_beside(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()> {
+        let _guard = self.watch.arm();
+        self.select()?;
+        self.copy_beside(
+            dst.as_mut_ptr().cast(),
+            self.allocations[id].wrapping_byte_add(region.start),
+            dst.len(),
+            2,
+        )
+    }
     fn flush(&mut self) -> Result<()> {
         self.queue.ready()
     }
@@ -660,6 +753,50 @@ impl Driver for Host {
 }
 
 impl Host {
+    /// hipEventReleaseToSystem | hipEventDisableTiming, as in `wait_for`:
+    /// the other engine reads memory, not the shader caches.
+    fn record(&self, stream: Ptr) -> Result<Ptr> {
+        let mut event = null_mut();
+        // SAFETY: a new event per use, and a live stream of this device.
+        unsafe {
+            self.api.check(
+                "create event",
+                (self.api.create_event)(&mut event, 0x8000_0002),
+            )?;
+            let recorded = self
+                .api
+                .check("record event", (self.api.record_event)(event, stream));
+            if let Err(error) = recorded {
+                let _ = (self.api.destroy_event)(event);
+                return Err(error);
+            }
+        }
+        Ok(event)
+    }
+
+    /// A copy on a second stream that returns when it is complete.
+    fn copy_beside(
+        &mut self,
+        dst: Ptr,
+        src: *const c_void,
+        bytes: usize,
+        direction: i32,
+    ) -> Result<()> {
+        // SAFETY: the caller checked the device region and holds the host
+        // slice. Nobody else uses the side stream, and it has no work left
+        // when the call returns.
+        unsafe {
+            if self.side.is_null() {
+                self.api
+                    .check("open side stream", (self.api.create)(&mut self.side, 1))?;
+            }
+            self.api.check(
+                "copy beside launches",
+                (self.api.copy_on)(dst, src, bytes, direction, self.side),
+            )
+        }
+    }
+
     fn start(&mut self, call: Launch<'_>, beside: bool) -> Result<()> {
         let _guard = self.watch.arm();
         self.select()?;

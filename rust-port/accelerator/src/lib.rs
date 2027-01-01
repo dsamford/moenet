@@ -73,6 +73,23 @@ trait Driver: std::any::Any {
     fn peer_copy(&mut self, _src: &mut dyn Driver, _copy: PeerCopy) -> Result<bool> {
         Ok(false)
     }
+    /// Whether the next four calls work. They let transfers run beside launches.
+    fn transfers_beside(&self) -> bool {
+        false
+    }
+    /// A point in the queue, numbered from 1, for `reach`.
+    fn mark(&mut self) -> Result<u64> {
+        Err("no marks on this device".into())
+    }
+    fn reach(&mut self, _mark: u64) -> Result<()> {
+        Err("no marks on this device".into())
+    }
+    fn write_beside(&mut self, _id: usize, _region: Range<usize>, _data: &[u8]) -> Result<()> {
+        Err("no independent transfers on this device".into())
+    }
+    fn read_beside(&mut self, _id: usize, _region: Range<usize>, _dst: &mut [u8]) -> Result<()> {
+        Err("no independent transfers on this device".into())
+    }
     fn flush(&mut self) -> Result<()> {
         Ok(())
     }
@@ -244,6 +261,34 @@ impl Device {
     pub fn read(&mut self, buf: u32, offset: usize, data: &mut [u8]) -> Result<()> {
         let at = region(&self.sizes, buf, offset, data.len())?;
         self.execute(|d| d.read(buf as usize, at, data))
+    }
+    /// Whether `mark`, `reach`, `write_beside` and `read_beside` work.
+    pub fn transfers_beside(&self) -> bool {
+        self.driver.transfers_beside()
+    }
+    /// Mark this point of the queue. Marks are reached in order.
+    pub fn mark(&mut self) -> Result<u64> {
+        self.execute(|d| d.mark())
+    }
+    /// Wait until everything before the mark is complete and readable.
+    pub fn reach(&mut self, mark: u64) -> Result<()> {
+        self.execute(|d| d.reach(mark))
+    }
+    /// Write without waiting for earlier launches. Later launches see the
+    /// data. No launch before this point may still use the region: reach a
+    /// mark behind its last use first.
+    pub fn write_beside(&mut self, buf: u32, offset: usize, data: &[u8]) -> Result<()> {
+        if self.pending.is_some() {
+            return Err("incomplete device weight bank".into());
+        }
+        let at = region(&self.sizes, buf, offset, data.len())?;
+        self.execute(|d| d.write_beside(buf as usize, at, data))
+    }
+    /// Read without waiting for the queue. The region's last write must lie
+    /// before a mark that has been reached, and no later launch may write it.
+    pub fn read_beside(&mut self, buf: u32, offset: usize, data: &mut [u8]) -> Result<()> {
+        let at = region(&self.sizes, buf, offset, data.len())?;
+        self.execute(|d| d.read_beside(buf as usize, at, data))
     }
     /// Try to copy exact bytes from a peer without a host staging buffer.
     /// Success orders prior source writes before the copy, and the copy
