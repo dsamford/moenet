@@ -32,7 +32,11 @@ struct Request {
     sampling: Option<sampling::Options>,
     pipeline: Option<u32>,
     cap: Option<usize>,
+    #[serde(default)]
     prompt: String,
+    /// Exact token IDs in place of a text, for comparisons between engines.
+    #[serde(default)]
+    prompt_ids: Vec<u32>,
 }
 use crate::device_bounds::generation_fits as valid;
 
@@ -68,17 +72,46 @@ fn greedy(logits: &[u8]) -> Result<u32> {
     Ok(id)
 }
 
+/// Bytes of every stage on its owner and helpers, checked against their
+/// budgets. The last owner also holds the vocabulary head.
+fn price(
+    stages: &[Stage],
+    family: Family,
+    files: &[Gguf],
+    limits: Limits,
+    head: u64,
+) -> Result<Vec<Vec<u64>>> {
+    let mut estimates = Vec::new();
+    for (i, s) in stages.iter().enumerate() {
+        let mut bytes = footprint(s, family, files, limits)?;
+        if i + 1 == stages.len() {
+            bytes[0] = bytes[0]
+                .checked_add(head)
+                .ok_or("target head budget overflow")?;
+        }
+        if bytes[0] > s.device.budget()? {
+            return Err(format!(
+                "target including vocabulary requires {} bytes on stage {i}",
+                bytes[0]
+            ));
+        }
+        estimates.push(bytes);
+    }
+    Ok(estimates)
+}
+
 pub fn run(path: &Path, output: &Path) -> Result<()> {
     let input = File::open(path).map_err(|e| e.to_string())?;
     let Request {
         plan: mut p,
         remote,
         return_completion,
-        draft,
+        mut draft,
         sampling,
         pipeline,
         cap,
         prompt,
+        prompt_ids,
     } = serde_json::from_reader(input.take(16 << 20)).map_err(|e| e.to_string())?;
     if let Some(options) = sampling {
         options.validate()?;
@@ -91,25 +124,68 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     if p.shards.is_empty()
         || !p.tokens.is_empty()
         || p.input.is_some()
-        || p.tile < 8
+        || (p.tile != 0 && p.tile < 8)
         || !p.logits
-        || prompt.is_empty()
+        || prompt.is_empty() == prompt_ids.is_empty()
     {
         return Err(
             "generation requires complete target, logits, 8+ row tile, prompt and empty token list"
                 .into(),
         );
     }
-    let policy = target_prefill::Prompt::new(
-        family,
-        p.tile,
-        pipeline,
-        option("MOENET_COORDINATOR_ROWS")?.as_deref(),
-    )?;
+    let setting = option("MOENET_COORDINATOR_ROWS")?;
     let start = Instant::now();
     let mut files = open_shards(&p.shards)?;
+    let cfg = family.config();
+    let limits = |rows| Limits {
+        capacity: p.capacity,
+        max_rows: rows,
+        max_rollback: 7,
+        max_bytes: u64::MAX,
+    };
+    let head_bytes = load::global_bytes(&files, "output.weight", [cfg.width, VOCAB, 1])?;
+    let automatic = p.tile == 0;
+    if automatic {
+        let local = family == Family::Nano
+            && remote.is_empty()
+            && pipeline.is_none()
+            && setting.is_none()
+            && p.stages.iter().all(Stage::is_hip)
+            && draft.as_ref().is_none_or(|d| d.backend() == "hip");
+        let shared = match &draft {
+            Some(d) if local => d.room(&p.stages)?,
+            _ => None,
+        };
+        let mut admit = |rows| -> Result<()> {
+            let target = price(&p.stages, family, &files, limits(rows), head_bytes)?;
+            if let Some(d) = &mut draft {
+                if let Some(room) = shared {
+                    d.beside(&p.stages, &target, room)?;
+                }
+                d.fits(family, &files, p.capacity, rows as u32)?;
+            }
+            Ok(())
+        };
+        p.tile = target_prefill::choose(local, |rows| {
+            admit(rows)
+                .inspect_err(|e| eprintln!("prompt_rows_refused,{rows},{e}"))
+                .is_ok()
+        });
+        if local && p.tile == 16 {
+            admit(16)?;
+        }
+        eprintln!("prompt_rows,{},automatic", p.tile);
+    }
+    let policy = target_prefill::Prompt::new(family, p.tile, pipeline, setting.as_deref())?;
     let tok = Tokenizer::open(&p.shards[0].file)?;
-    p.tokens = tok.prompt(&prompt)?;
+    p.tokens = if prompt_ids.is_empty() {
+        tok.prompt(&prompt)?
+    } else {
+        prompt_ids
+    };
+    if p.tokens.iter().any(|&id| id as usize >= VOCAB) {
+        return Err("prompt ID outside the vocabulary".into());
+    }
     topology(&p, family)?;
     remote::place(&mut p, family, &remote)?;
     let audit = prefix_check(option("MOENET_PREFIX_CHECK")?.as_deref(), p.tokens.len())?;
@@ -117,7 +193,6 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     if !valid(p.tokens.len(), cap, p.capacity) {
         return Err("reserve the complete generation window".into());
     }
-    let cfg = family.config();
     let limits = Limits {
         capacity: p.capacity,
         max_rows: policy.width as usize,
@@ -132,21 +207,11 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     ] {
         load::global_bytes(&files, name, [k, n, 1])?;
     }
-    let head_bytes = load::global_bytes(&files, "output.weight", [cfg.width, VOCAB, 1])?;
-    let mut estimates = Vec::new();
-    for (i, s) in p.stages.iter().enumerate() {
-        let mut bytes = preflight(s, family, &files, limits)?;
-        if i + 1 == p.stages.len() {
-            bytes = bytes
-                .checked_add(head_bytes)
-                .ok_or("target head budget overflow")?;
-        }
-        if bytes > s.device.budget()? {
-            return Err(format!(
-                "target including vocabulary requires {bytes} bytes on stage {i}"
-            ));
-        }
-        estimates.push(bytes);
+    let estimates = price(&p.stages, family, &files, limits, head_bytes)?;
+    let estimates: Vec<_> = estimates.iter().map(|bytes| bytes[0]).collect();
+    if let Some(d) = &mut draft {
+        // Also for a width from the user: refuse before the target loads.
+        d.fits(family, &files, p.capacity, policy.width)?;
     }
     eprintln!("generation_allocations,{estimates:?}");
     let embedding = load::global(&mut files, "token_embd.weight", 4 << 30)?;
@@ -230,7 +295,78 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     };
     let mut logits = vec![];
     let mut prefixes = Vec::new();
-    for chunk in p.tokens.chunks(limits.max_rows) {
+    let overlapped = match option("MOENET_LOCAL_OVERLAP")?.as_deref() {
+        None | Some("0") => false,
+        Some("1") if policy.width == policy.frame => true,
+        Some("1") => return Err("overlapped prefill has no wider coordinator".into()),
+        _ => return Err("invalid MOENET_LOCAL_OVERLAP".into()),
+    };
+    // Wall time at each 8,192 positions shows how the rate changes with context.
+    let progress = |before: usize, after: usize| {
+        if before / 8192 != after / 8192 || after == p.tokens.len() {
+            eprintln!("prefill_progress,{after},{}", start.elapsed().as_millis());
+        }
+    };
+    if overlapped {
+        // The drafter's window goes through the serial loop below, which
+        // also captures its features. Whole tiles keep the serial boundaries.
+        let end = match &draft {
+            Some(c) => {
+                let window = c
+                    .window()
+                    .ok_or("overlapped prefill supports only DFlash2")?;
+                target_prefill::overlap_end(p.tokens.len(), limits.max_rows, window)
+            }
+            None => p.tokens.len(),
+        };
+        for stage in &mut stages {
+            stage.ctx.taps = None;
+        }
+        let mut chunks = p.tokens[..end].chunks(limits.max_rows);
+        let mut fed = 0;
+        Segment::overlap(
+            &mut stages,
+            |mut input| {
+                let Some(chunk) = chunks.next() else {
+                    return Ok(None);
+                };
+                let at = fed;
+                fed += chunk.len();
+                input.resize(stride * chunk.len(), 0.);
+                for (&id, row) in chunk.iter().zip(input.chunks_exact_mut(stride)) {
+                    for (v, dst) in embedding
+                        .row(0, id as usize)?
+                        .iter()
+                        .zip(row.chunks_exact_mut(cfg.streams))
+                    {
+                        dst.fill(*v);
+                    }
+                }
+                Ok(Some((at, input)))
+            },
+            |stage, at, rows| {
+                let n = rows.len() / stride;
+                if at != pos {
+                    return Err("overlapped tiles left their order".into());
+                }
+                if audit {
+                    for end in target_prefill::checkpoints(None, pos, n, p.tokens.len()) {
+                        let to = (end - pos) * stride;
+                        let id =
+                            decide(&mut stage.ctx, &rows[to - stride..to], end, &mut logits)?[0];
+                        prefixes.push((end, id, format!("{:x}", Sha256::digest(&logits))));
+                    }
+                }
+                progress(pos, pos + n);
+                pos += n;
+                Ok(std::mem::replace(&mut residual, rows))
+            },
+        )?;
+        if let Some(c) = &mut draft {
+            c.skip(&mut stages, pos, p.tokens.len())?;
+        }
+    }
+    for chunk in p.tokens[pos..].chunks(limits.max_rows) {
         let batch = policy.batch(pos, chunk.len())?;
         residual = evaluate(chunk, &mut stages, pos, batch.as_ref())?;
         if audit {
@@ -248,6 +384,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
                 c.commit(&mut stages, chunk, last, 0, 0)?;
             }
         }
+        progress(pos, pos + chunk.len());
         pos += chunk.len();
     }
     if audit && (prefixes.len() != pos.div_ceil(64) || prefixes.last().map(|p| p.0) != Some(pos)) {
@@ -346,7 +483,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         stage.audit()?;
     }
     let mut report = json!({"family":p.family,"prompt_tokens":p.tokens.len(),"generated":tokens.len(),"cap":cap,"eog":stopped,
-        "batchRows":policy.frame,"coordinatorRows":policy.width,"pipeline":policy.depth,
+        "batchRows":policy.frame,"batchRowsAutomatic":automatic,"coordinatorRows":policy.width,"pipeline":policy.depth,
         "last_input_exclusive":pos,"token_sha256":format!("{:x}",sha.finalize()),"capacity":p.capacity,"device_bytes":estimates,
         "setup_ms":opened,"prefill_ms":prefilled.as_millis()-opened,"decode_ns":(decoded-prefilled).as_nanos(),"ttft_ns":prefilled.as_nanos(),"wall_ms":start.elapsed().as_millis()});
     if !exchanges.is_empty() {

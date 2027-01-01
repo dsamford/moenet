@@ -289,6 +289,7 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
     let s = plan.s;
     let mut ctx = Engine {
         fusion: super::graph::Fusion::select(&gpu, matrix)?,
+        chain: None,
         gpu,
         arena,
         dummy,
@@ -390,6 +391,8 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
             "backend":backend, "device":ordinal, "product":ctx.gpu.name(), "pci":ctx.gpu.pci(),
             "architecture":ctx.gpu.architecture(),"cuda_tiles":ctx.gpu.tile_counts(),
             "batch_rows":batch_rows,"copies":copies,
+            "group_pack":ctx.group_pack_blocks(&up, batch_rows as u32).is_some(),
+            "expert_pack":ctx.expert_pack_layout(&up, &down, batch_rows as u32).is_some(),
             "selected":if matrix {"matrix"}else{"direct"},
             "path":path, "kernel":kernel, "dispatches":ctx.dispatches, "repeats":timings.len()-1,
             "matrix":if kernel=="matrix_project" {ctx.gpu.matrix_info()}else{None},

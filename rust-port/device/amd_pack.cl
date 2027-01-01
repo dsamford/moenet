@@ -1,17 +1,19 @@
 #if defined(__gfx1201__)
-// Lossless Q8_0 permutation. Each group transposes 16 columns by 16
-// blocks. The source is a complete multiple of 16 columns in the arena
+// Lossless Q8_0 permutation. Each group transposes 16 columns by two runs
+// of eight blocks, which may belong to different rows of panels. The source is a complete multiple of 16 columns in the arena
 // prefix. p[2] is the first destination panel, in units of 544 bytes.
 // Each panel has two 256-byte K16 fragments and 16 binary16 scales.
 MN_ENTRY void amd_pack_q8(__global uint *a, __global const uint *w, mn_parameters params) {
     __private const uint *p = params.words;
     uint tid = MN_LANE, gid = (uint)get_group_id(0);
     uint tile = gid * 16u, blocks = p[1];
-    uint first = (tile / blocks) * 16u * blocks + (tile % blocks);
+    uint first[2];
+    first[0] = (tile / blocks) * 16u * blocks + tile % blocks;
+    first[1] = ((tile + 8u) / blocks) * 16u * blocks + (tile + 8u) % blocks;
     __local ushort src[16 * 16 * 17];
     for (uint j = tid; j < 2176u; j += 256u) {
-        // Each column contributes 16 contiguous 34-byte blocks.
-        uint from = (first + (j / 136u) * blocks) * 17u / 2u + j % 136u;
+        // Each column contributes eight contiguous 34-byte blocks per run.
+        uint from = (first[j / 68u & 1u] + (j / 136u) * blocks) * 17u / 2u + j % 68u;
         vstore2(as_ushort2(w[from]), j, src);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -33,11 +35,11 @@ MN_ENTRY void amd_pack_q8(__global uint *a, __global const uint *w, mn_parameter
 }
 
 // MXFP4. Eight K32 blocks of 16 columns. Keep each pair of nibbles
-// together, then write 16 E8M0 exponents. p[5] selects dedicated dead
-// attention scratch on a paging miss, or the arena prefix at load time.
+// together, then write 16 E8M0 exponents. p[5] selects staging memory.
 MN_ENTRY void amd_pack_mx(__global uint *a, __global const uint *w, mn_parameters params) {
     __private const uint *p = params.words;
     uint tid = MN_LANE, tile = (uint)get_group_id(0) * 8u, blocks = p[1];
+    if (tile >= p[0]) return;
     uint first = (tile / blocks) * 16u * blocks + tile % blocks;
     __local uchar src[16 * 8 * 17];
     for (uint j = tid; j < 544u; j += 256u) {

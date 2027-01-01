@@ -116,4 +116,100 @@ MN_ENTRY void amd_rnn_update(__global uint *a, __global const uint *w, mn_parame
     }
 }
 
+// The same scan for wide prompts, with the same sums and so the same bits.
+// A group owns 16 value channels of one head. It reads each vector once into
+// shared memory, eight rows at a time and while it scans the rows before.
+#define RNN_AHEAD 8u
+typedef struct {
+    uint2 key[RNN_AHEAD];
+    uint value[RNN_AHEAD];
+    uint factor;
+} amd_rnn_block;
+
+static inline __attribute__((always_inline)) void amd_rnn_read(
+    __global const uint *a, __private const uint *p, amd_rnn_block *b, uint from, uint tid, uint gid) {
+    uint heads = p[10], last = p[11] - 1u, head = gid / 4u, channel = gid * 16u + (tid & 15u);
+    uint keys = heads * 128u, values = heads * 64u, kind = (tid >> 4) & 3u;
+    // Threads 64..255 repeat the 64 values. No branch separates the reads.
+#pragma unroll
+    for (uint j = 0u; j < RNN_AHEAD; ++j) {
+        uint row = min(from + j, last), m = p[3] + row * heads * 704u;
+        b->key[j] = vload2(0, a + m + (tid >> 6) * keys + head * 128u + (tid & 63u) * 2u);
+        b->value[j] = a[kind == 0u ? p[0] + row * p[15] + heads * 704u + channel
+                                   : m + 4u * keys + (kind - 1u) * values + channel];
+    }
+    uint row = min(from + ((tid >> 2) & 7u), last);
+    b->factor = a[p[5] + row * heads * 4u + (tid & 3u) * heads + head];
+}
+
+static inline float4 amd_rnn_shared(__local const float *k) {
+    return (float4)(k[0], k[32], k[64], k[96]);
+}
+
+MN_ENTRY void amd_rnn_ahead(__global uint *a, __global const uint *w, mn_parameters params) {
+    __private const uint *p = params.words;
+    uint tid = MN_LANE, gid = (uint)get_group_id(0);
+    uint lane = tid & 31u, pair = (tid >> 5) * 2u, unit = gid * 16u + pair;
+    uint heads = p[10], rows = p[11], slots = p[14];
+    uint values = heads * 64u, snapshot = values * 128u, slot = p[12] % slots;
+    // The query and three keys, the gate and three values, the decay and three gains of each row.
+    __local float keys[RNN_AHEAD * 4 * 128];
+    __local float value[RNN_AHEAD * 4 * 16];
+    __local float factor[RNN_AHEAD * 4];
+    uint state = p[2] + unit * 128u + lane, initial = state + slot * snapshot;
+    float2 a0 = amd_rnn_load(a, initial);
+    float2 a1 = amd_rnn_load(a, initial + 32u);
+    float2 a2 = amd_rnn_load(a, initial + 64u);
+    float2 a3 = amd_rnn_load(a, initial + 96u);
+    amd_rnn_block next;
+    amd_rnn_read(a, p, &next, 0u, tid, gid);
+    for (uint from = 0u; from < rows; from += RNN_AHEAD) {
+#pragma unroll
+        for (uint j = 0u; j < RNN_AHEAD; ++j) vstore2(as_float2(next.key[j]), tid, keys + j * 512u);
+        if (tid < 64u) {
+#pragma unroll
+            for (uint j = 0u; j < RNN_AHEAD; ++j) value[j * 64u + tid] = as_float(next.value[j]);
+        }
+        if (tid < 32u) factor[tid] = as_float(next.factor);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (from + RNN_AHEAD < rows) amd_rnn_read(a, p, &next, from + RNN_AHEAD, tid, gid);
+        for (uint j = 0u; j < RNN_AHEAD && from + j < rows; ++j) {
+            uint row = from + j;
+            __local const float *k = keys + j * 512u + lane, *v = value + j * 64u + pair;
+            float decay = factor[j * 4u];
+            a0 *= decay;
+            a1 *= decay;
+            a2 *= decay;
+            a3 *= decay;
+#pragma unroll
+            for (uint step = 1u; step < 4u; ++step) {
+                float4 z = amd_rnn_shared(k + step * 128u);
+                float2 x = (float2)(v[step * 16u], v[step * 16u + 1u]);
+                float2 product = amd_rnn_dot(a0, a1, a2, a3, z, tid);
+                float2 delta = factor[j * 4u + step] * (x - product);
+                a0 = fma(delta, (float2)z.s0, a0);
+                a1 = fma(delta, (float2)z.s1, a1);
+                a2 = fma(delta, (float2)z.s2, a2);
+                a3 = fma(delta, (float2)z.s3, a3);
+            }
+            float2 readout = amd_rnn_dot(a0, a1, a2, a3, amd_rnn_shared(k), tid);
+            if (lane == 0u) {
+                float g0 = rnn_silu(a, w, p, 0, tid, gid, MN_WIDTH, v[0]);
+                float g1 = rnn_silu(a, w, p, 0, tid, gid, MN_WIDTH, v[1]);
+                float2 out = (readout / sqrt(128.0f)) * (float2)(g0, g1);
+                vstore2(as_uint2(out), 0, a + p[4] + row * values + unit);
+            }
+            slot = slot + 1u == slots ? 0u : slot + 1u;
+            if (row + slots >= rows) {
+                uint dst = state + slot * snapshot;
+                amd_rnn_store(a, dst, a0);
+                amd_rnn_store(a, dst + 32u, a1);
+                amd_rnn_store(a, dst + 64u, a2);
+                amd_rnn_store(a, dst + 96u, a3);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
 #endif

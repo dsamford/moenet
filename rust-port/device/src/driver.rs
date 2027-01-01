@@ -213,6 +213,24 @@ impl Gpu {
     pub fn launch(&mut self, k: &str, g: u32, t: u32, a: u32, w: u32, p: &[u32]) -> Result<()> {
         call!(self, launch(k, [g, 1, 1], t, &[a, w], p))
     }
+    /// Independent of the launch before it. Runs in order where the device
+    /// has no such launch.
+    pub fn launch_beside(
+        &mut self,
+        k: &str,
+        g: u32,
+        t: u32,
+        a: u32,
+        w: u32,
+        p: &[u32],
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(d) => d.launch(k, [g, 1, 1], t, &[a, w], p),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(d) => d.launch_beside(k, [g, 1, 1], t, &[a, w], p),
+        }
+    }
     pub fn finish(&mut self) -> Result<()> {
         call!(self, finish())
     }

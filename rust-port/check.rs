@@ -1375,6 +1375,34 @@ fn check_int8_replies() {
 
 fn check_fusion() {
     use fusion_bounds::{dual_read_groups, packed_blocks};
+    for (k,n) in [(768,4096), (768,2048), (1536,7168), (1536,3584)] {
+        for rows in 1..=4096 {
+            let (offset, blocks) = fusion_bounds::expert_pack(rows,k,n).unwrap();
+            assert_eq!(offset,rows*k/4);
+            assert_eq!(offset+rows*k/32,rows*(k/32)*9);
+            assert_eq!(blocks,rows*10*n/32);
+        }
+        for (r, a, b) in [(0,k,n),(4097,k,n),(1,k,n-1),(1,k+32,n),(1,n,k)] {
+            assert!(fusion_bounds::expert_pack(r,a,b).is_none());
+        }
+    }
+    for g in 1..=4096 {
+        assert_eq!(fusion_bounds::expert_grid(g,128), if (506..=512).contains(&g) {513} else {g});
+        assert_eq!(fusion_bounds::expert_grid(g,256), if (253..=256).contains(&g) {257} else {g});
+    }
+    for count in 1..=16 {
+        let mut visited = [false;1024];
+        for wave in 0..4 {
+            for half in (wave..count*2).step_by(4) {
+                for lane in 0..32 {
+                    let i = half*32+lane;
+                    assert!(!visited[i]);
+                    visited[i] = true;
+                }
+            }
+        }
+        assert!(visited.iter().enumerate().all(|(i,&v)| v==(i<count*64)));
+    }
     for rows in (0..=4097).chain([u32::MAX]) {
         let valid = (1..=4096).contains(&rows);
         for width in [0, 3071, 3072, 3073, 5631, 5632, 5633, u32::MAX] {

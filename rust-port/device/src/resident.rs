@@ -50,7 +50,12 @@ impl Upload {
             && !paging
             && t.m == 1
             && t.k > 0
-            && t.k.is_multiple_of(512)
+            // The latent rows of 768 come with the wide kernels.
+            && t.k.is_multiple_of(if engine.gpu.gfx1201(crate::driver::r9700::WIDE) {
+                256
+            } else {
+                512
+            })
             && t.n > 0
             && t.n.is_multiple_of(16);
         let amd_mx = engine.matrix
@@ -72,9 +77,16 @@ impl Upload {
         }
         let s = engine.s;
         // The loader can borrow the arena prefix before the first input.
-        // During execution only the expired attention partials are dead.
-        // Later kernels use the same ordered stream, including across waves.
-        let (base, available) = if paging {
+        // Packed expert paging borrows its own down codes and scales before
+        // grouping each wave. Neither attention nor prior products are touched.
+        let private = s.expert.filter(|_| paging && amd_mx);
+        let (base, available) = if let Some(a) = private {
+            (
+                a.codes,
+                upload_bounds::paging_room(a.codes, a.mapped_ids - a.codes, a.mapped_ids)
+                    .ok_or("invalid private expert repack region")?,
+            )
+        } else if paging {
             (
                 s.partials,
                 upload_bounds::paging_room(s.partials, s.partial_words, s.products)
@@ -138,7 +150,12 @@ impl Upload {
                     if !tiles.is_multiple_of(8) || !base.is_multiple_of(8) {
                         return Err("misaligned packed MXFP4 upload".into());
                     }
-                    ("amd_pack_mx", tiles / 8)
+                    let g = if engine.gpu.gfx1201(crate::driver::r9700::PACK) {
+                        graph::bounds::expert_grid(tiles / 8, 256)
+                    } else {
+                        tiles / 8
+                    };
+                    ("amd_pack_mx", g)
                 } else if self.amd_packed() {
                     if !tiles.is_multiple_of(16) || !base.is_multiple_of(16) || p[5] != 0 {
                         return Err("misaligned packed Q8 upload".into());
@@ -403,7 +420,19 @@ impl Resident {
     ) -> Result<()> {
         let up = self.sources.get(UP).ok_or("missing paged expert up")?;
         let down = self.sources.get(DOWN).ok_or("missing paged expert down")?;
-        let offset = engine.s.ids as usize * 4;
+        let mapped_ids = if engine
+            .expert_pack_layout(&up.matrix, &down.matrix, rows)
+            .is_some()
+        {
+            engine
+                .s
+                .expert
+                .ok_or("missing paged expert scratch")?
+                .mapped_ids
+        } else {
+            engine.s.ids
+        };
+        let offset = mapped_ids as usize * 4;
         let mut scratch = Vec::new();
         let mut masked = Vec::new();
         self.cache.borrow_mut().submit(ids, |fills, mapped| {
@@ -424,7 +453,7 @@ impl Resident {
                 mapped
             };
             engine.gpu.write(engine.arena, offset, route)?;
-            engine.experts(&up.matrix, &down.matrix, rows)
+            engine.experts_with_ids(&up.matrix, &down.matrix, rows, mapped_ids)
         })
     }
 

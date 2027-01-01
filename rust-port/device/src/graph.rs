@@ -3,7 +3,7 @@ use super::*;
 use crate::driver::r9700;
 
 #[path = "../../fusion_bounds.rs"]
-mod bounds;
+pub(super) mod bounds;
 
 // Keep the ordinary launches available for A/B testing and for paths
 // whose ISA, reduction profile or scratch ownership differs.
@@ -54,6 +54,8 @@ struct ProjectionInput {
     base: u32,
     rows: u32,
     packed: Option<(u32, u32)>,
+    // Private expert input and output packs never alias mixer scratch.
+    expert_pack: Option<(u32, u32, u32)>,
 }
 
 impl ProjectionInput {
@@ -62,6 +64,7 @@ impl ProjectionInput {
             base,
             rows,
             packed: None,
+            expert_pack: None,
         }
     }
 
@@ -116,6 +119,16 @@ impl Engine {
                     .multiprocessors();
             }
         }
+        if let Some(chain) = &mut self.chain {
+            chain.push(beside::Call {
+                name: name.into(),
+                groups: g,
+                threads: t,
+                weights: w,
+                params: args,
+            });
+            return Ok(());
+        }
         self.gpu.launch(name, g, t, self.arena, w, &args)?;
         self.dispatches += 1;
         #[cfg(feature = "qualification")]
@@ -136,12 +149,24 @@ impl Engine {
         {
             return self.launch(name, g, 1024, self.dummy, p);
         }
+        let g = if name == "pack_codes" && self.gpu.gfx1201(r9700::WIDE) {
+            r9700::unfilled(g)
+        } else {
+            g
+        };
         self.launch(name, g, 256, self.dummy, p)
     }
+    // Short batches load eight K32 blocks before they use the first.
+    fn reads_ahead(&self) -> bool {
+        self.gpu.gfx1201(r9700::AHEAD | r9700::WIDE)
+    }
     pub(super) fn group(&mut self, rows: u32) -> Result<()> {
+        self.group_ids(rows, self.s.ids)
+    }
+    fn group_ids(&mut self, rows: u32, ids: u32) -> Result<()> {
         if self.matrix {
             let mut p = [0; 19];
-            p[9] = self.s.ids;
+            p[9] = ids;
             p[13] = rows * 10;
             p[14] = self.s.groups;
             if rows <= 16 {
@@ -152,7 +177,12 @@ impl Engine {
                 p[16] = p[14] + records;
                 p[17] = p[16] + hist;
                 p[18] = records / 10;
-                self.op("group_histogram", hist / 256, &p)?;
+                let groups = if self.gpu.gfx1201(r9700::PACK) {
+                    bounds::expert_grid(hist / 256, 256)
+                } else {
+                    hist / 256
+                };
+                self.op("group_histogram", groups, &p)?;
                 self.op("group_prefix", 1, &p)?;
                 self.op("group_scatter", p[13].div_ceil(256), &p)?;
             }
@@ -201,6 +231,7 @@ impl Engine {
             base: 0,
             rows,
             packed: Some((rows, m.k)),
+            expert_pack: None,
         };
         self.project_input(m, &mut src, output, m.n, mode, act)
     }
@@ -234,6 +265,25 @@ impl Engine {
         let coded = matches!(m.kind, 8 | 39);
         let jobs = if mode == 0 { rows } else { rows * 10 };
         let input_rows = if mode == 2 { jobs } else { rows };
+        let (codes, scales) = match src.expert_pack {
+            Some((codes, scales, _))
+                if mode == 1
+                    && activate
+                    && ld == m.n
+                    && m.amd_packed
+                    && m.kind == 39
+                    && self.matrix
+                    && !self.ggml =>
+            {
+                (codes, scales)
+            }
+            Some(_) if mode == 2 && !activate && src.packed == Some((jobs, m.k)) => {
+                let arena = s.expert.ok_or("missing expert arena")?;
+                (arena.codes, arena.scales)
+            }
+            Some(_) => return Err("invalid fused expert projection".into()),
+            None => (s.codes, s.scales),
+        };
         let wide_expert = self.ggml && m.kind == 39 && jobs > 80;
         let mx120 = wide_expert && mode == 1 && m.k == 768;
         if mx120 && self.gpu.architecture().as_deref() != Some("sm_120") {
@@ -254,8 +304,12 @@ impl Engine {
                 } else {
                     "pack_codes"
                 },
-                blocks.div_ceil(8),
-                &[input, s.codes, s.scales, blocks, u32::from(mmq)],
+                if src.expert_pack.is_some() {
+                    bounds::expert_grid(blocks.div_ceil(8), 256)
+                } else {
+                    blocks.div_ceil(8)
+                },
+                &[input, codes, scales, blocks, u32::from(mmq)],
             )?;
         }
         let (name, g) = if self.ggml && (coded || m.kind == 0) {
@@ -269,8 +323,8 @@ impl Engine {
             let mut p = [
                 input,
                 output,
-                s.codes,
-                s.scales,
+                codes,
+                scales,
                 m.k,
                 m.n,
                 ld,
@@ -300,13 +354,30 @@ impl Engine {
                         continue;
                     }
                 }
+                if rows > r9700::WIDE_ROWS && self.gpu.gfx1201(r9700::WIDE) {
+                    let groups = crate::matrix_bounds::wide_grid(m.n, rows)
+                        .ok_or("invalid packed Q8 extent")?;
+                    self.launch(
+                        "amd_dense_wide",
+                        r9700::unfilled(groups),
+                        256,
+                        bank.buffer,
+                        &p,
+                    )?;
+                    continue;
+                }
                 let reuse = rows > 16 && self.gpu.gfx1201(r9700::REUSE);
                 let groups = crate::matrix_bounds::packed_grid(m.n, rows, reuse)
                     .ok_or("invalid packed Q8 extent")?;
                 let mut params = [0; 20];
                 params[..16].copy_from_slice(&p);
                 params[19] = if reuse { 32 } else { 16 };
-                self.launch("amd_dense", groups, 128, bank.buffer, &params)?;
+                let name = if rows <= 16 && self.reads_ahead() {
+                    "amd_dense_ahead"
+                } else {
+                    "amd_dense"
+                };
+                self.launch(name, groups, 128, bank.buffer, &params)?;
                 continue;
             }
             if mx120 {
@@ -347,6 +418,19 @@ impl Engine {
                 && bank.first == 0
                 && bank.end == 1
             {
+                if jobs > r9700::WIDE_ROUTER_ROWS
+                    && self.gpu.gfx1201(r9700::ROUTER)
+                    && self.gpu.gfx1201(r9700::WIDE)
+                {
+                    self.launch(
+                        "amd_router_wide",
+                        r9700::unfilled(jobs.div_ceil(32) * 32),
+                        256,
+                        bank.buffer,
+                        &p,
+                    )?;
+                    continue;
+                }
                 if self.gpu.gfx1201(r9700::ROUTER) {
                     self.launch(
                         "amd_router_project",
@@ -406,7 +490,31 @@ impl Engine {
                         crate::matrix_bounds::matrix_grid(m.n, jobs, mode, columns, threads)
                     }
                     .ok_or("invalid WMMA dispatch")?;
-                    self.launch("matrix_project", grid, threads, bank.buffer, &wide)?;
+                    if let Some((_, _, output_blocks)) = src.expert_pack.filter(|_| mode == 1) {
+                        if (columns, threads) != (64, 128) {
+                            return Err("expert packing needs four wave32 groups".into());
+                        }
+                        let mut params = [0; 23];
+                        params[..20].copy_from_slice(&wide);
+                        let arena = s.expert.ok_or("missing expert output pack")?;
+                        params[20..].copy_from_slice(&[arena.codes, arena.scales, output_blocks]);
+                        self.launch("amd_expert_pack", grid, threads, bank.buffer, &params)?;
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| eprintln!("rust_gfx1201_kernel,amd_expert_pack"));
+                        continue;
+                    }
+                    let ahead = m.kind == 39
+                        && m.amd_packed
+                        && mode != 0
+                        && !compact
+                        && (columns, threads) == (64, 128)
+                        && self.gpu.gfx1201(r9700::AHEAD);
+                    let name = if ahead {
+                        "amd_expert_ahead"
+                    } else {
+                        "matrix_project"
+                    };
+                    self.launch(name, grid, threads, bank.buffer, &wide)?;
                     continue;
                 }
                 let groups = if compact {
@@ -496,6 +604,52 @@ impl Engine {
         }
         Ok(())
     }
+    /// Four products of s.x as one matrix. Each output is dense at its own
+    /// place, with the column ends given in the order of the matrix.
+    fn project_joined(
+        &mut self,
+        m: &Matrix,
+        rows: u32,
+        ends: [u32; 4],
+        dst: [u32; 4],
+    ) -> Result<()> {
+        let s = self.s;
+        if ends[3] != m.n || ends.iter().any(|n| !n.is_multiple_of(16)) || !ends.is_sorted() {
+            return Err("joined projection layout mismatch".into());
+        }
+        let reuse = rows > 16 && self.gpu.gfx1201(r9700::REUSE);
+        let groups = crate::matrix_bounds::packed_grid(m.n, rows, reuse)
+            .ok_or("invalid packed Q8 extent")?;
+        let blocks = rows * (m.k / 32);
+        self.op(
+            "pack_codes",
+            blocks.div_ceil(8),
+            &[s.x, s.codes, s.scales, blocks],
+        )?;
+        let mut p = [0; 28];
+        p[..7].copy_from_slice(&[s.x, 0, s.codes, s.scales, m.k, m.n, 0]);
+        p[13] = rows;
+        p[19] = if reuse { 32 } else { 16 };
+        p[20..24].copy_from_slice(&ends);
+        p[24..].copy_from_slice(&dst);
+        if rows > r9700::WIDE_ROWS && self.gpu.gfx1201(r9700::WIDE) {
+            let groups =
+                crate::matrix_bounds::wide_grid(m.n, rows).ok_or("invalid packed Q8 extent")?;
+            return self.launch(
+                "amd_joined_wide",
+                r9700::unfilled(groups),
+                256,
+                m.banks[0].buffer,
+                &p,
+            );
+        }
+        let name = if rows <= 16 && self.reads_ahead() {
+            "amd_joined_ahead"
+        } else {
+            "amd_dense_joined"
+        };
+        self.launch(name, groups, 128, m.banks[0].buffer, &p)
+    }
     fn recurrent(
         &mut self,
         l: &Layer,
@@ -508,25 +662,26 @@ impl Engine {
         let v = &l.vectors;
         let h = d.rnn_heads as u32;
         let stride = h * 772;
-        let mut off = 0;
-        let pieces = [
-            "attn_q.weight",
-            "attn_k.weight",
-            "attn_v.weight",
-            "attn_gate.weight",
-            "ssm_alpha.weight",
-            "ssm_beta.weight",
-        ]
-        .map(|name| {
-            let m = &l.matrices[name];
-            let dst = s.mix + off;
-            off += m.n;
-            (m, dst)
-        });
-        if off != stride {
-            return Err("recurrent projection layout mismatch".into());
+        if let Some(m) = &l.joined {
+            // The six outputs of a row are adjacent. One matrix with all
+            // columns writes the same words with the same arithmetic.
+            if m.n != stride {
+                return Err("joined projection layout mismatch".into());
+            }
+            self.project(m, s.x, s.mix, stride, rows, 0, false)?;
+        } else {
+            let mut off = 0;
+            let pieces = RECURRENT_MIXER.map(|name| {
+                let m = &l.matrices[name];
+                let dst = s.mix + off;
+                off += m.n;
+                (m, dst)
+            });
+            if off != stride {
+                return Err("recurrent projection layout mismatch".into());
+            }
+            self.mixer(&pieces, rows, stride)?;
         }
-        self.mixer(&pieces, rows, stride)?;
         let p = [
             s.mix,
             l.persistent[0],
@@ -552,7 +707,12 @@ impl Engine {
             self.op("rnn_prepare", rows * h / 2, &p)?;
         }
         if paired {
-            self.op("amd_rnn_update", h * 4, &p)?;
+            let name = if self.gpu.gfx1201(r9700::SCAN) {
+                "amd_rnn_ahead"
+            } else {
+                "amd_rnn_update"
+            };
+            self.op(name, h * 4, &p)?;
         } else {
             self.op("rnn_update", h * 8, &p)?;
         }
@@ -624,14 +784,17 @@ impl Engine {
         let e = d.width as u32;
         let [q, k, value, ik, iq, iw] = s.attn;
         let [kc, vc, ic] = l.persistent;
-        let pieces = [
-            ("attn_q.weight", q),
-            ("attn_k.weight", k),
-            ("attn_v.weight", value),
-            ("indexer.attn_k.weight", ik),
-        ]
-        .map(|(name, dst)| (&l.matrices[name], dst));
-        self.mixer(&pieces[usize::from(commit_only)..], rows, 0)?;
+        if let Some(m) = &l.joined {
+            let ends = [h * 256, h * 256 + 256, h * 256 + 512, h * 256 + 640];
+            self.project_joined(m, rows, ends, [q, k, value, ik])?;
+        } else {
+            let mut i = 0;
+            let pieces = ATTENTION_MIXER.map(|name| {
+                i += 1;
+                (&l.matrices[name], s.attn[i - 1])
+            });
+            self.mixer(&pieces[usize::from(commit_only)..], rows, 0)?;
+        }
         let held = pos + rows;
         let top = 2048;
         let chunks = held.min(top).div_ceil(64);
@@ -741,6 +904,20 @@ impl Engine {
                 self.launch("ggml_attention", groups(256), threads, self.dummy, &a)?;
                 continue;
             }
+            if self.gpu.gfx1201(r9700::ONLINE) && h.is_multiple_of(16) {
+                let mut p = [0u32; 22];
+                p[..21].copy_from_slice(&tile);
+                p[21] = u32::from(self.gpu.gfx1201(r9700::PRECISE));
+                // A launch that just fills the card (256 groups of 256
+                // threads) starts about 20 us late. One idle group avoids it.
+                let groups = count * h / 16;
+                self.op(
+                    "amd_attn_online",
+                    groups + u32::from((253..=256).contains(&groups)),
+                    &p,
+                )?;
+                continue;
+            }
             if self.gpu.gfx1201(r9700::ATTENTION) && count >= 8 {
                 // 8 heads reuse each key. Four heads share the 64-key
                 // value chains. The final ordered gather stays in registers.
@@ -767,27 +944,109 @@ impl Engine {
         }
         Ok(())
     }
-    pub(super) fn experts(&mut self, up: &Matrix, down: &Matrix, rows: u32) -> Result<()> {
-        let s = self.s;
-        if let Some(blocks) = bounds::packed_blocks(rows, up.k).filter(|_| {
+    pub(super) fn group_pack_blocks(&self, up: &Matrix, rows: u32) -> Option<u32> {
+        bounds::packed_blocks(rows, up.k).filter(|_| {
             self.fusion.for_rows(rows) == Fusion::All
                 && !self.ggml
                 && self.matrix
                 && rows <= 16
                 && matches!(up.kind, 8 | 39)
-        }) {
+        })
+    }
+
+    pub(super) fn expert_pack_layout(
+        &self,
+        up: &Matrix,
+        down: &Matrix,
+        rows: u32,
+    ) -> Option<(u32, u32, u32)> {
+        if !self.gpu.gfx1201(r9700::PACK)
+            || !self.matrix
+            || self.ggml
+            || !up.amd_packed
+            || !down.amd_packed
+            || up.kind != 39
+            || down.kind != 39
+            || up.n != down.k
+            || up.k != down.n
+            || up.banks.is_empty()
+            || down.banks.is_empty()
+        {
+            return None;
+        }
+        let (scale_offset, output_blocks) = bounds::expert_pack(rows, up.k, up.n)?;
+        let a = self.s.expert?;
+        if rows > a.rows || up.k != a.latent {
+            return None;
+        }
+        let base = a.input;
+        Some((base, base.checked_add(scale_offset)?, output_blocks))
+    }
+
+    pub(super) fn experts(&mut self, up: &Matrix, down: &Matrix, rows: u32) -> Result<()> {
+        self.experts_with_ids(up, down, rows, self.s.ids)
+    }
+    pub(super) fn experts_with_ids(
+        &mut self,
+        up: &Matrix,
+        down: &Matrix,
+        rows: u32,
+        ids: u32,
+    ) -> Result<()> {
+        let s = self.s;
+        let mut input = ProjectionInput::new(s.latent, rows);
+        input.expert_pack = self.expert_pack_layout(up, down, rows);
+        if let Some(blocks) = self.group_pack_blocks(up, rows) {
+            let (codes, scales, _) = input.expert_pack.unwrap_or((s.codes, s.scales, 0));
             let mut p = [0; 15];
-            p[..4].copy_from_slice(&[s.latent, s.codes, s.scales, blocks]);
-            p[9] = s.ids;
+            p[..4].copy_from_slice(&[s.latent, codes, scales, blocks]);
+            p[9] = ids;
             p[13] = rows * 10;
             p[14] = s.groups;
             self.op("group_pack", blocks / 8 + 1, &p)?;
-            self.project_packed(up, rows, s.hidden, 1, true)?;
+            input.packed = Some((rows, up.k));
         } else {
-            self.group(rows)?;
-            self.project(up, s.latent, s.hidden, up.n, rows, 1, true)?;
+            self.group_ids(rows, ids)?;
         }
-        self.project(down, s.hidden, s.products, down.n, rows, 2, false)
+        self.project_input(up, &mut input, s.hidden, up.n, 1, true)?;
+        let mut hidden = ProjectionInput::new(s.hidden, rows);
+        if input.expert_pack.is_some() {
+            // All up banks have issued on this queue. Each selected job
+            // owns a complete row of down codes and scales.
+            hidden.packed = Some((rows * 10, down.k));
+            hidden.expert_pack = input.expert_pack;
+        }
+        self.project_input(down, &mut hidden, s.products, down.n, 2, false)
+    }
+    // Channel-sharded layout only. Both cards own every expert and see
+    // the unmodified global IDs. Whole-expert subsets must finish their
+    // exchange before reduction. Do not normalize before adding the halves.
+    #[allow(dead_code)]
+    pub(super) fn experts_sum(&mut self, up: &Matrix, down: &Matrix, rows: u32) -> Result<u32> {
+        if self.expert_pack_layout(up, down, rows).is_none()
+            || [up, down].iter().any(|m| {
+                let mut next = 0;
+                for b in &m.banks {
+                    if b.first != next || b.end <= b.first {
+                        return true;
+                    }
+                    next = b.end;
+                }
+                next != 512
+            })
+        {
+            return Err("ordered expert sum needs complete packed expert banks".into());
+        }
+        self.experts(up, down, rows)?;
+        let s = self.s;
+        self.launch(
+            "expert_sum",
+            bounds::expert_grid(rows, 128),
+            128,
+            self.dummy,
+            &[s.products, s.probs, s.combined, up.k, rows],
+        )?;
+        Ok(s.combined)
     }
     pub(super) fn route_experts(&mut self, l: &Layer, d: &Config, rows: u32) -> Result<()> {
         let s = self.s;
@@ -836,10 +1095,22 @@ impl Engine {
         pending: Option<split::Pending>,
         packed_ffn: bool,
     ) -> Result<()> {
+        self.dense_part(l, rows, helpers, packed_ffn)?;
+        if l.block.ffn == Ffn::Routed {
+            self.routed_part(l, d, rows, helpers, pending)?;
+        }
+        Ok(())
+    }
+    // Reads s.f and writes s.y.
+    fn dense_part(
+        &mut self,
+        l: &Layer,
+        rows: u32,
+        helpers: &mut [Engine],
+        packed_ffn: bool,
+    ) -> Result<()> {
         let s = self.s;
-        let v = &l.vectors;
-        let routed = l.block.ffn == Ffn::Routed;
-        let (up, down) = if routed {
+        let (up, down) = if l.block.ffn == Ffn::Routed {
             ("ffn_up_shexp.weight", "ffn_down_shexp.weight")
         } else {
             ("ffn_up.weight", "ffn_down.weight")
@@ -849,47 +1120,36 @@ impl Engine {
         } else {
             self.distribute(l, up, s.f, s.hidden, rows, true, helpers)?;
         }
-        self.distribute(l, down, s.hidden, s.y, rows, false, helpers)?;
-        if routed {
-            if let Some(split) = &l.split {
-                split.collect(self, helpers, pending.ok_or("missing split submission")?)?;
+        self.distribute(l, down, s.hidden, s.y, rows, false, helpers)
+    }
+    // Reads s.q and writes s.more.
+    fn routed_part(
+        &mut self,
+        l: &Layer,
+        d: &Config,
+        rows: u32,
+        helpers: &mut [Engine],
+        pending: Option<split::Pending>,
+    ) -> Result<()> {
+        let s = self.s;
+        let v = &l.vectors;
+        if let Some(split) = &l.split {
+            split.collect(self, helpers, pending.ok_or("missing split submission")?)?;
+        } else {
+            self.route_experts(l, d, rows)?;
+            if let Some(pager) = &l.resident {
+                pager.run(self, rows)?;
             } else {
-                self.route_experts(l, d, rows)?;
-                if let Some(pager) = &l.resident {
-                    pager.run(self, rows)?;
-                } else {
-                    self.experts(
-                        &l.matrices["ffn_up_exps.weight"],
-                        &l.matrices["ffn_down_exps.weight"],
-                        rows,
-                    )?;
-                }
-            }
-            if let Some(blocks) = self.pack_for(l, "ffn_latent_up.weight", rows, d.latent as u32) {
-                self.op(
-                    "combine_pack",
+                self.experts(
+                    &l.matrices["ffn_up_exps.weight"],
+                    &l.matrices["ffn_down_exps.weight"],
                     rows,
-                    &[
-                        s.products,
-                        s.probs,
-                        v["ffn_routed_norm.weight"],
-                        s.combined,
-                        d.latent as u32,
-                        s.codes,
-                        s.scales,
-                        blocks,
-                    ],
                 )?;
-                return self.project_packed(
-                    &l.matrices["ffn_latent_up.weight"],
-                    rows,
-                    s.more,
-                    0,
-                    false,
-                );
             }
+        }
+        if let Some(blocks) = self.pack_for(l, "ffn_latent_up.weight", rows, d.latent as u32) {
             self.op(
-                "combine",
+                "combine_pack",
                 rows,
                 &[
                     s.products,
@@ -897,18 +1157,39 @@ impl Engine {
                     v["ffn_routed_norm.weight"],
                     s.combined,
                     d.latent as u32,
+                    s.codes,
+                    s.scales,
+                    blocks,
                 ],
             )?;
-            self.distribute(
-                l,
-                "ffn_latent_up.weight",
-                s.combined,
-                s.more,
+            return self.project_packed(
+                &l.matrices["ffn_latent_up.weight"],
                 rows,
+                s.more,
+                0,
                 false,
-                helpers,
-            )?;
+            );
         }
+        self.op(
+            "combine",
+            rows,
+            &[
+                s.products,
+                s.probs,
+                v["ffn_routed_norm.weight"],
+                s.combined,
+                d.latent as u32,
+            ],
+        )?;
+        self.distribute(
+            l,
+            "ffn_latent_up.weight",
+            s.combined,
+            s.more,
+            rows,
+            false,
+            helpers,
+        )?;
         Ok(())
     }
     pub(super) fn block(
@@ -973,10 +1254,127 @@ impl Engine {
         } else {
             None
         };
-        match l.block.mixer {
-            MixerKind::Recurrent => self.recurrent(l, d, pos, rows, helpers)?,
-            MixerKind::Attention => self.attention(l, d, pos, rows, helpers)?,
+        if l.block.ffn == Ffn::None {
+            self.mix(l, d, pos, rows, helpers)?;
+            return self.op(
+                "resid_write",
+                rows,
+                &[
+                    s.residual,
+                    v["hc_attn_mix.weight"],
+                    v["hc_attn_write.weight"],
+                    s.out,
+                    0,
+                    e,
+                    0,
+                ],
+            );
         }
+        let alone = incoming.is_none()
+            && helpers.is_empty()
+            && l.split.is_none()
+            && l.parallel.is_none()
+            && l.resident.is_none()
+            && !self.ggml;
+        match s.beside {
+            Some(own) if routed && alone && self.gpu.gfx1201(r9700::BESIDE) => {
+                self.both_chains(l, d, pos, rows, own)?;
+            }
+            _ => {
+                let packed = self.mix_and_read(l, d, pos, rows, helpers)?;
+                self.feed_forward(l, d, rows, helpers, pending, packed)?;
+            }
+        }
+        self.op(
+            "resid_write",
+            rows,
+            &[
+                s.residual,
+                v["hc_ffn_mix.weight"],
+                v["hc_ffn_write.weight"],
+                s.y,
+                s.more,
+                e,
+                u32::from(routed),
+            ],
+        )
+    }
+
+    // The experts read s.q, which no mixer step writes, and the residual is
+    // not read again before both chains have ended. Everything else that
+    // both would write has a second place for the mixer's chain.
+    fn both_chains(
+        &mut self,
+        l: &Layer,
+        d: &Config,
+        pos: u32,
+        rows: u32,
+        [hidden, codes, scales]: [u32; 3],
+    ) -> Result<()> {
+        let s = self.s;
+        self.chain = Some(vec![]);
+        let experts = self.routed_part(l, d, rows, &mut [], None);
+        let experts = experts.map(|()| self.chain.replace(vec![]).unwrap_or_default());
+        self.s = Scratch {
+            hidden,
+            codes,
+            scales,
+            ..s
+        };
+        let mixer = self
+            .mix_and_read(l, d, pos, rows, &mut [])
+            .and_then(|packed| self.dense_part(l, rows, &mut [], packed));
+        self.s = s;
+        let chain = self.chain.take().unwrap_or_default();
+        mixer?;
+        let (a, b) = (chain, experts?);
+        for (i, j) in beside::plan(&beside::costs(&a), &beside::costs(&b)) {
+            let calls = [i.map(|i| &a[i]), j.map(|j| &b[j])];
+            for (n, c) in calls.into_iter().flatten().enumerate() {
+                let (name, arena) = (&c.name, self.arena);
+                if n == 0 {
+                    self.gpu
+                        .launch(name, c.groups, c.threads, arena, c.weights, &c.params)?;
+                } else {
+                    self.gpu
+                        .launch_beside(name, c.groups, c.threads, arena, c.weights, &c.params)?;
+                }
+                self.dispatches += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn mix(
+        &mut self,
+        l: &Layer,
+        d: &Config,
+        pos: u32,
+        rows: u32,
+        helpers: &mut [Engine],
+    ) -> Result<()> {
+        match l.block.mixer {
+            MixerKind::Recurrent => self.recurrent(l, d, pos, rows, helpers),
+            MixerKind::Attention => self.attention(l, d, pos, rows, helpers),
+        }
+    }
+
+    // The mixer, its residual write and the read of the dense part. Returns
+    // whether the codes of that read are ready.
+    fn mix_and_read(
+        &mut self,
+        l: &Layer,
+        d: &Config,
+        pos: u32,
+        rows: u32,
+        helpers: &mut [Engine],
+    ) -> Result<bool> {
+        let s = self.s;
+        let e = d.width as u32;
+        let v = &l.vectors;
+        let routed = l.block.ffn == Ffn::Routed;
+        let fused = self.fusion.for_rows(rows) != Fusion::Off && !self.ggml;
+        self.mix(l, d, pos, rows, helpers)?;
         let write = [
             s.residual,
             v["hc_attn_mix.weight"],
@@ -986,11 +1384,8 @@ impl Engine {
             e,
             0,
         ];
-        if l.block.ffn == Ffn::None {
-            return self.op("resid_write", rows, &write);
-        }
         let read = [v["hc_ffn_read.weight"], v["ffn_norm.weight"], s.f];
-        let packed_ffn = if fused {
+        Ok(if fused {
             let up = if routed {
                 "ffn_up_shexp.weight"
             } else {
@@ -1007,21 +1402,7 @@ impl Engine {
             self.op("resid_write", rows, &write)?;
             self.op("resid_read", rows, &[s.residual, read[0], read[1], s.f, e])?;
             false
-        };
-        self.feed_forward(l, d, rows, helpers, pending, packed_ffn)?;
-        self.op(
-            "resid_write",
-            rows,
-            &[
-                s.residual,
-                v["hc_ffn_mix.weight"],
-                v["hc_ffn_write.weight"],
-                s.y,
-                s.more,
-                e,
-                u32::from(routed),
-            ],
-        )
+        })
     }
 }
 
@@ -1078,6 +1459,7 @@ mod tests {
                     base: 0,
                     rows,
                     packed: Some((rows, k)),
+                    expert_pack: None,
                 };
                 assert!(!x.needs_pack(rows, k));
                 assert!(x.needs_pack(rows, k | (1 << 31)));

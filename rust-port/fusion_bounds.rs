@@ -87,6 +87,83 @@ pub fn packed_blocks(rows: u32, k: u32) -> (out: Option<u32>)
     Some(rows * (k / 32))
 }
 
+/// The activated expert row no longer lives in global scratch. The private
+/// input pack is disjoint from the down codes/scales and mixer workspace.
+/// Return the input scale offset in words and the down scale count.
+#[inline]
+pub fn expert_pack(rows:u32, k:u32, n:u32) -> (out:Option<(u32,u32)>)
+    ensures
+        out.is_some() == (1 <= rows <= 4096 &&
+            ((k == 768 && (n == 4096 || n == 2048)) ||
+             (k == 1536 && (n == 7168 || n == 3584)))),
+        out.is_some() ==> ({
+            let (offset, blocks) = out.unwrap();
+            &&& n % 64 == 0
+            &&& offset * 4 == rows * k
+            &&& offset + rows * (k / 32) == rows * (k / 32) * 9 <= u32::MAX
+            &&& blocks * 32 == rows * 10 * n
+            &&& blocks * 8 <= u32::MAX
+        }),
+{
+    if rows == 0 || rows > 4096 { return None; }
+    if !((k == 768 && (n == 4096 || n == 2048)) ||
+         (k == 1536 && (n == 7168 || n == 3584))) { return None; }
+    proof {
+        assert(k == 32 * (k / 32) && n == 32 * (n / 32) && n % 64 == 0);
+        assert(rows * (k / 32) <= 4096 * 48) by(nonlinear_arith)
+            requires 1 <= rows <= 4096, 1 <= k / 32 <= 48;
+        assert(rows * (n / 32) <= 4096 * 224) by(nonlinear_arith)
+            requires 1 <= rows <= 4096, 1 <= n / 32 <= 224;
+        assert(rows * (k / 32) * 8 * 4 == rows * k) by(nonlinear_arith)
+            requires k == 32 * (k / 32);
+        assert(rows * (n / 32) * 10 * 32 == rows * 10 * n) by(nonlinear_arith)
+            requires n == 32 * (n / 32);
+    }
+    Some((rows * (k / 32) * 8, rows * (n / 32) * 10))
+}
+
+/// Only for kernels with an explicit upper bound before any memory access.
+pub fn expert_grid(groups:u32, threads:u32) -> (grid:u32)
+    ensures
+        groups <= grid <= groups + 7,
+        threads == 256 ==> !(253 <= grid <= 256),
+        threads == 128 ==> !(506 <= grid <= 512),
+        grid != groups ==> (threads == 256 && 253 <= groups <= 256) ||
+                           (threads == 128 && 506 <= groups <= 512),
+{
+    if threads == 256 && 253 <= groups && groups <= 256 { 257 }
+    else if threads == 128 && 506 <= groups && groups <= 512 { 513 }
+    else { groups }
+}
+
+pub proof fn expert_sum_slot(row:int, rows:int, slot:int, col:int, latent:int)
+    requires 0 <= row < rows <= 4096, 0 <= slot < 10,
+             latent == 768 || latent == 1536, 0 <= col < latent,
+    ensures
+        0 <= row * 10 + slot < rows * 10,
+        0 <= (row * 10 + slot) * latent + col < rows * 10 * latent <= u32::MAX,
+        0 <= row * latent + col < rows * latent <= u32::MAX,
+{
+    if latent == 768 {} else {}
+}
+
+/// Transposition after the group barrier. A K32 consumer lane maps back
+/// to one of four 16-column waves and its original accumulator element.
+pub proof fn expert_pack_tile(count:int, half_row:int, lane:int)
+    requires 1 <= count <= 16, 0 <= half_row < count * 2, 0 <= lane < 32,
+    ensures ({
+        let job = half_row / 2;
+        let col = (half_row % 2) * 32 + lane;
+        let wave = col / 16;
+        let source = (job / 8) * 16 + col % 16;
+        &&& 0 <= wave < 4 && 0 <= source < 32
+        &&& 0 <= job < count
+        &&& (source / 16) * 8 + job % 8 == job
+        &&& wave * 16 + source % 16 == col
+        &&& 0 <= job * 64 + col == half_row * 32 + lane < 1024
+    }),
+{}
+
 /// One complete group iteration covers eight K32 blocks of codes. Every
 /// writer's output word, block and lane are those of standalone packing.
 /// 'base' is the first word of the row relative to the activation slice.
