@@ -68,26 +68,27 @@ fn greedy(logits: &[u8]) -> Result<u32> {
     Ok(id)
 }
 
-/// Device bytes of every stage, checked against its budget. The last stage
-/// also holds the vocabulary head.
+/// Bytes of every stage on its owner and helpers, checked against their
+/// budgets. The last owner also holds the vocabulary head.
 fn price(
     stages: &[Stage],
     family: Family,
     files: &[Gguf],
     limits: Limits,
     head: u64,
-) -> Result<Vec<u64>> {
+) -> Result<Vec<Vec<u64>>> {
     let mut estimates = Vec::new();
     for (i, s) in stages.iter().enumerate() {
-        let mut bytes = preflight(s, family, files, limits)?;
+        let mut bytes = footprint(s, family, files, limits)?;
         if i + 1 == stages.len() {
-            bytes = bytes
+            bytes[0] = bytes[0]
                 .checked_add(head)
                 .ok_or("target head budget overflow")?;
         }
-        if bytes > s.device.budget()? {
+        if bytes[0] > s.device.budget()? {
             return Err(format!(
-                "target including vocabulary requires {bytes} bytes on stage {i}"
+                "target including vocabulary requires {} bytes on stage {i}",
+                bytes[0]
             ));
         }
         estimates.push(bytes);
@@ -101,7 +102,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         plan: mut p,
         remote,
         return_completion,
-        draft,
+        mut draft,
         sampling,
         pipeline,
         cap,
@@ -150,25 +151,24 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
             Some(d) if local => d.room(&p.stages)?,
             _ => None,
         };
-        let admit = |rows| -> Result<()> {
+        let mut admit = |rows| -> Result<()> {
             let target = price(&p.stages, family, &files, limits(rows), head_bytes)?;
-            if let Some((i, room)) = shared {
-                if target[i] > room {
-                    return Err(format!(
-                        "stage {i} needs {} device bytes, {room} are left beside the draft budget",
-                        target[i]
-                    ));
+            if let Some(d) = &mut draft {
+                if let Some(room) = shared {
+                    d.beside(&p.stages, &target, room)?;
                 }
+                d.fits(family, &files, p.capacity, rows as u32)?;
             }
-            draft
-                .as_ref()
-                .map_or(Ok(()), |d| d.fits(family, p.capacity, rows as u32))
+            Ok(())
         };
         p.tile = target_prefill::choose(local, |rows| {
             admit(rows)
                 .inspect_err(|e| eprintln!("prompt_rows_refused,{rows},{e}"))
                 .is_ok()
         });
+        if local && p.tile == 16 {
+            admit(16)?;
+        }
         eprintln!("prompt_rows,{},automatic", p.tile);
     }
     let policy = target_prefill::Prompt::new(family, p.tile, pipeline, setting.as_deref())?;
@@ -196,6 +196,11 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         load::global_bytes(&files, name, [k, n, 1])?;
     }
     let estimates = price(&p.stages, family, &files, limits, head_bytes)?;
+    let estimates: Vec<_> = estimates.iter().map(|bytes| bytes[0]).collect();
+    if let Some(d) = &mut draft {
+        // Also for a width from the user: refuse before the target loads.
+        d.fits(family, &files, p.capacity, policy.width)?;
+    }
     eprintln!("generation_allocations,{estimates:?}");
     let embedding = load::global(&mut files, "token_embd.weight", 4 << 30)?;
     let read = load::global(&mut files, "hc_head_read.weight", 1 << 20)?.floats()?;

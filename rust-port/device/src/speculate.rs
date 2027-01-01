@@ -14,6 +14,9 @@ pub(crate) struct Options {
     dflash2: Option<PathBuf>,
     device: Card,
     depth: u32,
+    /// The authenticated MTP file, from the first check until it is loaded.
+    #[serde(skip)]
+    mtp: Option<Gguf>,
 }
 
 pub(crate) struct Coordinator {
@@ -55,32 +58,58 @@ impl Options {
         &self.device.backend
     }
 
-    /// DFlash2 feeds itself in 16-row steps, so only MTP grows with the tile.
-    pub(crate) fn fits(&self, family: Family, capacity: usize, tile: u32) -> Result<()> {
+    /// Check the draft's own budget at this width. DFlash2 feeds itself in
+    /// 16-row steps, so only MTP grows with the tile.
+    pub(crate) fn fits(
+        &mut self,
+        family: Family,
+        files: &[Gguf],
+        capacity: usize,
+        tile: u32,
+    ) -> Result<()> {
         let p = self.plan(family, capacity, tile)?;
         if p.strategy == Strategy::Dflash2 {
-            return Ok(());
+            return dflash::price(&p.device, files);
         }
-        Session::price(family, &p)
+        let path = &self.checkpoint;
+        let file = once(&mut self.mtp, || draft_weights::open(family, path))?;
+        Session::price(family, &p, file)
     }
 
-    /// The draft opens after the target has loaded. On a shared device its
-    /// whole budget must still be free then.
-    pub(crate) fn room(&self, stages: &[Stage]) -> Result<Option<(usize, u64)>> {
-        let same = |s: &Stage| {
-            s.device.backend == self.device.backend && s.device.index == self.device.index
-        };
-        let Some(i) = stages.iter().position(same) else {
-            return Ok(None);
-        };
-        let budget = self.device.budget()?;
-        Ok(self.device.room()?.map(|n| (i, n.saturating_sub(budget))))
+    /// Bytes a budget may use on the draft's card now, if the target uses
+    /// this card too, as an owner or as a helper.
+    pub(crate) fn room(&self, stages: &[Stage]) -> Result<Option<u64>> {
+        let shared = stages
+            .iter()
+            .flat_map(Stage::cards)
+            .any(|c| self.device.same(c));
+        if shared {
+            self.device.room()
+        } else {
+            Ok(None)
+        }
     }
+
+    /// `target` has the bytes of every stage on each of its cards.
+    pub(crate) fn beside(&self, stages: &[Stage], target: &[Vec<u64>], room: u64) -> Result<()> {
+        let used = stages.iter().zip(target);
+        let used = used.flat_map(|(s, n)| s.cards().zip(n.iter().copied()));
+        self.device.admit_beside(used, room)
+    }
+}
+
+/// Authenticating a checkpoint reads all of it. Keep the open file for every
+/// later width and for loading.
+fn once<T>(slot: &mut Option<T>, open: impl FnOnce() -> Result<T>) -> Result<&mut T> {
+    if slot.is_none() {
+        *slot = Some(open()?);
+    }
+    slot.as_mut().ok_or("missing checkpoint".into())
 }
 
 impl Coordinator {
     pub(crate) fn open(
-        o: Options,
+        mut o: Options,
         family: Family,
         files: &mut [Gguf],
         stages: &mut [Segment],
@@ -98,7 +127,17 @@ impl Coordinator {
             let path = &p.dflash2.as_ref().ok_or("missing DFlash2 file")?.checkpoint;
             Active::Dflash(Box::new(dflash::Session::load(&p, path, files)?))
         } else {
-            Active::open(family, &p)?
+            let mut file = match o.mtp.take() {
+                Some(file) => file,
+                None => draft_weights::open(family, &p.checkpoint)?,
+            };
+            let session = Session::load(family, &p, &mut file, Engine::open)?;
+            eprintln!(
+                "draft_selected,{:?},features,{}",
+                p.strategy,
+                p.width(family)
+            );
+            Active::Mtp(Box::new(session))
         };
         Ok(Self {
             active,
@@ -263,4 +302,20 @@ fn assemble_taps_across_stages_and_discard_rejected_rows() {
     assert!(combine(parts.clone().into_iter(), 20, 2, &last).is_err());
     parts.truncate(7);
     assert!(combine(parts.into_iter(), 20, 2, &last).is_err());
+}
+
+#[test]
+fn a_checkpoint_is_authenticated_once_for_all_widths() -> Result<()> {
+    let (mut slot, mut reads) = (None, 0);
+    for _width in [256, 128, 64, 16] {
+        *once(&mut slot, || {
+            reads += 1;
+            Ok(0)
+        })? += 1;
+    }
+    assert_eq!((slot.take(), reads), (Some(4), 1));
+    // A refused file is not kept.
+    assert!(once(&mut slot, || Err("untrusted".into())).is_err());
+    assert!(slot.is_none());
+    Ok(())
 }

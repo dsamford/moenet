@@ -8,8 +8,8 @@ use std::ops::Range;
 /// Prompt rows for a plan without a tile. Every block of a local AMD target
 /// then runs at the widest tile that fits all device budgets. Remote stages,
 /// an explicit pipeline or coordinator width, Flash and other backends keep
-/// the 16-row frame. The last candidate is not tried, so that its own error
-/// reaches the user.
+/// the 16-row frame. The caller checks that one itself, and its error reaches
+/// the user.
 pub(super) fn choose(candidate: bool, mut fits: impl FnMut(usize) -> bool) -> usize {
     const FRAME: usize = 16;
     if !candidate {
@@ -242,6 +242,36 @@ mod tests {
             assert_eq!(choose(true, |rows| rows <= largest), want);
         }
         assert_eq!(choose(false, |_| unreachable!()), 16);
+    }
+
+    #[test]
+    fn a_helper_on_the_drafts_card_counts_against_its_room() {
+        let gib = |n: u64| n << 30;
+        let card = |index: u64, n: u64| json!({"backend":"hip","index":index,"product":"x","budget_mib":n*1024});
+        let stage: Stage = serde_json::from_value(json!({"first":0,"end":40,"device":card(0,28),
+        "helpers":[{"device":card(1,28),"blocks":{}}]}))
+        .unwrap();
+        let draft = |index| -> crate::stage::draft::speculate::Options {
+            serde_json::from_value(json!({"device":card(index,5),"depth":3,"checkpoint":"/mtp"}))
+                .unwrap()
+        };
+        let stages = [stage];
+        // The helper needs 20 GiB at 128 rows and 24 GiB at 256. 28 are free.
+        let target = |rows: usize| vec![vec![gib(1), gib(if rows == 256 { 24 } else { 20 })]];
+        let choose = |d: &crate::stage::draft::speculate::Options| {
+            choose(true, |rows| {
+                d.beside(&stages, &target(rows), gib(28)).is_ok()
+            })
+        };
+        assert_eq!(choose(&draft(1)), 128);
+        assert_eq!(choose(&draft(0)), 256);
+        assert_eq!(choose(&draft(2)), 256);
+        let d = draft(1);
+        assert!(d
+            .beside(&stages, &[vec![u64::MAX, gib(24)]], gib(28))
+            .is_err());
+        assert!(d.beside(&stages, &[vec![0, gib(23)]], gib(28)).is_ok());
+        assert!(d.beside(&stages, &[vec![0, gib(23) + 1]], gib(28)).is_err());
     }
 
     #[test]
