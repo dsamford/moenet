@@ -53,6 +53,12 @@ impl Options {
         }
         Ok(())
     }
+    /// No token that `min_p` keeps has a score below this. The margin covers
+    /// all rounding, so the weight must still decide about the rest.
+    fn low(self, min_p: f32, best: f32) -> f32 {
+        let low = best as f64 + (min_p as f64).ln() * self.temperature as f64;
+        (low - 1e-6 * (low.abs() + best.abs() as f64 + 1.)) as f32
+    }
     /// One draw from a complete row of scores, over the kept tokens in ID
     /// order. The number of kept tokens has no limit, so this runs on the CPU.
     fn pick(self, min_p: f32, scores: &[u8], position: usize) -> Result<u32> {
@@ -77,10 +83,7 @@ impl Options {
         }
         let best = top.into_iter().fold(f32::NEG_INFINITY, f32::max);
         let weight = |z: f32| ((z as f64 - best as f64) / self.temperature as f64).exp();
-        // No kept token lies below `low`. The margin covers all rounding, and
-        // the weight alone decides about the rest.
-        let low = best as f64 + (min_p as f64).ln() * self.temperature as f64;
-        let low = (low - 1e-6 * (low.abs() + best.abs() as f64 + 1.)) as f32;
+        let low = self.low(min_p, best);
         let mut kept: Vec<(u32, f64)> = vec![];
         for (n, b) in blocks.iter().enumerate() {
             let mut any = false;
@@ -105,14 +108,16 @@ impl Options {
     }
     /// The tokens that a free draw can return, with their scores.
     pub(crate) fn kept(self, scores: &[f32]) -> Vec<(u32, f32)> {
-        let mut all: Vec<(u32, f32)> = (0..).zip(scores.iter().copied()).collect();
+        let all = (0..).zip(scores.iter().copied());
         if let Some(p) = self.min_p {
             let best = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let low = self.low(p, best);
             // The same arithmetic as in `pick`.
             let weight = |z: f32| ((z as f64 - best as f64) / self.temperature as f64).exp();
-            all.retain(|t| weight(t.1) >= p as f64);
-            return all;
+            let kept = all.filter(|t| t.1 >= low && weight(t.1) >= p as f64);
+            return kept.collect();
         }
+        let mut all: Vec<(u32, f32)> = all.collect();
         let order = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
         let k = (self.top_k as usize).min(all.len());
         if k < all.len() {
@@ -421,8 +426,12 @@ mod tests {
                     *v = side[(next() * 3.) as usize];
                 }
                 row[5000] = shift;
-                let row: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
                 let o = min_p(t, p);
+                let weight = |z: f32| ((z as f64 - shift as f64) / t as f64).exp();
+                let all = (0u32..).zip(row.iter().copied());
+                let kept: Vec<_> = all.filter(|k| weight(k.1) >= p as f64).collect();
+                assert_eq!(o.kept(&row), kept);
+                let row: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
                 for i in 0..4 {
                     let at = at * 100 + i;
                     assert_eq!(o.pick(p, &row, at).unwrap(), slow(o, p, &row, at));
