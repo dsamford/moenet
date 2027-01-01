@@ -52,10 +52,11 @@ pub(crate) fn selected(bit: u8) -> bool {
 
 /// Groups of a sixteen-row dense launch, or None for the eight-row kernel.
 /// The wider tile is faster only once its groups fill the card: on 128
-/// multiprocessors it lost below two groups each and won from there on.
+/// multiprocessors it lost below two groups each, and up to 16 rows at any
+/// number of groups.
 pub(crate) fn sixteen(tiles: u32, rows: u32) -> Option<u32> {
     let groups = tiles * rows.div_ceil(16);
-    (selected(DENSE) && groups >= 256).then_some(groups)
+    (selected(DENSE) && rows > 16 && groups >= 256).then_some(groups)
 }
 
 #[cfg(test)]

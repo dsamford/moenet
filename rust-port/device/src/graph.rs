@@ -575,7 +575,7 @@ impl Engine {
         self.op("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
         let paired = self.gpu.gfx1201(r9700::RECURRENT);
         #[cfg(feature = "cuda")]
-        let eight = self.wide(crate::cuda::kernels::RECURRENT);
+        let eight = rows >= 4 && self.wide(crate::cuda::kernels::RECURRENT);
         #[cfg(not(feature = "cuda"))]
         let eight = false;
         if paired || eight || rows > 16 {
@@ -787,7 +787,7 @@ impl Engine {
                 continue;
             }
             #[cfg(feature = "cuda")]
-            if self.wide(crate::cuda::kernels::ATTENTION) {
+            if rows >= 4 && self.wide(crate::cuda::kernels::ATTENTION) {
                 let (score, value) =
                     attention_bounds::wide_grid(count, h, end).ok_or("invalid attention grid")?;
                 self.op("attn_score_eight", score, &tile)?;

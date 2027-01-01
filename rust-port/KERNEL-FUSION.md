@@ -53,9 +53,9 @@ Independent of fusion, `MOENET_CUDA_KERNELS` selects the mixer kernels of an NVI
 
 | Name | Kernels | What one 32-lane warp holds |
 |---|---|---|
-| `attention` | [attn_score_eight, attn_value_sixteen, attn_gather_eight](device/src/attention_wide.rs) | Eight query heads for 64 keys. Values: 16 heads per thread. |
-| `recurrent` | [rnn_update_eight](device/src/recurrent_wide.rs), after `rnn_prepare` at every width | Eight state rows of one head. Sums take nine lane exchanges for eight rows instead of 40. |
-| `dense` | [matrix_bundle_sixteen, matrix_project_sixteen](device/matrix_wide.rs) from 256 groups | One 16 by 32 weight tile for 16 input rows. |
+| `attention` | [attn_score_eight, attn_value_sixteen, attn_gather_eight](device/src/attention_wide.rs) from four rows | Eight query heads for 64 keys. Values: 16 heads per thread. |
+| `recurrent` | [rnn_update_eight](device/src/recurrent_wide.rs), after `rnn_prepare`, from four rows | Eight state rows of one head. Sums take nine lane exchanges for eight rows instead of 40. |
+| `dense` | [matrix_bundle_sixteen, matrix_project_sixteen](device/matrix_wide.rs) above 16 rows, from 256 groups | One 16 by 32 weight tile for 16 input rows. |
 | `router` | [router_project_eight](device/float_cuda.rs) from 32 rows | One router output for eight input rows. |
 | `pack` | [pack_codes_wide](device/src/packing_wide.rs) | One block of 32 codes, without shared memory or a barrier. |
 
