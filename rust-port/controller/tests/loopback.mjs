@@ -4,10 +4,11 @@
 // node loopback.mjs MOENET-NET   (Node 24.8 or later)
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, X509Certificate} from 'node:crypto';
+import {createCipheriv, createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, X509Certificate} from 'node:crypto';
 import {copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync} from 'node:fs';
 import {connect, createServer} from 'node:net';
 import {tmpdir} from 'node:os';
+import {Duplex} from 'node:stream';
 import {join, resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -105,7 +106,7 @@ const ready = async (s, id, status = 'ready') => {
   throw Error('worker never became ' + status);
 };
 const until = async (ok, label, ms = 20_000) => {
-  for (const end = performance.now() + ms; performance.now() < end; await delay(10)) if (ok()) return;
+  for (const end = performance.now() + ms; performance.now() < end; await delay(10)) if (await ok()) return;
   throw Error(label);
 };
 const payload = randomBytes(1_048_593), greeting = Buffer.alloc(24, 19);
@@ -143,12 +144,13 @@ function dial(s, alpn, options = {}) {
   return new Promise((done, fail) => {
     const c = tlsConnect({host, port: s.port, servername: 'coordinator.moenet.test', ALPNProtocols: [alpn], minVersion: 'TLSv1.3',
       ecdhCurve: 'X25519MLKEM768', rejectUnauthorized: false, localAddress, ...options});
-    let data = Buffer.alloc(0), ended = false;
+    let data = Buffer.alloc(0), ended = false, traffic;
+    c.on('keylog', l => { const [name, , key] = l.toString().trim().split(' '); if (name === 'CLIENT_TRAFFIC_SECRET_0') traffic = hex(key); });
     c.on('data', b => { data = Buffer.concat([data, b]); });
     c.on('error', fail);
     c.on('close', () => { ended = true; fail(Error('closed')); });
     c.on('secureConnect', () => done({
-      c, send: m => c.write(Buffer.isBuffer(m) ? m : frame(m)), got: () => data.length,
+      c, traffic: () => traffic, send: m => c.write(Buffer.isBuffer(m) ? m : frame(m)), got: () => data.length,
       pin: identity(c.getPeerCertificate(true).raw),
       secret: (label, ...context) => c.exportKeyingMaterial(32, label, Buffer.concat(context)),
       closed: () => until(() => ended, 'connection stayed open'),
@@ -162,7 +164,40 @@ function dial(s, alpn, options = {}) {
     }));
   });
 }
+/** A socket of our own under `dial`, to send records that OpenSSL wouldn't. */
+async function under(s, localAddress) {
+  const sock = connect({port: s.port, host, localAddress}).on('error', () => {});
+  await new Promise(r => sock.once('connect', r));
+  const socket = new Duplex({read() {}, write(b, _, done) { sock.write(b, done); }, final(done) { done(); }});
+  sock.on('data', b => socket.push(b)).on('close', () => socket.destroy());
+  return {sock, socket};
+}
+/** TLS records without content: 31 key updates, then one empty piece of data,
+ *  and so on. rustls accepts any number of them. */
+function empty(secret, seq, count) {
+  const expand = (label, n) => { // HKDF-Expand-Label, one block
+    const l = Buffer.from('tls13 ' + label);
+    return createHmac('sha384', secret).update(Buffer.concat([Buffer.from([0, n, l.length]), l, Buffer.from([0, 1])])).digest().subarray(0, n);
+  };
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const update = i % 32 !== 31, body = Buffer.from(update ? [24, 0, 0, 1, 0, 22] : [23]), iv = Buffer.from(expand('iv', 12));
+    iv.writeUInt32BE((iv.readUInt32BE(8) ^ seq++) >>> 0, 8);
+    const head = Buffer.from([23, 3, 3, 0, body.length + 16]), c = createCipheriv('aes-256-gcm', expand('key', 32), iv).setAAD(head);
+    out.push(head, c.update(body), c.final(), c.getAuthTag());
+    if (update) { secret = expand('traffic upd', 48); seq = 0; }
+  }
+  return Buffer.concat(out);
+}
 const mac = (key, text, exported) => createHmac('sha256', key).update(text).update(exported).digest('hex');
+/** A stranger's valid request with a new key, sent on the connection t. */
+function ask(s, t) {
+  const {privateKey, publicKey} = generateKeyPairSync('ml-dsa-65'), spki = publicKey.export({type: 'spki', format: 'der'});
+  const request = {version: 2, suite: SUITE, public_key: spki.toString('base64'), name: 'x', devices: ['gpu0']};
+  const text = Buffer.concat([t.secret('EXPORTER-moenet-enrol-request/2', hex(s.pin), Buffer.alloc(32)), hex(sha(JSON.stringify(request)))]);
+  t.send({request, signature: sign(null, text, {key: privateKey, context: Buffer.from('moenet-enrol/2')}).toString('base64')});
+  return sha(spki).slice(0, 32);
+}
 /** Everything that a member has, from the files of a real worker. */
 const member = state => {
   const m = json(own(state, 'member.json'));
@@ -710,8 +745,42 @@ const cases = {
     // Strangers' lines can't hide a real request.
     for (let i = 0; i < 40; i++) await new Promise(r => connect({port: s.port, host, localAddress: '127.0.6.' + (i + 1)}).on('error', () => {}).on('close', r).resume().end('x'));
     await enrol(s, folder('worker'));
-    await run('enrol', '--state', s.state, '--minutes', '0');
+    // Nor can one address with many requests.
+    for (let i = 0; i < 8; i++) {
+      const t = await dial(s, 'moenet-enrol/2', {localAddress: '127.0.7.1'}), id = ask(s, t);
+      await until(async () => (await s.list()).pending.some(p => p.id === id), 'no request');
+      t.c.destroy();
+      await until(async () => !(await s.list()).pending.length, 'the request stayed');
+    }
+    assert.equal(s.log.filter(l => l.includes(',x,127.0.7.1,')).length, 4);
+    await enrol(s, folder('worker'));
+    // Closing refuses who still waits.
+    const t = await dial(s, 'moenet-enrol/2');
+    await s.line('moenet_pending,' + ask(s, t));
+    assert.match((await run('enrol', '--state', s.state, '--minutes', '0')), /refused: 1/);
+    assert.deepEqual(await t.next(), {});
+    assert.equal(await t.next(), null);
+    assert.deepEqual((await s.list()).pending, []);
     await refused(joining(s, folder('worker')), /first has to run/);
+    await s.stop();
+  },
+
+  async 'empty records end a stranger, at the door and while it waits'() {
+    const s = await serve(folder('server'));
+    for (const waits of [false, true]) {
+      const {sock, socket} = await under(s, '127.0.8.1'), t = await dial(s, 'moenet-enrol/2', {socket});
+      if (waits) await s.line('moenet_pending,' + ask(s, t));
+      let sent = 0;
+      // One KiB is 38 records, 32 KiB are about 1,200.
+      const all = empty(t.traffic(), waits ? 1 : 0, 4000), ended = new Promise(r => sock.on('close', r));
+      for (; sent < all.length && !sock.destroyed; sent += 540) {
+        sock.write(all.subarray(sent, sent + 540));
+        await delay(2);
+      }
+      assert.ok(sent < (waits ? 20_000 : 60_000), 'took ' + sent + ' bytes');
+      await ended;
+      assert.deepEqual((await s.list()).pending, []);
+    }
     await s.stop();
   },
 

@@ -298,7 +298,11 @@ fn wrong_certificates_never_finish() {
     let made = |signer: &Key, issuer: &[u8], spki: &[u8], days, ext: &[_]| {
         certificate(signer, issuer, WORKER, spki, days, ext).unwrap()
     };
-    assert!(!with(made(&a.key, &a.issuer, &spki, -1, &usage(2)), key), "expired");
+    // An old one may come in to be renewed. Everything else still counts.
+    assert!(with(made(&a.key, &a.issuer, &spki, -179, &usage(2)), key));
+    assert!(!with(made(&a.key, &a.issuer, &spki, -181, &usage(2)), key), "too old");
+    assert!(!with(made(&a.key, &a.issuer, &spki, -1, &usage(1)), key), "old, for servers");
+    assert!(!with(made(key, &a.issuer, &spki, -1, &usage(2)), key), "old, self-signed");
     assert!(!with(made(&a.key, &a.issuer, &spki, 30, &usage(1)), key), "for servers");
     assert!(!with(made(key, &a.issuer, &spki, 30, &usage(2)), key), "self-signed");
     // TLS accepts one without extensions. The door refuses it then.

@@ -301,10 +301,13 @@ impl Credentials {
         }
         crypto::signed_by(&ca_der, &ca_der)?;
         crypto::signed_by(&cert_der, &ca_der)?;
-        for der in [&cert_der, &ca_der] {
-            crypto::in_force(der)?;
-        }
         Ok(Self { key, cert_der, ca_der, secret })
+    }
+
+    /// For new ones. An old one may have ended: it can still be renewed.
+    pub fn in_force(&self) -> Result<()> {
+        crypto::in_force(&self.ca_der)?;
+        crypto::in_force(&self.cert_der)
     }
 
     pub fn save(&self, state: &Path, g: &Granted) -> Result<()> {
@@ -320,11 +323,12 @@ impl Credentials {
     /// sides proved the secret. Keys, authority and secret stay the same.
     pub fn renew(&self, state: &Path, g: &Granted) -> Result<()> {
         let new = Self::check(self.key.clone(), &g.ca, &g.certificate, self.secret.clone())?;
+        new.in_force()?;
         if crypto::spki_of(&new.ca_der)? != crypto::spki_of(&self.ca_der)? {
             return Err("the new certificate has another authority".into());
         }
-        if crypto::days_left(&new.cert_der)? <= crypto::days_left(&self.cert_der)? {
-            return Err("the new certificate ends no later".into());
+        if crypto::end(&new.cert_der)? < crypto::end(&self.cert_der)? {
+            return Err("the new certificate ends earlier".into());
         }
         new.save(state, g)
     }

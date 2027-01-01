@@ -2,7 +2,7 @@
 
 Joins computers for the Rust engine. The coordinator has one open port. Workers connect to it, so they need none. The owner of the coordinator approves every worker.
 
-**Not for the internet yet.** The cryptography comes from [`moenet-tls`](../tls/README.md), which has had one independent review. Its findings are fixed, and the fixes wait for a second look. Until then, use it on your own network only.
+**Not for the internet yet.** The cryptography comes from [`moenet-tls`](../tls/README.md), which one other agent has reviewed twice, with attacks. No human cryptographer has looked at it. The fixes of the second round wait for a last check. Until then, use it on your own network only.
 
 ## Use
 
@@ -18,7 +18,7 @@ It prints its pin, the SHA-256 value of its public key. Give that and the addres
 moenet-net enrol --state DIR --minutes 10
 ```
 
-`--minutes 0` closes it. Enrolled workers don't need it. On the worker:
+`--minutes 0` closes it and refuses the requests that still wait. Otherwise they may wait for five minutes more. Enrolled workers don't need it. On the worker:
 
 ```
 moenet-net join --state DIR --server HOST:18442 --pin SHA256 --name NAME --devices gpu0
@@ -118,9 +118,11 @@ Proofs are compared in constant time. A proof from another connection, the other
 
 Certificates last 30 days and are renewed by themselves after 15. **The keys stay, only the dates change.** What people compared is the public key, so the pin, the worker's code and the shared secret stay valid. A new key would prove nothing more, because only the old one could vouch for it. To change a key, enrol again in a new folder.
 
-- A worker gets its new certificate on its waiting connection, where both sides have already proven their key and the secret. It accepts it only for its own key, from the same authority key, and with a later end. Until it is saved, the old one stays in use.
+- A worker gets its new certificate on its waiting connection, where both sides have already proven their key and the secret. It accepts it only for its own key, from the same authority key, and if it ends no earlier. Until it is saved, the old one stays in use.
 - The coordinator renews its own certificates at the start and every hour, also if they have expired. Running sessions go on.
-- A worker that was away for more than 15 days may come back too late. Then revoke it, and enrol it in a new folder.
+- A worker may come back up to 180 days after its certificate ended. It still has to prove its key and the secret, and it gets nothing but a new certificate until it has saved that. After that, or if it is revoked, only a new enrolment in a new folder helps.
+- So a stolen worker folder also renews itself. It works until you revoke the worker.
+- A wrong clock on either side only delays this. Both programs keep trying, and check their certificates every minute.
 
 ### Strangers
 
@@ -132,6 +134,9 @@ Strangers are handled on a thread of their own, and sessions on another. A stran
 | Handshakes per second | 20, 2 per address or /48 | 20 more, 10 per address |
 | Time for the first message | 3 s | 3 s |
 | Time for the login after it | 10 s | 10 s |
+| Bytes before the login | 32 KiB | 32 KiB |
+
+A request that waits for its approval stays on the strangers' thread too, and may send 1 KiB more.
 
 IPv6 addresses count as one per /64. Short bursts may be larger: 40 handshakes together and 10 for one address.
 
@@ -139,8 +144,9 @@ The program also turns off crash files, and keeps secrets in memory that is wipe
 
 ## Limits
 
-- 16 requests may wait, 2 per address, and 256 workers may be members, revoked ones included. While enrolment is open, 8 strange addresses can take all places for requests. Close it, or open it for a short time only.
+- 16 requests may wait, 2 per address or IPv6 /48, and 256 workers may be members, revoked ones included. While enrolment is open, 8 strange addresses can take all places for requests. Close it, or open it for a short time only.
 - About 16 or more attacking addresses can keep out a member **whose address has just changed**. Members at their last address have places of their own. An attacker in the same home or behind the same provider's shared address also gets them.
+- All limits need the real addresses. Behind a proxy or a router that replaces them, everybody shares one address.
 - Strangers can't end a session in use, and the program's own limits keep handshakes from slowing it. They can still fill your internet connection, or the system's queue for new connections. Only a firewall helps against that. Allow just the homes you know.
 - Windows: the code passes the compiler's checks for `x86_64-pc-windows-msvc`. **It has never been linked or run there, so don't use it there yet.** That covers the rights of the state folder, which are now checked at every start, the local control channel and stopping. Crash files are left to the Windows settings.
 - Live plans: Nano with the MXFP4 file, one card per worker and at most 8 workers in a chain. A computer with several cards runs one `work` per card, each with its own enrolment.

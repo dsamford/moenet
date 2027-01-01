@@ -366,11 +366,9 @@ fn certificate(
     extensions: &[Vec<u8>],
 ) -> Result<Vec<u8>> {
     let now = OffsetDateTime::now_utc();
+    let end = now + Duration::days(days);
     // One hour back, because clocks in two homes differ a little.
-    let life = tlv(
-        SEQ,
-        &[&moment(now - Duration::HOUR), &moment(now + Duration::days(days))],
-    );
+    let life = tlv(SEQ, &[&moment(now.min(end) - Duration::HOUR), &moment(end)]);
     let mut serial = random::<16>()?;
     serial[0] = serial[0] & 0x3f | 0x40; // positive and always 16 bytes
     let algorithm = tlv(SEQ, &[&tlv(OID, &[&ML_DSA_65])]);
@@ -526,12 +524,17 @@ pub fn in_force(der: &[u8]) -> Result<()> {
     if parse(der)?.validity().is_valid() {
         Ok(())
     } else {
-        Err("certificate expired or not valid yet. Check the clock".into())
+        Err("a certificate has expired or isn't valid yet. Check the clocks of both computers".into())
     }
 }
 
+/// In seconds since 1970.
+pub fn end(der: &[u8]) -> Result<u64> {
+    Ok(parse(der)?.validity().not_after.timestamp().try_into()?)
+}
+
 pub fn days_left(der: &[u8]) -> Result<i64> {
-    let end = parse(der)?.validity().not_after.timestamp();
+    let end = end(der)? as i64;
     Ok((end - OffsetDateTime::now_utc().unix_timestamp()).div_euclid(86400))
 }
 

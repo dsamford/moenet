@@ -56,4 +56,16 @@ fn the_list_of_addresses_has_an_end() {
         d.borrow_mut().may_shake(v4(i), false);
     }
     assert!(d.borrow().addresses.len() <= ADDRESSES);
+    // Members have a list of their own.
+    assert!(!d.borrow_mut().may_shake(v4(999_999), false) && d.borrow_mut().may_shake(v4(999_999), true));
+}
+
+#[test]
+fn no_address_hides_the_others_lines() {
+    let mut n = Noise::default();
+    let mut shown = |ip| (0..50).filter(|_| n.may(ip) == Some(true)).count();
+    assert_eq!([shown(v4(1)), shown(v4(2)), shown(v6(1, 1)), shown(v6(2, 1))], [4, 4, 4, 0]);
+    assert_eq!((3..100).map(|i| shown(v4(i))).sum::<usize>(), 30 - 12);
+    let mut n = Noise::default();
+    assert_eq!((0..50).filter(|_| n.may(v4(1)) == Some(false)).count(), 1);
 }

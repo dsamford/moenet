@@ -6,7 +6,7 @@
 //! two awaits, so nothing can come between check and use.
 use crate::{
     crypto::{self, Channel, Role, Says, Secret},
-    door::{self, source, Arrival, First, Noise, Sock},
+    door::{self, network, source, Arrival, Go, Noise, Sock},
     offer::Offer,
     plan::Link,
     platform,
@@ -101,6 +101,8 @@ struct Hub {
 
 type Shared = Rc<RefCell<Hub>>;
 
+const MINUTE: Duration = Duration::from_secs(60);
+/// After a worker couldn't save its new certificate.
 const HOUR: Duration = Duration::from_secs(3600);
 const NOBODY: Digest = Digest { hi: 0, lo: 0 };
 
@@ -199,8 +201,17 @@ impl Hub {
         let end = Instant::now() + Duration::from_secs(60 * minutes);
         self.door.orders().enrolment = (minutes > 0).then_some(end);
         eprintln!("moenet_enrolment,{minutes} minutes");
+        let mut refused = 0;
+        if minutes == 0 {
+            // Except one that the owner is approving right now.
+            let waiting = self.pending.iter().filter(|(_, p)| p.answer.is_some());
+            for code in waiting.map(|(code, _)| *code).collect::<Vec<_>>() {
+                self.deny(code)?;
+                refused += 1;
+            }
+        }
         Ok(match minutes {
-            0 => "Enrolment is closed".into(),
+            0 => format!("Enrolment is closed. Waiting requests refused: {refused}"),
             _ => format!("Enrolment is open for {minutes} minutes. Pin {}", crypto::text(self.pin)),
         })
     }
@@ -218,11 +229,12 @@ impl Hub {
         }
     }
 
-    /// New certificates for a worker, if it is time.
-    fn renewal(&self, code: u128) -> Result<Option<Granted>> {
+    /// New certificates for a worker, if it is time for the one that it shows
+    /// or for ours. They differ if its folder came from a backup.
+    fn renewal(&self, code: u128, shown: &[u8]) -> Result<Option<Granted>> {
         let Some(m) = self.records.get(&code).and_then(|r| r.member.as_ref()) else { return Ok(None) };
         let der = crypto::cert_der(&m.certificate)?;
-        if !crypto::old(&der, state::RENEW)? {
+        if !crypto::old(&der, state::RENEW)? && !crypto::old(shown, state::RENEW)? {
             return Ok(None);
         }
         let certificate = self.id.authority.issue(Role::Worker, &crypto::spki_of(&der)?)?;
@@ -363,7 +375,7 @@ struct Seat {
 
 impl Seat {
     fn take(hub: &Shared, ip: IpAddr) -> Option<Self> {
-        let slot = hub.borrow_mut().waiters.enter(source(ip))?;
+        let slot = hub.borrow_mut().waiters.enter(network(ip))?;
         Some(Self { hub: hub.clone(), slot })
     }
 }
@@ -376,23 +388,21 @@ impl Drop for Seat {
 
 /// Everything here has passed the door: a signed request, or a certificate
 /// of this authority.
-async fn receive(hub: &Shared, arrivals: &mut mpsc::Receiver<Arrival>) -> Result<()> {
+async fn receive(hub: &Shared, arrivals: &mut mpsc::Receiver<(Arrival, IpAddr)>) -> Result<()> {
     loop {
-        let mut a = arrivals.recv().await.ok_or("the thread of the open port ended")?;
+        let (a, ip) = arrivals.recv().await.ok_or("the thread of the open port ended")?;
         let hub = hub.clone();
         spawn_local(async move {
-            let ip = a.ip;
             let result = async {
-                a.tls.get_mut().0.move_here()?;
-                match a.first {
-                    First::Enrol { request, spki } => enrol(&hub, a.tls, request, spki, ip).await,
-                    First::Login { code, identity, hello } => worker(&hub, a.tls, code, identity, &hello.proof, ip).await,
+                match a {
+                    Arrival::Enrol { request, spki, go } => enrol(&hub, go, request, spki, ip).await,
+                    Arrival::Login { code, identity, hello, tls } => worker(&hub, tls, code, identity, &hello.proof, ip).await,
                 }
             };
             if let Err(e) = result.await {
                 let mut h = hub.borrow_mut();
                 h.door.refuse();
-                h.noise.note(format_args!("moenet_closed,{ip},{e}"));
+                h.noise.note(ip, format_args!("moenet_closed,{ip},{e}"));
             }
         });
     }
@@ -401,7 +411,8 @@ async fn receive(hub: &Shared, arrivals: &mut mpsc::Receiver<Arrival>) -> Result
 /// Renews this side's own certificates while it runs. The identity stays.
 async fn refresh(hub: Shared) {
     loop {
-        sleep(HOUR).await;
+        // Also soon after somebody corrected the clock.
+        sleep(MINUTE).await;
         let mut h = hub.borrow_mut();
         let h = &mut *h;
         match h.id.renew(&h.state).and_then(|new| if new { tls::server(&h.id).map(Some) } else { Ok(None) }) {
@@ -433,7 +444,7 @@ impl Drop for Waits {
 ///
 /// A certificate is useless without the secret, which both sides take from
 /// this connection and never send. Each side first shows that it has saved it.
-async fn enrol(hub: &Shared, mut tls: TlsStream, request: Request, spki: Vec<u8>, ip: IpAddr) -> Result<()> {
+async fn enrol(hub: &Shared, mut go: Go, request: Request, spki: Vec<u8>, ip: IpAddr) -> Result<()> {
     let (digest, pin) = (request.digest()?, hub.borrow().pin);
     let (code, text) = (crypto::code(&spki), crypto::code_text(crypto::code(&spki)));
     let waiting = Seat::take(hub, ip);
@@ -444,29 +455,32 @@ async fn enrol(hub: &Shared, mut tls: TlsStream, request: Request, spki: Vec<u8>
         let ok = waiting.is_some() && h.registry.offer(code, digest, now, ttl.as_millis() as u64);
         if ok {
             let (name, cards) = (&request.name, request.devices.len());
-            h.requests.note(format_args!("moenet_pending,{text},{name},{ip},{cards} cards. Compare the code, then approve {text} or deny {text}"));
+            h.requests.note(ip, format_args!("moenet_pending,{text},{name},{ip},{cards} cards. Compare the code, then approve {text} or deny {text}"));
             let expires = SystemTime::now() + ttl;
             h.pending.insert(code, Pending { request, digest, spki, ip, expires, answer: Some(answer) });
         }
         (ttl, ok)
     };
     let waits = ok.then(|| Waits { hub: hub.clone(), code, digest });
-    let mut byte = [0];
     let yes = tokio::select! {
         d = decision, if ok => d.ok(),
         _ = sleep(ttl), if ok => None,
-        // It may only wait. An end or a byte too many ends the request.
-        _ = tls.read(&mut byte), if ok => return Err("the worker stopped waiting".into()),
+        _ = go.closed(), if ok => return Err("the worker stopped waiting".into()),
         else => None,
     };
     let Some(Approval { granted, cert, at, done }) = yes else {
+        // First the request ends, then the door says no.
         drop(waits);
-        put(&mut tls, &Answer { granted: None }).await?;
-        let _ = timeout(STEP, tls.shutdown()).await;
+        drop(go);
         return Ok(());
     };
     let certificate = granted.certificate.clone();
     let result = async {
+        let gone = "the worker stopped waiting";
+        let (back, tls) = oneshot::channel();
+        go.send(back).map_err(|_| gone)?;
+        let mut tls: TlsStream = tls.await.map_err(|_| gone)?;
+        tls.get_mut().0.move_here()?;
         let secret = Secret::agree(tls.get_ref().1, pin, cert)?;
         put(&mut tls, &Answer { granted: Some(granted) }).await?;
         let saved: Saved = timeout(STEP, get(&mut tls, STRANGER)).await.map_err(|_| "the worker doesn't answer")??;
@@ -474,11 +488,11 @@ async fn enrol(hub: &Shared, mut tls: TlsStream, request: Request, spki: Vec<u8>
         secret.check(c, Says::WorkerSaved, pin, cert, &saved.proof)?;
         let proof = secret.prove(c, Says::CoordinatorSaved, pin, cert)?;
         hub.borrow_mut().admit(code, certificate, cert, at, &secret)?;
-        Result::Ok(proof)
+        Result::Ok((proof, tls))
     }
     .await;
     match result {
-        Ok(proof) => {
+        Ok((proof, mut tls)) => {
             let _ = done.send(Ok(format!("Approved {text}").into()));
             // If this gets lost, the worker finds out by logging in.
             put(&mut tls, &Saved { proof }).await?;
@@ -512,6 +526,7 @@ impl Drop for Online {
 /// Certificate, secret and registry have to agree before this side says
 /// anything except no.
 async fn worker(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proof: &str, ip: IpAddr) -> Result<()> {
+    tls.get_mut().0.move_here()?;
     let text = crypto::code_text(code);
     let (jobs, queue) = mpsc::channel(1);
     let (end, mut ended) = watch::channel(false);
@@ -540,13 +555,14 @@ async fn worker(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proo
     let (online, proof) = match login {
         Ok(o) => o,
         Err((reason, proof)) => {
-            hub.borrow_mut().noise.note(format_args!("moenet_refused,{text},{reason:?}"));
+            hub.borrow_mut().noise.note(ip, format_args!("moenet_refused,{text},{reason:?}"));
             put(&mut tls, &Welcome { accepted: false, proof, reason: Some(reason) }).await?;
             let _ = timeout(STEP, tls.shutdown()).await;
             return Ok(());
         }
     };
     put(&mut tls, &Welcome { accepted: true, proof: Some(proof), reason: None }).await?;
+    tls.get_mut().0.unlimited();
     eprintln!("moenet_connected,{text}");
     let result = tokio::select! {
         r = attend(&online, tls, queue) => r,
@@ -664,6 +680,8 @@ pub async fn collect<R: AsyncRead + Unpin>(mut r: R) -> Result<(R, f64)> {
 /// Keeps a connected worker until a local program asks for its engine. The
 /// connection then carries that one session and closes.
 async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>) -> Result<()> {
+    let shown = tls.get_ref().1.peer_certificates().and_then(|c| c.first());
+    let mut shown = shown.ok_or("no certificate")?.to_vec();
     let (r, mut w) = io::split(tls);
     let mut incoming = Box::pin(message(r));
     let mut beat = ticker();
@@ -671,16 +689,23 @@ async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>)
     let mut check = Instant::now();
     loop {
         if job.is_none() && Instant::now() >= check {
-            check += HOUR;
-            let new = online.hub.borrow().renewal(online.code);
+            check = Instant::now() + MINUTE;
+            let new = online.hub.borrow().renewal(online.code, &shown);
             if let Some(new) = new.unwrap_or_else(|e| { eprintln!("moenet_warning,{e}"); None }) {
                 let certificate = new.certificate.clone();
                 put(&mut w, &Ask::Renew(new)).await?;
                 let (r, m) = answer(incoming, &mut w).await?;
                 incoming = Box::pin(message(r));
                 if parse::<Renewed>(&m)?.saved {
+                    shown = crypto::cert_der(&certificate)?;
                     online.hub.borrow_mut().renewed(online.code, certificate)?;
+                } else {
+                    check = Instant::now() + HOUR;
                 }
+            }
+            // `tls::Late` let it in only for a new one.
+            if crypto::in_force(&shown).is_err() {
+                return Err("the worker's certificate has expired, and it didn't save a new one".into());
             }
         }
         let deadline = job.as_ref().map_or_else(Instant::now, |(_, at)| *at);

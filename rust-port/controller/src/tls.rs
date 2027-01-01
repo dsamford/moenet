@@ -12,12 +12,16 @@ use rustls::{
     client::WebPkiServerVerifier,
     crypto::WebPkiSupportedAlgorithms,
     pki_types::{CertificateDer, ServerName, UnixTime},
-    server::{NoServerSessionStorage, WebPkiClientVerifier},
+    server::{
+        danger::{ClientCertVerified, ClientCertVerifier},
+        NoServerSessionStorage, WebPkiClientVerifier,
+    },
     sign::{CertifiedKey, SingleCertAndKey},
     version::TLS13,
-    AlertDescription, ClientConfig, DigitallySignedStruct, Error, RootCertStore, ServerConfig, SignatureScheme,
+    AlertDescription, ClientConfig, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, ServerConfig,
+    SignatureScheme,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::{client::TlsStream, TlsConnector};
 
@@ -49,7 +53,8 @@ pub fn server(id: &Identity) -> Result<Configs> {
             cfg.with_no_client_auth()
         } else {
             let ca = roots(crypto::cert_der(&id.authority.ca)?)?;
-            cfg.with_client_cert_verifier(WebPkiClientVerifier::builder_with_provider(ca, provider).build()?)
+            let strict = WebPkiClientVerifier::builder_with_provider(ca, provider).build()?;
+            cfg.with_client_cert_verifier(Arc::new(Late(strict)))
         };
         let mut cfg = cfg.with_cert_resolver(identity(&id.cert_der, &id.key));
         cfg.alpn_protocols = vec![protocol.to_vec()];
@@ -58,6 +63,56 @@ pub fn server(id: &Identity) -> Result<Configs> {
         Result::Ok(Arc::new(cfg))
     };
     Ok(Configs { enrol: config(ENROL)?, member: config(TUNNEL)?, pin: id.pin() })
+}
+
+/// Days after its end for which a worker's certificate still gets it a new
+/// one, and nothing else. A home may be offline for months. Its key is checked
+/// here, its secret and whether it was revoked at the login.
+const LATE: u64 = 180;
+
+/// Everything as rustls checks it, but a certificate that ended less than
+/// `LATE` days ago counts as on its last day.
+#[derive(Debug)]
+struct Late(Arc<dyn ClientCertVerifier>);
+
+impl ClientCertVerifier for Late {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.0.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> std::result::Result<ClientCertVerified, Error> {
+        let end = crypto::end(leaf).map_err(|e| Error::General(e.to_string()))?;
+        let late = now.as_secs().saturating_sub(end);
+        let at = if late <= LATE * 86400 { now.as_secs().min(end) } else { now.as_secs() };
+        self.0.verify_client_cert(leaf, intermediates, UnixTime::since_unix_epoch(Duration::from_secs(at)))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, Error> {
+        Err(Error::General("TLS 1.3 only".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, Error> {
+        self.0.verify_tls13_signature(message, cert, signed)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
 }
 
 /// The coordinator must hold exactly the key whose digest the two owners

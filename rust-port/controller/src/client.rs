@@ -77,12 +77,12 @@ pub async fn join(j: Join) -> Result<String> {
         return Err("the saved key and request don't belong together".into());
     }
     let code = crypto::code_text(crypto::code(&spki));
-    let member = Credentials::path(&j.state);
-    if member.exists() {
+    let unknown = Credentials::path(&j.state).exists();
+    if unknown {
         // Also after an enrolment whose last message got lost.
         match login(&e.server, pin, &Credentials::load(&j.state)?).await? {
             Ok(_) | Err(Refusal::Connected) => return Ok(format!("{code} is already enrolled")),
-            Err(Refusal::Unknown) => Credentials::set_aside(&j.state)?,
+            Err(Refusal::Unknown) => (),
             Err(r) => return Err(refused(r)),
         }
     }
@@ -105,6 +105,10 @@ pub async fn join(j: Join) -> Result<String> {
     let c = Credentials::check(key, &g.ca, &g.certificate, secret.clone())?;
     let shown = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).ok_or("no certificate")?;
     crypto::signed_by(shown, &c.ca_der)?;
+    c.in_force()?;
+    if unknown {
+        Credentials::set_aside(&j.state)?;
+    }
     c.save(&j.state, &g)?;
     let proof = secret.prove(tls.get_ref().1, Says::WorkerSaved, pin, cert)?;
     let lost = "the coordinator didn't confirm the enrolment. Run the same command again";

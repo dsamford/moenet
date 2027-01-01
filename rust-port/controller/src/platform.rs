@@ -248,7 +248,8 @@ mod system {
 /// and the system may be named, and a folder must not inherit more.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn private_sddl(text: &str, user: &str, folder: bool) -> bool {
-    let trusted = |who: &str| who == user || who == "SY" || who == "BA";
+    // LA is the built-in administrator's own account.
+    let trusted = |who: &str| who == user || who == "SY" || who == "BA" || who == "LA" && user.ends_with("-500");
     let Some((owner, rest)) = text.trim().strip_prefix("O:").and_then(|t| t.split_once("G:")) else { return false };
     let Some((_, list)) = rest.split_once("D:") else { return false };
     // The system's audit list may follow.
@@ -279,6 +280,8 @@ mod tests {
         assert!(ok("O:MEG:S-1-5-21-1-2-3-513D:PAI(A;OICI;FA;;;ME)", true));
         assert!(ok("O:BAG:S-1-5-21-1-2-3-513D:PAI(A;OICI;FA;;;ME)(A;;FA;;;SY)(D;;FA;;;WD)S:AI(AU;SA;FA;;;WD)", true));
         assert!(ok("O:MEG:DUD:AI(A;ID;FA;;;ME)", false));
+        let builtin = "O:LAG:DUD:PAI(A;OICI;FA;;;LA)";
+        assert!(private_sddl(builtin, "S-1-5-21-1-2-3-500", true) && !private_sddl(builtin, ME, true));
         for bad in [
             "O:MEG:DUD:AI(A;ID;FA;;;ME)",               // inherits
             "O:MEG:DUD:PAI(A;OICI;FA;;;ME)(A;;FR;;;BU)", // users may read
