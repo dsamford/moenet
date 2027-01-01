@@ -4,7 +4,7 @@ use super::*;
 
 #[derive(Clone, Copy, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Options {
+pub(crate) struct Options {
     temperature: f32,
     #[serde(default)]
     top_k: u32,
@@ -20,7 +20,25 @@ fn whole() -> f32 {
     1.0
 }
 impl Options {
-    pub(super) fn validate(self) -> Result<()> {
+    /// With `min_p`, leave `top_k` at 0 and `top_p` at 1.
+    pub(crate) fn new(
+        temperature: f32,
+        top_k: u32,
+        top_p: f32,
+        min_p: Option<f32>,
+        seed: u64,
+    ) -> Result<Self> {
+        let o = Self {
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            seed,
+        };
+        o.validate()?;
+        Ok(o)
+    }
+    pub(crate) fn validate(self) -> Result<()> {
         if let Some(p) = self.min_p {
             if self.top_k != 0 || self.top_p != 1. || !(p > 0.0 && p < 1.) {
                 return Err("min_p must be in (0,1) and replaces top_k and top_p".into());
@@ -86,6 +104,26 @@ fn layout(words: u32) -> (bool, usize) {
     (n > 0, n.max(1))
 }
 
+/// Ask the rule about row `i`. It is asked in order and only as long as every
+/// earlier choice equals the guess there: the later rows are discarded.
+fn confirm(
+    check: &mut Option<(&mut Checked, &[u32])>,
+    i: usize,
+    picked: u32,
+    position: usize,
+    scores: impl FnMut() -> Result<Vec<u8>>,
+) -> Result<u32> {
+    let Some((rule, guesses)) = check else {
+        return Ok(picked);
+    };
+    let chosen = rule.choose(picked, position + i, scores)?;
+    if chosen.is_none() || guesses.get(i) != chosen.as_ref() {
+        *check = None;
+    }
+    Ok(chosen.unwrap_or(picked))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn project(
     ctx: &mut Engine,
     matrix: &Matrix,
@@ -94,6 +132,7 @@ pub(super) fn project(
     options: Option<Options>,
     audit: bool,
     logits: &mut Vec<u8>,
+    mut check: Option<(&mut Checked, &[u32])>,
 ) -> Result<Vec<u32>> {
     let s = ctx.s;
     let width = matrix.k as usize;
@@ -117,7 +156,9 @@ pub(super) fn project(
             ctx.gpu
                 .read_output(ctx.arena, dst as usize * 4, &mut scores)?;
             for row in scores.chunks_exact(VOCAB * 4) {
-                ids.push(o.pick(min_p, row, position + ids.len())?);
+                let free = o.pick(min_p, row, position + ids.len())?;
+                let id = confirm(&mut check, ids.len(), free, position, || Ok(row.to_vec()))?;
+                ids.push(id);
             }
             if audit {
                 logits.extend_from_slice(&scores);
@@ -170,7 +211,13 @@ pub(super) fn project(
                     return Err("GPU target argmax disagrees with audited logits".into());
                 }
             }
-            ids.push(token);
+            let id = confirm(&mut check, ids.len(), token, position, || {
+                let mut row = vec![0u8; VOCAB * 4];
+                let at = (dst as usize + i * VOCAB) * 4;
+                ctx.gpu.read_output(ctx.arena, at, &mut row)?;
+                Ok(row)
+            })?;
+            ids.push(id);
         }
     }
     Ok(ids)

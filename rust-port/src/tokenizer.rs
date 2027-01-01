@@ -136,6 +136,12 @@ impl Tokenizer {
         &[2]
     }
 
+    /// The ID of a control token by its name, such as `[INST]`.
+    pub fn control(&self, name: &str) -> Option<u32> {
+        let id = *self.vocab.get(name.as_bytes())?;
+        ((id as usize) < CONTROLS).then_some(id)
+    }
+
     /// Mirrors the native worker's prompt policy. Only explicitly templated
     /// instruction prompts opt in to interpreting embedded control tokens.
     pub fn prompt(&self, text: &str) -> Result<Vec<u32>> {

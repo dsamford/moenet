@@ -33,7 +33,7 @@ fn main() -> Result<()> {
         [cmd, plan] if cmd=="prefill" => prefill::serve(Path::new(plan)),
         #[cfg(feature = "qualification")]
         [cmd,eager,paged,dir] if cmd=="resident-check"=>resident_check::run(Path::new(eager),Path::new(paged),Path::new(dir)),
-        #[cfg(feature="qualification")]
+        [cmd, config] if cmd == "serve" => stage::serve::run(Path::new(config)),
         [cmd,plan,out] if cmd=="generate"=>stage::generate::run(Path::new(plan),Path::new(out)),
         #[cfg(feature="qualification")]
         [cmd,plan,dir] if cmd=="long"=>long::run(Path::new(plan),Path::new(dir)),
@@ -62,7 +62,7 @@ fn main() -> Result<()> {
             stream(p, Path::new(path))
         }
         _ => Err(
-            "expected prefill PLAN.json, probe BACKEND ORDINAL, check BACKEND ..., draft PLAN.json NEW_OUTPUT.json or run PLAN.json NEW_OUTPUT.f32"
+            "expected serve CONFIG.json, generate REQUEST.json NEW_OUTPUT.json, prefill PLAN.json, probe BACKEND ORDINAL, check BACKEND ..., draft PLAN.json NEW_OUTPUT.json or run PLAN.json NEW_OUTPUT.f32"
                 .into(),
         ),
     }

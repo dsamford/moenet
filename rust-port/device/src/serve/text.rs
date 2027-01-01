@@ -1,0 +1,212 @@
+//! Tokens of an answer as text for a stream. A token can end inside a
+//! character, and a stop text can span tokens, so both are held back until
+//! they are decided.
+
+/// Cuts a growing text before the first stop text.
+#[derive(Default)]
+struct Cut {
+    stops: Vec<String>,
+    held: String,
+    stopped: bool,
+}
+impl Cut {
+    fn push(&mut self, text: &str) -> String {
+        if self.stopped {
+            return String::new();
+        }
+        self.held.push_str(text);
+        let found = self.stops.iter().filter_map(|s| self.held.find(s)).min();
+        if let Some(at) = found {
+            self.stopped = true;
+            self.held.truncate(at);
+            return std::mem::take(&mut self.held);
+        }
+        // Keep the longest end that could still become a stop text.
+        let bytes = self.held.as_bytes();
+        let open = |n: usize| {
+            let end = &bytes[bytes.len() - n..];
+            let mut stops = self.stops.iter();
+            stops.any(|s| s.len() > n && s.as_bytes().starts_with(end))
+        };
+        let longest = self.stops.iter().map(|s| s.len() - 1).max().unwrap_or(0);
+        let keep = (1..=longest.min(bytes.len())).rev().find(|&n| open(n));
+        let at = self.held.len() - keep.unwrap_or(0);
+        let rest = self.held.split_off(at);
+        std::mem::replace(&mut self.held, rest)
+    }
+}
+
+/// Complete characters of a byte stream.
+#[derive(Default)]
+struct Characters(Vec<u8>);
+impl Characters {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.0.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.0) {
+                Ok(text) => {
+                    out.push_str(text);
+                    self.0.clear();
+                    return out;
+                }
+                Err(e) => {
+                    let (good, rest) = self.0.split_at(e.valid_up_to());
+                    out.push_str(std::str::from_utf8(good).unwrap_or_default());
+                    let Some(bad) = e.error_len() else {
+                        self.0 = rest.to_vec();
+                        return out;
+                    };
+                    out.push(char::REPLACEMENT_CHARACTER);
+                    self.0 = rest[bad..].to_vec();
+                }
+            }
+        }
+    }
+    /// A limit can end the answer inside a character.
+    fn end(&mut self) -> String {
+        let rest = std::mem::take(&mut self.0);
+        String::from_utf8_lossy(&rest).into_owned()
+    }
+}
+
+/// New text of a reply, split into its thinking and its answer.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Delta {
+    pub(super) reasoning: String,
+    pub(super) content: String,
+}
+impl Delta {
+    pub(super) fn is_empty(&self) -> bool {
+        self.reasoning.is_empty() && self.content.is_empty()
+    }
+}
+/// IDs of `[THINK]` and `[/THINK]`.
+#[derive(Clone, Copy)]
+pub(super) struct Marks {
+    pub(super) open: u32,
+    pub(super) close: u32,
+}
+pub(super) struct Reply {
+    /// None: everything is content.
+    marks: Option<Marks>,
+    thinking: bool,
+    characters: Characters,
+    cut: Cut,
+}
+impl Reply {
+    /// Stop texts apply to the answer, not to the thinking.
+    /// `thinking`: the prompt ends inside an open thinking part.
+    pub(super) fn new(marks: Option<Marks>, thinking: bool, stops: Vec<String>) -> Self {
+        Self {
+            marks,
+            thinking,
+            characters: Characters::default(),
+            cut: Cut {
+                stops,
+                ..Cut::default()
+            },
+        }
+    }
+    fn place(&mut self, text: String, out: &mut Delta) {
+        if self.thinking {
+            out.reasoning += &text;
+        } else {
+            out.content += &self.cut.push(&text);
+        }
+    }
+    /// `bytes` is the plain text of `id`, empty for a control token.
+    pub(super) fn push(&mut self, id: u32, bytes: &[u8], out: &mut Delta) {
+        if let Some(m) = self.marks.filter(|m| id == m.open || id == m.close) {
+            let rest = self.characters.end();
+            self.place(rest, out);
+            self.thinking = id == m.open;
+            return;
+        }
+        let text = self.characters.push(bytes);
+        self.place(text, out);
+    }
+    pub(super) fn stopped(&self) -> bool {
+        self.cut.stopped
+    }
+    /// Everything that was held back. A cut text stays cut.
+    pub(super) fn end(&mut self, out: &mut Delta) {
+        let rest = self.characters.end();
+        self.place(rest, out);
+        if !self.cut.stopped {
+            out.content += &std::mem::take(&mut self.cut.held);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all(stops: &[&str], pieces: &[&str]) -> (Vec<String>, bool) {
+        let stops = stops.iter().map(|s| s.to_string()).collect();
+        let mut r = Reply::new(None, false, stops);
+        let mut out = vec![];
+        for p in pieces {
+            let mut d = Delta::default();
+            r.push(1000, p.as_bytes(), &mut d);
+            out.push(d.content);
+        }
+        let mut d = Delta::default();
+        r.end(&mut d);
+        out.push(d.content);
+        (out, r.stopped())
+    }
+
+    #[test]
+    fn stop_texts_are_cut_across_tokens() {
+        let (text, stopped) = all(&["END"], &["a E", "N", "D b"]);
+        assert_eq!(
+            (text, stopped),
+            (["a ", "", "", ""].map(String::from).into(), true)
+        );
+        // Only the beginning of a stop text came.
+        let (text, stopped) = all(&["END"], &["a E", "N", "d", "E"]);
+        assert_eq!(
+            (text, stopped),
+            (["a ", "", "ENd", "", "E"].map(String::from).into(), false)
+        );
+        // The earliest of several wins. Nothing after it appears.
+        assert_eq!(all(&["cd", "b"], &["abcd", "x"]).0.concat(), "a");
+        assert_eq!(all(&["ππ"], &["aπ", "b"]).0, ["a", "πb", ""]);
+        assert_eq!(all(&[], &["a", "b"]).0, ["a", "b", ""]);
+    }
+
+    #[test]
+    fn characters_are_never_split() {
+        let mut c = Characters::default();
+        let crab = "🦀".as_bytes();
+        assert_eq!(c.push(&crab[..3]), "");
+        assert_eq!(c.push(&[crab[3], b'a', 0xff, b'b', 0xcf]), "🦀a\u{fffd}b");
+        assert_eq!(c.end(), "\u{fffd}");
+        assert_eq!(c.end(), "");
+    }
+
+    #[test]
+    fn thinking_is_separate_and_ignores_stop_texts() {
+        let marks = Marks {
+            open: 34,
+            close: 35,
+        };
+        let mut r = Reply::new(Some(marks), false, vec!["x".into()]);
+        let mut d = Delta::default();
+        for (id, text) in [
+            (34, ""),
+            (1000, "x1"),
+            (35, ""),
+            (1001, "4"),
+            (1002, "2x"),
+            (1003, "y"),
+        ] {
+            r.push(id, text.as_bytes(), &mut d);
+        }
+        r.end(&mut d);
+        assert_eq!((&*d.reasoning, &*d.content), ("x1", "42"));
+        assert!(r.stopped());
+    }
+}

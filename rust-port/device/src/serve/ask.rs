@@ -1,0 +1,321 @@
+//! The fields of an OpenAI request that this service understands. A field
+//! that would change the answer and is not supported is an error, never
+//! ignored. Messages name fields, but never repeat their contents.
+use super::super::generate::answer::sampling;
+use super::chat::{self, Message};
+use super::http::{refuse, Refusal};
+use super::text::Marks;
+use moenet_reference::tokenizer::Tokenizer;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+type Checked<T> = std::result::Result<T, Refusal>;
+
+/// Mistral's recommended values for this model family.
+const TEMPERATURE: f32 = 1.0;
+const MIN_P: f32 = 0.005;
+/// The device's shortlist ends here. It applies to top_k and top_p.
+const CANDIDATES: u32 = 32;
+const STOPS: usize = 16;
+const STOP_BYTES: usize = 1024;
+
+pub(super) struct Limits {
+    pub(super) capacity: usize,
+    /// Most tokens of one answer.
+    pub(super) output: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Prompt {
+    Text(String),
+    Ids(Vec<u32>),
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stops {
+    One(String),
+    Many(Vec<String>),
+}
+#[derive(Deserialize)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+#[derive(Deserialize)]
+struct Body {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Option<Vec<Message>>,
+    prompt: Option<Prompt>,
+    reasoning_effort: Option<String>,
+    max_tokens: Option<usize>,
+    max_completion_tokens: Option<usize>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<i64>,
+    min_p: Option<f32>,
+    seed: Option<i64>,
+    stop: Option<Stops>,
+    #[serde(default)]
+    stream: Option<bool>,
+    stream_options: Option<StreamOptions>,
+    /// Also return the token IDs of the answer.
+    #[serde(default)]
+    return_token_ids: Option<bool>,
+    #[serde(flatten)]
+    other: Map<String, Value>,
+}
+
+/// A request that can go to the queue.
+pub(super) struct Ask {
+    pub(super) prompt: Vec<u32>,
+    pub(super) newest: usize,
+    pub(super) cap: usize,
+    pub(super) sampling: Option<sampling::Options>,
+    pub(super) stops: Vec<String>,
+    pub(super) marks: Option<Marks>,
+    /// The prompt ends inside an open thinking part.
+    pub(super) thinking: bool,
+    pub(super) stream: bool,
+    pub(super) usage: bool,
+    pub(super) ids: bool,
+}
+
+/// Values that mean the same as leaving the field out.
+fn harmless(name: &str, value: &Value) -> bool {
+    match name {
+        // About the account or the transport, not about the answer.
+        "user"
+        | "metadata"
+        | "store"
+        | "service_tier"
+        | "safety_identifier"
+        | "prompt_cache_key"
+        | "parallel_tool_calls" => true,
+        "n" | "best_of" => value.as_u64() == Some(1),
+        "logprobs" | "echo" => value == &Value::Bool(false),
+        "presence_penalty" | "frequency_penalty" | "top_logprobs" => value.as_f64() == Some(0.),
+        "repetition_penalty" => value.as_f64() == Some(1.),
+        "response_format" => value.get("type").and_then(Value::as_str) == Some("text"),
+        "tool_choice" => value == "none",
+        "tools" | "functions" => value.as_array().is_some_and(Vec::is_empty),
+        "logit_bias" => value.as_object().is_some_and(Map::is_empty),
+        _ => value.is_null(),
+    }
+}
+
+fn sample(b: &Body, seed: u64) -> Checked<Option<sampling::Options>> {
+    let temperature = b.temperature.unwrap_or(TEMPERATURE);
+    // 1 and 0 (or -1) are the usual ways to switch these off.
+    let top_p = b.top_p.filter(|&p| p != 1.);
+    let top_k = match b.top_k {
+        None | Some(0 | -1) => None,
+        Some(k) => Some(u32::try_from(k).unwrap_or(u32::MAX)),
+    };
+    let min_p = b.min_p.filter(|&p| p != 0.);
+    if min_p.is_some() && (top_p.is_some() || top_k.is_some()) {
+        return refuse(400, "use either min_p or top_p and top_k");
+    }
+    let bad = |_| {
+        Refusal(
+            400,
+            "invalid temperature, top_p, top_k (1 to 32) or min_p".into(),
+        )
+    };
+    let o = if top_p.is_some() || top_k.is_some() {
+        let k = top_k.unwrap_or(CANDIDATES);
+        sampling::Options::new(temperature, k, top_p.unwrap_or(1.), None, seed)
+    } else {
+        sampling::Options::new(temperature, 0, 1., Some(min_p.unwrap_or(MIN_P)), seed)
+    };
+    if temperature == 0. {
+        return Ok(None);
+    }
+    o.map(Some).map_err(bad)
+}
+
+pub(super) fn parse(
+    body: &[u8],
+    chat: bool,
+    tok: &Tokenizer,
+    model: &str,
+    limits: &Limits,
+    random: u64,
+) -> Checked<Ask> {
+    let mut b = fields(body, model)?;
+    let marks = match (tok.control("[THINK]"), tok.control("[/THINK]")) {
+        (Some(open), Some(close)) if chat => Some(Marks { open, close }),
+        _ => None,
+    };
+    let (prompt, newest) = match (chat, b.messages.take(), b.prompt.take()) {
+        (true, Some(messages), None) => {
+            let effort = b.reasoning_effort.as_deref().unwrap_or("high");
+            chat::prompt(tok, &messages, effort)?
+        }
+        (false, None, Some(prompt)) => {
+            if b.reasoning_effort.is_some() {
+                return refuse(400, "reasoning_effort needs messages");
+            }
+            let ids = match prompt {
+                Prompt::Ids(ids) => ids,
+                Prompt::Text(text) => {
+                    let ids = tok.prompt(&text);
+                    ids.map_err(|_| Refusal(400, "the prompt cannot be encoded".into()))?
+                }
+            };
+            let end = ids.len();
+            (ids, end)
+        }
+        (true, ..) => return refuse(400, "chat completions need messages and no prompt"),
+        (false, ..) => return refuse(400, "completions need a prompt and no messages"),
+    };
+    let cap = room(&b, prompt.len(), limits)?;
+    if prompt.iter().any(|&id| id as usize >= crate::VOCAB) {
+        return refuse(400, "a prompt ID is outside the vocabulary");
+    }
+    let stops = match b.stop.take() {
+        None => vec![],
+        Some(Stops::One(s)) => vec![s],
+        Some(Stops::Many(s)) => s,
+    };
+    if stops.len() > STOPS || stops.iter().any(|s| s.is_empty() || s.len() > STOP_BYTES) {
+        return refuse(400, "use up to 16 stop texts of 1 to 1024 bytes");
+    }
+    let sampling = sample(&b, b.seed.map_or(random, |s| s as u64))?;
+    let last = prompt.iter().rev();
+    let mut last = last.filter(|&&id| marks.is_some_and(|m| id == m.open || id == m.close));
+    let thinking = last
+        .next()
+        .is_some_and(|&id| Some(id) == marks.map(|m| m.open));
+    Ok(Ask {
+        newest,
+        cap,
+        sampling,
+        stops,
+        marks,
+        thinking,
+        stream: b.stream.unwrap_or(false),
+        usage: b.stream_options.is_some_and(|o| o.include_usage),
+        ids: b.return_token_ids.unwrap_or(false),
+        prompt,
+    })
+}
+
+fn fields(body: &[u8], model: &str) -> Checked<Body> {
+    let b: Body = serde_json::from_slice(body).map_err(|e| {
+        // The parser's own message can repeat a part of the request.
+        let place = match e.line() {
+            0 => String::new(),
+            line => format!(" near line {line}, column {}", e.column()),
+        };
+        Refusal(400, format!("invalid JSON or an unsupported value{place}"))
+    })?;
+    if let Some((name, _)) = b.other.iter().find(|(k, v)| !harmless(k, v)) {
+        let plain =
+            name.len() <= 40 && name.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric());
+        let name = if plain { name } else { "an unknown one" };
+        return refuse(400, &format!("unsupported field: {name}"));
+    }
+    if b.model.as_deref().is_some_and(|m| m != model) {
+        return refuse(404, "this service has another model, see /v1/models");
+    }
+    Ok(b)
+}
+
+/// Tokens that the answer may have.
+fn room(b: &Body, prompt: usize, limits: &Limits) -> Checked<usize> {
+    let left = limits.capacity.saturating_sub(prompt);
+    if prompt == 0 || left == 0 {
+        return refuse(400, "the prompt is empty or fills the whole context");
+    }
+    match b.max_completion_tokens.or(b.max_tokens) {
+        None => Ok(left.min(limits.output)),
+        Some(0) => refuse(400, "max_tokens must be at least 1"),
+        Some(n) if n > limits.output => refuse(400, "max_tokens is above this service's limit"),
+        Some(n) if n > left => refuse(400, "prompt and max_tokens together exceed the context"),
+        Some(n) => Ok(n),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn body(v: Value) -> Checked<Body> {
+        fields(v.to_string().as_bytes(), "nano")
+    }
+    fn sampled(v: Value) -> Checked<Value> {
+        Ok(json!(sample(&body(v)?, 7)?))
+    }
+
+    #[test]
+    fn sampling_fields_keep_their_usual_meaning() {
+        let near = |v: &Value, x: f64| (v.as_f64().unwrap() - x).abs() < 1e-6;
+        let d = sampled(json!({})).unwrap();
+        assert!(near(&d["temperature"], 1.) && near(&d["min_p"], 0.005) && d["seed"] == 7);
+        assert_eq!(sampled(json!({"temperature":0})).unwrap(), Value::Null);
+        // A client that always sends its neutral defaults.
+        let same = json!({"top_p":1,"top_k":-1,"min_p":0,"temperature":1});
+        assert_eq!(sampled(same).unwrap(), d);
+        let p = sampled(json!({"top_p":0.9})).unwrap();
+        assert!(near(&p["top_p"], 0.9) && p["top_k"] == 32 && p.get("min_p").is_none());
+        assert_eq!(sampled(json!({"top_k":5})).unwrap()["top_k"], 5);
+        for bad in [
+            json!({"temperature":-1}),
+            json!({"temperature":1000}),
+            json!({"top_k":33}),
+            json!({"top_k":-5}),
+            json!({"top_p":0}),
+            json!({"min_p":1}),
+            json!({"min_p":0.1,"top_p":0.5}),
+            // Also wrong if greedy output ignores the other value.
+        ] {
+            assert_eq!(sampled(bad.clone()).unwrap_err().0, 400, "{bad}");
+        }
+    }
+
+    #[test]
+    fn unsupported_fields_are_refused_without_their_contents() {
+        assert!(body(
+            json!({"n":1,"user":"u","tools":[],"logprobs":false,"model":"nano",
+            "response_format":{"type":"text"},"presence_penalty":0,"logit_bias":{}})
+        )
+        .is_ok());
+        for bad in [
+            json!({"n":2}),
+            json!({"tools":[{"secret":1}]}),
+            json!({"response_format":{"type":"json_object"}}),
+            json!({"frequency_penalty":0.5}),
+            json!({"secret text":1}),
+            json!({"temperature":"secret"}),
+            json!({"messages":[{"role":"secret"}]}),
+        ] {
+            let e = body(bad.clone()).err().unwrap();
+            assert_eq!(e.0, 400);
+            assert!(!e.1.contains("secret"), "{}", e.1);
+        }
+        assert_eq!(body(json!({"model":"other"})).err().unwrap().0, 404);
+        assert_eq!(fields(b"[1", "nano").err().unwrap().0, 400);
+    }
+
+    #[test]
+    fn answers_stay_inside_the_context() {
+        let l = Limits {
+            capacity: 100,
+            output: 50,
+        };
+        let room = |v, prompt| super::room(&body(v).ok().unwrap(), prompt, &l).ok();
+        assert_eq!(room(json!({}), 10), Some(50));
+        assert_eq!(room(json!({}), 90), Some(10));
+        assert_eq!(room(json!({"max_tokens":10}), 90), Some(10));
+        assert_eq!(room(json!({"max_tokens":11}), 90), None);
+        assert_eq!(room(json!({"max_tokens":51}), 1), None);
+        assert_eq!(room(json!({"max_tokens":0}), 1), None);
+        assert_eq!(
+            room(json!({"max_tokens":9,"max_completion_tokens":3}), 1),
+            Some(3)
+        );
+        assert_eq!((room(json!({}), 100), room(json!({}), 0)), (None, None));
+    }
+}
