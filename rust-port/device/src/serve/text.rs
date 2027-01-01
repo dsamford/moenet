@@ -122,6 +122,8 @@ pub(super) struct Reply {
     calls: usize,
     characters: Characters,
     cut: Cut,
+    reasoning_tokens: usize,
+    visible_tokens: usize,
 }
 impl Reply {
     /// Stop texts apply to the answer, not to the thinking.
@@ -137,6 +139,8 @@ impl Reply {
                 stops,
                 ..Cut::default()
             },
+            reasoning_tokens: 0,
+            visible_tokens: 0,
         }
     }
     fn place(&mut self, text: String, out: &mut Delta) {
@@ -176,13 +180,27 @@ impl Reply {
     pub(super) fn calls(&self) -> usize {
         self.calls
     }
+    /// Token IDs, not pieces of UTF-8 or a retokenization of the answer.
+    /// Thinking includes its delimiters. Other control tokens, including
+    /// EOG, have no bytes and belong to neither text count.
+    pub(super) fn counts(&self) -> (usize, usize) {
+        (self.reasoning_tokens, self.visible_tokens)
+    }
     /// `bytes` is the plain text of `id`, empty for a control token.
     pub(super) fn push(&mut self, id: u32, bytes: &[u8], out: &mut Delta) {
         if let Some(m) = self.marks.filter(|m| id == m.open || id == m.close) {
+            self.reasoning_tokens += 1;
             let rest = self.characters.end();
             self.place(rest, out);
             self.thinking = id == m.open;
             return;
+        }
+        if !bytes.is_empty() {
+            if self.thinking {
+                self.reasoning_tokens += 1;
+            } else {
+                self.visible_tokens += 1;
+            }
         }
         let call = self.marks.and_then(|m| m.call).filter(|_| !self.thinking);
         if let Some((begin, _)) = call.filter(|c| id == c.0 || id == c.1) {
@@ -298,6 +316,29 @@ mod tests {
         };
         assert_eq!(d.calls, [part(0, "a_b", "{\"x\":1}"), part(1, "c", "{}")]);
         assert!(!r.stopped() && r.calls() == 2);
+    }
+
+    #[test]
+    fn usage_counts_ids_even_if_the_cap_interrupts_thinking_or_utf8() {
+        let m = Marks {
+            open: 34,
+            close: 35,
+            call: None,
+        };
+        let mut r = Reply::new(Some(m), false, vec![]);
+        let mut d = Delta::default();
+        r.push(34, &[], &mut d);
+        r.push(1001, b"x", &mut d);
+        assert_eq!(r.counts(), (2, 0));
+        r.push(35, &[], &mut d);
+        r.push(1002, &[0xc3], &mut d);
+        assert_eq!(r.counts(), (3, 1));
+        r.push(1003, &[0xa9], &mut d);
+        r.push(2, &[], &mut d);
+        r.end(&mut d);
+        assert_eq!(r.counts(), (3, 2));
+        assert_eq!(d.content, "é");
+        assert_eq!(d.reasoning, "x");
     }
 
     #[test]
