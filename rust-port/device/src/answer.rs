@@ -323,6 +323,7 @@ impl Loaded {
             load::global_kind(&files, "output.weight")?,
             load::global_bytes(&files, "output.weight", [cfg.width, VOCAB, 1])?,
         );
+        p.stages.last_mut().ok_or("no stages")?.later = head_bytes;
         let automatic = p.tile == 0;
         let shared = match &draft {
             Some(d) if (automatic && local != target_prefill::Local::Frame) || p.tile >= 512 => {
