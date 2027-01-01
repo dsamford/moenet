@@ -13,6 +13,12 @@ use std::sync::OnceLock;
 #[allow(dead_code)]
 pub(crate) const GFX1201: &str = "all,joined,beside,wide,ahead,many,near,scan,times,gate";
 
+/// The same plus the attention that passed the paired 840 questions. Only
+/// for the sessions that `r9700::scored_session` names.
+#[allow(dead_code)]
+pub(crate) const GFX1201_SCORED: &str =
+    "all,joined,beside,wide,ahead,many,near,scan,times,gate,online,precise";
+
 fn parse(value: Option<&str>) -> Result<bool, String> {
     match value {
         None | Some("auto") => Ok(false),

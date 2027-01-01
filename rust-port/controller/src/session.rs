@@ -15,7 +15,7 @@ use moenet_transport::verify;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -595,7 +595,8 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
         }
         let blamed: Vec<&str> = chosen.refusing(broken).chain(failing.iter().copied()).collect();
         match all_here(folder, chosen).await {
-            Ok(true) if !blamed.is_empty() => {
+            // One that fails again and again may be away at each look.
+            Ok(here) if here && !blamed.is_empty() || !failing.is_empty() => {
                 since = None;
                 blamed.iter().filter(|id| !doubts.about(id)).for_each(|id| doubts.add(id, 2));
             }
@@ -606,6 +607,7 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             Ok(false) if since.get_or_insert_with(Instant::now).elapsed() > AWAY => (),
             _ => continue,
         }
+        settled(folder, chosen, &failing).await;
         match prepare(folder, s, &chosen.all, doubts).await {
             // With fewer layers, a worker that refuses its part may take it.
             // One that fails again and again wouldn't get better. Another
@@ -620,15 +622,17 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             // Loading everything again for the same chain helps nobody.
             Ok(c) if c.chain() != chosen.chain() => return c,
             Ok(_) => eprintln!("moenet_waiting,there is no better chain than the present one"),
-            // Others may be connecting again right now. Each look measures
-            // their links, so the pauses grow.
+            // Each look measures the links, so later the pauses grow.
             Err(e) => {
                 let e = e.to_string();
                 if e != said {
                     eprintln!("moenet_waiting,{e}");
                     said = e;
                 }
-                pause = (pause * 2).min(AWAY);
+                looks += 1;
+                if looks > 6 {
+                    pause = (pause * 2).min(AWAY);
+                }
                 continue;
             }
         }
@@ -639,12 +643,35 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
     }
 }
 
-/// Whether every worker of the chain is connected.
-async fn all_here(folder: &Path, chosen: &Chosen) -> Result<bool> {
+/// The workers of the chain that are connected.
+async fn here(folder: &Path, chosen: &Chosen) -> Result<Vec<String>> {
     let (_, list) = call(folder, json!({"command": "list"})).await?;
     let workers = list["workers"].as_array().ok_or("no workers")?;
     let here = |id: &str| workers.iter().any(|w| w["id"] == id && ["ready", "running"].iter().any(|s| w["status"] == *s));
-    Ok(chosen.plan.ranges.iter().all(|r| here(&chosen.all[r.worker].id)))
+    let chain = chosen.plan.ranges.iter().map(|r| &chosen.all[r.worker].id);
+    Ok(chain.filter(|id| here(id)).cloned().collect())
+}
+
+async fn all_here(folder: &Path, chosen: &Chosen) -> Result<bool> {
+    Ok(here(folder, chosen).await?.len() == chosen.plan.ranges.len())
+}
+
+/// A lost link ends all links of a session, so for a moment healthy workers
+/// are away too. This waits until all that were seen meanwhile are here at
+/// the same time, for 10 s at most.
+async fn settled(folder: &Path, chosen: &Chosen, failing: &[&str]) {
+    let began = Instant::now();
+    let others = chosen.plan.ranges.len().saturating_sub(failing.len());
+    let mut seen = HashSet::new();
+    while began.elapsed() < LOOK * 2 {
+        let mut now: HashSet<String> = here(folder, chosen).await.unwrap_or_default().into_iter().collect();
+        now.retain(|id| !failing.contains(&id.as_str()));
+        seen.extend(now.iter().cloned());
+        if now.len() == others || began.elapsed() > LOOK && now == seen {
+            return;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
 }
 
 async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts) -> Result<Chosen> {
