@@ -170,6 +170,7 @@ fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<
     let transport = std::env::current_exe()?;
     let transport = json!({"file": transport, "sha256": file_digest(&transport)?});
     let mut remote = vec![];
+    let readouts = s.serve["draft"]["strategy"] == "dflash2";
     for (i, r) in ranges.iter().enumerate() {
         let w = &all[r.worker];
         let a = Assignment {
@@ -180,6 +181,7 @@ fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<
             end: r.end,
             capacity: s.capacity()?,
             network: s.network.clone(),
+            readouts,
         };
         let text = serde_json::to_string(&a)?;
         let link = json!({
@@ -190,7 +192,7 @@ fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<
         let file = dir.join(format!("link-{i}.json"));
         state::save(&file, &link)?;
         let link = json!({"file": file, "sha256": file_digest(&file)?});
-        remote.push(json!({"first": r.first, "end": r.end, "network": s.network,
+        remote.push(json!({"first": r.first, "end": r.end, "network": s.network, "residual_only": !readouts,
             "endpoint": {"transport": transport, "link": link, "timeout_ms": s.timeout_ms}}));
     }
     let mut config = s.serve.clone();

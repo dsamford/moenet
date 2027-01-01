@@ -114,6 +114,8 @@ pub struct Assignment {
     pub end: usize,
     pub capacity: u32,
     pub network: String,
+    /// Only the DFlash2 drafter needs the states inside of the range.
+    pub readouts: bool,
 }
 
 /// Cuts between routed layers as model blocks.
@@ -208,7 +210,7 @@ impl Allowed {
             "capacity": a.capacity, "rows": 16, "rollback": 7, "prompt_tokens": 0,
             "depth": "auto", "prefillWindowRows": 2048, "peers": [{"v": 1, "rows": 2048}],
             "host_cards": 1, "available_bytes": self.available_mib << 20,
-            "dflash2_target_sha256": a.target_sha256, "network": a.network,
+            "dflash2_target_sha256": a.target_sha256, "network": a.network, "residual_only": !a.readouts,
         }))
     }
 }

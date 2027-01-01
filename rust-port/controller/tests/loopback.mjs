@@ -556,6 +556,7 @@ const cases = {
     assert.equal(ranges[1][2], '38');
     for (const {start: a} of events()) {
       assert.equal(a.capacity, 32768);
+      assert.equal(a.residual_only, true); // no DFlash2 drafter
       assert.equal(a.stage.device.budget_mib, 24_000);
       assert.deepEqual(a.shards, [{file: model, sha256: target}]);
     }
@@ -602,7 +603,7 @@ const cases = {
 
     // The worker decides itself. These requests don't come from our planner.
     const before = events().filter(e => e.start).length;
-    const good = {version: 1, family: 'nano', target_sha256: target, first: 17, end: 38, capacity: 32768, network: 'wan'};
+    const good = {version: 1, family: 'nano', target_sha256: target, first: 17, end: 38, capacity: 32768, network: 'wan', readouts: false};
     const ask = async (change, digest) => {
       await ready(s, ids[0]);
       const assignment = JSON.stringify({...good, ...change});
