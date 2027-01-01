@@ -161,7 +161,7 @@ fn free() -> Option<u64> {
 /// On a Mac, the GPU's buffers, the chats and the system share one memory. What
 /// is left of it now, without the system's reserve. None: the cards have their
 /// own memory.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(any(target_os = "macos", apple_emulated), feature = "metal"))]
 fn shared() -> Option<u64> {
     let room = || {
         let free = moenet_accelerator::system_available()?;
@@ -170,7 +170,7 @@ fn shared() -> Option<u64> {
     // Without a reading nothing may be promised.
     Some(room().unwrap_or(0))
 }
-#[cfg(not(all(target_os = "macos", feature = "metal")))]
+#[cfg(not(all(any(target_os = "macos", apple_emulated), feature = "metal")))]
 fn shared() -> Option<u64> {
     None
 }
