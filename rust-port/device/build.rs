@@ -304,8 +304,14 @@ fn main() {
         }
         fs::write(out.join(filename), source).unwrap();
     }
+    // Kernels for CUDA alone. They call the shared helpers above.
+    let wide = ["attention_wide"].map(|name| {
+        let file = format!("src/{name}.rs");
+        println!("cargo:rerun-if-changed={file}");
+        syn::parse_file(&fs::read_to_string(file).unwrap()).unwrap()
+    });
     if cfg!(feature = "cuda") {
-        cuda(&files, &out);
+        cuda(&[&files[..], &wide[..]].concat(), &out);
     }
     #[cfg(feature = "hip")]
     {

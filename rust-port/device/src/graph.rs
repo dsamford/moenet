@@ -753,6 +753,20 @@ impl Engine {
                 self.op("amd_attn_value", count * h / 4, &tile)?;
                 continue;
             }
+            #[cfg(feature = "cuda")]
+            if matches!(&self.gpu, Gpu::Cuda(_))
+                && crate::cuda::kernels::selected(crate::cuda::kernels::ATTENTION)
+            {
+                let (score, value) =
+                    attention_bounds::wide_grid(count, h, end).ok_or("invalid attention grid")?;
+                self.op("attn_score_eight", score, &tile)?;
+                self.op("attn_softmax", count * h, &tile)?;
+                self.op("attn_value_sixteen", value, &tile)?;
+                if parts > 1 {
+                    self.op("attn_gather_eight", count * h, &tile)?;
+                }
+                continue;
+            }
             let (score, value, units) = if rows > 16 {
                 ("attn_score_four", "attn_value_four", count * h / 4)
             } else {

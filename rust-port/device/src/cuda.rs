@@ -251,6 +251,7 @@ fn load_image(api: &Driver, arch: (i32, i32), direct: &[u8], grouped: &[u8]) -> 
 
 impl Device {
     pub fn open(ordinal: usize, direct: &[u8], grouped: &[u8]) -> Result<Self> {
+        kernels::initialize()?;
         let ordinal = i32::try_from(ordinal).map_err(|_| "invalid CUDA ordinal")?;
 
         let api = Driver::get()?;
@@ -600,6 +601,11 @@ impl Drop for Device {
     }
 }
 
+#[path = "cuda/kernels.rs"]
+pub(crate) mod kernels;
+#[cfg(test)]
+#[path = "cuda/mixer_tests.rs"]
+mod mixer_tests;
 #[cfg(test)]
 #[path = "cuda/index_tests.rs"]
 mod index_tests;
