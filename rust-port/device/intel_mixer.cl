@@ -153,7 +153,8 @@ void mn_float(__global uint *a, __global const uint *w, __private const uint *p,
     for (uint i = 0; i < 4u * m; ++i) lo[i] = hi[i] = 0.0f;
     for (uint j = 0; j < k; j += 32u) {
         // Few rows wait for the weights of every step. Fetch them early.
-        if (j + 64u < k) {
+        // A FP32 fetch covers four steps, so the last ones need none.
+        if (j + 64u + (kind == 0u ? 128u : 32u) <= k) {
             #pragma unroll
             for (uint c = 0; c < 4u; ++c) {
                 const ulong far = (ulong)min(col + c, n - 1u) * k + j + 64u;
