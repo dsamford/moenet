@@ -46,6 +46,41 @@ fn a_worker_without_use_stays_out_unless_required() {
     assert!(used(&choose(&card(30, FAST), &remotes, 512).unwrap(), 1));
 }
 
+/// A card as the engine calculated it on 1 January 2027: calibrated Nano,
+/// 16,384 tokens of context, tiles of 512 rows. `first` layers fit with the
+/// front of the model, or `most` anywhere, and from `rest` on all the others.
+fn real(first: usize, most: usize, rest: usize) -> Card {
+    let ends = (0..28).map(|l| if first > 0 { if l == 0 { first } else { l } } else if l >= rest { 28 } else { l + most });
+    Card { ends: ends.collect(), speed: FAST }
+}
+
+#[test]
+fn two_real_cards_hold_nano() {
+    // 29,700 MiB of a 32 GB card, and 25,200 beside a drafter.
+    let (whole, drafted, worker) = (|| real(15, 0, 0), || real(12, 0, 0), || real(0, 16, 12));
+    // 22,500 and 23,300 MiB of a 24 GB card, 30,700 and 31,400 of a 32 GB card.
+    let (small, smaller) = (|| real(11, 0, 0), || real(0, 12, 16));
+    let link = Link { rtt_ms: 0.2, up_mbps: 9000., down_mbps: 9000. };
+    let split = |local: Card, card: Card| {
+        let remote = Remote { card, link, required: true };
+        choose(&local, &[remote], false, 512).map(|p| layers(&p)).map_err(|e| e.to_string())
+    };
+    // Counted in blocks: 15 is the block after 10 routed layers, and so on.
+    for (local, card, most_here) in [(whole(), worker(), 15), (drafted(), worker(), 12), (small(), real(0, 17, 11), 11), (real(16, 0, 0), smaller(), 16)] {
+        let least_here = (0..=28).find(|&l| l == 28 || card.ends[l] == 28).unwrap();
+        let got = split(local, card).unwrap();
+        let at = (0..=28).find(|&l| block(l) == Some(got[0].1)).unwrap();
+        assert!(got.len() == 1 && got[0].2 == 38 && (least_here..=most_here).contains(&at), "{got:?}");
+    }
+    // One layer too many, in each direction.
+    let why = split(small(), worker()).unwrap_err();
+    assert!(why.contains("the first 11 of 28") && why.contains("at most 16."), "{why}");
+    assert!(split(whole(), smaller()).is_err());
+    // A third machine closes the gap.
+    let all = [worker(), smaller()].map(|card| Remote { card, link, required: false });
+    assert_eq!(choose(&small(), &all, false, 512).unwrap().ranges.len(), 2);
+}
+
 #[test]
 fn too_little_memory_is_an_error() {
     assert!(choose(&card(10, FAST), &[remote(10, FAST, 42.)], 512).is_err());
