@@ -1,7 +1,10 @@
 //! Which layers fit on a card, for a plan over several machines. It reads only
 //! the headers of the model's files and never opens a card. The numbers are
 //! those of `preflight`, which decides again when a worker starts.
-use crate::{stage::{self, generate::answer::fits_without}, Stage};
+use crate::{
+    stage::{self, generate::answer::fits_without},
+    Stage,
+};
 use moenet_reference::{gguf::Gguf, load::Limits, rad::Rad, Family, Result};
 use serde::Deserialize;
 use std::{
@@ -71,7 +74,12 @@ pub(super) fn run() -> Result<()> {
     let mut all = vec![];
     for &capacity in &q.capacities {
         for &max_rows in &q.rows {
-            let limits = Limits { capacity, max_rows, max_rollback: q.rollback, max_bytes: u64::MAX };
+            let limits = Limits {
+                capacity,
+                max_rows,
+                max_rollback: q.rollback,
+                max_bytes: u64::MAX,
+            };
             let mut why = String::new();
             if q.whole {
                 (q.stage.first, q.stage.end) = (0, family.blocks());
@@ -81,7 +89,9 @@ pub(super) fn run() -> Result<()> {
                     fits.map_err(|e| why = e).is_ok()
                 });
                 let n = n.ok_or(why)?;
-                let ends: Vec<_> = (0..routed.len()).map(|l| if l == 0 { n } else { l }).collect();
+                let ends: Vec<_> = (0..routed.len())
+                    .map(|l| if l == 0 { n } else { l })
+                    .collect();
                 all.push(serde_json::json!({"capacity": capacity, "rows": max_rows, "ends": ends}));
                 continue;
             }
@@ -89,11 +99,15 @@ pub(super) fn run() -> Result<()> {
                 (q.stage.first, q.stage.end) = (cut(first), cut(end));
                 match stage::preflight(&q.stage, family, &files, limits) {
                     Ok(_) => true,
-                    Err(e) => { why = e; false }
+                    Err(e) => {
+                        why = e;
+                        false
+                    }
                 }
             });
             // Not a question of memory, so the owner should read it.
-            if ends.iter().enumerate().all(|(l, e)| l == *e) && why != "insufficient device budget" {
+            if ends.iter().enumerate().all(|(l, e)| l == *e) && why != "insufficient device budget"
+            {
                 return Err(why);
             }
             all.push(serde_json::json!({"capacity": capacity, "rows": max_rows, "ends": ends}));
