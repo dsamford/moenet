@@ -610,12 +610,7 @@ impl Engine {
                             let arena = s.expert.ok_or("missing expert output pack")?;
                             params[20..].copy_from_slice(&[arena.codes, arena.scales, blocks]);
                         }
-                        let name = if self.gpu.gfx1201(r9700::QUADS) {
-                            "amd_expert_quads"
-                        } else {
-                            "amd_expert_many"
-                        };
-                        self.launch(name, groups, 256, bank.buffer, &params)?;
+                        self.launch("amd_expert_many", groups, 256, bank.buffer, &params)?;
                         continue;
                     }
                     if let Some((_, _, output_blocks)) = src.expert_pack.filter(|_| mode == 1) {
@@ -1576,7 +1571,8 @@ impl Engine {
         let chain = self.chain.take().unwrap_or_default();
         mixer?;
         let (a, b) = (chain, experts?);
-        for (i, j) in beside::plan(&beside::costs(&a), &beside::costs(&b)) {
+        let wide = self.gpu.gfx1201(r9700::TIMES);
+        for (i, j) in beside::plan(&beside::costs(&a, wide), &beside::costs(&b, wide)) {
             let calls = [i.map(|i| &a[i]), j.map(|j| &b[j])];
             for (n, c) in calls.into_iter().flatten().enumerate() {
                 let (name, arena) = (&c.name, c.arena);

@@ -9,7 +9,8 @@ use std::sync::OnceLock;
 
 /// gfx1201, all measured on R9700s. `wide` starts above 64 rows, `ahead`
 /// ends at 16. `online` and `precise` write other last bits. `short` and
-/// `pack` have no proven gain. `scan` and `quads` wait for their tests.
+/// `pack` have no proven gain. `scan` and `times` wait for their
+/// whole-model test.
 #[allow(dead_code)]
 pub(crate) const GFX1201: &str = "all,joined,beside,wide,ahead,many";
 
