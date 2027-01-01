@@ -13,10 +13,14 @@ struct Queue {
 
 impl Queue {
     fn launch(&mut self, name: &str, groups: u32, p: &[u32]) -> Result<()> {
+        self.launch_with(name, groups, 256, p)
+    }
+
+    fn launch_with(&mut self, name: &str, groups: u32, threads: u32, p: &[u32]) -> Result<()> {
         let mut params = [0; 32];
         params[..p.len()].copy_from_slice(p);
         self.gpu
-            .launch(name, groups, 256, self.arena, self.dummy, &params)
+            .launch(name, groups, threads, self.arena, self.dummy, &params)
     }
 
     fn write(&mut self, word: u32, bytes: &[u8]) -> Result<()> {
@@ -234,7 +238,7 @@ fn ties(q: &mut Queue, held: u32, all_equal: bool) -> Result<()> {
     Ok(())
 }
 
-fn recurrent(q: &mut Queue, h: u32, rows: u32, pos: u32, slots: u32) -> Result<()> {
+fn recurrent_layout(h: u32, rows: u32, pos: u32, slots: u32) -> [u32; 17] {
     let cols = rows + slots + 3;
     let mut p = [0u32; 17];
     p[1] = rows * h * 772;
@@ -247,31 +251,53 @@ fn recurrent(q: &mut Queue, h: u32, rows: u32, pos: u32, slots: u32) -> Result<(
     p[8] = p[7] + h;
     p[9] = p[8] + h;
     p[10..].copy_from_slice(&[h, rows, pos, cols, slots, h * 772, 0]);
+    p
+}
+
+fn recurrent(q: &mut Queue, h: u32, rows: u32, pos: u32, slots: u32) -> Result<()> {
+    let p = recurrent_layout(h, rows, pos, slots);
     let words = p[9] + h * 64;
     let input = inputs(words, words);
-    compare("recurrent", |amd| {
+    for name in ["amd_rnn_update", "amd_rnn_scan"] {
+        recurrent_pair(q, &p, &input, name)?;
+    }
+    Ok(())
+}
+
+fn recurrent_pair(q: &mut Queue, p: &[u32; 17], input: &[u8], name: &str) -> Result<()> {
+    let [h, rows] = [p[10], p[11]];
+    let scan = name == "amd_rnn_scan";
+    compare(name, |amd| {
         // Restore the same nonzero convolution history and state snapshots.
-        q.write(0, &input)?;
-        q.launch("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
-        if amd || rows > 16 {
-            q.launch("rnn_prepare", rows * h / 2, &p)?;
+        q.write(0, input)?;
+        if !scan || !amd {
+            q.launch("rnn_conv", (rows * h * 704).div_ceil(256), p)?;
+        }
+        if amd && !scan || !amd && rows > 16 {
+            q.launch("rnn_prepare", rows * h / 2, p)?;
         }
         if amd {
-            q.launch("amd_rnn_update", h * 4, &p)?;
+            let (groups, threads) = if scan { (h, 256) } else { (h * 4, 256) };
+            q.launch_with(name, groups, threads, p)?;
         } else {
-            q.launch("rnn_update", h * 8, &p)?;
+            q.launch("rnn_update", h * 8, p)?;
         }
-        q.launch("rnn_norm", rows * h / 8, &p)?;
+        q.launch("rnn_norm", rows * h / 8, p)?;
         // Include all ring slots, the raw gated readout and normalized output.
         let mut bits = q.read(p[2], p[3] - p[2])?;
         bits.extend(q.read(p[4], p[6] - p[4])?);
+        // The rows of the convolution ring that a rollback may need.
+        for row in rows.saturating_sub(p[14] + 2)..rows {
+            let at = (p[12] + row) % p[13];
+            bits.extend(q.read(p[1] + at * h * 704, h * 704)?);
+        }
         Ok(bits)
     })
 }
 
 #[test]
 #[ignore = "requires an available gfx1201 HIP GPU"]
-fn gfx1201_attention_index_and_recurrence() -> Result<()> {
+fn gfx1201_attention_index() -> Result<()> {
     let ordinal = std::env::var("MOENET_TEST_DEVICE")
         .unwrap_or_else(|_| "0".into())
         .parse()
@@ -287,7 +313,34 @@ fn gfx1201_attention_index_and_recurrence() -> Result<()> {
     }
     ties(&mut q, 8197, false)?;
     ties(&mut q, 1 << 20, true)?;
-    for (heads, rows, pos, slots) in [(24, 1, 7, 1), (24, 16, 7, 8), (40, 17, 31, 8)] {
+    q.gpu.finish()
+}
+
+#[test]
+#[ignore = "requires an available gfx1201 HIP GPU"]
+fn gfx1201_recurrence() -> Result<()> {
+    let ordinal = std::env::var("MOENET_TEST_DEVICE")
+        .unwrap_or_else(|_| "0".into())
+        .parse()
+        .map_err(|_| "invalid HIP ordinal")?;
+    let mut gpu = Gpu::open("hip", ordinal)?;
+    assert_eq!(gpu.architecture().as_deref(), Some("gfx1201"));
+    eprintln!("gfx1201 mixer on {} {:?}", gpu.name(), gpu.pci());
+    let arena = gpu.alloc(32 << 20)?;
+    let dummy = gpu.alloc(4)?;
+    let mut q = Queue { gpu, arena, dummy };
+    for (heads, rows, pos, slots) in [
+        (24, 1, 7, 1),
+        (24, 2, 6, 8),
+        (24, 4, 5, 8),
+        (24, 16, 7, 8),
+        (40, 17, 31, 8),
+        (24, 73, 3, 8),
+        // Less than three rows before the batch, and a full last block.
+        (24, 5, 0, 8),
+        (40, 8, 1, 8),
+        (24, 40, 2, 8),
+    ] {
         recurrent(&mut q, heads, rows, pos, slots)?;
     }
     q.gpu.finish()
@@ -621,4 +674,41 @@ fn gfx1201_recorded_index() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Microseconds of every recurrent launch for the seven slots of a session.
+#[test]
+#[ignore = "requires an idle gfx1201 HIP GPU"]
+fn gfx1201_timing_recurrence() -> Result<()> {
+    let mut gpu = Gpu::open("hip", 0)?;
+    let arena = gpu.alloc(512 << 20)?;
+    let dummy = gpu.alloc(4)?;
+    let mut q = Queue { gpu, arena, dummy };
+    for (h, rows) in [1, 4, 16, 64, 256, 1024, 2048]
+        .iter()
+        .flat_map(|&rows| [(24, rows), (40, rows.min(1024))])
+    {
+        let p = recurrent_layout(h, rows, 7, 8);
+        let words = p[9] + h * 64;
+        q.write(0, &inputs(words, words))?;
+        for (name, groups, threads) in [
+            ("rnn_conv", (rows * h * 704).div_ceil(256), 256),
+            ("rnn_prepare", rows * h / 2, 256),
+            ("amd_rnn_update", h * 4, 256),
+            ("amd_rnn_scan", h, 256),
+        ] {
+            let mut us = [0f64; 9];
+            for t in &mut us {
+                let start = std::time::Instant::now();
+                for _ in 0..16 {
+                    q.launch_with(name, groups, threads, &p)?;
+                }
+                q.gpu.finish()?;
+                *t = start.elapsed().as_secs_f64() * 62_500.;
+            }
+            us.sort_by(f64::total_cmp);
+            eprintln!("recurrence heads {h} rows {rows} {name} us {:.1}", us[4]);
+        }
+    }
+    q.gpu.finish()
 }

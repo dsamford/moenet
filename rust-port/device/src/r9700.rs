@@ -29,6 +29,8 @@ pub(crate) const BESIDE: u32 = 2048;
 pub(crate) const AHEAD: u32 = 65536;
 // Read the recurrent vectors eight rows ahead into shared memory. Same bits, opt-in until qualified.
 pub(crate) const SCAN: u32 = 4096;
+// No clear gain on an R9700 at 128 rows, 4% at 1024.
+pub(crate) const SCAN_ROWS: u32 = 128;
 // Pack activated MXFP4 expert outputs directly into down-projection inputs.
 pub(crate) const PACK: u32 = 131072;
 // Experts in tiles of 64 jobs for wide batches. Same bits, opt-in until qualified.
@@ -200,7 +202,7 @@ mod tests {
     #[test]
     fn the_gfx1201_default_keeps_the_bits() {
         let flags = parse_profile(crate::driver::selection::GFX1201).unwrap();
-        assert_eq!(flags & (ONLINE | PRECISE | SHORT | PACK | SCAN), 0);
+        assert_eq!(flags & (ONLINE | PRECISE | SHORT | PACK | TURN), 0);
         assert_ne!(flags & BESIDE, 0);
     }
 
