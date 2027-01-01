@@ -77,7 +77,8 @@ async function enrol(s, state, ...rest) {
 }
 
 // The stand-in from the transport's tests, started as `prefill PLAN`.
-copyFileSync(new URL('../../transport/tests/mock-worker.cjs', import.meta.url), join(root, 'prefill'));
+copyFileSync(new URL('../../transport/tests/mock-worker.cjs', import.meta.url), join(root, 'mock.cjs'));
+for (const command of ['prefill', 'probe', 'version', 'serve']) copyFileSync(new URL('engine.cjs', import.meta.url), join(root, command));
 const exeSha = sha(readFileSync(process.execPath));
 function engine(mode) {
   const plan = folder(mode) + '.json', bytes = JSON.stringify({mode});
@@ -115,6 +116,7 @@ async function echo(s, id, e) {
   assert.deepEqual(r.out, Buffer.concat([greeting, payload]));
 }
 const refused = async (l, text) => {
+  l.p.stdin.end(); // an accepted session then ends with code 0
   const r = await l.done;
   assert.equal(r.code, 1);
   assert.match(r.log, text);
@@ -448,6 +450,156 @@ const cases = {
     await s.tell('revoke', id);
     assert.match((await w.done).log, /revoked this worker/);
     await s.stop();
+  },
+
+  async 'a live plan for two workers, refusals, a lost range and an orderly end'() {
+    const s = await serve(folder('server')), GiB = 2 ** 30;
+    const model = join(root, 'model.gguf');
+    writeFileSync(model, 'not a model');
+    const target = sha('the model');
+    const cards = {session: 1, cards: [0, 1, 2].map(i => ({backend: 'hip', product: 'Test card', pci: '0000:0' + i + ':00.0', free: 32 * GiB}))};
+    const set = () => writeFileSync(join(root, 'cards.json'), JSON.stringify(cards));
+    set();
+    const allow = (index, change = {}) => {
+      const file = folder('offer') + '.json';
+      writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
+        device: {backend: 'hip', index, product: 'Test card', pci: cards.cards[index].pci, budget_mib: 24_000},
+        capacity: 65536, available_mib: 4096, ...change}));
+      return ['--offer', file];
+    };
+    const states = [folder('worker'), folder('worker'), folder('worker')], ids = [];
+    for (const [i, w] of states.entries()) ids.push(await enrol(s, w, 'gpu-' + i));
+    const running = states.slice(0, 2).map((w, i) => work(w, {args: allow(i)}));
+    // The third one has another model.
+    running.push(work(states[2], {args: allow(2, {model: {file: model, sha256: '1'.repeat(64)}})}));
+    for (const id of ids) await ready(s, id);
+
+    const plan = (change = {}) => {
+      const file = folder('session') + '.json';
+      writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layers_mib: 16_000,
+        layer_ms: {prompt: 0.8, answer: 0.6}, network: 'wan', timeout_ms: 15_000, required: ids.slice(0, 2),
+        serve: {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
+          stages: [{first: 0, end: 40, device: {}}]}, listen: '127.0.0.1:1'}, ...change}));
+      return start('session', '--state', s.state, '--plan', file);
+    };
+    const events = () => existsSync(join(root, 'events')) ? readFileSync(join(root, 'events'), 'utf8').trim().split('\n').map(JSON.parse) : [];
+    let run = plan();
+    await run.line('moenet_serving,127.0.0.1:1');
+    await run.line('answered,3');
+    assert.match(run.log.join('\n'), new RegExp('moenet_skipped,' + ids[2] + ',another model'));
+    const ranges = run.log.filter(l => l.startsWith('moenet_range,')).map(l => l.split(',').slice(1));
+    assert.equal(ranges.length, 2);
+    assert.equal(ranges[0][2], ranges[1][1]);
+    assert.equal(ranges[1][2], '38');
+    for (const {start: a} of events()) {
+      assert.equal(a.capacity, 32768);
+      assert.equal(a.stage.device.budget_mib, 24_000);
+      assert.deepEqual(a.shards, [{file: model, sha256: target}]);
+    }
+    // Nothing that one owner set reaches another: no paths, no addresses.
+    const list = JSON.stringify(await s.list());
+    for (const secret of [model, cards.cards[0].pci]) assert.ok(!list.includes(secret) && !run.log.join().includes(secret));
+    run.kill('SIGTERM');
+    let r = await run.done;
+    assert.equal(r.code, 0, r.log);
+    await until(() => events().filter(e => e.end).length === 2, 'orderly end');
+    for (const {end} of events().filter(e => e.end)) assert.deepEqual([end.batches, end.resets], [24, 3]);
+
+    // One worker disappears. The next session starts when it is back.
+    for (const id of ids.slice(0, 2)) await ready(s, id);
+    run = plan();
+    await run.line('answered,3');
+    running[0].kill('SIGKILL');
+    await running[0].done;
+    await run.line('moenet_session,failed,the engine ended');
+    await run.line('moenet_session,failed,the required worker');
+    running[0] = work(states[0], {args: allow(0)});
+    await until(() => run.log.filter(l => l === 'answered,3').length === 2, 'second start', 60_000);
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+
+    // The worker decides itself. These requests don't come from our planner.
+    const before = events().filter(e => e.start).length;
+    const good = {version: 1, family: 'nano', target_sha256: target, first: 17, end: 38, capacity: 32768, network: 'wan'};
+    const ask = async (change, digest) => {
+      await ready(s, ids[0]);
+      const assignment = JSON.stringify({...good, ...change});
+      return link(s, ids[0], {sha: digest ?? sha(assignment)}, {assignment});
+    };
+    for (const change of [{capacity: 131072}, {capacity: 30000}, {first: 0}, {first: 6}, {first: 38}, {end: 39}, {end: 40}, {first: 20, end: 20},
+      {target_sha256: '2'.repeat(64)}, {version: 2}, {family: 'flash'}, {network: 'x'}, {exe: '/bin/sh'}, {shards: []}])
+      await refused(await ask(change), /doesn't allow this assignment/);
+    await refused(await ask({}, '3'.repeat(64)), /hasn't chosen this plan/);
+    await refused(await link(s, ids[0], {sha: '3'.repeat(64)}), /hasn't chosen this plan/);
+    // Less memory than the owner allows, then another card in its place.
+    cards.cards[0].free = 2 * GiB;
+    set();
+    await refused(await ask({}), /missing or full/);
+    cards.cards[0].free = 12 * GiB;
+    set();
+    const small = await ask({});
+    small.p.stdin.end();
+    assert.equal((await small.done).code, 0);
+    assert.equal(events().filter(e => e.start).at(-1).start.stage.device.budget_mib, 10 * 1024);
+    cards.cards[0].pci = '0000:09:00.0';
+    set();
+    await refused(await ask({}), /missing or full/);
+    assert.equal(events().filter(e => e.start).length, before + 1);
+
+    // Sessions that can't work end with a reason.
+    for (const [change, why] of [[{layers_mib: 2000}, /5 starts in a row/], [{engine: {file: process.execPath, sha256: '4'.repeat(64)}}, /missing or changed/],
+      [{serve: {remote: []}}, /must not contain/], [{network: 'x'}, /invalid network/], [{timeout_ms: 5}, /between 1000/]])
+      assert.match((r = await plan(change).done).log + r.code, why);
+    for (const w of running) w.kill('SIGTERM');
+    for (const w of running) assert.equal((await w.done).code, 0);
+    await s.stop();
+  },
+
+  async 'the measured link'() {
+    // A way with 20 ms in each direction and 80 Mbit/s back to the coordinator.
+    const s = await serve(folder('server')), open = new Set();
+    const way = (from, to, rate) => {
+      let free = 0;
+      from.on('data', b => {
+        const now = performance.now();
+        free = Math.max(free, now) + (rate ? b.length * 8 / rate / 1000 : 0);
+        setTimeout(() => to.write(b), free - now + 20);
+      });
+      from.on('close', () => setTimeout(() => to.end(), Math.max(free - performance.now(), 0) + 25));
+      from.on('error', () => {});
+    };
+    const proxy = createServer(c => {
+      const d = connect({host, port: s.port});
+      open.add(c);
+      way(c, d, 80);
+      way(d, c);
+    }).listen(0, host);
+    await new Promise(r => proxy.once('listening', r));
+    const worker = folder('worker'), id = await enrol({...s, port: proxy.address().port}, worker);
+    writeFileSync(join(root, 'cards.json'), JSON.stringify({cards: [{backend: 'hip', product: 'Test card', pci: 'x', free: 2 ** 35}]}));
+    const model = join(root, 'model.gguf'), file = folder('offer') + '.json', target = sha('the model');
+    writeFileSync(model, '');
+    writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
+      device: {backend: 'hip', index: 0, product: 'Test card', pci: 'x', budget_mib: 24_000}, capacity: 65536, available_mib: 4096}));
+    const w = work(worker, {args: ['--offer', file]});
+    await ready(s, id);
+    const config = folder('session') + '.json';
+    // Too little memory here, so it only asks and measures.
+    writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layers_mib: 1, layer_ms: {prompt: 1, answer: 1},
+      network: 'wan', timeout_ms: 15_000, serve: {plan: {family: 'nano', capacity: 32768, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40}]}}}));
+    const run = start('session', '--state', s.state, '--plan', config);
+    const [, , , ms, to, back] = (await run.line('moenet_offer,')).split(',').map(parseFloat);
+    console.log('  ' + ms + ' ms, ' + to + ' Mbit/s to the worker, ' + back + ' back');
+    assert.ok(ms > 38 && ms < 60); // timers may fire early
+    assert.ok(back > 50 && back < 100);
+    assert.ok(to > 2 * back);
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+    for (const c of open) c.destroy();
+    await new Promise(r => proxy.close(r));
   },
 
   async 'strangers get nothing and cost little'() {

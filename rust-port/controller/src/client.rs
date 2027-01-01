@@ -3,8 +3,9 @@
 use crate::{
     crypto::{self, Key, Says, Secret},
     platform,
+    offer::Allowed,
     rules::{pause, Digest},
-    server::{message, ticker},
+    server::{collect, message, ticker},
     state::{self, Credentials, Enrolment, Lock},
     tls,
     wire::{self, *},
@@ -19,7 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{self, AsyncRead, AsyncWriteExt, ReadBuf},
+    io::{self, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
     sync::watch,
     time::{sleep, timeout},
@@ -143,16 +144,22 @@ fn refused(r: Refusal) -> crate::Error {
 
 pub struct Work {
     pub state: PathBuf,
-    pub worker: Worker,
-    pub plan_sha256: String,
+    pub plan: Plan,
     pub once: bool,
+}
+
+/// What the worker's owner allows.
+pub enum Plan {
+    /// One engine with one plan file and its SHA-256.
+    Fixed(Worker, String),
+    /// Any assignment within the owner's limits.
+    Offer(Box<Allowed>),
 }
 
 /// Connects again after every end, except when that can't help. With `once`
 /// it returns the result of the first engine session.
 pub async fn work(w: Work, mut stop: watch::Receiver<bool>) -> Result<()> {
-    crypto::digest(&w.plan_sha256)?;
-    check_files(&w).await?;
+    check_files(&w.plan).await?;
     let _lock = Lock::take(&w.state)?;
     let e: Enrolment = state::load(&Enrolment::path(&w.state))
         .map_err(|_| "enrol this worker first with `join`")?;
@@ -197,13 +204,56 @@ enum End {
     Session(Result<()>),
 }
 
-async fn check_files(w: &Work) -> Result<()> {
-    let (worker, plan) = (w.worker.clone(), w.plan_sha256.clone());
+async fn check_files(plan: &Plan) -> Result<()> {
+    let (worker, plan) = match plan {
+        Plan::Fixed(worker, plan) => (worker.clone(), plan.clone()),
+        Plan::Offer(a) => return a.verify().await,
+    };
     tokio::task::spawn_blocking(move || {
         verify(&worker.exe, moenet_transport::digest(&worker.sha256)?)?;
         verify(&worker.plan, moenet_transport::digest(&plan)?)
     })
     .await?
+}
+
+/// The engine to start, or why not. The details stay in this worker's log.
+async fn prepare(w: &Work, digest: &str, assignment: Option<&str>) -> std::result::Result<Worker, NotOpened> {
+    let no = |why: NotOpened| move |e: crate::Error| {
+        eprintln!("moenet_refused,{e}");
+        why
+    };
+    match (&w.plan, assignment) {
+        (Plan::Fixed(worker, plan), None) if plan == digest => {
+            check_files(&w.plan).await.map_err(no(NotOpened::Files))?;
+            Ok(worker.clone())
+        }
+        (Plan::Offer(a), Some(text)) => {
+            if crypto::text(crypto::sha(text.as_bytes())) != digest {
+                return Err(NotOpened::Plan);
+            }
+            let asked = a.accept(text).map_err(no(NotOpened::Offer))?;
+            check_files(&w.plan).await.map_err(no(NotOpened::Files))?;
+            let file = a.admission(&asked).await.map_err(no(NotOpened::Card))?;
+            let plan = std::path::absolute(state::folder(&w.state).join("admission.json"))
+                .map_err(|e| no(NotOpened::Files)(e.into()))?;
+            state::save(&plan, &file).map_err(no(NotOpened::Files))?;
+            eprintln!("moenet_assigned,{},{},{}", asked.first, asked.end, asked.capacity);
+            Ok(Worker { exe: a.engine.file.clone(), sha256: a.engine.sha256.clone(), plan })
+        }
+        _ => Err(NotOpened::Plan),
+    }
+}
+
+/// Signs of life while this worker is busy with something else.
+async fn meanwhile<T>(out: &mut (impl AsyncWrite + Unpin), work: impl Future<Output = T>) -> Result<T> {
+    let mut beat = ticker();
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            t = &mut work => return Ok(t),
+            _ = beat.tick() => wire::beat(out).await?,
+        }
+    }
 }
 
 async fn session(
@@ -233,22 +283,27 @@ async fn session(
             }
             _ = beat.tick() => wire::beat(&mut out).await?,
             (r, m) = &mut incoming => {
-                let open: Open = parse(&m?)?;
-                if open.op != "open" || !LIMITS.contains(&open.timeout_ms) {
-                    return Err("unknown request from the coordinator".into());
-                }
-                let reason = if open.plan_sha256 != w.plan_sha256 {
-                    Some(NotOpened::Plan)
-                } else {
-                    check_files(w).await.err().map(|_| NotOpened::Files)
+                let (digest, timeout_ms, assignment) = match parse(&m?)? {
+                    Ask::Open { plan_sha256, timeout_ms, assignment } if LIMITS.contains(&timeout_ms) =>
+                        (plan_sha256, timeout_ms, assignment),
+                    Ask::Open { .. } => return Err("unknown request from the coordinator".into()),
+                    ask => {
+                        let r = inform(w, ask, r, &mut out).await?;
+                        incoming = Box::pin(message(r));
+                        continue;
+                    }
                 };
-                put(&mut out, &Opened { open: reason.is_none(), reason }).await?;
-                if let Some(reason) = reason {
-                    eprintln!("moenet_not_opened,{reason:?}");
-                    incoming = Box::pin(message(r));
-                    continue;
-                }
-                let idle = Duration::from_millis(open.timeout_ms);
+                let engine = meanwhile(&mut out, prepare(w, &digest, assignment.as_deref())).await?;
+                put(&mut out, &Opened { open: engine.is_ok(), reason: engine.as_ref().err().copied() }).await?;
+                let engine = match engine {
+                    Ok(e) => e,
+                    Err(reason) => {
+                        eprintln!("moenet_not_opened,{reason:?}");
+                        incoming = Box::pin(message(r));
+                        continue;
+                    }
+                };
+                let idle = Duration::from_millis(timeout_ms);
                 let timing = relay::Timing { idle, heartbeat: Some(heartbeat(idle)) };
                 let mut stop = end.clone();
                 let r = Cut {
@@ -256,10 +311,34 @@ async fn session(
                     stop: Box::pin(async move { drop(stop.wait_for(|s| *s).await) }),
                 };
                 let grace = Duration::from_secs(30);
-                return Ok(End::Session(worker::run(&w.worker, io::join(r, out), timing, grace).await));
+                return Ok(End::Session(worker::run(&engine, io::join(r, out), timing, grace).await));
             }
         }
     }
+}
+
+/// Questions before a session.
+async fn inform<R: AsyncRead + Unpin>(w: &Work, ask: Ask, r: R, out: &mut (impl AsyncWrite + Unpin)) -> Result<R> {
+    match ask {
+        Ask::Offer {} => {
+            let offer = meanwhile(out, async {
+                match &w.plan {
+                    Plan::Offer(a) => a.offer().await.map_err(|e| eprintln!("moenet_no_offer,{e}")).ok(),
+                    Plan::Fixed(..) => None,
+                }
+            });
+            let offer = offer.await?;
+            put(out, &Offered { offer }).await?;
+        }
+        Ask::Give {} => wire::burst(out).await?,
+        Ask::Take {} => {
+            let (r, ms) = collect(r).await?;
+            put(out, &Took { ms }).await?;
+            return Ok(r);
+        }
+        Ask::Echo {} | Ask::Open { .. } => put(out, &Took { ms: 0. }).await?,
+    }
+    Ok(r)
 }
 
 pub fn heartbeat(idle: Duration) -> Duration {

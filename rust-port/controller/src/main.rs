@@ -5,10 +5,15 @@
 mod client;
 mod crypto;
 mod link;
+mod offer;
+mod plan;
 mod platform;
 #[path = "../../enrolment_bounds.rs"]
 mod rules;
 mod server;
+mod session;
+#[path = "../../session_bounds.rs"]
+mod session_rules;
 mod state;
 mod tls;
 mod wire;
@@ -39,9 +44,11 @@ On the coordinator:
   moenet-net deny    --state DIR --worker CODE
   moenet-net revoke  --state DIR --worker CODE
   moenet-net stop    --state DIR
+  moenet-net session --state DIR --plan SESSION.json
 On a worker:
   moenet-net join --state DIR --server HOST:PORT --pin SHA256 [--name NAME] [--devices Vulkan0,Vulkan1]
   moenet-net work --state DIR --exe FILE --exe-sha256 SHA256 --plan FILE --plan-sha256 SHA256 [--once yes]
+  moenet-net work --state DIR --offer OFFER.json [--once yes]
 For the engine:
   moenet-net LINK.json";
 
@@ -75,6 +82,18 @@ impl Flags {
         let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
         Ok(wire::Address { host: host.into(), port: port.parse().map_err(|_| "expected HOST:PORT")? })
     }
+}
+
+/// Becomes true when the owner stops this program.
+fn stopping() -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        platform::stopped().await;
+        let _ = tx.send(true);
+        // A closed channel would end the waits early.
+        std::future::pending::<()>().await
+    });
+    rx
 }
 
 async fn run(args: Vec<String>) -> Result<()> {
@@ -121,26 +140,31 @@ async fn run(args: Vec<String>) -> Result<()> {
             Ok(())
         }
         "work" => {
-            let names = ["state", "exe", "exe-sha256", "plan", "plan-sha256", "once"];
+            let names = ["state", "exe", "exe-sha256", "plan", "plan-sha256", "offer", "once"];
             let mut f = Flags::parse(rest, &names)?;
             let w = client::Work {
                 state: f.path("state")?,
-                worker: moenet_transport::Worker {
-                    exe: f.path("exe")?,
-                    sha256: f.take("exe-sha256")?,
-                    plan: f.path("plan")?,
+                plan: match f.path("offer") {
+                    Ok(_) if f.0.keys().any(|k| !["state", "once"].contains(&k.as_str())) => return Err(USAGE.into()),
+                    Ok(p) => client::Plan::Offer(Box::new(offer::Allowed::open(&p)?)),
+                    Err(_) => {
+                        let sha256 = f.take("plan-sha256")?;
+                        crypto::digest(&sha256)?;
+                        let worker = moenet_transport::Worker {
+                            exe: f.path("exe")?,
+                            sha256: f.take("exe-sha256")?,
+                            plan: f.path("plan")?,
+                        };
+                        client::Plan::Fixed(worker, sha256)
+                    }
                 },
-                plan_sha256: f.take("plan-sha256")?,
                 once: f.take("once").is_ok_and(|v| v == "yes"),
             };
-            let (tx, rx) = tokio::sync::watch::channel(false);
-            tokio::spawn(async move {
-                platform::stopped().await;
-                let _ = tx.send(true);
-                // A closed channel would end the worker's waits early.
-                std::future::pending::<()>().await
-            });
-            client::work(w, rx).await
+            client::work(w, stopping()).await
+        }
+        "session" => {
+            let mut f = Flags::parse(rest, &["state", "plan"])?;
+            session::run(f.path("state")?, &f.path("plan")?, stopping()).await
         }
         path if rest.is_empty() && path.ends_with(".json") => link::run(path.as_ref()).await,
         _ => Err(USAGE.into()),

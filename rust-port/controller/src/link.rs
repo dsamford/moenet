@@ -30,7 +30,12 @@ pub struct Link {
     state: PathBuf,
     worker: String,
     timeout_ms: u64,
+    /// For a worker with an offer. Without it the worker's owner has set the plan.
+    assignment: Option<String>,
 }
+
+/// A worker may first have to ask its card.
+const ANSWER: Duration = Duration::from_secs(100);
 
 pub async fn call(folder: &Path, mut command: Value) -> Result<(platform::Stream, Value)> {
     let none = "no running coordinator with this state folder";
@@ -38,7 +43,7 @@ pub async fn call(folder: &Path, mut command: Value) -> Result<(platform::Stream
     command["token"] = json!(c.token);
     let mut s = timeout(STEP, platform::connect(&c.pipe)).await.map_err(|_| none)?.map_err(|_| none)?;
     put(&mut s, &command).await?;
-    let mut answer: Value = timeout(4 * STEP, get(&mut s, 16 * MEMBER))
+    let mut answer: Value = timeout(ANSWER, get(&mut s, 16 * MEMBER))
         .await
         .map_err(|_| "the coordinator doesn't answer")??;
     if let Some(e) = answer["error"].as_str() {
@@ -63,6 +68,7 @@ pub async fn run(path: &Path) -> Result<()> {
             "peer_sha256": link.peer_sha256,
             "plan_sha256": link.plan_sha256,
             "timeout_ms": link.timeout_ms,
+            "assignment": link.assignment,
         }),
     )
     .await?;

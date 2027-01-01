@@ -16,6 +16,7 @@ mod hip_fence_bounds;
 mod remote_bounds;
 mod remote_frame_bounds;
 mod enrolment_bounds;
+mod session_bounds;
 mod transport_bounds;
 mod exchange_bounds;
 mod upload_bounds;
@@ -1586,6 +1587,7 @@ fn main() {
     check_fusion();
     transport_bounds::check();
     enrolment_bounds::check();
+    session_bounds::check();
     remote_frame_bounds::check();
     check_int8_replies();
     check_exchange();
@@ -1664,5 +1666,5 @@ fn main() {
     check_frontiers();
     check_sets();
     check_experiment();
-    println!("Passed enrolment rules, device arena, history, bank chunks, 65536 MXFP4 quartets, trace tiles, m16n8 coordinates, grouped spans, mapped views, page windows, wave widths, partitions, cursor, rollback, greedy prefix, 7533 small sets, 512-way fixtures, explicit maps, capacity and 15 helper cuts.");
+    println!("Passed enrolment and session rules, device arena, history, bank chunks, 65536 MXFP4 quartets, trace tiles, m16n8 coordinates, grouped spans, mapped views, page windows, wave widths, partitions, cursor, rollback, greedy prefix, 7533 small sets, 512-way fixtures, explicit maps, capacity and 15 helper cuts.");
 }

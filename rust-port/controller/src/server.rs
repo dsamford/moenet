@@ -5,6 +5,8 @@
 //! one step between two awaits, so nothing can come between check and use.
 use crate::{
     crypto::{self, Channel, Role, Says, Secret},
+    offer::Offer,
+    plan::Link,
     platform,
     rules::{Digest, Gate, Registry},
     state::{self, Control, Identity, Lock, Member, Record},
@@ -18,6 +20,7 @@ use serde_json::{json, Value};
 use std::{
     cell::RefCell,
     collections::HashMap,
+    future::Future,
     net::IpAddr,
     path::PathBuf,
     rc::Rc,
@@ -58,9 +61,11 @@ struct Approval {
     done: oneshot::Sender<Result<Value>>,
 }
 
-/// A local program that wants a worker's engine.
+/// A local program that wants a worker's engine, or to know about it.
 struct Job {
-    open: Open,
+    /// None: its offer and the speed of the connection.
+    ask: Option<Ask>,
+    timeout_ms: u64,
     local: platform::Stream,
 }
 
@@ -550,11 +555,77 @@ pub async fn message<R: AsyncRead + Unpin>(mut r: R) -> (R, Result<Vec<u8>>) {
 
 const BEAT: Duration = Duration::from_secs(5);
 const LOST: Duration = Duration::from_secs(15);
+/// A worker asks its card before it offers or opens it.
+const PREPARE: Duration = Duration::from_secs(90);
 
 pub fn ticker() -> tokio::time::Interval {
     let mut t = interval(BEAT);
     t.set_missed_tick_behavior(MissedTickBehavior::Delay);
     t
+}
+
+/// Asks a waiting worker for its offer and measures the connection.
+async fn inspect<R: AsyncRead + Unpin>(
+    incoming: impl Future<Output = (R, Result<Vec<u8>>)> + Unpin,
+    w: &mut (impl AsyncWrite + Unpin),
+) -> Result<(R, Value)> {
+    put(w, &Ask::Offer {}).await?;
+    let mut beat = ticker();
+    let mut incoming = incoming;
+    // The worker may have to wait for its card.
+    let asked = async {
+        loop {
+            tokio::select! {
+                m = &mut incoming => break Result::Ok(m),
+                _ = beat.tick() => wire::beat(w).await?,
+            }
+        }
+    };
+    let (mut r, m) = timeout(PREPARE, asked).await.map_err(|_| "no offer from the worker")??;
+    let offer = parse::<Offered>(&m?)?.offer.map(Offer::check).transpose()?;
+    let mut link = None;
+    if offer.is_some() {
+        let mut rtt_ms = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            put(w, &Ask::Echo {}).await?;
+            let m;
+            (r, m) = message(r).await;
+            parse::<Took>(&m?)?;
+            rtt_ms = rtt_ms.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        let rate = |ms: f64| ((BURST / 2 * PIECE * 8) as f64 / 1e3 / ms.max(1e-3)).clamp(0.01, 1e6);
+        put(w, &Ask::Take {}).await?;
+        burst(w).await?;
+        let m;
+        (r, m) = message(r).await;
+        let ms = parse::<Took>(&m?)?.ms;
+        if !(0.0..1e6).contains(&ms) {
+            return Err("invalid measurement".into());
+        }
+        let up_mbps = rate(ms);
+        put(w, &Ask::Give {}).await?;
+        let (back, ms) = collect(r).await?;
+        r = back;
+        link = Some(Link { rtt_ms, up_mbps, down_mbps: rate(ms) });
+    }
+    Ok((r, json!({"offer": offer, "link": link})))
+}
+
+/// Reads a burst.
+pub async fn collect<R: AsyncRead + Unpin>(mut r: R) -> Result<(R, f64)> {
+    let mut half = Instant::now();
+    for i in 0..BURST {
+        let m;
+        (r, m) = message(r).await;
+        if m?.len() != PIECE {
+            return Err("invalid measurement".into());
+        }
+        if i + 1 == BURST / 2 {
+            half = Instant::now();
+        }
+    }
+    Ok((r, half.elapsed().as_secs_f64() * 1e3))
 }
 
 /// Keeps a connected worker until a local program asks for its engine. The
@@ -577,6 +648,8 @@ async fn attend(online: &Online, tls: TlsStream<TcpStream>, mut queue: mpsc::Rec
                 }
                 let why = match o.reason {
                     Some(NotOpened::Plan) => "the worker's owner hasn't chosen this plan",
+                    Some(NotOpened::Offer) => "the worker's owner doesn't allow this assignment",
+                    Some(NotOpened::Card) => "the worker's card is missing or full",
                     Some(NotOpened::Files) => "the worker's program or plan file is missing or changed",
                     _ => "the worker refused this session",
                 };
@@ -584,10 +657,18 @@ async fn attend(online: &Online, tls: TlsStream<TcpStream>, mut queue: mpsc::Rec
                 online.hub.borrow_mut().registry.free(online.code, online.session);
                 incoming = Box::pin(message(r));
             }
-            Some(j) = queue.recv(), if job.is_none() => {
-                put(&mut w, &j.open).await?;
-                job = Some((j, Instant::now() + 3 * STEP));
-            }
+            Some(mut j) = queue.recv(), if job.is_none() => match &j.ask {
+                Some(open) => {
+                    put(&mut w, open).await?;
+                    job = Some((j, Instant::now() + PREPARE));
+                }
+                None => {
+                    let (r, value) = inspect(incoming, &mut w).await?;
+                    incoming = Box::pin(message(r));
+                    online.hub.borrow_mut().registry.free(online.code, online.session);
+                    let _ = put(&mut j.local, &json!({"value": value})).await;
+                }
+            },
             _ = sleep_until(deadline), if job.is_some() => return Err("the worker doesn't open its engine".into()),
             // After `open` the worker expects session bytes only.
             _ = beat.tick(), if job.is_none() => wire::beat(&mut w).await?,
@@ -598,7 +679,7 @@ async fn attend(online: &Online, tls: TlsStream<TcpStream>, mut queue: mpsc::Rec
 /// The local program and the worker check every byte themselves. This only
 /// carries them. Both sides send signs of life, so silence means a fault.
 async fn bridge(job: Job, r: ReadHalf<TlsStream<TcpStream>>, w: WriteHalf<TlsStream<TcpStream>>) -> Result<()> {
-    let idle = Duration::from_millis(job.open.timeout_ms) + STEP;
+    let idle = Duration::from_millis(job.timeout_ms) + STEP;
     let (local_r, local_w) = io::split(job.local);
     tokio::try_join!(carry(local_r, w, idle), carry(r, local_w, idle))?;
     Ok(())
@@ -633,6 +714,7 @@ struct Command {
     peer_sha256: Option<String>,
     plan_sha256: Option<String>,
     timeout_ms: Option<u64>,
+    assignment: Option<String>,
 }
 
 async fn control_loop(hub: Shared, mut admin: platform::Listener) {
@@ -654,7 +736,7 @@ async fn control(hub: Shared, mut s: platform::Stream) {
         return;
     };
     let stop = c.command == "stop";
-    let result = if c.command == "open" {
+    let result = if c.command == "open" || c.command == "inspect" {
         match open(&hub, c, s) {
             Ok(()) => return,
             Err((back, e)) => {
@@ -706,15 +788,19 @@ fn open(hub: &Shared, c: Command, s: platform::Stream) -> std::result::Result<()
     let checked = (|| {
         let code = crypto::parse_code(c.id.as_deref().unwrap_or_default())?;
         let cert = crypto::digest(c.peer_sha256.as_deref().unwrap_or_default())?;
+        if c.command == "inspect" {
+            return Ok((code, cert, None, 0));
+        }
         let plan_sha256 = c.plan_sha256.unwrap_or_default();
         crypto::digest(&plan_sha256)?;
         let timeout_ms = c.timeout_ms.unwrap_or_default();
         if !LIMITS.contains(&timeout_ms) {
             return Err("timeout_ms must be between 1000 and 600000".into());
         }
-        Result::Ok((code, cert, Open { op: "open".into(), plan_sha256, timeout_ms }))
+        let open = Ask::Open { plan_sha256, timeout_ms, assignment: c.assignment };
+        Result::Ok((code, cert, Some(open), timeout_ms))
     })();
-    let (code, cert, open) = match checked {
+    let (code, cert, ask, timeout_ms) = match checked {
         Ok(c) => c,
         Err(e) => return Err((s, e)),
     };
@@ -730,7 +816,7 @@ fn open(hub: &Shared, c: Command, s: platform::Stream) -> std::result::Result<()
         return Err((s, why.into()));
     };
     let sent = match h.live.get(&code) {
-        Some(l) => l.jobs.try_send(Job { open, local: s }).map_err(|e| e.into_inner().local),
+        Some(l) => l.jobs.try_send(Job { ask, timeout_ms, local: s }).map_err(|e| e.into_inner().local),
         None => Err(s),
     };
     sent.map_err(|s| {

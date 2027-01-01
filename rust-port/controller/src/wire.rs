@@ -1,7 +1,7 @@
 //! Control messages: a 32-bit big-endian length and JSON, as in mainline.
 //! The length is checked before memory is reserved. Unknown fields in a
 //! stranger's message are errors.
-use crate::{crypto, rules, Result};
+use crate::{crypto, offer::Offer, rules, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{net::IpAddr, time::Duration};
 use tokio::{
@@ -212,13 +212,53 @@ pub struct Welcome {
     pub reason: Option<Refusal>,
 }
 
-/// Coordinator to waiting worker: start your engine with this plan.
+/// Coordinator to waiting worker.
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Ask {
+    /// Start your engine. `plan_sha256` names the owner's own plan file, or
+    /// the exact bytes of `assignment`.
+    Open {
+        plan_sha256: String,
+        timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignment: Option<String>,
+    },
+    /// Say what your owner allows. Answer: `Offered`.
+    Offer {},
+    /// Answer with `Took`, for the time of one round trip.
+    Echo {},
+    /// `BURST` messages follow. Answer with `Took`.
+    Take {},
+    /// Send `BURST` messages.
+    Give {},
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Open {
-    pub op: String,
-    pub plan_sha256: String,
-    pub timeout_ms: u64,
+pub struct Offered {
+    /// None without an offer, or if the card can't be used now.
+    pub offer: Option<Offer>,
+}
+
+/// Time between the middle and the last message of a burst.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Took {
+    pub ms: f64,
+}
+
+/// A burst has 64 messages of 60 KiB. The first half opens the TCP window.
+pub const BURST: usize = 64;
+pub const PIECE: usize = 60 << 10;
+
+pub async fn burst(w: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+    let mut b = (PIECE as u32).to_be_bytes().to_vec();
+    b.resize(4 + PIECE, 0);
+    for _ in 0..BURST {
+        write(w, &b).await?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -228,6 +268,10 @@ pub enum NotOpened {
     Plan,
     /// The program or the plan file is missing or changed.
     Files,
+    /// Outside of what the owner allows.
+    Offer,
+    /// The card is missing, another one, or full.
+    Card,
     Timeout,
 }
 

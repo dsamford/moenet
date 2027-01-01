@@ -40,6 +40,42 @@ The engine starts `moenet-net LINK.json` for a remote part, and uses its standar
 
 `peer_sha256` is the worker's `fingerprint` in `list`. Further commands are `deny`, `revoke` and `stop`. Revoking ends a running session at once, and the engine worker still finishes its current batch.
 
+## Live plans
+
+Instead of one fixed plan, a worker's owner can set limits, and the coordinator divides the layers.
+
+**On the worker,** `moenet-net work --state DIR --offer OFFER.json`:
+
+```json
+{"engine":{"file":"/opt/moenet/moenet-gpu","sha256":"..."},
+ "model":{"file":"/models/nano.gguf","sha256":"..."},
+ "device":{"backend":"hip","index":0,"product":"...","pci":"0000:03:00.0","budget_mib":28000},
+ "capacity":65536,"available_mib":8192,"layer_ms":{"prompt":0.8,"answer":0.6}}
+```
+
+Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is the largest context that this worker accepts. `layer_ms` is optional: the time of one layer for 16 prompt rows, and for a short batch of an answer. The coordinator learns the product name, the usable memory, the context, these times and the SHA-256 values. It never learns paths or the PCI address.
+
+**On the coordinator,** with `serve` running, `moenet-net session --state DIR --plan SESSION.json`:
+
+```json
+{"engine":{"file":"/opt/moenet/moenet-gpu","sha256":"..."},
+ "serve":{"plan":{"family":"nano","capacity":65536,"stages":[...]},"listen":"127.0.0.1:8600"},
+ "layers_mib":14000,"layer_ms":{"prompt":0.8,"answer":0.6},"network":"wan","timeout_ms":300000,
+ "required":["CODE"]}
+```
+
+`serve` is the engine's own configuration, with one stage for all 40 blocks and without `remote`. `layers_mib` is the memory on this card for routed layers. `network` is `wan` (8-bit values between machines) or `lan` (32-bit values). Workers in `required` have to take part. Others are used if that helps.
+
+1. The program asks each waiting worker for its offer, and measures round trip and speed with about 4 MB in each direction.
+2. It looks for the chain with the best mix of prompt and answer speed. Memory needs are estimates here. Each engine checks its own exactly, before it loads anything.
+3. It writes the engine's configuration and one link file per worker, and starts `moenet-gpu serve`. `moenet_serving,ADDRESS` means that all machines are ready.
+4. Each worker checks its part against the offer: same model, whole layers, a context that it allows, enough free memory now. Only then does it write the engine's start file.
+5. If a worker is lost, the engine ends and the program starts a new session with the workers that are left. Five failed starts in a row end it. No batch is sent twice.
+
+Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because a card may be working.
+
+**This needs an engine that isn't finished yet.** `moenet-gpu serve` doesn't accept `remote` so far. Everything here was tested with [a stand-in](tests/engine.cjs) without model and card.
+
 ## What protects a connection
 
 | | |
@@ -77,9 +113,13 @@ Proofs are compared in constant time. A proof from another connection, the other
 - Certificates last 30 days. `list` shows the days left. Then enrol again in a new folder.
 - Windows: the code passes the compiler's checks for `x86_64-pc-windows-msvc`. It has never been linked or run there. That covers the state folder's rights, the local control channel and stopping. An existing folder's rights aren't checked on Windows.
 
+- Live plans: Nano with the MXFP4 file, one card per worker and at most 8 workers in a chain. A computer with several cards runs one `work` per card, each with its own enrolment.
+- The coordinator and the workers need engines with the same message version (`moenet-gpu version`). Engines without this command have to be the same file.
+- If `moenet-net session` is killed, its engine goes on. End that engine before the next start.
+
 ## Checks
 
-The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, connect and start a session, and all limits. TLS, files, JSON and timing are outside the proofs.
+The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, connect and start a session, and all limits. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. Memory estimates, TLS, files, JSON and timing are outside the proofs.
 
 ```
 cargo +1.97.1 test --locked --manifest-path rust-port/controller/Cargo.toml
