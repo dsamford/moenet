@@ -191,20 +191,22 @@ impl Links {
     }
     /// Before an answer: open again what ended since the last one. Nobody has
     /// to fail for a link that was lost while the service was idle. Some(true):
-    /// a worker is new and holds no state. None: the client left while a worker
-    /// was away.
+    /// a worker is new and holds no state, so the others have to forget the
+    /// chats that are `waiting`. None: the client left while a worker was away.
     pub(super) fn ready(
         &self,
         stages: &mut [Segment],
+        waiting: &[u32],
         cancelled: impl FnMut() -> bool,
     ) -> Result<Option<bool>> {
         let mut lists: Vec<_> = stages.iter_mut().map(|s| &mut s.remote).collect();
         let open = |l: &Link| l.open(self.capacity, None, self.depth);
-        self.reopen(&mut lists, open, cancelled, RETURN)
+        self.reopen(&mut lists, waiting, open, cancelled, RETURN)
     }
     fn reopen(
         &self,
         lists: &mut [&mut Vec<Session>],
+        waiting: &[u32],
         open: impl Fn(&Link) -> Result<Session>,
         mut cancelled: impl FnMut() -> bool,
         patience: Duration,
@@ -235,11 +237,22 @@ impl Links {
             eprintln!("remote_back,{first},{}", l.contract.end);
         }
         // A link that came back before another one failed is still new.
-        let mut new = false;
-        for r in lists.iter_mut().flat_map(|list| list.iter_mut()) {
-            new |= std::mem::take(&mut r.fresh);
+        let all = lists.iter_mut().flat_map(|list| list.iter_mut());
+        let (fresh, kept): (Vec<_>, Vec<_>) = all.partition(|r| r.fresh);
+        if fresh.is_empty() {
+            return Ok(Some(false));
         }
-        Ok(Some(new))
+        fresh.into_iter().for_each(|r| r.fresh = false);
+        let told = kept.into_iter().try_for_each(|r| {
+            let mut chats = waiting.iter();
+            chats.try_for_each(|&chat| r.control(Control::Forget { chat }))
+        });
+        if let Err(e) = told {
+            // Nobody knows now what each worker holds.
+            lists.iter_mut().for_each(|list| list.clear());
+            return Err(e);
+        }
+        Ok(Some(true))
     }
     /// Most rows of a tile that every worker computes at once.
     pub(super) fn tile(stages: &[Segment]) -> usize {
@@ -611,17 +624,25 @@ mod tests {
         };
         // The second one fails, then a client leaves while it is away.
         let now = Duration::ZERO;
-        let got = links.reopen(&mut [&mut list], away, || false, now);
+        let got = links.reopen(&mut [&mut list], &[], away, || false, now);
         assert!(got.unwrap_err().starts_with(LOST) && list.len() == 1);
         let long = Duration::from_secs(9);
-        let got = links.reopen(&mut [&mut list], away, || true, long);
+        let got = links.reopen(&mut [&mut list], &[], away, || true, long);
         assert!(got == Ok(None) && list.len() == 1);
         assert!(list[0].ended_at(700), "unused, so its end doesn't matter");
         // Both are here: the next answer must not reuse anything, later ones may.
         let back = |l: &Link| Ok(idle(l.contract.first));
         for new in [true, false] {
-            let got = links.reopen(&mut [&mut list], back, || false, now);
+            let got = links.reopen(&mut [&mut list], &[5], back, || false, now);
             assert!(got == Ok(Some(new)) && list.len() == 2);
+        }
+        // Only a worker that stayed has chats to forget, and only once.
+        assert_eq!((list[0].sequence, list[1].sequence), (0, 0));
+        list.remove(1);
+        for new in [true, false] {
+            let got = links.reopen(&mut [&mut list], &[2, 9], back, || false, now);
+            assert!(got == Ok(Some(new)));
+            assert_eq!((list[0].sequence, list[1].sequence), (2, 0));
         }
         (list[0].frames, list[0].rows, list[0].end) = (1, 16, 16);
         assert!(list[0].ended_at(12) && !list[0].ended_at(17) && !list[0].ended_at(8));

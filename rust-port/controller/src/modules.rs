@@ -104,6 +104,11 @@ impl Desk {
         self.places.borrow().get(&code).is_some_and(|(_, s)| s.try_send(note).is_ok())
     }
 
+    /// The workers with a connection for notes.
+    pub fn connected(&self) -> Vec<u128> {
+        self.places.borrow().keys().copied().collect()
+    }
+
     /// Ends this worker's connection for notes.
     pub fn end(&self, code: u128) {
         self.places.borrow_mut().remove(&code);
@@ -278,6 +283,7 @@ mod tests {
         let new = desk.clone().enter(7, Ends::default()).unwrap();
         timeout(Duration::from_secs(1), old.attend(a)).await.unwrap().unwrap();
         assert_eq!(desk.places.borrow().len(), 1);
+        assert_eq!(desk.connected(), [7]);
         // The coordinator's notes go to the newer one.
         assert!(desk.send(7, farewell::NAME, Value::Null) && !desk.send(8, farewell::NAME, Value::Null));
         desk.end(7);
