@@ -434,9 +434,11 @@ impl Loaded {
             &p.stages,
             draft.as_ref().map(|d| d.backend()),
         );
-        if p.tile >= 512 && draft.is_some() && local == target_prefill::Local::Frame {
+        use target_prefill::Local;
+        if p.tile >= 512 && draft.is_some() && matches!(local, Local::Frame | Local::Intel) {
             return Err(
-                "512+ prompt rows with a draft require local Nano without a pipeline".into(),
+                "512+ prompt rows with a draft require local Nano on AMD or NVIDIA cards, without a pipeline"
+                    .into(),
             );
         }
         let cfg = family.config();
