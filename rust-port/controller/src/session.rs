@@ -37,8 +37,6 @@ struct Session {
     engine: File,
     /// The engine's own configuration for `serve`, without `remote`.
     serve: Value,
-    /// Memory on this machine's card for routed layers.
-    layers_mib: u64,
     layer_ms: Speed,
     /// "wan" sends 8-bit values, "lan" sends 32-bit values.
     network: String,
@@ -73,8 +71,8 @@ impl Session {
         for id in &s.required {
             crypto::parse_code(id)?;
         }
-        if !["lan", "wan"].contains(&s.network.as_str()) || s.layers_mib == 0 || s.layers_mib > 1 << 24 {
-            return Err("invalid network or layers_mib in the session file".into());
+        if !["lan", "wan"].contains(&s.network.as_str()) {
+            return Err("invalid network in the session file".into());
         }
         if s.serve.get("remote").is_some() {
             return Err("`serve` must not contain `remote`. This program writes it".into());
@@ -85,6 +83,9 @@ impl Session {
             return Err("`serve.plan` needs family nano and one stage with all 40 blocks".into());
         }
         s.target()?;
+        if !offer::known_path(s.kernels()) {
+            return Err("`path` of the stage's device must be auto, matrix or direct".into());
+        }
         let c = s.capacity()?;
         if c < 4096 || !c.is_power_of_two() {
             return Err("the context has to be a power of two from 4096".into());
@@ -98,12 +99,25 @@ impl Session {
         Ok(sha)
     }
 
-    /// Requests of 16 prompt rows that the engine has on the way at once. They
-    /// overlap within one tile only, and only with `pipeline`.
-    fn depth(&self) -> usize {
-        let number = |v: &Value| v.as_u64().map_or(1, |n| n.clamp(1, 1024) as usize);
-        let frames = number(&self.serve["plan"]["tile"]).div_ceil(16);
-        number(&self.serve["pipeline"]).min(frames).min(16)
+    /// What every card of the chain calculates with.
+    fn kernels(&self) -> &str {
+        let p = &self.serve["plan"]["stages"][0]["device"]["path"];
+        if p.is_null() { "auto" } else { p.as_str().unwrap_or_default() }
+    }
+
+    /// Most prompt rows at once. The engine would choose them as if all layers
+    /// were here, so this program does.
+    fn rows(&self) -> u32 {
+        let rows = self.serve["plan"]["tile"].as_u64().and_then(|n| n.try_into().ok());
+        rows.filter(|n| *n > 0).unwrap_or_else(offer::rows)
+    }
+
+    /// Which layers fit beside the rest on this machine's card.
+    async fn ends(&self) -> Result<Vec<usize>> {
+        let p = &self.serve["plan"];
+        let model = p["shards"][0]["file"].as_str().ok_or("`serve.plan` names no model")?;
+        let mut all = offer::reach(&self.engine.file, Path::new(model), p["stages"][0].clone(), &[self.capacity()?], self.rows(), true).await?;
+        all.pop().ok_or_else(|| "no answer from the engine".into())
     }
 
     fn capacity(&self) -> Result<u32> {
@@ -215,6 +229,8 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
             "a smaller context"
         } else if !offer::same_engine((engine, &s.engine.sha256), (offer.session, &offer.engine_sha256)) {
             "another engine version"
+        } else if !offer.paths.iter().any(|p| p == s.kernels()) {
+            "its owner doesn't allow these kernels"
         } else {
             if !quiet {
                 eprintln!(
@@ -255,6 +271,7 @@ fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<
             capacity: s.capacity()?,
             network: s.network.clone(),
             readouts,
+            path: s.kernels().into(),
         };
         let text = serde_json::to_string(&a)?;
         let link = json!({
@@ -270,6 +287,7 @@ fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<
     }
     let mut config = s.serve.clone();
     config["remote"] = remote.into();
+    config["plan"]["tile"] = s.rows().into();
     // A signal would also cut its links, and it would report a failure.
     config["stop_with_stdin"] = true.into();
     let file = dir.join("serve.json");
@@ -450,16 +468,17 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
     if all.is_empty() {
         return Err("no worker is ready".into());
     }
-    let card = |mib: u64, speed| Card { budget: mib << 20, speed };
     let capacity = s.capacity()?;
+    let local = Card { ends: s.ends().await?, speed: s.layer_ms };
     let choose = |without: bool| {
         let remotes = all.iter().map(|c| {
             let required = s.required.contains(&c.id);
             let out = without && !required && doubts.about(&c.id);
-            let mib = if out { 0 } else { c.offer.budget_mib };
-            Remote { card: card(mib, c.offer.layer_ms.unwrap_or(s.layer_ms)), link: c.link, required }
+            let ends = if out { None } else { c.offer.ends(capacity) };
+            let speed = c.offer.layer_ms.unwrap_or(s.layer_ms);
+            Remote { card: Card { ends: ends.cloned().unwrap_or_default(), speed }, link: c.link, required }
         });
-        plan::choose(card(s.layers_mib, s.layer_ms), &remotes.collect::<Vec<_>>(), capacity, s.network == "wan", s.depth())
+        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.network == "wan", s.rows())
     };
     let plan = choose(true).or_else(|_| choose(false))?;
     for c in all.iter().filter(|c| doubts.about(&c.id)) {
@@ -533,7 +552,7 @@ fn only_a_range_that_failed_twice_counts() {
     let worker = |id: &str| Candidate {
         id: id.into(),
         fingerprint: String::new(),
-        offer: serde_json::from_value(json!({"engine_sha256": "", "session": 1, "model_sha256": "", "product": "", "budget_mib": 1, "capacity": 4096, "layer_ms": null})).unwrap(),
+        offer: serde_json::from_value(json!({"engine_sha256": "", "session": 1, "model_sha256": "", "product": "", "budget_mib": 1, "capacity": 4096, "layer_ms": null, "paths": [], "reach": []})).unwrap(),
         link: Link { rtt_ms: 1., up_mbps: 100., down_mbps: 100. },
     };
     let ranges = vec![plan::Range { worker: 1, first: 3, end: 17 }, plan::Range { worker: 0, first: 17, end: 38 }];

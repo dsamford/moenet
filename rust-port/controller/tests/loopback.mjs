@@ -80,7 +80,7 @@ async function enrol(s, state, ...rest) {
 
 // The stand-in from the transport's tests, started as `prefill PLAN`.
 copyFileSync(new URL('../../transport/tests/mock-worker.cjs', import.meta.url), join(root, 'mock.cjs'));
-for (const command of ['prefill', 'probe', 'version', 'serve']) copyFileSync(new URL('engine.cjs', import.meta.url), join(root, command));
+for (const command of ['prefill', 'probe', 'reach', 'version', 'serve']) copyFileSync(new URL('engine.cjs', import.meta.url), join(root, command));
 const exeSha = sha(readFileSync(process.execPath));
 function engine(mode) {
   const plan = folder(mode) + '.json', bytes = JSON.stringify({mode});
@@ -332,8 +332,8 @@ const cases = {
       assert.deepEqual((await s.list()).workers, []);
     }
     // Its certificate alone is worth nothing.
-    const outsider = await dial(s, 'moenet-tunnel/2', loginOptions(t.m));
-    outsider.send({proof: loginProof(outsider, t.m)});
+    const outsider = await dial(s, 'moenet-tunnel/3', loginOptions(t.m));
+    outsider.send({proof: loginProof(outsider, t.m), purpose: 'work'});
     assert.deepEqual(await outsider.next(), {accepted: false, reason: 'unknown'});
 
     t = await grant();
@@ -349,28 +349,38 @@ const cases = {
     assert.equal(c.subjectAltName, 'DNS:worker.moenet.test');
 
     // Logins with planted errors. Node checks the coordinator's chain too.
-    const open = () => dial(s, 'moenet-tunnel/2', loginOptions(m));
+    const open = () => dial(s, 'moenet-tunnel/3', loginOptions(m));
     const earlier = await open(), recorded = loginProof(earlier, m);
     for (const proof of [t => loginProof(t, m, 'worker', '00'.repeat(32)), t => loginProof(t, m, 'coordinator'), () => recorded,
       t => mac(hex(m.secret), 'moenet-enrol/2 worker', t.secret('EXPORTER-moenet-login/2', hex(s.pin), m.digest)),
       t => mac(hex(m.secret), 'moenet-login/2 worker', t.secret('EXPORTER-moenet-enrol-secret/2', hex(s.pin), m.digest))]) {
       const t = await open();
-      t.send({proof: proof(t)});
+      t.send({proof: proof(t), purpose: 'work'});
       assert.deepEqual(await t.next(), {accepted: false, reason: 'proof'});
       assert.equal(await t.next(), null);
     }
-    earlier.send({proof: recorded});
+    // The same proof for notes. Another module, and no proof.
+    for (const bad of ['proof', 'module', 'length']) {
+      const t = await open();
+      t.send({proof: bad === 'proof' ? '00'.repeat(32) : loginProof(t, m), purpose: 'notes'});
+      const welcome = await t.next();
+      assert.equal(welcome.accepted, bad !== 'proof', bad);
+      if (bad === 'module') t.send({module: 'nothing', body: null});
+      if (bad === 'length') t.c.write(Buffer.from([0, 1, 0, 1]));
+      await t.closed();
+    }
+    earlier.send({proof: recorded, purpose: 'work'});
     assert.deepEqual(await earlier.next(), {accepted: true, proof: loginProof(earlier, m, 'coordinator')});
     // One connection for each worker.
     const twice = await open();
     const connected = loginProof(twice, m, 'connected');
-    twice.send({proof: loginProof(twice, m)});
+    twice.send({proof: loginProof(twice, m), purpose: 'work'});
     assert.deepEqual(await twice.next(), {accepted: false, proof: connected, reason: 'connected'});
     await s.tell('revoke', id);
     await earlier.closed();
     const late = await open();
     const revoked = loginProof(late, m, 'revoked', mac(hex(m.secret), 'moenet-farewell/2', ''));
-    late.send({proof: loginProof(late, m)});
+    late.send({proof: loginProof(late, m), purpose: 'work'});
     assert.deepEqual(await late.next(), {accepted: false, proof: revoked, reason: 'revoked'});
     assert.ok(!readFileSync(own(s.state, 'workers', id + '.json'), 'utf8').includes(m.secret));
     await s.stop();
@@ -387,15 +397,15 @@ const cases = {
     for (const change of [{ecdhCurve: 'X25519'}, {ecdhCurve: 'P-256'}, {ecdhCurve: 'P-384'}, {ecdhCurve: 'X25519:P-256:P-384'},
       {ciphers: 'TLS_AES_128_GCM_SHA256'}, {ciphers: 'TLS_CHACHA20_POLY1305_SHA256'}, {minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2'},
       {sigalgs: 'ecdsa_secp256r1_sha256:ed25519:rsa_pss_rsae_sha256'}])
-      for (const alpn of ['moenet-enrol/2', 'moenet-tunnel/2'])
+      for (const alpn of ['moenet-enrol/2', 'moenet-tunnel/3'])
         await assert.rejects(dial(s, alpn, {...loginOptions(m), ...change}), JSON.stringify(change));
     await assert.rejects(dial(s, 'moenet-enroll/1', loginOptions(m)));
     // A client that guesses X25519 first is asked for the hybrid.
-    (await dial(s, 'moenet-tunnel/2', {...loginOptions(m), ecdhCurve: 'X25519:X25519MLKEM768'})).c.destroy();
+    (await dial(s, 'moenet-tunnel/3', {...loginOptions(m), ecdhCurve: 'X25519:X25519MLKEM768'})).c.destroy();
     await s.stop();
     // This worker and a coordinator with the right certificate, but older algorithms.
     const identity_ = {key: readFileSync(own(s.state, 'authority/coordinator.key')), cert: readFileSync(own(s.state, 'authority/coordinator.crt')),
-      ca: m.ca, requestCert: true, ALPNProtocols: ['moenet-tunnel/2']};
+      ca: m.ca, requestCert: true, ALPNProtocols: ['moenet-tunnel/3']};
     const impostor = async (change, answer) => {
       let shaken = 0;
       const fake = tlsServer({minVersion: 'TLSv1.3', ecdhCurve: 'X25519MLKEM768', ...identity_, ...change}, c => {
@@ -478,6 +488,7 @@ const cases = {
     l.kill('SIGKILL');
     await w.line('moenet_session,failed');
     assert.deepEqual(e.events().slice(1), ['eof', 'drained']);
+    await s.line('moenet_ended,' + id + ',Failed');
     // The worker's program disappears.
     await ready(s, id);
     l = await link(s, id, e);
@@ -496,6 +507,9 @@ const cases = {
     assert.equal((await l.done).code, 1);
     assert.equal((await w.done).code, 0);
     assert.deepEqual(e.events().slice(-2), ['eof', 'drained']);
+    // The other side learns that this was a decision.
+    await s.line('moenet_ended,' + id + ',Stopped');
+    assert.match(await s.tell('why', id), /owner stopped it/);
     // An engine that crashes.
     const c = engine('crash');
     w = work(worker, c, '--once', 'yes');
@@ -540,7 +554,7 @@ const cases = {
     const allow = (index, change = {}) => {
       const file = folder('offer') + '.json';
       writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
-        device: {backend: 'hip', index, product: 'Test card', pci: cards.cards[index].pci, budget_mib: 24_000},
+        device: {backend: 'hip', index, product: 'Test card', pci: cards.cards[index].pci, budget_mib: 24_000, paths: ['auto', 'direct']},
         capacity: 65536, available_mib: 4096, ...change}));
       return ['--offer', file];
     };
@@ -551,12 +565,12 @@ const cases = {
     running.push(work(states[2], {args: allow(2, {model: {file: model, sha256: '1'.repeat(64)}})}));
     for (const id of ids) await ready(s, id);
 
-    const plan = (change = {}) => {
+    const plan = ({device = {}, ...change} = {}) => {
       const file = folder('session') + '.json';
-      writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layers_mib: 16_000,
+      writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha},
         layer_ms: {prompt: 0.8, answer: 0.6}, network: 'wan', timeout_ms: 15_000, required: ids.slice(0, 2),
         serve: {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
-          stages: [{first: 0, end: 40, device: {}}]}, listen: '127.0.0.1:1'}, ...change}));
+          stages: [{first: 0, end: 40, device: {budget_mib: 22_000, ...device}}]}, listen: '127.0.0.1:1'}, ...change}));
       return start('session', '--state', s.state, '--plan', file);
     };
     const events = () => existsSync(join(root, 'events')) ? readFileSync(join(root, 'events'), 'utf8').trim().split('\n').map(JSON.parse) : [];
@@ -587,13 +601,13 @@ const cases = {
     // states inside of the ranges.
     for (const id of ids.slice(0, 2)) await ready(s, id);
     const count = events().filter(e => e.start).length;
-    const drafted = {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
-      stages: [{first: 0, end: 40, device: {}}]}, listen: '127.0.0.1:1', draft: {dflash2: model, depth: 3, device: {}}};
+    const drafted = {plan: {family: 'nano', capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
+      stages: [{first: 0, end: 40, device: {budget_mib: 22_000, path: 'direct'}}]}, listen: '127.0.0.1:1', draft: {dflash2: model, depth: 3, device: {}}};
     run = plan({serve: drafted});
     await until(() => events().filter(e => e.start).length === count + 2, 'two more parts');
-    for (const {start: a} of events().filter(e => e.start).slice(count)) assert.equal(a.residual_only, false);
+    for (const {start: a} of events().filter(e => e.start).slice(count)) assert.deepEqual([a.residual_only, a.stage.device.path], [false, 'direct']);
     const written = JSON.parse(readFileSync(join(own(s.state), 'session', 'serve.json')));
-    assert.equal(written.draft.strategy, 'dflash2');
+    assert.deepEqual([written.draft.strategy, written.plan.tile], ['dflash2', 512]);
     assert.ok(written.remote.every(r => r.residual_only === false));
     await run.line('answered,3');
     run.kill('SIGTERM');
@@ -658,14 +672,14 @@ const cases = {
 
     // The worker decides itself. These requests don't come from our planner.
     const before = events().filter(e => e.start).length;
-    const good = {version: 1, family: 'nano', target_sha256: target, first: 17, end: 38, capacity: 32768, network: 'wan', readouts: false};
+    const good = {version: 1, family: 'nano', target_sha256: target, first: 17, end: 38, capacity: 32768, network: 'wan', readouts: false, path: 'auto'};
     const ask = async (change, digest) => {
       await ready(s, ids[0]);
       const assignment = JSON.stringify({...good, ...change});
       return link(s, ids[0], {sha: digest ?? sha(assignment)}, {assignment});
     };
     for (const change of [{capacity: 131072}, {capacity: 30000}, {first: 0}, {first: 6}, {first: 38}, {end: 39}, {end: 40}, {first: 20, end: 20},
-      {target_sha256: '2'.repeat(64)}, {version: 2}, {family: 'flash'}, {network: 'x'}, {exe: '/bin/sh'}, {shards: []}])
+      {target_sha256: '2'.repeat(64)}, {version: 2}, {family: 'flash'}, {network: 'x'}, {path: 'matrix'}, {path: 'baseline'}, {exe: '/bin/sh'}, {shards: []}])
       await refused(await ask(change), /doesn't allow this assignment/);
     await refused(await ask({}, '3'.repeat(64)), /hasn't chosen this plan/);
     await refused(await link(s, ids[0], {sha: '3'.repeat(64)}), /hasn't chosen this plan/);
@@ -675,7 +689,8 @@ const cases = {
     await refused(await ask({}), /missing or full/);
     cards.cards[0].free = 12 * GiB;
     set();
-    const small = await ask({});
+    await refused(await ask({}), /missing or full/); // 17 layers don't fit, 5 do
+    const small = await ask({first: 32});
     await until(() => events().filter(e => e.start).length > before, 'the smaller part');
     small.p.stdin.end();
     assert.equal((await small.done).code, 0);
@@ -685,17 +700,26 @@ const cases = {
     await refused(await ask({}), /missing or full/);
     assert.equal(events().filter(e => e.start).length, before + 1);
 
+    // A part that can't fit is refused before the engine starts.
+    cards.cards[0].pci = '0000:00:00.0';
+    cards.cards[0].free = 4 * GiB;
+    set();
+    await refused(await ask({}), /missing or full/);
+    assert.equal(events().filter(e => e.start).length, before + 1);
+
     // A fast worker with a good offer whose engine fails at every start.
     for (const c of cards.cards) c.free = 32 * GiB;
-    cards.cards[0].pci = '0000:00:00.0';
     cards.broken = 2;
     set();
     running[2].kill('SIGTERM');
     assert.equal((await running[2].done).code, 0);
-    running[2] = work(states[2], {args: allow(2, {layer_ms: {prompt: 0.1, answer: 0.1}})});
+    running[2] = work(states[2], {args: allow(2, {layer_ms: {prompt: 0.1, answer: 0.1}, states_mib: 64, chats_mib: 0})});
     for (const id of ids) await ready(s, id);
+    const others = events().length;
     run = plan({required: []});
     await run.line('moenet_serving,');
+    const tried = events().slice(others).filter(e => e.start?.stage.device.index === 2);
+    assert.ok(tried.length >= 2 && tried.every(({start: a}) => a.states_mib === 64 && a.chats_mib === 0 && a.tile_rows === 512));
     assert.match(run.log.join('\n'), new RegExp('moenet_doubt,' + ids[2] + ',its part failed twice,left out'));
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
@@ -705,7 +729,8 @@ const cases = {
     assert.match(named.log, new RegExp(`5 starts in a row failed, the last one: .*the part of worker ${ids[2]} failed`));
 
     // Sessions that can't work end with a reason.
-    for (const [change, why] of [[{layers_mib: 2000}, /5 starts in a row/], [{engine: {file: process.execPath, sha256: '4'.repeat(64)}}, /missing or changed/],
+    for (const [change, why] of [[{device: {budget_mib: 8000}}, /5 starts in a row/], [{device: {budget_mib: 5000}}, /insufficient device budget/],
+      [{device: {path: 'baseline'}}, /must be auto, matrix or direct/], [{device: {path: 'matrix'}}, /owner doesn't allow these kernels/], [{engine: {file: process.execPath, sha256: '4'.repeat(64)}}, /missing or changed/],
       [{serve: {remote: []}}, /must not contain/], [{serve: {draft: {dflash2: '/missing'}}}, /drafter is missing/], [{network: 'x'}, /invalid network/], [{timeout_ms: 5}, /between 1000/]])
       assert.match((r = await plan(change).done).log + r.code, why);
     for (const w of running) w.kill('SIGTERM');
@@ -743,8 +768,8 @@ const cases = {
     await ready(s, id);
     const config = folder('session') + '.json';
     // Too little memory here, so it only asks and measures.
-    writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layers_mib: 1, layer_ms: {prompt: 1, answer: 1},
-      network: 'wan', timeout_ms: 15_000, serve: {plan: {family: 'nano', capacity: 32768, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40}]}}}));
+    writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layer_ms: {prompt: 1, answer: 1},
+      network: 'wan', timeout_ms: 15_000, serve: {plan: {family: 'nano', capacity: 32768, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40, device: {budget_mib: 7100}}]}}}));
     const run = start('session', '--state', s.state, '--plan', config);
     const [, , , ms, to, back] = (await run.line('moenet_offer,')).split(',').map(parseFloat);
     console.log('  ' + ms + ' ms, ' + to + ' Mbit/s to the worker, ' + back + ' back');
@@ -819,7 +844,7 @@ const cases = {
     const keep = ip => hold && connect({port: s.port, host, localAddress: ip}).on('error', () => {}).on('close', () => setTimeout(keep, 20, ip));
     for (let i = 0; i < 64; i++) keep('127.0.4.' + (1 + i % 16));
     await delay(500);
-    await assert.rejects(dial(s, 'moenet-tunnel/2', {...loginOptions(member(worker)), localAddress: '127.0.5.1'}));
+    await assert.rejects(dial(s, 'moenet-tunnel/3', {...loginOptions(member(worker)), localAddress: '127.0.5.1'}));
     w = work(worker, e);
     await w.line('moenet_connected,', 3000);
     hold = false;
@@ -834,7 +859,7 @@ const cases = {
     assert.equal((await s.list()).enrolmentSeconds, 0);
     await refused(joining(s, folder('worker')), /first has to run `moenet-net enrol`/);
     await assert.rejects(dial(s, 'moenet-enrol/2'));
-    await assert.rejects(dial(s, 'moenet-enrol/2', {ALPNProtocols: ['moenet-tunnel/2', 'moenet-enrol/2']}));
+    await assert.rejects(dial(s, 'moenet-enrol/2', {ALPNProtocols: ['moenet-tunnel/3', 'moenet-enrol/2']}));
     await run('enrol', '--state', s.state, '--minutes', '1');
     assert.ok((await s.list()).enrolmentSeconds > 50);
     // Strangers' lines can't hide a real request.
@@ -912,7 +937,7 @@ const cases = {
     let from = 0;
     for (const data of [Buffer.from([255, 255, 255, 255]), Buffer.from([0, 0, 48, 1]), Buffer.alloc(4), frame('{}'),
       frame({request: {}, signature: ''}), frame('['.repeat(8000)), randomBytes(500)])
-      for (const alpn of ['moenet-enrol/2', 'moenet-tunnel/2']) {
+      for (const alpn of ['moenet-enrol/2', 'moenet-tunnel/3']) {
         const t = await dial(s, alpn, {localAddress: '127.0.2.' + ++from});
         t.send(data);
         await t.closed();
