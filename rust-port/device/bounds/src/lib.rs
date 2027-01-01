@@ -15,7 +15,7 @@ pub mod memory;
 /// Without the numbers that the compiler counts through the whole module.
 fn plain(mut text: &str) -> String {
     let mut out = String::new();
-    let names = ["$L__BB", "__local_depot", "anon_$_"];
+    let names = ["$L__BB", "__local_depot", "callseq ", "anon_$_"];
     while let Some((at, name)) = names.iter().filter_map(|n| Some((text.find(n)?, *n))).min() {
         out += &text[..at + name.len()];
         text = &text[at + name.len()..];
