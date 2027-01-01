@@ -52,7 +52,7 @@ fn intel_picks_the_same_keys() -> Result<()> {
                         1 => [1.0, 0.0, -0.0, 0.5, -1.0][(seed >> 16) as usize % 5],
                         2 => 1.0,
                         // Every finite size and sign, rising with the position.
-                        _ => f32::from_bits((i % held) * 15_000 | (seed & 0x8000_0000)),
+                        _ => f32::from_bits(((i % held) * 15_000) | (seed & 0x8000_0000)),
                     }
                 })
                 .collect();
