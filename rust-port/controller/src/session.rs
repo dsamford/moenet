@@ -589,6 +589,9 @@ async fn engine(
         c = replacement(folder, s, chosen, &broken, doubts) => Some(c),
     };
     let serving = serving.get().is_some();
+    if serving {
+        starts.loads.clear();
+    }
     if !finish(&mut child, stdin, &ask, serving).await? {
         // After a lost worker, and while it loads, an engine often can't end
         // without an error. It has ended, and that is enough here.
@@ -644,6 +647,8 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
         let failing: Vec<&str> = chosen.failing(broken).collect();
         if failing.is_empty() && broken.lock().unwrap().down.is_empty() {
             since = None;
+            (pause, looks) = (LOOK, 0);
+            said.clear();
             continue;
         }
         let blamed: Vec<&str> = chosen.refusing(broken).chain(failing.iter().copied()).collect();
