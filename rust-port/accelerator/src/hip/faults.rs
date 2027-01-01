@@ -616,6 +616,18 @@ fn small_copies_use_the_locked_buffer_and_large_ones_do_not() {
             host.upload(at.wrapping_byte_add(3), &sent).unwrap();
             host.readback(at.wrapping_byte_add(3), &mut back).unwrap();
             assert!(sent == back);
+            if !host.bounce.memory.is_null() {
+                // SAFETY: the stub's live, initialized buffer of this size.
+                let left = unsafe {
+                    std::slice::from_raw_parts(host.bounce.memory.cast::<u8>(), bounce::ROOM)
+                };
+                // The stub fills new memory with 0xaa.
+                let used = n.min(bounce::ROOM);
+                assert!(
+                    left[..used].iter().all(|b| *b == 0),
+                    "{n} bytes left behind"
+                );
+            }
             let locked = host.bounce.memory.addr();
             let made = COPIES.take();
             assert_eq!(made.len(), 2);

@@ -6,6 +6,7 @@
 //! one buffer per opened card that stays locked. MOENET_HIP_COPY=direct
 //! switches it off.
 use super::*;
+use std::sync::atomic::{compiler_fence, Ordering};
 
 /// 16 rows of the widest model fit. Weights are larger and go directly.
 pub(super) const ROOM: usize = 256 << 10;
@@ -77,7 +78,7 @@ impl Host {
         let copied = self.api.check("upload", unsafe {
             (self.api.copy)(to, from.cast(), data.len(), 1)
         });
-        self.put_back(locked, copied)
+        self.put_back(locked, data.len(), copied)
     }
 
     /// A blocking copy from the card. The caller has waited for its work.
@@ -96,12 +97,21 @@ impl Host {
                     .copy_to_nonoverlapping(dst.as_mut_ptr(), dst.len());
             }
         }
-        self.put_back(locked, copied)
+        self.put_back(locked, dst.len(), copied)
     }
 
-    fn put_back(&mut self, locked: Option<Ptr>, copied: Result<()>) -> Result<()> {
+    /// Nothing of a request stays behind in the buffer: the bytes just
+    /// copied are erased before it goes back.
+    fn put_back(&mut self, locked: Option<Ptr>, used: usize, copied: Result<()>) -> Result<()> {
         match (locked, &copied) {
-            (Some(memory), Ok(())) => self.bounce.memory = memory,
+            (Some(memory), Ok(())) => {
+                // SAFETY: the copy is complete, so nobody else uses it.
+                // The fence keeps the store, although nobody reads it here.
+                unsafe { memory.cast::<u8>().write_bytes(0, used) };
+                std::hint::black_box(memory);
+                compiler_fence(Ordering::SeqCst);
+                self.bounce.memory = memory;
+            }
             (Some(_), Err(_)) => self.bounce.on = false,
             (None, _) => (),
         }
