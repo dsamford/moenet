@@ -20,7 +20,7 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
     },
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -63,10 +63,61 @@ pub enum Reason {
     Gone,
 }
 
-/// Whether this site's card has passed the self-test.
+/// The engine's two sets of kernels.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "kebab-case")]
-pub enum Tested {
+pub enum Kernels {
+    /// For this card's matrix units.
+    Matrix,
+    /// Portable and slow.
+    Direct,
+}
+
+impl Kernels {
+    /// As the owner named them. The engine's log only tells its own choice.
+    pub fn named(device: &Value) -> Option<Self> {
+        serde_json::from_value(device["path"].clone()).ok()
+    }
+
+    /// From one line of the engine's log.
+    pub fn chosen(line: &str) -> Option<Self> {
+        let word = line.strip_prefix("native_policy,auto,")?.split(',').nth(1)?;
+        serde_json::from_value(json!(word)).ok()
+    }
+}
+
+/// This site's card before the session.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Tested {
+    pub verdict: Verdict,
+    /// The ones that the self-test ran.
+    pub kernels: Option<Kernels>,
+}
+
+impl Tested {
+    pub const UNKNOWN: Self = Self { verdict: Verdict::Unknown, kernels: None };
+    pub const SKIPPED: Self = Self { verdict: Verdict::Skipped, kernels: None };
+
+    /// The owner sees it at once, the others in the report.
+    fn compare(self, now: Option<Kernels>) {
+        if let Some(problem) = self.problem(now).filter(|_| self.verdict == Verdict::Passed) {
+            eprintln!("moenet_warning,{problem}");
+        }
+    }
+
+    fn problem(self, now: Option<Kernels>) -> Option<&'static str> {
+        match (self.verdict, self.kernels == now && now.is_some()) {
+            (Verdict::Skipped, _) => Some("the owner switched the card's self-test off"),
+            (Verdict::Passed, false) => Some("the session's kernels aren't known to be the tested ones"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum Verdict {
     Passed,
     /// The owner switched the test off.
     Skipped,
@@ -82,6 +133,8 @@ pub struct Part {
     pub end: u32,
     pub product: String,
     pub tested: Tested,
+    /// The ones in this session.
+    pub kernels: Option<Kernels>,
     /// Seconds since 1970, by this site's clock.
     pub started_s: u64,
     pub ended_s: u64,
@@ -172,6 +225,7 @@ pub struct Stream {
 pub struct Own {
     pub product: String,
     pub tested: Tested,
+    pub kernels: Option<Kernels>,
     pub context: u32,
     pub started_s: u64,
     pub ended_s: u64,
@@ -216,6 +270,7 @@ pub fn check_session(s: &str) -> Result<()> {
     crypto::parse_code(s).map(drop).map_err(|_| "invalid session number".into())
 }
 
+/// Seconds since 1970.
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -244,8 +299,11 @@ impl Part {
             if peak > 0 {
                 self.peak_bytes = self.peak_bytes.max(Some(peak));
             }
+        } else if let Some(k) = Kernels::chosen(line) {
+            self.kernels = Some(k);
         } else if let Some([ns]) = numbers(line, "admission_and_load_ns,") {
             self.load_us = Some(ns / 1000);
+            self.tested.compare(self.kernels);
         } else if let Some(bytes) = line.strip_prefix("prefill_window,").and_then(|l| l.split_once(",device_bytes,")) {
             self.device_bytes = numbers(bytes.1, "").map(|[b]| b).or(self.device_bytes);
         }
@@ -282,6 +340,9 @@ impl Own {
         let t = &mut self.totals;
         if line.starts_with("serving,") {
             self.ranges.iter_mut().for_each(|r| r.links = r.links.max(1));
+            self.tested.compare(self.kernels);
+        } else if let Some(k) = Kernels::chosen(line) {
+            self.kernels = Some(k);
         } else if let Some([prompt, reused, output, prompt_ms, output_ms]) = numbers(line, "answer,") {
             let word = line.split(',').nth(6).unwrap_or_default();
             let Ok(finish) = serde_json::from_value(json!(word)) else { return };
@@ -542,7 +603,10 @@ pub async fn collect(desk: Rc<Desk>, state: PathBuf) {
         sleep(Duration::from_millis(500)).await;
         let all = desk.reports.borrow_mut().finish();
         for (report, note, workers) in all {
-            match folder(&state).and_then(|dir| keep(&dir, &report)) {
+            // This thread also relays sessions, so the disk works elsewhere.
+            let state = state.clone();
+            let saved = tokio::task::spawn_blocking(move || folder(&state).and_then(|dir| keep(&dir, &report))).await;
+            match saved.map_err(crate::Error::from).and_then(|r| r) {
                 Ok(f) => eprintln!("moenet_report,{}", f.display()),
                 Err(e) => eprintln!("moenet_report,failed,{e}"),
             }
@@ -559,7 +623,7 @@ pub async fn collect(desk: Rc<Desk>, state: PathBuf) {
 /// The coordinator's numbers at the start of a session.
 pub fn own(product: &str, tested: Tested, context: u32, ranges: Vec<Range>) -> Own {
     Own {
-        product: product.into(), tested, context, started_s: now(), ended_s: now(), reason: Reason::Running,
+        product: product.into(), tested, kernels: None, context, started_s: now(), ended_s: now(), reason: Reason::Running,
         totals: Totals::default(), ranges, answers: vec![],
     }
 }
@@ -639,7 +703,7 @@ pub async fn wait(folder: &Path, session: &str) {
 /// A new part.
 pub fn part((first, end): (u32, u32), product: &str, tested: Tested) -> Part {
     Part {
-        first, end, product: product.into(), tested, started_s: now(), ended_s: now(), reason: Reason::Running, links: 0,
+        first, end, product: product.into(), tested, kernels: None, started_s: now(), ended_s: now(), reason: Reason::Running, links: 0,
         sent_bytes: 0, received_bytes: 0, load_us: None, device_bytes: None, peak_bytes: None, frames: None, rows: None,
         gpu_us: None,
     }
@@ -665,13 +729,15 @@ pub struct Outbox {
     /// One change on disk at a time.
     disk: Mutex<()>,
     new: Notify,
+    /// Of this worker's card.
+    pub tested: OnceLock<crate::selftest::Results>,
     /// A report is being checked. Others are dropped meanwhile.
     busy: AtomicBool,
 }
 
 impl Outbox {
     pub fn new(state: PathBuf) -> Self {
-        Self { state, disk: Mutex::default(), new: Notify::new(), busy: AtomicBool::new(false) }
+        Self { state, disk: Mutex::default(), new: Notify::new(), tested: OnceLock::new(), busy: AtomicBool::new(false) }
     }
 
     /// A connection starts to carry this session. Without a number it has a
@@ -848,7 +914,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
 
 // For the owner.
 
-fn word(value: &impl Serialize) -> String {
+pub fn word(value: &impl Serialize) -> String {
     json!(value).as_str().unwrap_or_default().replace(['-', '_'], " ")
 }
 
@@ -880,8 +946,11 @@ impl std::fmt::Display for Part {
         if let (Some(n), Some(rows), Some(us)) = (self.frames, self.rows, self.gpu_us) {
             write!(f, "\n    {n} batches, {rows} rows, card busy for {:.1} s", us as f64 / 1e6)?;
         }
-        if self.tested == Tested::Skipped {
-            write!(f, "\n    WARNING: the owner switched the card's self-test off")?;
+        if let Some(k) = self.kernels {
+            write!(f, "\n    kernels: {}", word(&k))?;
+        }
+        if let Some(problem) = self.tested.problem(self.kernels) {
+            write!(f, "\n    WARNING: {problem}")?;
         }
         Ok(())
     }
@@ -897,9 +966,9 @@ impl std::fmt::Display for Report {
         if t.rounds > 0 {
             writeln!(f, "Drafts: {} rounds, {} of {} guesses accepted", t.rounds, t.accepted, t.guesses)?;
         }
-        writeln!(f, "Coordinator: {}", c.product)?;
-        if c.tested == Tested::Skipped {
-            writeln!(f, "    WARNING: the owner switched the card's self-test off")?;
+        writeln!(f, "Coordinator: {}{}", c.product, c.kernels.map_or(String::new(), |k| format!("\n    kernels: {}", word(&k))))?;
+        if let Some(problem) = c.tested.problem(c.kernels) {
+            writeln!(f, "    WARNING: {problem}")?;
         }
         for (i, (w, r)) in self.workers.iter().zip(&c.ranges).enumerate() {
             match w {

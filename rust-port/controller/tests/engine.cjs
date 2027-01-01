@@ -40,6 +40,11 @@ function reader(stream) {
   };
 }
 
+/** Like the real one, which takes the slow kernels if nobody asks. */
+function kernels(device) {
+  if (device.path === 'auto') console.error('native_policy,auto,test,matrix');
+}
+
 async function prefill(file) {
   const a = json(file);
   if (a.mode) return require('./mock.cjs');
@@ -55,6 +60,7 @@ async function prefill(file) {
   process.stdout.write(Buffer.concat([words(0x33474452, count(first, end), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
     words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0), Buffer.from(a.dflash2_target_sha256, 'hex'),
     words(OFFER, a.tile_rows, a.states_mib === 64 ? 4 : 64, a.chats_mib === 0 ? 0 : 1024)]));
+  kernels(device);
   console.error('admission_and_load_ns,5000000');
   const read = reader(process.stdin);
   let last = 0, batches = 0, all = 0, resets = 0, tiles = 0, left = 0, state = EMPTY, last_row = 0, loaded;
@@ -139,6 +145,7 @@ async function serve(file) {
   };
   if (!await open()) return fail('no worker');
   served = true;
+  kernels(config.plan.stages[0].device ?? {});
   console.error('serving,' + config.listen);
   const control = (l, op, slot, value) => l.p.stdin.write(words(CONTROL, ++l.seq, op | slot << 8, value));
   /** Rows of text `text`, in frames that are all on their way together. */

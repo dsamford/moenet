@@ -64,6 +64,7 @@ pub fn shape(sites: usize, ranges: usize, requests: usize) -> (ok: bool)
 }
 
 /// The place of a worker in its session. None for everybody else.
+#[allow(clippy::ptr_arg)] // Verus knows Vec
 pub fn place(workers: &Vec<u128>, code: u128) -> (at: Option<usize>)
     ensures match at {
         Some(i) => i < workers@.len() && workers@[i as int] == code,
@@ -83,6 +84,7 @@ pub fn place(workers: &Vec<u128>, code: u128) -> (at: Option<usize>)
 
 /// Which remembered session makes room for a new one: none while there is
 /// room, otherwise a finished one. Err if all are still open.
+#[allow(clippy::ptr_arg)]
 pub fn room(finished: &Vec<bool>) -> (r: Result<Option<usize>, ()>)
     ensures match r {
         Ok(None) => finished@.len() < OPEN,

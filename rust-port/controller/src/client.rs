@@ -9,6 +9,7 @@ use crate::{
     offer::{Allowed, Assignment},
     report::{self, Counted, Outbox, Part, Reason, Running, Shared, Tested},
     rules::{pause, Digest},
+    selftest,
     server::{collect, message, ticker},
     state::{self, Credentials, Enrolment, Lock},
     tls,
@@ -207,6 +208,11 @@ async fn sessions(w: &Work, notes: &mut Option<Notes>, mut stop: watch::Receiver
     if upgrade && older.is_none() {
         return Err("enrol this worker first with `join`".into());
     }
+    let tested = match &w.plan {
+        Plan::Offer(a) => selftest::all(&w.state, a, stop.clone()).await?,
+        Plan::Fixed(..) => Some(vec![]),
+    };
+    let Some(tested) = tested else { return Ok(()) };
     let mut failures = 0;
     loop {
         if *stop.borrow() {
@@ -236,6 +242,7 @@ async fn sessions(w: &Work, notes: &mut Option<Notes>, mut stop: watch::Receiver
             Some(n) => n,
             None => notes.insert(modules::worker(w.state.clone(), e.server.clone(), pin)?),
         };
+        let _ = notes.here.reports.tested.set(tested.clone());
         let mut welcome = false;
         let c = Credentials::load(&w.state)?;
         match crypto::days_left(&c.cert_der)? {
@@ -374,11 +381,14 @@ fn begin(w: &Work, asked: Option<&Assignment>, here: &Outbox) -> (Option<Running
     };
     let blocks = asked.map_or((0, 0), |a| (a.first as u32, a.end as u32));
     let session = asked.and_then(|a| a.session.as_deref());
-    match here.begin(session, blocks, product, Tested::Unknown) {
+    let path = asked.map_or("", |a| a.path.as_str());
+    let all = here.tested.get().map_or(&[][..], Vec::as_slice);
+    let tested = all.iter().find(|(p, _)| p == path).map_or(Tested::UNKNOWN, |(_, t)| *t);
+    match here.begin(session, blocks, product, tested) {
         Ok(r) => (Some(r.clone()), r.part),
         Err(e) => {
             eprintln!("moenet_warning,no report: {e}");
-            (None, Shared::new(report::part(blocks, product, Tested::Unknown).into()))
+            (None, Shared::new(report::part(blocks, product, tested).into()))
         }
     }
 }

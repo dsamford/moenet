@@ -232,6 +232,17 @@ Each start of the coordinator's engine with one plan is a session, and each sess
 - **Without `serve`.** If `serve` itself stops before the end, there is no common report. Each worker keeps its own part, marked `incomplete`, for at most seven days and eight sessions. A fixed plan (`work --plan`) never has more than this part.
 - **Trust.** Only the workers of a session can add to its report, each only its own blocks. They can write wrong numbers about themselves. A worker refuses a report that changes its own part, and reports of sessions in which it had no part. Sums stop at 2^53 - 1. Verus proves that, and that a full report fits into one note as long as its parts keep the sizes that a test measures (`report_bounds.rs`).
 
+## Test before the first use
+
+`work --offer` and `session` test their card before they connect, once for each combination of engine file, model file, card and driver. The engine computes a block of each kind of the owner's own model from made-up inputs, and the reference in Rust does the same on the CPU. If the results differ too much, the card isn't used. `moenet-net selftest --state DIR --offer OFFER.json` runs the same test alone.
+
+- **What it computes.** The file's first routed block with attention and its first with a recurrent mixer, each alone, in batches of 16, 1, 128 and 4 rows. A worker with a single layer file tests only that kind of mixer. The engine also repeats every batch, and its last rows once more after taking them back, which must give the same bits.
+- **Which kernels.** The same as in a session: every kind that a worker's owner allows in `paths`, each with its own test, and the coordinator's `path`. The report shows for each site which ones ran in the test and in the session (`matrix` for the card's matrix units, `direct` for the portable, slow ones). It warns if they differ or if the engine didn't say.
+- **When it fails.** A row may differ by at most 3% of the change that the block makes, and the middle row by 0.8%. That is 3.5 and 2 times what the reference itself shows after a change in the last bit of its input. Missing rows, values that aren't numbers and every error of the engine fail too. Nothing is kept then, and the next start tests again.
+- **What is kept.** A pass, in `enrolment-2/selftests`. Another engine or model file, card, slot, driver, system version or `MOENET_` setting needs a new test.
+- **What it can't find.** Errors that only appear in contexts above 132 rows, among them the choice of keys by attention above 2,048 rows. Errors in other blocks, in the coordinator's embedding, output matrix and draft model, or when the card is hot or full. Differences below the limits.
+- **Without it.** Only the owner can switch it off, with `"skip_selftest": true` in the offer or the session file, also after a failure. The program says so when it refuses a card. The report then shows a warning. A fixed plan (`work --plan`) has no test, and its part says `unknown`.
+
 ## Limits
 
 - 16 requests may wait, 2 per address or IPv6 /48, and 256 workers may be members, revoked ones included. While enrolment is open, 8 strange addresses can take all places for requests. Close it, or open it for a short time only.
