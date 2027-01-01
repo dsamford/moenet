@@ -188,6 +188,12 @@ impl Chats {
     pub(super) fn clear(&mut self) {
         self.places.fill_with(|| None);
     }
+    /// The places in use, which every worker knows too.
+    pub(super) fn waiting(&self) -> Vec<u32> {
+        let all = self.places.iter().enumerate();
+        all.filter_map(|(i, l)| l.as_ref().map(|_| i as u32))
+            .collect()
+    }
     /// Waiting chats, and the host bytes of all copies.
     pub(super) fn held(&self, active: &Line) -> (usize, usize) {
         (self.places.iter().flatten().count(), self.size(active).1)
@@ -527,6 +533,51 @@ mod tests {
             end = Some(size as u32);
         }
         assert!(loads > 10, "{loads}");
+    }
+
+    #[test]
+    fn a_worker_that_stayed_forgets_what_the_coordinator_forgot() {
+        let mut s = Service::new(1 << 20);
+        s.cards.most = 10;
+        let worker = || Parked {
+            chunks: 10,
+            ..Parked::default()
+        };
+        let (mut stays, mut other, mut cards) = (worker(), worker(), fake(0));
+        for round in 0..60u32 {
+            // One of them comes back new: after an answer, or while the newest
+            // chat was only partly copied.
+            if round % 20 >= 18 {
+                for chat in s.chats.waiting() {
+                    stays.forget(chat);
+                }
+                assert!(stays.chats.is_empty());
+                s.line = Line::new(1000);
+                s.chats.clear();
+                other = worker();
+            }
+            let size = 700 + (round as usize * 977) % 3000;
+            let pos = s.ask(&text(round * 5 % 4, size), size / 2, None);
+            for copies in [false, true] {
+                if copies {
+                    s.chats.store(&mut s.line, &mut s.cards).unwrap();
+                }
+                for (op, chat, rows) in std::mem::take(&mut s.cards.log) {
+                    for w in [&mut stays, &mut other] {
+                        match op {
+                            'k' => w.keep(chat as u32, rows, &mut cards).unwrap(),
+                            'l' => w.load(chat as u32, rows, &mut cards).unwrap(),
+                            _ => w.forget(chat as u32),
+                        }
+                    }
+                }
+                if !copies {
+                    // The frames of the answer.
+                    stays.active.cut(pos);
+                    other.active.cut(pos);
+                }
+            }
+        }
     }
 
     #[test]

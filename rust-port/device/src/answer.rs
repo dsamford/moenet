@@ -578,7 +578,11 @@ impl Loaded {
         // Nothing counts as known while tiles run. An early return or an
         // unwinding panic leaves the empty line.
         let mut line = self.line.take();
-        let Some(new) = self.links.ready(&mut self.stages, || sink.cancelled())? else {
+        let waiting = self.chats.waiting();
+        let links = self
+            .links
+            .ready(&mut self.stages, &waiting, || sink.cancelled());
+        let Some(new) = links? else {
             return Ok(Answer {
                 tokens: vec![],
                 stop: Stop::Cancelled,

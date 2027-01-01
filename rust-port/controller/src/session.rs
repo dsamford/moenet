@@ -60,7 +60,9 @@ const STABLE: Duration = Duration::from_secs(60);
 const AWAY: Duration = Duration::from_secs(30);
 const LOOK: Duration = Duration::from_secs(5);
 /// A worker whose part failed twice in this time isn't chosen again, if the
-/// others can hold all layers.
+/// others can hold all layers. The same counts for one that was lost `LOSSES`
+/// times, even if it came back each time.
+const LOSSES: usize = 3;
 const DOUBT: Duration = Duration::from_secs(10 * 60);
 
 impl Session {
@@ -188,8 +190,25 @@ impl Chosen {
     /// The workers whose own links couldn't be opened again. Others may have
     /// lost theirs once at the same time, which says nothing about them.
     fn refusing<'a>(&'a self, broken: &Broken) -> impl Iterator<Item = &'a str> {
-        let broken: Vec<u32> = broken.lock().unwrap().iter().filter(|(_, n)| **n > 1).map(|(first, _)| *first).collect();
-        let of = self.ranges.iter().filter(move |r| broken.contains(&(r.first as u32)));
+        let broken: Vec<u32> = broken.lock().unwrap().down.iter().filter(|(_, n)| **n > 1).map(|(first, _)| *first).collect();
+        self.workers(broken)
+    }
+
+    /// The workers that were lost again and again.
+    fn failing<'a>(&'a self, broken: &Broken) -> impl Iterator<Item = &'a str> {
+        let often: Vec<u32> = {
+            let mut b = broken.lock().unwrap();
+            b.lost.retain(|_, of| {
+                of.retain(|t| t.elapsed() < DOUBT);
+                !of.is_empty()
+            });
+            b.lost.iter().filter(|(_, of)| of.len() >= LOSSES).map(|(first, _)| *first).collect()
+        };
+        self.workers(often)
+    }
+
+    fn workers(&self, firsts: Vec<u32>) -> impl Iterator<Item = &str> {
+        let of = self.ranges.iter().filter(move |r| firsts.contains(&(r.first as u32)));
         of.map(|r| self.all[r.worker].id.as_str())
     }
 }
@@ -441,12 +460,34 @@ async fn once(
     Ok(next)
 }
 
-/// The ranges whose links are down, by their first block. The number counts
-/// the engine's messages about it since the link last worked.
-type Broken = Mutex<BTreeMap<u32, u32>>;
+/// What the engine said about its links, by the first block of their range.
+type Broken = Mutex<Troubles>;
 
-/// Ends only with another chain, for a worker that was lost and stays away or
-/// refuses its part now. Until then the engine keeps its layers, and uses the
+#[derive(Default)]
+struct Troubles {
+    /// The links that are down. The number counts the messages about it since
+    /// the link last worked.
+    down: BTreeMap<u32, u32>,
+    /// When links that had worked were lost.
+    lost: BTreeMap<u32, Vec<Instant>>,
+}
+
+impl Troubles {
+    fn lost(&mut self, first: u32) {
+        let n = self.down.entry(first).or_default();
+        *n += 1;
+        if *n == 1 {
+            self.lost.entry(first).or_default().push(Instant::now());
+        }
+    }
+
+    fn back(&mut self, first: u32) {
+        self.down.remove(&first);
+    }
+}
+
+/// Ends only with another chain, for a worker that was lost and stays away,
+/// refuses its part now, or was lost again and again. Until then the engine keeps its layers, and uses the
 /// old links again once it can.
 async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broken, doubts: &Doubts) -> Chosen {
     let mut since = None;
@@ -456,15 +497,18 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
         // The engine opens links only for a request. So the first message
         // says that a link ended. Another one says that for 30 s it couldn't
         // open it again, whether the worker is connected or not.
-        if broken.lock().unwrap().is_empty() {
+        // A worker that always comes back and fails again is connected most of
+        // the time, so its losses are counted too.
+        let failing: Vec<&str> = chosen.failing(broken).collect();
+        if failing.is_empty() && broken.lock().unwrap().down.is_empty() {
             since = None;
             continue;
         }
-        let refusing: Vec<&str> = chosen.refusing(broken).collect();
+        let blamed: Vec<&str> = chosen.refusing(broken).chain(failing).collect();
         match all_here(folder, chosen).await {
-            Ok(true) if !refusing.is_empty() => {
+            Ok(true) if !blamed.is_empty() => {
                 since = None;
-                refusing.iter().filter(|id| !doubts.about(id)).for_each(|id| doubts.add(id, 2));
+                blamed.iter().filter(|id| !doubts.about(id)).for_each(|id| doubts.add(id, 2));
             }
             Ok(true) => {
                 since = None;
@@ -490,7 +534,9 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             }
         }
         since = None;
-        broken.lock().unwrap().values_mut().for_each(|n| *n = 1);
+        let mut b = broken.lock().unwrap();
+        b.down.values_mut().for_each(|n| *n = 1);
+        b.lost.clear();
     }
 }
 
@@ -529,7 +575,7 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
     let plan = choose(true).or_else(|_| choose(false))?;
     for c in all.iter().filter(|c| doubts.about(&c.id)) {
         let used = plan.ranges.iter().any(|r| all[r.worker].id == c.id);
-        eprintln!("moenet_doubt,{},its part failed twice,{}", c.id, if used { "used" } else { "left out" });
+        eprintln!("moenet_doubt,{},its part failed repeatedly,{}", c.id, if used { "used" } else { "left out" });
     }
     for r in &plan.ranges {
         eprintln!("moenet_range,{},{},{}", all[r.worker].id, r.first, r.end);
@@ -572,9 +618,9 @@ async fn follow(
         }
         let first = |s: &str| s.split(',').next().and_then(|n| n.trim_end().parse().ok());
         if let Some(first) = text.strip_prefix("remote_lost,").and_then(first) {
-            *broken.lock().unwrap().entry(first).or_default() += 1;
+            broken.lock().unwrap().lost(first);
         } else if let Some(first) = text.strip_prefix("remote_back,").and_then(first) {
-            broken.lock().unwrap().remove(&first);
+            broken.lock().unwrap().back(first);
         } else if let Some(id) = text.strip_prefix(link::PART).and_then(|t| t.split(',').next()) {
             // The engine ends after the first one, and that breaks the others.
             failed.lock().unwrap().get_or_insert_with(|| id.into());
@@ -605,8 +651,27 @@ fn only_a_range_that_failed_twice_counts() {
     let ranges = vec![plan::Range { worker: 1, first: 3, end: 17 }, plan::Range { worker: 0, first: 17, end: 38 }];
     let chosen = Chosen { all: vec![worker("a"), worker("b")], ranges };
     for (counts, want) in [(vec![], vec![]), (vec![(3, 1), (17, 1)], vec![]), (vec![(3, 1), (17, 2)], vec!["a"]), (vec![(3, 3), (17, 2)], vec!["b", "a"])] {
-        let broken = Mutex::new(counts.into_iter().collect());
+        let broken = Mutex::new(Troubles { down: counts.into_iter().collect(), ..Default::default() });
         assert_eq!(chosen.refusing(&broken).collect::<Vec<_>>(), want);
+    }
+    // One that came back each time. Repeated messages about one loss, and
+    // losses long ago, don't count.
+    let broken = Broken::default();
+    let lose = |first, times| {
+        for _ in 0..times {
+            broken.lock().unwrap().lost(first);
+            broken.lock().unwrap().lost(first);
+            broken.lock().unwrap().back(first);
+        }
+    };
+    lose(3, 2);
+    lose(17, 2);
+    assert_eq!(chosen.failing(&broken).count(), 0);
+    lose(17, 1);
+    assert_eq!(chosen.failing(&broken).collect::<Vec<_>>(), ["a"]);
+    if let Some(old) = Instant::now().checked_sub(DOUBT) {
+        broken.lock().unwrap().lost.get_mut(&17).unwrap()[0] = old;
+        assert_eq!(chosen.failing(&broken).count(), 0);
     }
 }
 

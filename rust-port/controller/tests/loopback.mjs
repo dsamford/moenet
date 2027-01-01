@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createCipheriv, createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, X509Certificate} from 'node:crypto';
-import {copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync} from 'node:fs';
 import {connect, createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {Duplex} from 'node:stream';
@@ -387,6 +387,44 @@ const cases = {
     for (const secret of [m.secret, json(own(s.state, 'workers', id + '.json')).request.public_key]) assert.ok(!s.log.join().includes(secret));
   },
 
+  async 'a revocation in the older program also ends connections for notes'() {
+    let s = await serve(folder('server'));
+    const workers = [folder('worker'), folder('worker')], ids = [], codes = [], records = [];
+    for (const w of workers) ids.push(await enrol(s, w));
+    await s.stop();
+    for (const id of ids) {
+      // As if it had moved here from the older program.
+      const key = generateKeyPairSync('ec', {namedCurve: 'P-256'}).publicKey.export({type: 'spki', format: 'der'});
+      const text = sha(key), file = own(s.state, 'workers', id + '.json');
+      codes.push(text.slice(0, 16));
+      records.push({request: {publicKey: key.toString('base64'), hostname: 'older', linuxDevices: []}, revoked: true});
+      writeFileSync(file, JSON.stringify({...json(file), upgraded: {from: 'P-256', code: codes.at(-1), key: text, on: '2027-01-01'}}));
+    }
+    const revoke = i => {
+      mkdirSync(join(s.state, 'workers'), {recursive: true, mode: 0o700});
+      writeFileSync(join(s.state, 'workers', codes[i] + '.json'), JSON.stringify(records[i]), {mode: 0o600});
+    };
+    s = await serve(s.state);
+    const open = async i => {
+      const m = member(workers[i]), t = await dial(s, 'moenet-tunnel/3', loginOptions(m));
+      t.send({proof: loginProof(t, m), purpose: 'notes'});
+      return {...t, welcome: await t.next()};
+    };
+    const quiet = await open(0);
+    assert.equal(quiet.welcome.accepted, true);
+    revoke(1);
+    assert.deepEqual((await open(1)).welcome, {accepted: false, reason: 'unknown'});
+    assert.match(s.log.join('\n'), new RegExp('moenet_revoked,' + codes[1] + ' in the older enrolment'));
+    // This one only listens. The coordinator looks once a minute.
+    revoke(0);
+    const beat = setInterval(() => quiet.c.write(Buffer.alloc(4)), 5000);
+    await s.line('moenet_revoked,' + codes[0] + ' in the older enrolment', 70_000);
+    await quiet.closed();
+    clearInterval(beat);
+    assert.deepEqual((await s.list()).workers, []);
+    await s.stop();
+  },
+
   async 'no side accepts older algorithms'() {
     const s = await serve(folder('server')), worker = folder('worker');
     await enrol(s, worker);
@@ -548,7 +586,7 @@ const cases = {
     const model = join(root, 'model.gguf');
     writeFileSync(model, 'not a model');
     const target = sha('the model');
-    const cards = {session: 1, cards: [0, 1, 2].map(i => ({backend: 'hip', product: 'Test card', pci: '0000:0' + i + ':00.0', free: 32 * GiB}))};
+    const cards = {session: 2, cards: [0, 1, 2].map(i => ({backend: 'hip', product: 'Test card', pci: '0000:0' + i + ':00.0', free: 32 * GiB}))};
     const set = () => writeFileSync(join(root, 'cards.json'), JSON.stringify(cards));
     set();
     const allow = (index, change = {}) => {
@@ -598,7 +636,11 @@ const cases = {
     let r = await run.done;
     assert.equal(r.code, 0, r.log);
     await until(() => events().filter(e => e.end).length === 2, 'orderly end');
-    for (const {end} of events().filter(e => e.end)) assert.deepEqual([end.batches, end.resets], [24, 3]);
+    for (const {end} of events().filter(e => e.end)) {
+      // 24 batches of three answers. Two chats: tiles of 512 and 16 rows each, then three short answers.
+      assert.deepEqual([end.batches, end.resets, end.tiles], [24 + 2 * 33 + 3, 5, 4]);
+      assert.deepEqual(end.controls, {1: 4, 2: 5, 3: 3, 4: 2, 5: 5, 6: 3, 7: 2});
+    }
 
     // With a DFlash2 file and no strategy, both sides know that it needs the
     // states inside of the ranges.
@@ -748,9 +790,28 @@ const cases = {
     await run.line('moenet_serving,');
     const tried = events().slice(others).filter(e => e.start?.stage.device.index === 2);
     assert.ok(tried.length >= 2 && tried.every(({start: a}) => a.states_mib === 64 && a.chats_mib === 0 && a.tile_rows === 512));
-    assert.match(run.log.join('\n'), new RegExp('moenet_doubt,' + ids[2] + ',its part failed twice,left out'));
+    assert.match(run.log.join('\n'), new RegExp('moenet_doubt,' + ids[2] + ',its part failed repeatedly,left out'));
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
+    // Its engine starts now, but fails during every second answer. It comes
+    // back each time, and after three losses others take its layers.
+    delete cards.broken;
+    cards.flaky = 2;
+    set();
+    for (const id of ids) await ready(s, id);
+    const first = ({log}) => log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).some(l => l.includes(ids[2]));
+    run = plan({required: []});
+    await run.line('moenet_serving,');
+    assert.ok(first(run), 'the fast worker takes part');
+    await run.line('moenet_session,changed', 120_000);
+    await run.line('answered,3');
+    assert.match(run.log.join('\n'), new RegExp('moenet_doubt,' + ids[2] + ',its part failed repeatedly,left out'));
+    assert.ok(run.log.filter(l => l.startsWith('remote_back,')).length >= 2);
+    run.kill('SIGTERM');
+    assert.equal((await run.done).code, 0);
+    delete cards.flaky;
+    cards.broken = 2;
+    set();
     // If it has to take part, the reason names it.
     const named = await plan({required: [ids[2]]}).done;
     assert.equal(named.code, 1);

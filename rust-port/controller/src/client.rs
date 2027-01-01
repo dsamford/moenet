@@ -189,6 +189,9 @@ pub enum Plan {
 pub async fn work(w: Work, stop: watch::Receiver<bool>) -> Result<()> {
     check_files(&w.plan).await?;
     let _lock = Lock::take(&w.state)?;
+    if let Plan::Offer(a) = &w.plan {
+        eprintln!("moenet_host_memory,up to {} MiB", a.memory());
+    }
     let mut notes = None;
     let result = sessions(&w, &mut notes, stop).await;
     if let Some(n) = notes {
