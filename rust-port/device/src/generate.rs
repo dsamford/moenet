@@ -291,13 +291,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
                         batch: Option<&CoordinatorBatch>|
      -> Result<Vec<f32>> {
         for (&id, row) in tokens.iter().zip(x.chunks_exact_mut(stride)) {
-            for (v, dst) in embedding
-                .row(0, id as usize)?
-                .iter()
-                .zip(row.chunks_exact_mut(cfg.streams))
-            {
-                dst.fill(*v);
-            }
+            spread(&embedding.row(0, id as usize)?, row);
         }
         let input = &x[..stride * tokens.len()];
         match batch {
@@ -353,13 +347,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
             fed += chunk.len();
             input.resize(stride * chunk.len(), 0.);
             for (&id, row) in chunk.iter().zip(input.chunks_exact_mut(stride)) {
-                for (v, dst) in embedding
-                    .row(0, id as usize)?
-                    .iter()
-                    .zip(row.chunks_exact_mut(cfg.streams))
-                {
-                    dst.fill(*v);
-                }
+                spread(&embedding.row(0, id as usize)?, row);
             }
             Ok(Some((at, input)))
         };
@@ -600,4 +588,18 @@ fn prefix_audit_requires_the_exact_token_count_and_all_scores() -> Result<()> {
     scores[(VOCAB - 1) * 4..].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(greedy(&scores).is_err());
     Ok(())
+}
+/// Write an embedding to every stream of its residual row. The fixed width
+/// for three streams lets the compiler copy whole vectors.
+fn spread(row: &[f32], out: &mut [f32]) {
+    let streams = out.len() / row.len();
+    if streams == 3 {
+        for (v, dst) in row.iter().zip(out.as_chunks_mut::<3>().0) {
+            *dst = [*v; 3];
+        }
+    } else {
+        for (v, dst) in row.iter().zip(out.chunks_exact_mut(streams)) {
+            dst.fill(*v);
+        }
+    }
 }
