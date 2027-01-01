@@ -97,6 +97,18 @@ pub(crate) fn narrow_grid(k: u32, n: u32, rows: u32) -> Option<u32> {
     groups.checked_mul(THREADS).is_some().then_some(groups)
 }
 
+/// Work items per group of a product with few outputs: eight subgroups that
+/// share the inputs of 16 outputs.
+pub(crate) const FEW_THREADS: u32 = 128;
+
+/// Groups of 16 outputs for one to four rows, or None where memory speed and
+/// not the number of subgroups limits the product. Local memory holds 128
+/// blocks of 32 inputs per row.
+pub(crate) fn few_grid(k: u32, n: u32, rows: u32) -> Option<u32> {
+    let fits = (1024..=4096).contains(&k) && k.is_multiple_of(64);
+    (fits && (1..=1536).contains(&n) && (1..=4).contains(&rows)).then(|| n.div_ceil(16))
+}
+
 /// One subgroup computes 4 outputs for up to eight rows. None leaves the
 /// product to float_project.
 pub(crate) fn float_grid(k: u32, n: u32, rows: u32) -> Option<u32> {
@@ -159,6 +171,32 @@ mod tests {
             assert_eq!(float_grid(k, n, rows), None);
         }
         assert_eq!(expert_grid(48, 1), None);
+    }
+
+    /// Eight parts cover every block once, and their sums fit local memory.
+    #[test]
+    fn few_outputs_share_every_block_once() {
+        for k in (1024..=4096).step_by(64) {
+            assert_eq!(few_grid(k, 72, 4), Some(5));
+            for unit in [32, 64] {
+                let n = k / unit;
+                let parts: Vec<_> = (0..8).map(|i| (n * i / 8, n * (i + 1) / 8)).collect();
+                assert!(parts[0].0 == 0 && parts[7].1 == n);
+                assert!(parts.windows(2).all(|x| x[0].1 == x[1].0));
+            }
+            assert!(k / 32 * 32 <= 4096);
+        }
+        for (k, n, rows) in [
+            (960, 72, 1),
+            (4160, 72, 1),
+            (3040, 72, 1),
+            (3072, 0, 1),
+            (3072, 1537, 1),
+            (3072, 72, 0),
+            (3072, 72, 5),
+        ] {
+            assert_eq!(few_grid(k, n, rows), None);
+        }
     }
 
     #[test]
