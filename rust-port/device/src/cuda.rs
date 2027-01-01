@@ -10,19 +10,19 @@ mod dma_bounds;
 mod peer;
 #[path = "pinned.rs"]
 mod pinned;
+#[path = "cuda/step.rs"]
+pub(crate) mod step;
 #[path = "../../cuda-driver/src/sys.rs"]
 mod sys;
+#[cfg(feature = "bounds")]
+pub(crate) use sys::guard;
 // The executable guards are written in the prover's subset.
 #[allow(clippy::manual_is_multiple_of, clippy::manual_range_contains)]
 #[path = "../../vocab_bounds.rs"]
 pub(crate) mod vocab_bounds;
 
 use libloading::Library;
-use std::{
-    collections::BTreeMap,
-    ffi::CString,
-    ptr::{from_mut, null_mut},
-};
+use std::{collections::BTreeMap, ffi::CString, ptr::null_mut};
 use sys::{Driver, Handle};
 
 type Result<T> = std::result::Result<T, String>;
@@ -187,6 +187,7 @@ pub struct Device {
     tuning: Option<Box<Occupancy>>,
     mixer16: bool,
     peer: Box<peer::Endpoint>,
+    steps: Option<Box<step::Steps>>,
 }
 
 fn arguments(groups: [u32; 3], threads: u32, params: &[u32]) -> Result<[u32; 32]> {
@@ -265,6 +266,7 @@ impl Device {
 
         let api = Driver::get()?;
         let (library, clear) = zero_api()?;
+        let steps = step::Steps::from_env(&library)?.map(Box::new);
         let mut gpu = 0;
         let (mut major, mut minor) = (0, 0);
         let mut sms = 0;
@@ -314,6 +316,7 @@ impl Device {
             tuning: None,
             mixer16: mixer16 && major >= 8,
             peer: Box::new(peer::Endpoint::new(gpu)),
+            steps,
         })
     }
 
@@ -404,6 +407,7 @@ impl Device {
             return Err("invalid CUDA allocation size".into());
         }
         let index = u32::try_from(self.buffers.len()).map_err(|_| "too many CUDA buffers")?;
+        self.submit()?;
         let ptr = self.ctx.run(|api| {
             let mut ptr = 0;
             // SAFETY: the driver supplies the device address. Zero arenas
@@ -435,6 +439,7 @@ impl Device {
         if data.is_empty() {
             return Ok(());
         }
+        self.submit()?;
         self.ctx.run(|api| {
             self.uploads
                 .write(api, &self.library, ptr, data, self.peer.active())
@@ -446,6 +451,7 @@ impl Device {
         if data.is_empty() {
             return Ok(());
         }
+        self.submit()?;
         self.ctx.run(|api| {
             // SAFETY: checked device range and synchronous host download.
             api.check("read", unsafe {
@@ -507,9 +513,9 @@ impl Device {
         let [a, b] = buffers else {
             return Err("expected CUDA arena and weights".into());
         };
-        let mut arena = self.buffer(*a)?.ptr;
-        let mut weights = self.buffer(*b)?.ptr;
-        let mut packed = arguments(groups, threads, params)?;
+        let arena = self.buffer(*a)?.ptr;
+        let weights = self.buffer(*b)?.ptr;
+        let packed = arguments(groups, threads, params)?;
         if matches!(name, "matrix_project" | "matrix_vocab16") {
             let index = match threads {
                 64 => 0,
@@ -530,10 +536,10 @@ impl Device {
         };
         let kernels = &mut self.kernels;
         let module = self.module;
-        self.ctx.run(|api| {
-            let kernel = if let Some(&k) = kernels.get(name) {
-                k
-            } else {
+        let kernel = if let Some(&k) = kernels.get(name) {
+            k
+        } else {
+            self.ctx.run(|api| {
                 let mut k = null_mut();
                 let symbol = CString::new(name).map_err(|_| "invalid CUDA symbol")?;
                 // SAFETY: live module and NUL-terminated kernel name.
@@ -555,56 +561,73 @@ impl Device {
                         groups[0]
                     );
                 }
-                k
-            };
-            let mut args = [
-                from_mut(&mut arena).cast(),
-                from_mut(&mut weights).cast(),
-                from_mut(&mut packed).cast(),
-            ];
-            // SAFETY: every entry in this device image has the same ABI,
-            // two CUdeviceptr values and a by-value 128-byte record. The
-            // driver copies their bytes during dispatch. Buffers remain
-            // live through completion on the context's default stream.
-            api.check(name, unsafe {
-                (api.launch)(
-                    kernel,
-                    groups[0],
-                    groups[1],
-                    groups[2],
-                    threads,
-                    1,
-                    1,
-                    if matches!(
-                        name,
-                        "matrix_project"
-                            | "matrix_project_bf16"
-                            | "matrix_project_sixteen"
-                            | "matrix_pack"
-                            | "matrix_bundle"
-                            | "matrix_bundle_bf16"
-                            | "matrix_bundle16"
-                            | "matrix_bundle_sixteen"
-                            | "matrix_vocab16"
-                            | "matrix_vocab16_bf16"
-                    ) {
-                        0
-                    } else {
-                        4096
-                    },
-                    null_mut(),
-                    args.as_mut_ptr(),
-                    null_mut(),
-                )
-            })
-        })
+                Ok(k)
+            })?
+        };
+        let shared = if matches!(
+            name,
+            "matrix_project"
+                | "matrix_project_bf16"
+                | "matrix_project_sixteen"
+                | "matrix_pack"
+                | "matrix_bundle"
+                | "matrix_bundle_bf16"
+                | "matrix_bundle16"
+                | "matrix_bundle_sixteen"
+                | "matrix_vocab16"
+                | "matrix_vocab16_bf16"
+        ) {
+            0
+        } else {
+            4096
+        };
+        let call = step::Call {
+            kernel,
+            grid: groups,
+            threads,
+            shared,
+            arena,
+            weights,
+            packed,
+        };
+        if let Some(steps) = &mut self.steps {
+            if steps.mode != step::Mode::Single {
+                steps.push(call);
+                return Ok(());
+            }
+        }
+        self.ctx.run(|api| call.start(api, name))
     }
 
     pub fn report_uploads(&self) {
         self.uploads.report();
     }
 
+    /// Start the collected step before the host touches this device.
+    fn submit(&mut self) -> Result<()> {
+        match &mut self.steps {
+            Some(steps) if steps.pending() => self.ctx.run(|api| steps.submit(api)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Switch between single starts and one graph per step, see `step`.
+    #[cfg(feature = "qualification")]
+    pub(crate) fn set_steps(&mut self, mode: step::Mode) -> Result<()> {
+        self.submit()?;
+        match &mut self.steps {
+            Some(steps) => steps.mode = mode,
+            None => self.steps = Some(Box::new(step::Steps::new(&self.library, mode)?)),
+        }
+        Ok(())
+    }
+    #[cfg(feature = "qualification")]
+    pub(crate) fn host_cost(&mut self) -> [u64; 3] {
+        self.steps.as_mut().map_or([0; 3], |s| s.take_host_cost())
+    }
+
     pub fn finish(&mut self) -> Result<()> {
+        self.submit()?;
         self.ctx.run(|api| {
             // SAFETY: synchronizes only the current private context.
             api.check("finish", unsafe { (api.sync)() })
@@ -638,6 +661,9 @@ impl Occupancy {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        if let Some(steps) = &self.steps {
+            steps.report();
+        }
         let _ = self.ctx.run(|api| {
             self.peer.drain(api)?;
             self.uploads.shutdown(api)

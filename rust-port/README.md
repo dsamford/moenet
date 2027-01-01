@@ -27,6 +27,8 @@ The experimental [Flash border worker](device/src/prefill/edge.rs) accepts launc
 
 **[Fork convergence review](FORK-CONVERGENCE.md)** maps the public adaptive prefill and native worker revisions, Flash borders, coordinator experiments and exactness gates to the Rust implementation.
 
+**[Local service](SERVICE.md)** loads the model once and answers many requests over HTTP on this machine, with streaming and continued conversations.
+
 **[Expert residency and context tests](CONTEXT.md)** covers GPU expert paging, incremental stress runs, the 1M Nano prefill, and separate CUDA graph qualification. See the [engine comparison](MOE-MEMORY.md) and [quality assessment](tests/quality/LONG.md).
 
 **[Multi-GPU execution and native MTP](PEER-DRAFT.md)** covers expert overlap, peer and staged links, Nano and Flash draft inference, target verification and hardware tests. The original results there predate the dedicated GGML arithmetic profile. Keep proposal generation opt-in.

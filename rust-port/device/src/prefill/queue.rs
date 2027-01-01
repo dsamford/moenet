@@ -2,10 +2,10 @@
 //! until the writer has flushed its response, including during a GPU call.
 use super::{
     slots::Slots,
-    wire::{Action, Frame, Reader},
+    wire::{Frame, Input, Reader},
     Settings,
 };
-use crate::lifetime;
+use crate::{lifetime, stage::remote_wire::control::Control};
 use moenet_reference::{
     prefill::{can_append, reply_span},
     Result,
@@ -26,8 +26,12 @@ pub(super) struct Links {
 
 pub(super) enum Extra {
     Border(Vec<u8>),
-    #[cfg(feature = "qualification")]
     Taps(crate::stage::remote_wire::Batch),
+}
+/// Work for the cards, in the order of arrival.
+pub(super) enum Job<'a> {
+    Rows(&'a Frame, &'a [f32]),
+    State(&'a Control),
 }
 type Response = Result<(Vec<f32>, Option<Extra>)>;
 struct Reply {
@@ -40,15 +44,24 @@ struct Reply {
 fn receive(
     mut source: Reader<impl Read>,
     slots: Receiver<Vec<f32>>,
-    tx: SyncSender<Frame>,
+    tx: SyncSender<Input>,
     barrier: Receiver<()>,
 ) -> Result<()> {
-    while let Ok(data) = slots.recv() {
-        let Some(frame) = source.next(data)? else {
-            break;
+    while let Ok(mut data) = slots.recv() {
+        let frame = loop {
+            match source.next(data)? {
+                Some(Input::Frame(frame)) => break frame,
+                Some(Input::Control(c, buffer)) => {
+                    if tx.send(Input::Control(c, Vec::new())).is_err() {
+                        return Ok(());
+                    }
+                    data = buffer;
+                }
+                None => return Ok(()),
+            }
         };
         let wait = !frame.join;
-        if tx.send(frame).is_err() || wait && barrier.recv().is_err() {
+        if tx.send(Input::Frame(frame)).is_err() || wait && barrier.recv().is_err() {
             break;
         }
     }
@@ -59,29 +72,49 @@ fn receive(
 // the first frame of a new group, never an additional read from the pipe.
 fn collect(
     head: Frame,
-    rx: &Receiver<Frame>,
-    pending: &mut Option<Frame>,
+    rx: &Receiver<Input>,
+    pending: &mut Option<Input>,
     s: Settings,
-) -> Vec<Frame> {
+) -> Result<Vec<Frame>> {
     let mut group = vec![head];
     if !group[0].join {
-        return group;
+        return Ok(group);
+    }
+    // The coordinator named the tile. Its other frames follow for certain, and
+    // the reader has checked that they belong together.
+    while let Some(left) = group.last().unwrap().tile {
+        if left == 0 {
+            return Ok(group);
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Input::Frame(next)) => group.push(next),
+            Err(RecvTimeoutError::Timeout) => lifetime::boundary()?,
+            _ => return Err("tile ended early".into()),
+        }
     }
     let mut rows = group[0].rows;
     while rows < s.cap {
-        let Ok(next) = rx.try_recv() else { break };
+        let next = match rx.try_recv() {
+            Ok(Input::Frame(next)) => next,
+            Ok(other) => {
+                *pending = Some(other);
+                break;
+            }
+            Err(_) => break,
+        };
         if !next.join
-            || next.action != Action::Append
+            || next.tile.is_some()
+            || next.action != super::wire::Action::Append
             || group.last().unwrap().seq.checked_add(1) != Some(next.seq)
             || !can_append(group[0].pos, rows, next.pos, next.rows, s.cap, s.capacity)
         {
-            *pending = Some(next);
+            *pending = Some(Input::Frame(next));
             break;
         }
         rows += next.rows;
         group.push(next);
     }
-    group
+    Ok(group)
 }
 
 pub(super) fn write_words(w: &mut impl Write, data: &[f32]) -> std::io::Result<()> {
@@ -137,16 +170,12 @@ fn retire(
                 .write_all(&frame.header)
                 .map_err(|_| "worker header write failed")?;
             if local.is_none() {
-                #[cfg(feature = "qualification")]
                 if let Some(contract) = s.remote {
                     contract.write_residual(&mut output, payload)?;
                 } else {
                     write_words(&mut output, payload).map_err(|_| "worker reply failed")?;
                 }
-                #[cfg(not(feature = "qualification"))]
-                write_words(&mut output, payload).map_err(|_| "worker reply failed")?;
             }
-            #[cfg(feature = "qualification")]
             if let Some(Extra::Taps(batch)) = &extra {
                 batch.send(&mut output, frame.seq, frame.pos, frame.rows)?;
             }
@@ -184,7 +213,7 @@ fn execute(
     s: Settings,
     packed: &mut Vec<f32>,
     finished: Instant,
-    compute: &mut impl FnMut(&Frame, &[f32]) -> Response,
+    compute: &mut impl FnMut(Job) -> Response,
 ) -> Result<Reply> {
     let head = &frames[0];
     let rows = frames.iter().map(|f| f.rows).sum::<u32>();
@@ -200,7 +229,7 @@ fn execute(
         packed
     };
     let called = Instant::now();
-    let (data, extra) = compute(head, input)?;
+    let (data, extra) = compute(Job::Rows(head, input))?;
     if matches!(extra, Some(Extra::Border(_))) && frames.len() != 1 {
         return Err("border frame cannot join".into());
     }
@@ -246,11 +275,31 @@ pub(super) fn run(
     depth: u32,
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
-    mut compute: impl FnMut(Action, u32, &[f32]) -> Result<Vec<f32>>,
+    mut compute: impl FnMut(super::wire::Action, u32, &[f32]) -> Result<Vec<f32>>,
 ) -> Result<()> {
-    serve(s, depth, input, output, Links::default(), |f, x| {
-        Ok((compute(f.action, f.pos, x)?, None))
+    serve(s, depth, input, output, Links::default(), |job| match job {
+        Job::Rows(f, x) => Ok((compute(f.action, f.pos, x)?, None)),
+        Job::State(_) => Err("no states here".into()),
     })
+}
+
+/// What this worker did, printed when it ends, also after an error.
+#[derive(Default)]
+struct Total {
+    frames: u64,
+    rows: u64,
+    busy: Duration,
+}
+impl Drop for Total {
+    fn drop(&mut self) {
+        // The peak of the card's memory isn't known, hence the 0.
+        eprintln!(
+            "segment_total,{},{},{},0",
+            self.frames,
+            self.rows,
+            self.busy.as_micros()
+        );
+    }
 }
 
 pub(super) fn serve(
@@ -259,12 +308,14 @@ pub(super) fn serve(
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
     links: Links,
-    mut compute: impl FnMut(&Frame, &[f32]) -> Response,
+    mut compute: impl FnMut(Job) -> Response,
 ) -> Result<()> {
     let mut source = Reader::new(input, s);
     source.slots = links.slots.clone();
     source.border = links.border;
-    let count = depth as usize;
+    // Room for one whole tile and the start of the next one.
+    let tiles = s.offer.map_or(0, |o| 2 * o.tile.div_ceil(s.tile));
+    let count = depth.max(tiles) as usize;
     let (release, slots) = sync_channel(count);
     for _ in 0..count {
         release.send(Vec::new()).unwrap();
@@ -280,6 +331,7 @@ pub(super) fn serve(
     let writer = thread::Builder::new()
         .spawn(move || retire(output, s, replies, links.slots, release, ack))
         .map_err(|_| "cannot start worker writer")?;
+    let mut total = Total::default();
     let mut pending = None;
     let mut finished = Instant::now();
     let mut packed = Vec::new();
@@ -288,17 +340,28 @@ pub(super) fn serve(
         if writer.is_finished() {
             return Err("worker output stopped".into());
         }
-        let frame = if let Some(f) = pending.take() {
+        let input = if let Some(f) = pending.take() {
             f
         } else {
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(frame) => frame,
+                Ok(input) => input,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         };
-        let frames = collect(frame, &rx, &mut pending, s);
+        let frame = match input {
+            Input::Frame(frame) => frame,
+            Input::Control(c, _) => {
+                compute(Job::State(&c))?;
+                continue;
+            }
+        };
+        let frames = collect(frame, &rx, &mut pending, s)?;
+        let start = Instant::now();
         let reply = execute(frames, s, &mut packed, finished, &mut compute)?;
+        total.busy += start.elapsed();
+        total.frames += reply.frames.len() as u64;
+        total.rows += reply.frames.iter().map(|f| u64::from(f.rows)).sum::<u64>();
         send.send(reply).map_err(|_| "worker output stopped")?;
         finished = Instant::now();
     }
@@ -399,15 +462,18 @@ mod tests {
             s,
         );
         while let Some(f) = reader.next(Vec::new()).unwrap() {
-            tx.send(f).unwrap();
+            tx.send(f).unwrap_or_else(|_| panic!("queue closed"));
         }
         let mut pending = None;
         let mut actual = Vec::new();
-        while let Some(head) = pending.take().or_else(|| rx.try_recv().ok()) {
-            let list = collect(head, &rx, &mut pending, s);
+        while let Some(Input::Frame(head)) = pending.take().or_else(|| rx.try_recv().ok()) {
+            let list = collect(head, &rx, &mut pending, s).unwrap();
             actual.push(list.iter().map(|f| f.seq).collect::<Vec<_>>());
             let n = list.len() * 48;
-            let output = execute(list, s, &mut Vec::new(), Instant::now(), &mut |_, input| {
+            let output = execute(list, s, &mut Vec::new(), Instant::now(), &mut |job| {
+                let Job::Rows(_, input) = job else {
+                    unreachable!()
+                };
                 assert_eq!(input.len(), n);
                 Ok((input.to_vec(), None))
             })
