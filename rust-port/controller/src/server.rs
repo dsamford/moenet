@@ -614,7 +614,9 @@ async fn refresh(hub: Shared) {
             Err(e) => eprintln!("moenet_expires,{} days,{e}", crypto::days_left(&h.id.cert_der).unwrap_or(0)),
         }
         h.offer_upgrade(false);
-        for code in h.live.keys().copied().collect::<Vec<_>>() {
+        // A worker may have a connection for notes and none for work.
+        let all: HashSet<u128> = h.live.keys().copied().chain(h.desk.connected()).collect();
+        for code in all {
             if let Err(e) = h.still_welcome(code) {
                 eprintln!("moenet_warning,{},{e}", crypto::code_text(code));
             }
@@ -828,6 +830,7 @@ async fn worker(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proo
 /// A new connection replaces an old one, which may be dead already.
 async fn notes(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proof: &str) -> Result<()> {
     tls.get_mut().0.move_here()?;
+    hub.borrow_mut().still_welcome(code)?;
     let (desk, proof) = {
         let h = hub.borrow();
         let m = h.records.get(&code).and_then(|r| r.member.as_ref());
