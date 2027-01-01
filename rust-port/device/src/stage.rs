@@ -160,7 +160,7 @@ impl Card {
         Ok(())
     }
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stage {
     // Set only by authenticated generate placement. Never read from a stage JSON.
@@ -208,6 +208,15 @@ impl Stage {
     fn cards(&self) -> impl Iterator<Item = &Card> {
         std::iter::once(&self.device).chain(self.helpers.iter().map(|h| &h.device))
     }
+    /// Drop the experts of all blocks but `kept`, for example because another
+    /// machine has the others. Helpers without any work left go too, so that
+    /// no card is charged or opened for nothing.
+    pub(crate) fn keep_helpers(&mut self, kept: impl Fn(usize) -> bool) {
+        self.helpers.retain_mut(|h| {
+            h.blocks.retain(|&b, _| kept(b));
+            h.tensor_parallel || h.half_width || !h.blocks.is_empty()
+        });
+    }
     /// Rows per pass, or 0 without passes.
     fn pass(&self, f: Family, edges: &Borders, limits: Limits) -> Result<usize> {
         let Some(rows) = self.pass_rows else {
@@ -249,8 +258,8 @@ impl Stage {
         let mut live = None;
         if probe {
             let gpu = self.device.open(false, &mut BTreeSet::new())?;
-            let free = gpu.free_bytes().ok_or("the driver gives no free memory")?;
-            budget = budget.min(free.saturating_sub(2 << 30));
+            // Intel's driver reports nothing. 0 bytes then keep batches at 16 rows.
+            budget = budget.min(gpu.free_bytes().unwrap_or(0).saturating_sub(2 << 30));
             live = Some(Probe {
                 backend: self.device.backend.clone(),
                 index: self.device.index,
@@ -272,7 +281,7 @@ impl Stage {
         Ok(())
     }
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Helper {
     #[serde(default)]
@@ -625,7 +634,7 @@ fn plan_segment(
     let extra = usize::from(edges.outgoing.is_some());
     load::segment_bytes(f, files, stage.first..stage.end + extra, limits)?;
     if halves::requested(stage, f, edges)? {
-        halves::admit_rows(limits.max_rows)?;
+        halves::admit_rows(limits.max_rows, files.iter().any(Gguf::has_drafters))?;
         return plan_halves(stage, f, files, limits, edges);
     }
     let mut splits = Split::prepare(stage, f, edges)?;
@@ -734,12 +743,8 @@ fn plan_halves(
                 .ok_or("missing planned tensor")?;
             let kind = file.tensor_shape(&name)?.0;
             dtype(kind)?;
-            // The card holds these in another form, which is not cut yet.
-            if matches!(kind, DType::Int8Rotated | DType::Int8Group) {
-                return Err("half_width does not support grouped int8 files (IQ8R) yet".into());
-            }
             let split = (full.k, full.n) != (half.k, half.n);
-            let size = file.tensor_bytes(&name)? / if split { 2 } else { 1 };
+            let size = device_bytes(kind, file.tensor_bytes(&name)?) / if split { 2 } else { 1 };
             if !size.is_multiple_of(4 * full.m as u64) {
                 return Err("invalid native weight alignment".into());
             }

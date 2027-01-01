@@ -453,15 +453,14 @@ impl Pool {
                 a.amd_packed,
                 a.intel_packed,
                 a.apple_packed,
+            ) == (
+                b.matrix.k,
+                b.matrix.n,
+                b.matrix.kind,
+                b.matrix.amd_packed,
+                b.matrix.intel_packed,
+                b.matrix.apple_packed,
             )
-                == (
-                    b.matrix.k,
-                    b.matrix.n,
-                    b.matrix.kind,
-                    b.matrix.amd_packed,
-                    b.matrix.intel_packed,
-                    b.matrix.apple_packed,
-                )
         };
         r.pair()
             .is_ok_and(|pair| self.matrices.iter().zip(pair).all(same))

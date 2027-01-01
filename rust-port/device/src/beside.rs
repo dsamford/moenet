@@ -54,7 +54,7 @@ fn wide_cost(c: &Call) -> u64 {
         "amd_attn_pick" => 30 + g * 5 / 2,
         "amd_attn_score" => 30 + g / 6,
         "amd_attn_value" => 30 + g * 12,
-        "amd_attn_online" => 30 + g * 45,
+        "amd_attn_online" | "amd_attn_half" => 30 + g * 45,
         "attn_softmax" => 30 + g / 4,
         "resid_read" => 90.max(g * 3 / 2),
         "resid_write" => 90.max(g * 2),

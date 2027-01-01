@@ -1,6 +1,6 @@
 # Two HIP cards, half of every Nano block each
 
-`half_width` is an opt-in layout for two R9700s. Both cards run every block of a stage together. It halves the weight memory per card. On seven blocks it took 4% less time than one card at one row, 12% less at four and about 20% less at 16. It changes the rounding of some sums, and **no quality test has been run yet**. Without the option, nothing changes.
+`half_width` is an opt-in layout for two R9700s. Both cards run every block of a stage together. It halves the weight memory per card. On seven blocks it took 4% less time than one card at one row, 12% less at four and about 20% less at 16. It changes the rounding of some sums. Together with `fold`, `halves` and `online,precise` it passed 840 questions ([below](#layout)). **Other combinations and long documents haven't been tested.** Without the option, nothing changes.
 
 ## Use
 
@@ -10,7 +10,7 @@ Give the stage exactly one helper:
 "helpers": [{"half_width": true, "blocks": {}, "device": {"backend": "hip", "path": "matrix", "index": 1, "...": "..."}}]
 ```
 
-The plan is refused for Flash, for other backends or paths, with a `transfer` setting, and together with column parallelism, expert shards, paged experts or border layers. Before they read any weights, `generate` and `serve` refuse a DFlash2 drafter, remote blocks, a wider coordinator, and other stages with `expert_slots` or other helpers in the same plan. Before every batch the program checks that both cards hold its input. `MOENET_LOCAL_OVERLAP=1` is accepted with this layout, and `2` falls back to `1`. See [what has been checked](#checked-so-far). At `af9b0e0` and before, either setting gave wrong output here, because the second card never received the new input. Files with grouped int8 (IQ8R) are refused before loading. At `af9b0e0` and before they were accepted, gave wrong output and read past the end of the matrices. Joined prefill is refused when the stage runs. A batch has at most 128 rows, the largest size whose memory accesses have all been checked. An automatic `tile` stays below that by itself.
+The plan is refused for Flash, for other backends or paths, with a `transfer` setting, and together with column parallelism, expert shards, paged experts or border layers. Before they read any weights, `generate` and `serve` refuse a DFlash2 drafter, remote blocks, a wider coordinator, and other stages with `expert_slots` or other helpers in the same plan. Before every batch the program checks that both cards hold its input. `MOENET_LOCAL_OVERLAP=1` is accepted with this layout, and `2` falls back to `1`. See [what has been checked](#checked-so-far). At `af9b0e0` and before, either setting gave wrong output here, because the second card never received the new input. Files with grouped int8 (IQ8R) get the scale of 128 columns into each block of 32 first, and are cut after that. At `af9b0e0` and before this step was missing. Such files gave wrong output and read past the end of the matrices. Joined prefill is refused when the stage runs. A batch has at most 1,024 rows, or 128 with grouped int8 (IQ8R), the largest sizes whose memory accesses have all been checked. An automatic `tile` stays below that by itself.
 
 `MOENET_FUSION` works in this layout for the routed reads, the expert input and, where the head count allows it, the recurrent output. The mixer update and the feed-forward read stay separate, because the update adds both cards' results first.
 
@@ -32,6 +32,10 @@ The cards exchange through one page-locked host buffer. Kernels write and read i
 With `halves` in `MOENET_GFX1201` each card also keeps its own half in its arena. It then fetches only the other half from the host buffer, and issues all those loads before it waits for the first one. A sum of two halves doesn't depend on their order, so the bits stay the same. It works with and without `fold`. Off by default.
 
 `fold`, also in `MOENET_GFX1201` and off by default, saves launches in batches of up to 16 rows. A kernel that produces the next product's input packs it itself, with the bits of `pack_codes`. It helps whole blocks per card as well.
+
+`online,precise` computes attention in one launch here too, if it is asked for. Its usual kernel needs a multiple of 16 heads, and a card has 8 of Nano's 16. So `amd_attn_half` takes one row per group, and each matrix instruction carries the large and the small parts of 8 heads side by side. Batches of up to 1,024 rows have run on the CPU stand-in, with every access inside its buffer and the same bytes as batches of 16; larger ones keep the older kernels. It changes the last bits, so it stays off by default.
+
+An earlier build passed 840 questions with two seeds each: the split with `fold`, `halves` and `online,precise` got 90.42% right, whole blocks per card with the default kernels 90.71%. The difference is −0.30 points, 95% interval −1.31 to +0.71, limit −2. The prompts were short, about 120 tokens. `amd_attn_half` has been rewritten since. The new one isn't the same machine code, but its output was equal in all tests: on cards, blocks 3–9 with 4,096 rows in batches of 1, 4 and 16, and 32 chat prompts with MTP; on the stand-in, batches of 128, 256 and 512 rows. Long documents haven't been tested in this layout.
 
 Both together, switched from batch to batch in one process on blocks 3–9, with equal output:
 
@@ -75,18 +79,27 @@ Nano blocks 3–9, calibrated Q8_0 trunk, MXFP4 experts, 4,096 recorded rows. Tw
 ## Before any wider use
 
 1. Time it with `wide`, `ahead` and `many`.
-2. Run the paired 840-question comparison that the [handoff](R9700-HANDOFF.md) requires. The lower 95% bound must be above −2 percentage points.
+2. Run long documents. The paired 840-question comparison that the [handoff](R9700-HANDOFF.md) requires has passed for `fold`, `halves` and `online,precise` together.
 3. Keep the exact layouts selectable.
 
 ## Checked so far
 
-On a CPU stand-in for the cards that reports every access outside a buffer, the split passed with 1, 4, 16 and 128 rows, with and without rejected MTP guesses. Overlapped prompts passed there with one split stage.
+On a CPU stand-in for the cards that reports every access outside a buffer, the split passed with 1, 4, 16, 128 and 1,024 rows, with and without rejected MTP guesses up to 128 rows. Overlapped prompts passed there with one split stage.
+
+Run with commit 374bbe1 on two R9700s, which has the same split code except for IQ8R files:
+
+* blocks 3-9 with 1, 4 and 16 rows per batch, two starts each, with and without `fold,halves`: one output
+* 1,003 and 4,096 rows with a reset, a rollback in every batch and overlap: the same bytes as without overlap. Both cards held equal residuals after every block
+* a reset, a second prompt, save and restore, serial and overlapped: the same bytes as new stages
+* whole Nano with MTP through `serve`, 32 chat prompts, with and without overlap: all answers equal those of an earlier version
+
+With the limit raised to 1,024 rows, blocks 3-9 gave the same bytes on two R9700s with 16, 128 and 1,024 rows per batch, and blocks 3-4 with 1,100 rows in batches of 16 and 1,024. With `fold`, `halves` and `online,precise`, blocks 3-9 gave the same bytes with 1, 4, 16, 512 and 1,024 rows per batch. In the whole model, 32 chat prompts with MTP gave the tokens of the earlier version, and documents of 16K and 124K tokens, read 1,024 rows at a time, gave the same 16 answers whether they were kept or read again. Peak memory was 28.2 and 29.0 GiB.
 
 Not run yet in this version:
 
-* the split on real cards. All card results on this page are from earlier versions
-* overlapped prompts on real cards, and on the stand-in with two split stages or with a split stage next to whole blocks
-* more than 128 rows per batch, IQ8R files and DFlash2, which are all refused
+* two split stages, or a split stage next to whole blocks, on real cards. Both pass on the stand-in
+* DFlash2, which is refused
+* IQ8R files on real cards. On the CPU stand-in, blocks 3 and 4 of such a file pass: a reset, a second prompt, save and restore, and overlap all give the bytes of new stages. Compared with whole layers, 22 rows differ by a median of 0.06% (worst 0.33%). Changing the last bit of the input moves whole layers by 0.35%
 
 ## Checks
 
