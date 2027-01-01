@@ -5,6 +5,9 @@ use moenet_reference::Result;
 pub(crate) mod intel;
 #[path = "../../isa_bounds.rs"]
 mod isa_bounds;
+#[path = "metal.rs"]
+#[cfg_attr(not(feature = "metal"), allow(dead_code))]
+pub(crate) mod metal;
 #[path = "r9700.rs"]
 pub(crate) mod r9700;
 #[path = "selection.rs"]
@@ -175,6 +178,10 @@ impl Gpu {
         #[cfg(feature = "intel")]
         if backend == "intel" {
             intel::initialize()?;
+        }
+        #[cfg(feature = "metal")]
+        if backend == "metal" {
+            metal::initialize()?;
         }
         match backend {
             #[cfg(feature = "cuda")]

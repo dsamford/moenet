@@ -126,8 +126,9 @@ impl Card {
     /// Free bytes that a budget may use now, when the driver reports them.
     fn room(&self) -> Result<Option<u64>> {
         let free = Gpu::open(&self.backend, self.index)?.free_bytes();
-        if self.backend == "cuda" && free.is_none() {
-            return Err("CUDA free memory unavailable for prefill".into());
+        if matches!(self.backend.as_str(), "cuda" | "metal") && free.is_none() {
+            let name = self.backend.to_uppercase();
+            return Err(format!("{name} free memory unavailable for prefill"));
         }
         Ok(free.map(|n| n.saturating_sub(HEADROOM)))
     }
@@ -135,7 +136,16 @@ impl Card {
         if self.product.is_empty() || self.product != gpu.name() {
             return Err("physical GPU product mismatch".into());
         }
-        if let Some(address) = &self.pci {
+        if self.backend == "metal" {
+            // A Mac has one GPU and no PCI address. The driver names it metal:0.
+            if multi {
+                return Err("a Metal plan has one device".into());
+            }
+            let named = self.pci.is_none() || self.pci == gpu.pci();
+            if self.index != 0 || !named {
+                return Err("mismatched Metal device".into());
+            }
+        } else if let Some(address) = &self.pci {
             let found = Pci::parse(&gpu.pci().ok_or("device has no PCI binding")?)?;
             if Pci::parse(address)? != found || !seen.insert(found) {
                 return Err("duplicate or mismatched PCI address".into());
@@ -261,6 +271,7 @@ impl Stage {
         let mut live = None;
         if probe {
             let gpu = self.device.open(false, &mut BTreeSet::new())?;
+            // Intel's driver reports nothing. 0 bytes then keep batches at 16 rows.
             budget = budget.min(gpu.free_bytes().unwrap_or(0).saturating_sub(2 << 30));
             live = Some(Probe {
                 backend: self.device.backend.clone(),
@@ -353,6 +364,7 @@ pub(crate) struct Bank {
 pub(crate) struct Matrix {
     amd_packed: bool,
     intel_packed: bool,
+    apple_packed: bool,
     k: u32,
     n: u32,
     kind: u32,
@@ -1054,6 +1066,7 @@ impl Engine {
         let mut m = Matrix {
             amd_packed: transfer.amd_packed(),
             intel_packed: transfer.intel_packed(),
+            apple_packed: transfer.apple_packed(),
             k: t.k as u32,
             n: t.n as u32,
             kind,
@@ -1068,7 +1081,7 @@ impl Engine {
             // A device repack writes the final allocation by kernel.
             // Use an initialized buffer to preserve the driver's full
             // contiguous host-write rule for ordinary static allocations.
-            let buffer = if m.amd_packed || m.intel_packed {
+            let buffer = if m.amd_packed || m.intel_packed || m.apple_packed {
                 self.gpu.alloc(n as usize)?
             } else {
                 self.gpu.alloc_weight(n as usize)?

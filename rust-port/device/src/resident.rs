@@ -99,7 +99,13 @@ impl Upload {
             && t.n > 0
             && t.n.is_multiple_of(32);
         let intel = intel_q8 || intel_mx;
-        if !packed && !amd && !intel {
+        // `rough_exact` reads the output matrix in the file's layout.
+        let apple = engine.matrix
+            && t.name != "output.weight"
+            && (kind != 39 || matches!(t.name, UP | DOWN))
+            && (kind == 39 || t.m == 1)
+            && crate::driver::metal::packs(engine.gpu.apple(), kind, t.k, t.n, paging);
+        if !packed && !amd && !intel && !apple {
             return Ok(Self {
                 group: 1,
                 available: 32 << 20,
@@ -139,7 +145,9 @@ impl Upload {
         }
         // One group of amd_pack_q8 takes sixteen tiles. Rows of 768 give 24
         // per panel, so a chunk must hold an even number of panels.
-        let group = if amd_q8 && !t.k.is_multiple_of(512) {
+        let group = if apple {
+            group * 4
+        } else if amd_q8 && !t.k.is_multiple_of(512) {
             group * 2
         } else {
             group
@@ -152,7 +160,13 @@ impl Upload {
         p[3] = kind;
         p[4] = tile_rows as u32;
         p[5] = base;
-        p[6] = if intel { 2 } else { u32::from(amd) };
+        p[6] = if apple {
+            3
+        } else if intel {
+            2
+        } else {
+            u32::from(amd)
+        };
         Ok(Self {
             group,
             available,
@@ -167,6 +181,10 @@ impl Upload {
 
     pub(super) fn intel_packed(&self) -> bool {
         self.pack.as_ref().is_some_and(|p| p[6] == 2)
+    }
+
+    pub(super) fn apple_packed(&self) -> bool {
+        self.pack.as_ref().is_some_and(|p| p[6] == 3)
     }
 
     pub(super) fn write(
@@ -193,7 +211,15 @@ impl Upload {
                 p[2] = base;
                 engine.gpu.write(engine.arena, p[5] as usize * 4, chunk)?;
                 let mut threads = 256;
-                let (name, groups) = if self.intel_packed() {
+                let (name, groups) = if self.apple_packed() {
+                    // Four tiles of 16 outputs are one of 64.
+                    if !tiles.is_multiple_of(4) || !base.is_multiple_of(4) {
+                        return Err("misaligned packed Apple upload".into());
+                    }
+                    (p[0], p[2]) = (tiles / 4, base / 4);
+                    threads = crate::driver::metal::THREADS;
+                    (crate::driver::metal::packer(p[3]), p[0])
+                } else if self.intel_packed() {
                     if !tiles.is_multiple_of(2) {
                         return Err("misaligned packed Intel upload".into());
                     }
@@ -530,14 +556,21 @@ impl Pool {
     /// Whether the pool's slots have the shape of this layer's experts.
     pub(super) fn serves(&self, r: &Resident) -> bool {
         let same = |(a, b): (&Matrix, &Source)| {
-            (a.k, a.n, a.kind, a.amd_packed, a.intel_packed)
-                == (
-                    b.matrix.k,
-                    b.matrix.n,
-                    b.matrix.kind,
-                    b.matrix.amd_packed,
-                    b.matrix.intel_packed,
-                )
+            (
+                a.k,
+                a.n,
+                a.kind,
+                a.amd_packed,
+                a.intel_packed,
+                a.apple_packed,
+            ) == (
+                b.matrix.k,
+                b.matrix.n,
+                b.matrix.kind,
+                b.matrix.amd_packed,
+                b.matrix.intel_packed,
+                b.matrix.apple_packed,
+            )
         };
         r.pair()
             .is_ok_and(|pair| self.matrices.iter().zip(pair).all(same))
@@ -633,6 +666,7 @@ impl Resident {
             n: n as u32,
             amd_packed: upload.amd_packed(),
             intel_packed: upload.intel_packed(),
+            apple_packed: upload.apple_packed(),
             kind,
             banks: vec![],
         };

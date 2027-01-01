@@ -99,6 +99,8 @@ Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `device` can als
 
 Every expert has one place, and the card itself keeps at least one of each block. Which ones are used least often is for the owner to measure. All cards together are at most 8. Helpers use the kernels of the card that they help, and are tested like it before their first use. If a session gives one of these blocks to another machine, its experts aren't loaded here, and a helper without any stays unused. The coordinator learns how many helpers each card has, and nothing else about them. `session` takes the engine's own `helpers` in the stages of `serve.plan` in the same way. It has only run on stand-ins for the cards so far.
 
+**A Mac** has one GPU, without a PCI address: write `"backend":"metal","index":0,"pci":"metal:0"`. Its GPU shares the memory with macOS, so `available_mib`, `states_mib` and `chats_mib` come off what the GPU may use, and macOS keeps 1/16 of the memory, at least 4 GiB. More in [the guide for Macs](../package/macos.md).
+
 **On the coordinator,** with `serve` running, `moenet-net session --state DIR --plan SESSION.json`:
 
 ```json
@@ -331,6 +333,7 @@ Each start of the coordinator's engine with one plan is a session, and each sess
 - Strangers can't end a session in use, and the program's own limits keep handshakes from slowing it. They can still fill your internet connection, or the system's queue for new connections. Only a firewall helps against that. Allow just the homes you know.
 - Windows: built with MinGW and tested with Wine. **Nobody has run it on a real Windows yet.** Wine can't show the rights of the state folder on NTFS, Ctrl-C and Ctrl-Break, or what a display driver does. [`moenet-check`](tests/check.rs) tests the first two on the owner's computer, and the third with the real engine. [The steps for that test](WINDOWS.md) start from the source.
 - Windows: an engine is never killed. If it still works 5 s after its input has closed, it gets a request to stop between two batches. If that takes too long too, `moenet-net` reports an error and leaves it alone. It starts no other engine for the same state folder while that one lives, also after a restart. Two state folders don't know of each other. The Task Manager, a logoff or a shutdown can still end an engine while the card works.
+- macOS: type-checked, and tested with an emulated GPU on Linux. **Nobody has run it on a Mac yet.** During a session and the first test, the program asks macOS not to fall asleep by itself. A closed lid or a low battery still ends the session.
 - Live plans: Nano with the MXFP4 file, at most 8 cards per worker and 8 workers in a chain. All cards of a worker need the same kernels, and batches go through the computer's memory from one to the next.
 - The coordinator and the workers need engines with the same message version (`moenet-gpu version`). Engines without this command have to be the same file.
 - The session's common report needs `moenet-net` of the same version at every site. A program from before `moenet_session` and `seq` were added refuses a report that has them, and keeps only its own part. Newer programs read older parts and reports.

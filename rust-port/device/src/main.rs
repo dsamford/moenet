@@ -127,6 +127,14 @@ fn main() -> Result<()> {
         moenet_accelerator::enable_hip_worker_watchdog();
     }
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    // A Mac would go to sleep in the middle of a long answer.
+    #[cfg(target_os = "macos")]
+    let _awake = match args.first().map(String::as_str) {
+        None | Some("version" | "reach" | "probe") => None,
+        _ => moenet_macos::Awake::new()
+            .map_err(|e| eprintln!("warning: this Mac may fall asleep: {e}"))
+            .ok(),
+    };
     match args.as_slice() {
         #[cfg(feature = "bounds")]
         [cmd, model, widths @ ..] if cmd == "bounds" && widths.len() < 2 => {

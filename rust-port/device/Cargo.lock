@@ -195,6 +195,7 @@ dependencies = [
  "libc",
  "libloading",
  "moenet-accelerator",
+ "moenet-macos",
  "moenet-pilot",
  "moenet-reference",
  "quote",
@@ -205,6 +206,10 @@ dependencies = [
  "syn",
  "vstd",
 ]
+
+[[package]]
+name = "moenet-macos"
+version = "0.1.0"
 
 [[package]]
 name = "moenet-pilot"
