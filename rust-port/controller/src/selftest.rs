@@ -245,17 +245,10 @@ async fn examine(dir: &Path, s: &Subject<'_>, mut stop: watch::Receiver<bool>) -
             tokio::task::spawn_blocking(move || reference(&model, block, &rows, &end))
         }).collect();
         let mut errors = (0., 0.);
-        let mut kernels = None;
-        let mut results = vec![];
-        for &block in &blocks {
-            for (tile, n) in RUNS {
-                let Some((y, k)) = run(&dir, s, block, tile, &x[..n * ROW], &mut stop).await? else { return Ok(None) };
-                let k = k.ok_or("the engine doesn't say which kernels it used")?;
-                if kernels.replace(k).is_some_and(|before| before != k) {
-                    return Err("the engine changed its kernels during the test".into());
-                }
-                results.push(y);
-            }
+        let Some((results, chosen)) = run(&dir, s, &blocks, &x, &mut stop).await? else { return Ok(None) };
+        let kernels = chosen.first().copied().or(Kernels::named(&s.device)).ok_or("the engine doesn't say which kernels it used")?;
+        if chosen.iter().any(|k| *k != kernels) {
+            return Err("the engine changed its kernels during the test".into());
         }
         for ((right, block), got) in right.into_iter().zip(&blocks).zip(results.chunks(RUNS.len())) {
             let right = tokio::select! {
@@ -270,7 +263,6 @@ async fn examine(dir: &Path, s: &Subject<'_>, mut stop: watch::Receiver<bool>) -
                 errors = (f64::max(errors.0, middle), f64::max(errors.1, worst));
             }
         }
-        let kernels = kernels.ok_or("nothing was tested")?;
         let product = s.device["product"].as_str().unwrap_or_default().into();
         Ok(Some(Pass { passed_s: report::now(), product, blocks, kernels, middle_error: errors.0, worst_error: errors.1 }))
     }
@@ -292,31 +284,39 @@ fn bytes(x: &[f32]) -> Vec<u8> {
     x.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// One start of the engine. It is asked to stop, but never killed: the card
+/// The results of each of `RUNS` for the first block, then for the next one.
+/// One start of the engine for all, so that it checks the model's digest only
+/// once. It is asked to stop, but never killed: the card
 /// may be working.
 async fn run(
     dir: &Path,
     s: &Subject<'_>,
-    block: usize,
-    tile: usize,
+    blocks: &[usize],
     x: &[f32],
     stop: &mut watch::Receiver<bool>,
-) -> Result<Option<(Vec<f32>, Option<Kernels>)>> {
-    let path = |name: &str| dir.join(format!("{name}-{block}-{tile}"));
-    let rows = x.len() / ROW;
-    let x = bytes(x);
-    std::fs::write(path("in"), &x)?;
-    let plan = json!({
-        "family": "nano", "shards": [s.model], "capacity": CAPACITY, "tile": tile, "tokens": vec![1; rows],
-        "stages": [{"first": block, "end": block + 1, "device": s.device}],
-        "input": {"file": path("in"), "sha256": crypto::text(crypto::sha(&x))},
-    });
-    state::save(&path("plan"), &plan)?;
+) -> Result<Option<(Vec<Vec<f32>>, Vec<Kernels>)>> {
+    let mut outputs = vec![];
+    let mut files = vec![];
+    for &block in blocks {
+        for (tile, rows) in RUNS {
+            let path = |name: &str| dir.join(format!("{name}-{block}-{tile}"));
+            let x = bytes(&x[..rows * ROW]);
+            std::fs::write(path("in"), &x)?;
+            let plan = json!({
+                "family": "nano", "shards": [s.model], "capacity": CAPACITY, "tile": tile, "tokens": vec![1; rows],
+                "stages": [{"first": block, "end": block + 1, "device": s.device}],
+                "input": {"file": path("in"), "sha256": crypto::text(crypto::sha(&x))},
+            });
+            state::save(&path("plan"), &plan)?;
+            files.extend([path("plan"), path("out")]);
+            outputs.push((path("out"), x.len()));
+        }
+    }
     let mut engine = Command::new(&s.engine.file);
     let ask = platform::engine(&mut engine)?;
     let mut child = engine
         .arg("run")
-        .args([path("plan"), path("out")])
+        .args(files)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -349,24 +349,29 @@ async fn run(
     if !status.success() {
         return Err(format!("the engine ended with {status}: {last}").into());
     }
-    let out = path("out");
-    if std::fs::metadata(&out).map_err(|_| "the engine gave no result")?.len() != x.len() as u64 {
-        return Err("rows are missing in the card's result".into());
+    let mut all = vec![];
+    for (out, length) in outputs {
+        if std::fs::metadata(&out).map_err(|_| "the engine gave no result")?.len() != length as u64 {
+            return Err("rows are missing in the card's result".into());
+        }
+        let y = std::fs::read(&out)?;
+        all.push(y.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect());
     }
-    let y = std::fs::read(&out)?;
-    let y = y.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-    Ok(Some((y, kernels.or(Kernels::named(&s.device)))))
+    Ok(Some((all, kernels)))
 }
 
-/// The engine's last line, and the kernels that it chose.
-async fn read(log: impl tokio::io::AsyncRead + Unpin) -> (String, Option<Kernels>) {
-    let mut kernels = None;
+/// The engine's last line, and the kernels that it chose, once each in a row.
+async fn read(log: impl tokio::io::AsyncRead + Unpin) -> (String, Vec<Kernels>) {
+    let mut kernels = vec![];
     let (mut log, mut line, mut last) = (BufReader::new(log), vec![], String::new());
     while let Ok(1..) = (&mut log).take(4096).read_until(b'\n', &mut line).await {
         let text = String::from_utf8_lossy(&line);
         if !text.trim().is_empty() {
             last = text.trim_end().into();
-            kernels = Kernels::chosen(&last).or(kernels);
+            if let Some(k) = Kernels::chosen(&last).filter(|k| kernels.last() != Some(k)) {
+                // More than a few changes say nothing new.
+                if kernels.len() < 4 { kernels.push(k); }
+            }
         }
         line.clear();
     }
