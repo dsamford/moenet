@@ -70,6 +70,10 @@ pub struct Card {
     path: Option<String>,
 }
 impl Card {
+    /// Without a setting, the fastest verified kernels for the card.
+    fn path(&self) -> &str {
+        self.path.as_deref().unwrap_or("auto")
+    }
     fn budget(&self) -> Result<u64> {
         self.budget_mib
             .checked_mul(1 << 20)
@@ -810,7 +814,13 @@ impl Engine {
             None => card.open(multi, pci)?,
         };
         eprintln!("rust_gpu,{},{},{}", card.backend, card.index, gpu.name());
-        let matrix = gpu.select_path(card.path.as_deref().unwrap_or("direct"))?;
+        let matrix = gpu.select_path(card.path())?;
+        eprintln!(
+            "device_path,{},{},{}",
+            card.backend,
+            card.index,
+            if matrix { "matrix" } else { "direct" }
+        );
         if matrix {
             let (label, columns, threads) = gpu.matrix_info().ok_or("missing matrix path")?;
             eprintln!("matrix_path,{label},{columns},{threads}");
@@ -1069,8 +1079,13 @@ impl Segment {
             let plan = if half { &plan } else { &scratch };
             engines.push(Engine::open(&h.device, plan, true, pci)?);
         }
-        if borders.active() && engines.iter().any(|engine| !engine.matrix) {
-            return Err("border requires an admitted native matrix path".into());
+        if engines.iter().any(|engine| !engine.matrix) {
+            if borders.active() {
+                return Err("border requires an admitted native matrix path".into());
+            }
+            if half {
+                return Err("half_width needs the matrix path on both cards".into());
+            }
         }
         Engine::admit_helpers(&mut engines, &stage.helpers)?;
         let ready = std::time::Instant::now();

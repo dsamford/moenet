@@ -179,8 +179,12 @@ impl Plan {
         } else {
             Strategy::Mtp
         };
-        if self.device.path.is_none() && !self.ggml && !self.fork_native_q8 {
-            self.device.path = Some("auto".into());
+        if self.ggml {
+            // This profile repeats GGML's own arithmetic.
+            let cards = self.helpers.iter_mut().map(|h| &mut h.device);
+            for card in std::iter::once(&mut self.device).chain(cards) {
+                card.path.get_or_insert_with(|| "direct".into());
+            }
         }
         Ok(())
     }
@@ -1087,10 +1091,13 @@ mod tests {
         .unwrap();
         p.select(Family::Nano).unwrap();
         assert_eq!(p.strategy, Strategy::Dflash2);
-        assert_eq!(p.device.path.as_deref(), Some("auto"));
+        assert_eq!(p.device.path(), "auto");
         assert_eq!(p.width(Family::Nano), 15360);
         p.ggml = true;
         assert!(p.select(Family::Nano).is_err());
+        (p.dflash2, p.strategy) = (None, Strategy::Mtp);
+        p.select(Family::Nano).unwrap();
+        assert_eq!(p.device.path(), "direct");
     }
 
     #[test]

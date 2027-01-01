@@ -61,7 +61,7 @@ pub(super) fn requested(stage: &Stage, f: Family, edges: &Borders) -> Result<boo
     let [h] = stage.helpers.as_slice() else {
         return Err("half_width needs exactly one helper".into());
     };
-    let native = |c: &Card| c.backend == "hip" && matches!(c.path.as_deref(), Some("matrix"));
+    let native = |c: &Card| c.backend == "hip" && matches!(c.path(), "auto" | "matrix");
     if f != Family::Nano
         || h.tensor_parallel
         || !h.blocks.is_empty()
@@ -860,6 +860,9 @@ mod tests {
             requested(&stage, Family::Nano, &Borders::default())
         };
         assert_eq!(ask(&|_| ()), Ok(true));
+        for path in [serde_json::Value::Null, "auto".into()] {
+            assert_eq!(ask(&|v| v["device"]["path"] = path.clone()), Ok(true));
+        }
         assert_eq!(
             ask(&|v| v["helpers"][0]["half_width"] = false.into()),
             Ok(false)
