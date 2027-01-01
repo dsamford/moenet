@@ -783,6 +783,19 @@ impl Engine {
                 self.op("amd_attn_value", count * h / 4, &tile)?;
                 continue;
             }
+            if self.matrix
+                && self.gpu.intel(crate::driver::intel::ATTENTION)
+                && h.is_multiple_of(16)
+            {
+                // 16 heads share each key. The ordered sum over the chains
+                // of 64 keys stays in registers.
+                let sets = count * h / 16;
+                let spans = end.min(top).div_ceil(256);
+                self.launch("intel_score", sets * spans, 128, self.dummy, &tile)?;
+                self.op("attn_softmax", count * h, &tile)?;
+                self.op("intel_value", sets, &tile)?;
+                continue;
+            }
             let (score, value, units) = if rows > 16 {
                 ("attn_score_four", "attn_value_four", count * h / 4)
             } else {

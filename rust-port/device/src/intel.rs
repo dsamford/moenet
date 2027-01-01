@@ -6,7 +6,8 @@ use moenet_reference::Result;
 
 pub(crate) const DENSE: u8 = 1;
 pub(crate) const EXPERTS: u8 = 2;
-const ALL: u8 = DENSE | EXPERTS;
+pub(crate) const ATTENTION: u8 = 4;
+const ALL: u8 = DENSE | EXPERTS | ATTENTION;
 /// Work items per group: two subgroups of 32 outputs each.
 pub(crate) const THREADS: u32 = 32;
 
@@ -14,9 +15,10 @@ fn parse(value: &str, qualified: bool) -> Option<u8> {
     match value {
         "auto" => Some(if qualified { ALL } else { 0 }),
         "off" => Some(0),
-        "all" | "dense,experts" => Some(ALL),
+        "all" | "dense,experts,attention" => Some(ALL),
         "dense" => Some(DENSE),
         "experts" => Some(EXPERTS),
+        "attention" => Some(ATTENTION),
         _ => None,
     }
 }
@@ -32,7 +34,7 @@ pub(super) fn initialize() -> Result<()> {
             let value = value.to_str().ok_or("invalid MOENET_INTEL profile")?;
             let flags = [parse(value, false), parse(value, true)];
             let [Some(other), Some(tested)] = flags else {
-                return Err("MOENET_INTEL must be auto, off, all, dense or experts".into());
+                return Err("MOENET_INTEL must be auto, off, all, dense, experts or attention".into());
             };
             eprintln!("rust_intel,{value}");
             Ok([other, tested])
