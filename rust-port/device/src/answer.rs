@@ -277,7 +277,8 @@ fn admit_layout(
         if draft.is_some_and(|d| d.taps_target()) {
             return Err("half_width does not support DFlash2 yet, use the mtp drafter".into());
         }
-        crate::stage::halves::admit_rows(tile)?;
+        // The stricter limit of a `.rad` file follows with its price.
+        crate::stage::halves::admit_rows(tile, false)?;
         if !known {
             return Err("half_width does not support stages with expert_slots or other helpers in the same plan yet".into());
         }
@@ -1146,9 +1147,9 @@ mod tests {
         assert!(check(false, none, vec![peer(0, 5)])?);
         for (halved, tile, fits) in [
             (true, 0, true),
-            (true, 128, true),
-            (true, 256, false),
-            (false, 256, true),
+            (true, 1024, true),
+            (true, 2048, false),
+            (false, 2048, true),
         ] {
             let stages: Vec<Stage> = from_value(json!([stage(0, 40, halved)])).map_err(read)?;
             assert_eq!(admit_layout(&stages, tile, &[], None, false).is_ok(), fits);

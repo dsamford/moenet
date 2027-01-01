@@ -10,7 +10,7 @@ Give the stage exactly one helper:
 "helpers": [{"half_width": true, "blocks": {}, "device": {"backend": "hip", "path": "matrix", "index": 1, "...": "..."}}]
 ```
 
-The plan is refused for Flash, for other backends or paths, with a `transfer` setting, and together with column parallelism, expert shards, paged experts or border layers. Before they read any weights, `generate` and `serve` refuse a DFlash2 drafter, remote blocks, a wider coordinator, and other stages with `expert_slots` or other helpers in the same plan. Before every batch the program checks that both cards hold its input. `MOENET_LOCAL_OVERLAP=1` is accepted with this layout, and `2` falls back to `1`. See [what has been checked](#checked-so-far). At `af9b0e0` and before, either setting gave wrong output here, because the second card never received the new input. Files with grouped int8 (IQ8R) get the scale of 128 columns into each block of 32 first, and are cut after that. At `af9b0e0` and before this step was missing. Such files gave wrong output and read past the end of the matrices. Joined prefill is refused when the stage runs. A batch has at most 128 rows, the largest size whose memory accesses have all been checked. An automatic `tile` stays below that by itself.
+The plan is refused for Flash, for other backends or paths, with a `transfer` setting, and together with column parallelism, expert shards, paged experts or border layers. Before they read any weights, `generate` and `serve` refuse a DFlash2 drafter, remote blocks, a wider coordinator, and other stages with `expert_slots` or other helpers in the same plan. Before every batch the program checks that both cards hold its input. `MOENET_LOCAL_OVERLAP=1` is accepted with this layout, and `2` falls back to `1`. See [what has been checked](#checked-so-far). At `af9b0e0` and before, either setting gave wrong output here, because the second card never received the new input. Files with grouped int8 (IQ8R) get the scale of 128 columns into each block of 32 first, and are cut after that. At `af9b0e0` and before this step was missing. Such files gave wrong output and read past the end of the matrices. Joined prefill is refused when the stage runs. A batch has at most 1,024 rows, or 128 with grouped int8 (IQ8R), the largest sizes whose memory accesses have all been checked. An automatic `tile` stays below that by itself.
 
 `MOENET_FUSION` works in this layout for the routed reads, the expert input and, where the head count allows it, the recurrent output. The mixer update and the feed-forward read stay separate, because the update adds both cards' results first.
 
@@ -80,7 +80,7 @@ Nano blocks 3–9, calibrated Q8_0 trunk, MXFP4 experts, 4,096 recorded rows. Tw
 
 ## Checked so far
 
-On a CPU stand-in for the cards that reports every access outside a buffer, the split passed with 1, 4, 16 and 128 rows, with and without rejected MTP guesses. Overlapped prompts passed there with one split stage.
+On a CPU stand-in for the cards that reports every access outside a buffer, the split passed with 1, 4, 16, 128 and 1,024 rows, with and without rejected MTP guesses up to 128 rows. Overlapped prompts passed there with one split stage.
 
 Run with commit 374bbe1 on two R9700s, which has the same split code except for IQ8R files:
 
@@ -89,10 +89,13 @@ Run with commit 374bbe1 on two R9700s, which has the same split code except for 
 * a reset, a second prompt, save and restore, serial and overlapped: the same bytes as new stages
 * whole Nano with MTP through `serve`, 32 chat prompts, with and without overlap: all answers equal those of an earlier version
 
+With the limit raised to 1,024 rows, blocks 3-9 gave the same bytes on two R9700s with 16, 128 and 1,024 rows per batch, and blocks 3-4 with 1,100 rows in batches of 16 and 1,024. That was without `online,precise`.
+
 Not run yet in this version:
 
 * two split stages, or a split stage next to whole blocks, on real cards. Both pass on the stand-in
-* more than 128 rows per batch and DFlash2, which are both refused
+* a whole model with more than 128 rows per batch
+* DFlash2, which is refused
 * IQ8R files on real cards. On the CPU stand-in, blocks 3 and 4 of such a file pass: a reset, a second prompt, save and restore, and overlap all give the bytes of new stages. Compared with whole layers, 22 rows differ by a median of 0.06% (worst 0.33%). Changing the last bit of the input moves whole layers by 0.35%
 
 ## Checks
