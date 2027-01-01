@@ -20,6 +20,7 @@ mod session_bounds;
 mod class_bounds;
 mod peer_bounds;
 mod share_bounds;
+mod report_bounds;
 mod transport_bounds;
 mod exchange_bounds;
 mod upload_bounds;
@@ -1594,6 +1595,7 @@ fn main() {
     class_bounds::check();
     peer_bounds::check();
     share_bounds::check();
+    report_bounds::check();
     remote_frame_bounds::check();
     check_int8_replies();
     check_exchange();

@@ -8,7 +8,7 @@
 use crate::{
     class::{self, Ends, Line, Links},
     client::{login, refused},
-    crypto, farewell, peers, share,
+    crypto, farewell, peers, report, share,
     rules::{pause, Digest},
     server::ticker,
     state::Credentials,
@@ -46,6 +46,7 @@ pub struct Desk {
     pub links: Links,
     pub peers: peers::Broker,
     pub files: share::Shelf,
+    pub reports: RefCell<report::Book>,
 }
 
 /// A note for the coordinator from the worker `code`. It must not wait.
@@ -55,6 +56,7 @@ fn receive(desk: &Desk, code: u128, note: Note) -> Result<()> {
         class::NAME => class::receive(desk, code, note.body),
         peers::NAME => peers::receive(desk, code, note.body),
         share::NAME => share::receive(desk, code, note.body),
+        report::NAME => report::receive(desk, code, note.body),
         _ => Err("a note for an unknown module".into()),
     }
 }
@@ -66,6 +68,7 @@ pub fn command(desk: &Rc<Desk>, module: &str, body: Value) -> Result<Value> {
         class::NAME => class::command(desk, body),
         peers::NAME => peers::command(desk, body),
         share::NAME => share::command(desk, body),
+        report::NAME => report::command(desk, body),
         _ => Err("unknown module".into()),
     }
 }
@@ -77,6 +80,7 @@ pub struct Here {
     pub line: Arc<Line>,
     pub peers: Arc<peers::Peers>,
     pub files: share::Files,
+    pub reports: report::Outbox,
 }
 
 impl Here {
@@ -94,6 +98,7 @@ fn answer(here: &Arc<Here>, note: Note) -> Result<()> {
         class::NAME => class::answer(here, note.body),
         peers::NAME => peers::answer(here, note.body),
         share::NAME => share::answer(here, note.body),
+        report::NAME => report::answer(here, note.body),
         _ => Err("a note for an unknown module".into()),
     }
 }
@@ -205,6 +210,7 @@ pub struct Notes {
     send: mpsc::Sender<Note>,
     pub here: Arc<Here>,
     task: JoinHandle<()>,
+    repeat: JoinHandle<()>,
 }
 
 impl Notes {
@@ -217,6 +223,7 @@ impl Notes {
     /// Gives the last notes a moment.
     pub async fn close(self) {
         drop(self.send);
+        self.repeat.abort();
         let end = self.task.abort_handle();
         if timeout(Duration::from_secs(3), self.task).await.is_err() {
             end.abort();
@@ -236,7 +243,9 @@ pub fn worker(state: PathBuf, server: Address, pin: Digest, direct: peers::Optio
         line,
         peers,
         files: share::Files::new(shared, state.clone(), server.clone(), pin),
+        reports: report::Outbox::new(state.clone()),
     });
+    let repeat = tokio::spawn(report::repeat(here.clone()));
     let mine = here.clone();
     let task = tokio::spawn(async move {
         let mut failures = 0;
@@ -260,7 +269,7 @@ pub fn worker(state: PathBuf, server: Address, pin: Digest, direct: peers::Optio
             sleep(Duration::from_millis(pause(failures, noise))).await;
         }
     });
-    Ok(Notes { send, here, task })
+    Ok(Notes { send, here, task, repeat })
 }
 
 #[cfg(test)]

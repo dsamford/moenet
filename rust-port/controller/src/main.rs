@@ -20,6 +20,9 @@ mod peer_rules;
 mod peers;
 mod plan;
 mod platform;
+mod report;
+#[path = "../../report_bounds.rs"]
+mod report_rules;
 #[path = "../../enrolment_bounds.rs"]
 mod rules;
 mod server;
@@ -68,6 +71,7 @@ On the coordinator:
     lets these workers fetch these files until the coordinator stops, or until
   moenet-net unshare --state DIR
   moenet-net links   --state DIR      (also on a worker, and to change the owner's rules)
+  moenet-net report  --state DIR      (also on a worker)
 On a worker:
   moenet-net join --state DIR --server HOST:PORT --pin SHA256 [--name NAME] [--devices Vulkan0,Vulkan1]
   moenet-net work --state DIR --exe FILE --exe-sha256 SHA256 --plan FILE --plan-sha256 SHA256 [--once yes]
@@ -242,6 +246,10 @@ async fn run(args: Vec<String>) -> Result<()> {
         "layout" => {
             let mut f = Flags::parse(rest, &["dir", "files"])?;
             println!("{}", crypto::text(share_files::describe(&f.path("dir")?, &f.take("files")?)?));
+            Ok(())
+        }
+        "report" => {
+            print!("{}", report::show(&Flags::parse(rest, &["state"])?.path("state")?)?);
             Ok(())
         }
         "join" => {
