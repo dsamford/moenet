@@ -560,6 +560,9 @@ const cases = {
     };
     const states = [folder('worker'), folder('worker'), folder('worker')], ids = [];
     for (const [i, w] of states.entries()) ids.push(await enrol(s, w, 'gpu-' + i));
+    // One link is local and the other one isn't, so their formats differ.
+    await start('links', '--state', states[0], '--local', 'all').done;
+    await start('links', '--state', states[1], '--internet', 'all').done;
     const running = states.slice(0, 2).map((w, i) => work(w, {args: allow(i)}));
     // The third one has another model.
     running.push(work(states[2], {args: allow(2, {model: {file: model, sha256: '1'.repeat(64)}})}));
@@ -600,8 +603,10 @@ const cases = {
     // One worker disappears and comes back. The engine keeps running, and
     // uses the same links again.
     for (const id of ids.slice(0, 2)) await ready(s, id);
-    run = plan();
+    run = plan({network: undefined});
     await run.line('answered,3');
+    assert.deepEqual(run.log.filter(l => l.startsWith('moenet_way,')).sort(), ['moenet_way,' + ids[0] + ',local,Float32', 'moenet_way,' + ids[1] + ',internet,Int8'].sort());
+    assert.deepEqual(events().filter(e => e.start).slice(-2).map(e => e.start.network).sort(), ['lan', 'wan']);
     running[0].kill('SIGKILL');
     await running[0].done;
     await run.line('remote_lost,');

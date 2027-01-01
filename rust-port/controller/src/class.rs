@@ -100,6 +100,29 @@ impl Formats {
     }
 }
 
+/// What a session uses on one link.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Way {
+    pub local: bool,
+    pub format: Format,
+}
+
+impl Way {
+    /// From the answer to `command` with an `id`. None while the two sides
+    /// haven't agreed yet.
+    pub fn read(v: &Value) -> Result<Option<Self>> {
+        if v["agreed"] != true {
+            return Ok(None);
+        }
+        let class: Class = serde_json::from_value(v["class"].clone())?;
+        let f: Formats = serde_json::from_value(v["formats"].clone())?;
+        if f.prompt != f.answer {
+            return Err(Final("this engine can't use two formats on one link. Set one with `moenet-net links`".into()).into());
+        }
+        Ok(Some(Self { local: class == Class::Local, format: f.prompt }))
+    }
+}
+
 /// The owner's file `links.json`.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(deny_unknown_fields, default)]

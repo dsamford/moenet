@@ -2,6 +2,7 @@
 //! the layers, and keeps one engine running with that plan. The interface
 //! between this program and the engine is described in README.md.
 use crate::{
+    class::{self, Format, Way},
     crypto,
     link::call,
     offer::{self, Assignment, File, Offer, Speed},
@@ -40,8 +41,9 @@ struct Session {
     /// Memory on this machine's card for routed layers.
     layers_mib: u64,
     layer_ms: Speed,
-    /// "wan" sends 8-bit values, "lan" sends 32-bit values.
-    network: String,
+    /// Without it, each link uses what its two sides agreed on, see class.rs.
+    /// "wan" sends 8-bit values on all links, "lan" sends 32-bit values.
+    network: Option<String>,
     timeout_ms: u64,
     /// Codes of workers that have to take part. Others may.
     #[serde(default)]
@@ -69,7 +71,7 @@ impl Session {
         for id in &s.required {
             crypto::parse_code(id)?;
         }
-        if !["lan", "wan"].contains(&s.network.as_str()) || s.layers_mib == 0 || s.layers_mib > 1 << 24 {
+        if !matches!(s.network.as_deref(), None | Some("lan" | "wan")) || s.layers_mib == 0 || s.layers_mib > 1 << 24 {
             return Err("invalid network or layers_mib in the session file".into());
         }
         if s.serve.get("remote").is_some() {
@@ -120,6 +122,17 @@ struct Candidate {
     fingerprint: String,
     offer: Offer,
     link: Link,
+    way: Way,
+}
+
+impl Candidate {
+    /// The engine's word for a format.
+    fn network(&self) -> &'static str {
+        match self.way.format {
+            Format::Int8 => "wan",
+            Format::Float32 => "lan",
+        }
+    }
 }
 
 /// A chosen chain. Its files are written only when no engine uses the old ones.
@@ -196,18 +209,41 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
         } else if !offer::same_engine((engine, &s.engine.sha256), (offer.session, &offer.engine_sha256)) {
             "another engine version"
         } else {
+            let way = way(folder, s, &id).await?;
             if !quiet {
+                let kind = if way.local { "local" } else { "internet" };
+                eprintln!("moenet_way,{id},{kind},{:?}", way.format);
                 eprintln!(
                     "moenet_offer,{id},{},{} MiB,{:.1} ms,{:.0} Mbit/s to it,{:.0} Mbit/s back",
                     offer.product, offer.budget_mib, link.rtt_ms, link.up_mbps, link.down_mbps
                 );
             }
-            all.push(Candidate { id, fingerprint, offer, link });
+            all.push(Candidate { id, fingerprint, offer, link, way });
             continue;
         };
         skipped(quiet, &id, why);
     }
     Ok(all)
+}
+
+/// The two sides agree within a few round trips after they connect.
+async fn way(folder: &Path, s: &Session, id: &str) -> Result<Way> {
+    match s.network.as_deref() {
+        Some("lan") => return Ok(Way { local: true, format: Format::Float32 }),
+        Some(_) => return Ok(Way { local: false, format: Format::Int8 }),
+        None => (),
+    }
+    let asked = json!({"command": "module", "module": class::NAME, "body": {"id": id}});
+    for _ in 0..20 {
+        if let Ok((_, v)) = call(folder, asked.clone()).await {
+            if let Some(w) = Way::read(&v)? {
+                return Ok(w);
+            }
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    eprintln!("moenet_warning,{id} hasn't agreed on its kind of link. It counts as internet");
+    Ok(Way { local: false, format: Format::Int8 })
 }
 
 fn skipped(quiet: bool, id: &str, why: &str) {
@@ -233,7 +269,7 @@ fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<
             first: r.first,
             end: r.end,
             capacity: s.capacity()?,
-            network: s.network.clone(),
+            network: w.network().into(),
             readouts,
         };
         let text = serde_json::to_string(&a)?;
@@ -245,7 +281,7 @@ fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<
         let file = dir.join(format!("link-{i}.json"));
         state::save(&file, &link)?;
         let link = json!({"file": file, "sha256": file_digest(&file)?});
-        remote.push(json!({"first": r.first, "end": r.end, "network": s.network, "residual_only": !readouts,
+        remote.push(json!({"first": r.first, "end": r.end, "network": w.network(), "residual_only": !readouts,
             "endpoint": {"transport": transport, "link": link, "timeout_ms": s.timeout_ms}}));
     }
     let mut config = s.serve.clone();
@@ -431,9 +467,9 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
             let out = without && !required && doubts.about(&c.id);
             let ends = if out { None } else { c.offer.ends(capacity) };
             let speed = c.offer.layer_ms.unwrap_or(s.layer_ms);
-            Remote { card: Card { ends: ends.cloned().unwrap_or_default(), speed }, link: c.link, required }
+            Remote { card: Card { ends: ends.cloned().unwrap_or_default(), speed }, link: c.link, way: c.way, required }
         });
-        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.network == "wan")
+        plan::choose(&local, &remotes.collect::<Vec<_>>())
     };
     let plan = choose(true).or_else(|_| choose(false))?;
     for c in all.iter().filter(|c| doubts.about(&c.id)) {
