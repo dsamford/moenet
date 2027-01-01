@@ -337,15 +337,10 @@ impl Gpu {
     pub fn finish(&mut self) -> Result<()> {
         call!(self, finish())
     }
-    /// Whether everything launched is complete, without waiting for it. CUDA
-    /// has no such question here yet and waits.
+    /// Poll a submitted hop so other cards and network frames can progress.
+    /// Backends with independent peer streams may still need a full drain.
     pub(crate) fn idle(&mut self) -> Result<bool> {
-        match self {
-            #[cfg(feature = "cuda")]
-            Self::Cuda(g) => g.finish().map(|()| true),
-            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
-            Self::Other(g) => g.idle(),
-        }
+        call!(self, idle())
     }
 }
 
@@ -369,3 +364,36 @@ mod r9700_dense_tests;
 #[cfg(all(test, feature = "hip"))]
 #[path = "r9700_mixer_tests.rs"]
 mod r9700_mixer_tests;
+
+// The standalone peer target includes cuda.rs without this dispatch module.
+#[cfg(all(test, feature = "cuda", not(feature = "bounds")))]
+#[test]
+#[ignore = "requires an available CUDA GPU"]
+fn cuda_poll_then_read_hop() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let ordinal = std::env::var("MOENET_TEST_GPU_0")
+        .map_or(Ok(0), |s| s.parse())
+        .map_err(|_| "invalid ordinal")?;
+    let mut gpu = Gpu::Cuda(crate::cuda::Device::open(
+        ordinal,
+        include_bytes!(concat!(env!("OUT_DIR"), "/segment.ptx")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/matrix.ptx")),
+    )?);
+    let arena = gpu.alloc(8)?;
+    let weights = gpu.alloc(4)?;
+    for value in [0x1234_5678u32, 0x9abc_def0] {
+        gpu.write(arena, 0, &value.to_le_bytes())?;
+        gpu.launch("resid_move", 1, 256, arena, weights, &[0, 1, 1])?;
+        let start = Instant::now();
+        while !gpu.idle()? {
+            if start.elapsed() > Duration::from_secs(10) {
+                return Err("CUDA hop poll timeout".into());
+            }
+            std::thread::yield_now();
+        }
+        let mut observed = [0; 4];
+        gpu.read_output(arena, 4, &mut observed)?;
+        assert_eq!(observed, value.to_le_bytes());
+    }
+    Ok(())
+}

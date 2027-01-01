@@ -1704,7 +1704,60 @@ impl Engine {
             ];
             return self.end_block(next, rows, write, helpers.is_empty());
         }
+        #[cfg(feature = "cuda")]
+        let cuda = if routed
+            && self.matrix
+            && helpers.is_empty()
+            && incoming.is_none()
+            && l.split.is_none()
+            && l.parallel.is_none()
+            && !self.ggml
+            && s.beside.is_some()
+            && crate::cuda::step::overlap_requested()?
+        {
+            #[cfg(feature = "qualification")]
+            let tracing = super::halves::traced();
+            #[cfg(not(feature = "qualification"))]
+            let tracing = false;
+            self.gpu
+                .cuda_mut()
+                .and_then(|g| g.branch_cursor())
+                .filter(|_| !tracing)
+        } else {
+            None
+        };
         match self.beside() {
+            #[cfg(feature = "cuda")]
+            _ if cuda.is_some() => {
+                // A paged route read and each mapped-ID write flush the
+                // current tape. This leaves only the last expert wave and
+                // combine on the new tape. In particular, matrix_pack has
+                // finished borrowing the attention partials before the fork.
+                self.routed_part(l, d, rows, &mut [], None)?;
+                let mixer = self
+                    .gpu
+                    .cuda_mut()
+                    .and_then(|g| g.branch_cursor())
+                    .ok_or("missing CUDA expert tape")?;
+                let [hidden, codes, scales] = s.beside.ok_or("missing CUDA mixer scratch")?;
+                self.s = Scratch {
+                    hidden,
+                    codes,
+                    scales,
+                    ..s
+                };
+                let result = self
+                    .mix_and_read(l, d, pos, rows, &mut [])
+                    .and_then(|packed| self.dense_part(l, rows, &mut [], packed));
+                self.s = s;
+                result?;
+                // The next node reads s.y and s.more. It must follow both
+                // tails, including when this block ends a graph or a tile.
+                self.gpu
+                    .cuda_mut()
+                    .ok_or("missing CUDA mixer tape")?
+                    .join_branches(cuda.ok_or("missing CUDA fork")?, mixer)?;
+            }
             Some(own) if routed && alone => {
                 self.both_chains(
                     own,
