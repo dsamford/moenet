@@ -104,6 +104,7 @@ pub(crate) struct Turn<'a> {
     /// Where the newest message begins. A state is then saved before it and at
     /// the end of the prompt. None saves nothing.
     pub(crate) newest: Option<usize>,
+    pub(crate) cuts: Cuts<'a>,
     /// Start of all reported times.
     pub(crate) clock: Instant,
 }
@@ -142,6 +143,8 @@ pub(crate) struct Setup {
     pub(crate) longest: usize,
     /// Host bytes for saved states.
     pub(crate) state_bytes: usize,
+    /// More than one answer, of any length.
+    pub(crate) many: bool,
 }
 
 struct Head {
@@ -171,11 +174,10 @@ pub(crate) struct Loaded {
     overlapped: bool,
     x: Vec<f32>,
     line: Line,
-    /// Answers started. Remote stages can serve only one.
-    turns: u64,
+    links: remote::Links,
 }
 
-pub(super) fn option(name: &str) -> Result<Option<String>> {
+pub(crate) fn option(name: &str) -> Result<Option<String>> {
     std::env::var_os(name)
         .map(|s| s.into_string().map_err(|_| format!("invalid {name}")))
         .transpose()
@@ -242,15 +244,41 @@ pub(crate) fn family(plan: &Plan) -> Result<Family> {
     }
 }
 
-/// Positions of a prompt to save: the last tile boundary before its newest
-/// message, and the last one that leaves a row for the first decision.
-fn marks(total: usize, tile: usize, newest: Option<usize>) -> Vec<usize> {
-    let Some(newest) = newest else {
-        return vec![];
-    };
+/// Tokens that end a message, and the fewest rows between two cuts.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Cuts<'a> {
+    pub(crate) ends: &'a [u32],
+    pub(crate) least: usize,
+}
+/// Where the tiles of a prompt end, from a boundary on. A tile also ends with
+/// a message, so that the next turn can continue there. Each boundary follows
+/// from the tokens before it alone: a prompt and its continuation share them.
+fn bounds(prompt: &[u32], from: usize, tile: usize, cuts: Cuts) -> Vec<usize> {
+    let (mut at, mut bounds) = (from, vec![]);
+    while at < prompt.len() {
+        let most = (at + tile).min(prompt.len());
+        let mut ends = at + cuts.least.max(1)..=most;
+        at = ends
+            .find(|&e| cuts.ends.contains(&prompt[e - 1]))
+            .unwrap_or(most);
+        bounds.push(at);
+    }
+    bounds
+}
+/// Whether a longer prompt would also have the last boundary.
+fn lasting(prompt: &[u32], start: usize, tile: usize, cuts: Cuts) -> bool {
+    let rows = prompt.len() - start;
+    rows == tile || rows >= cuts.least && prompt.last().is_some_and(|t| cuts.ends.contains(t))
+}
+/// Boundaries of a prompt to save: the last one before its newest message, and
+/// the last one that leaves a row for the first decision.
+fn marks(bounds: &[usize], total: usize, newest: usize) -> Vec<usize> {
     let last = total.saturating_sub(1);
-    let mut marks: Vec<_> = [newest.min(last), last].map(|n| n - n % tile).into();
-    marks.retain(|&n| n > 0);
+    let before = |most: usize| bounds.iter().copied().rfind(|&n| n <= most);
+    let mut marks: Vec<_> = before(newest.min(last))
+        .into_iter()
+        .chain(before(last))
+        .collect();
     marks.dedup();
     marks
 }
@@ -265,6 +293,7 @@ impl Loaded {
             pipeline,
             longest,
             state_bytes,
+            many,
         } = setup;
         let family = family(&p)?;
         if p.input.is_some() || (p.tile != 0 && p.tile < 8) || !p.logits {
@@ -408,7 +437,8 @@ impl Loaded {
                 )
             })
             .transpose()?;
-        remote::connect(&p, &mut stages, remote, policy.depth)?;
+        let known = (!many).then_some(p.tokens.len());
+        let links = remote::Links::open(&p, &mut stages, remote, policy.depth, known)?;
         let stride = cfg.width * cfg.streams;
         Ok(Self {
             capacity,
@@ -430,7 +460,7 @@ impl Loaded {
             overlapped,
             x: vec![0f32; stride * limits.max_rows],
             line: Line::new(state_bytes),
-            turns: 0,
+            links,
         })
     }
 
@@ -458,19 +488,31 @@ impl Loaded {
         if turn.prompt.iter().any(|&id| id as usize >= VOCAB) {
             return Err("prompt ID outside the vocabulary".into());
         }
-        if self.turns > 0 && self.stages.iter().any(|s| !s.remote.is_empty()) {
-            return Err("remote stages serve one answer per connection".into());
-        }
-        self.turns += 1;
         // Nothing counts as known while tiles run. An early return or an
         // unwinding panic leaves the empty line.
         let line = self.line.take();
+        if !self.links.ready(&mut self.stages, || sink.cancelled())? {
+            return Ok(Answer {
+                tokens: vec![],
+                stop: Stop::Cancelled,
+                reused: 0,
+                end: 0,
+                prefilled: Duration::ZERO,
+                decoded: turn.clock.elapsed(),
+                tiles: None,
+                prefixes: vec![],
+                decode_logits: String::new(),
+            });
+        }
         match self.attempt(turn, line, sink) {
             Ok((answer, line)) => {
                 self.line = line;
                 Ok(answer)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                remote::Links::drop_all(&mut self.stages);
+                Err(e)
+            }
         }
     }
 
@@ -487,6 +529,7 @@ impl Loaded {
             mut rule,
             audit,
             newest,
+            cuts,
             clock: start,
         } = turn;
         let Self {
@@ -500,6 +543,7 @@ impl Loaded {
             tile,
             overlapped,
             x,
+            links,
             ..
         } = self;
         let (stride, tile, total) = (*stride, *tile, prompt.len());
@@ -528,10 +572,16 @@ impl Loaded {
         if let Some(c) = draft {
             c.listen(stages);
         }
-        let marks: Vec<_> = marks(total, tile, newest)
-            .into_iter()
-            .filter(|&n| n > from)
-            .collect();
+        // The state of a remote interval stays with its worker, which cannot
+        // save it yet. Its prompts are read in full.
+        let newest = newest.filter(|_| links.is_empty());
+        let plain = links.is_empty() && !policy.framed();
+        let cuts = if plain { cuts } else { Cuts::default() };
+        let bounds = bounds(prompt, from, tile, cuts);
+        let marks = newest.map_or(vec![], |n| marks(&bounds, total, n));
+        let last = bounds.iter().rev().nth(1).copied().unwrap_or(from);
+        // A continued chat then reads only the last answer and what is new.
+        let mut keep_end = newest.is_some() && lasting(prompt, last, tile, cuts);
         let mut pos = from;
         let mut residual: Vec<f32> = vec![];
         let mut logits = vec![];
@@ -604,10 +654,12 @@ impl Loaded {
             // the last rows. For DFlash2 these fill its window and it captures
             // their features. MTP gets every earlier tile as it leaves the cards.
             let end = match &draft {
-                Some(c) => target_prefill::overlap_end(total, tile, c.window().unwrap_or(1)),
+                Some(c) => {
+                    let window = c.window().unwrap_or(1);
+                    target_prefill::overlap_end(&bounds, total, window).unwrap_or(from)
+                }
                 None => total,
-            }
-            .max(from);
+            };
             for stop in marks.iter().copied().filter(|&n| n < end).chain([end]) {
                 if stop == pos {
                     continue;
@@ -615,7 +667,8 @@ impl Loaded {
                 for stage in stages.iter_mut() {
                     stage.ctx.taps = None;
                 }
-                let mut chunks = prompt[pos..stop].chunks(tile);
+                let begin = pos;
+                let mut ends = bounds.iter().copied().filter(|&n| n > begin && n <= stop);
                 let mut fed = pos;
                 let still = audit || draft.is_some();
                 let next = |mut input: Vec<f32>| {
@@ -623,11 +676,11 @@ impl Loaded {
                     if sink.cancelled() {
                         return Ok(None);
                     }
-                    let Some(chunk) = chunks.next() else {
+                    let Some(to) = ends.next() else {
                         return Ok(None);
                     };
-                    let at = fed;
-                    fed += chunk.len();
+                    let (at, chunk) = (fed, &prompt[fed..to]);
+                    fed = to;
                     input.resize(stride * chunk.len(), 0.);
                     for (&id, row) in chunk.iter().zip(input.chunks_exact_mut(stride)) {
                         spread(&embedding.row(0, id as usize)?, row);
@@ -681,8 +734,10 @@ impl Loaded {
         // only after decode, so a slow stderr reader cannot stall the GPU.
         tiles = std::env::var_os("MOENET_GPU_TIMING")
             .filter(|s| !s.is_empty())
-            .map(|_| Vec::with_capacity(total.div_ceil(tile)));
-        for chunk in prompt[pos..].chunks(tile) {
+            .map(|_| Vec::with_capacity(bounds.len()));
+        let begin = pos;
+        for &to in bounds.iter().filter(|&&n| n > begin) {
+            let chunk = &prompt[pos..to];
             if sink.cancelled() {
                 finish!(vec![], Stop::Cancelled, start.elapsed(), String::new());
             }
@@ -785,6 +840,10 @@ impl Loaded {
                 }
                 batch.extend(guesses);
             }
+            // Only now has the drafter read the whole prompt too.
+            if std::mem::take(&mut keep_end) {
+                save(&mut line, stages, draft, pos)?;
+            }
             residual = evaluate(&batch, stages, pos, None)?;
             let mut target = vec![];
             let decisions = decide(
@@ -882,14 +941,50 @@ mod tests {
 
     #[test]
     fn states_are_saved_at_tile_boundaries_that_leave_a_row() {
-        assert!(marks(1000, 256, None).is_empty());
-        assert_eq!(marks(1000, 256, Some(700)), [512, 768]);
+        let marks = |total: usize, tile, newest| {
+            let prompt = vec![0; total];
+            super::marks(&bounds(&prompt, 0, tile, Cuts::default()), total, newest)
+        };
+        assert_eq!(marks(1000, 256, 700), [512, 768]);
         // Both in one tile, and a prompt that ends with a full tile.
-        assert_eq!(marks(1000, 256, Some(900)), [768]);
-        assert_eq!(marks(1024, 256, Some(1024)), [768]);
-        assert_eq!(marks(1025, 256, Some(10)), [1024]);
-        assert!(marks(256, 256, Some(0)).is_empty());
-        assert!(marks(1, 16, Some(0)).is_empty());
+        assert_eq!(marks(1000, 256, 900), [768]);
+        assert_eq!(marks(1024, 256, 1024), [768]);
+        assert_eq!(marks(1025, 256, 10), [1024]);
+        assert!(marks(256, 256, 0).is_empty());
+        assert!(marks(1, 16, 0).is_empty());
+    }
+
+    #[test]
+    fn a_continued_prompt_has_the_boundaries_of_a_full_read() {
+        let cuts = Cuts {
+            ends: &[1, 2],
+            least: 5,
+        };
+        // Message ends at many distances, some closer than `least`.
+        let mut seed = 7u32;
+        let prompt: Vec<u32> = std::iter::repeat_with(|| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) % 9
+        })
+        .take(400)
+        .collect();
+        let full = bounds(&prompt, 0, 16, cuts);
+        assert!(full.iter().any(|n| n % 16 != 0) && full.last() == Some(&400));
+        for total in 1..400 {
+            let part = bounds(&prompt[..total], 0, 16, cuts);
+            let start = part.iter().rev().nth(1).copied().unwrap_or(0);
+            let kept = lasting(&prompt[..total], start, 16, cuts);
+            assert_eq!(kept, full.contains(&total), "{total}");
+            for &n in part.iter().filter(|&&n| n < total || kept) {
+                assert!(full.contains(&n));
+                let rest: Vec<_> = full.iter().copied().filter(|&m| m > n).collect();
+                assert_eq!(bounds(&prompt, n, 16, cuts), rest);
+            }
+        }
+        // At most one tile, and no tile shorter than `least` but the last.
+        for pair in full.windows(2).take(full.len() - 2) {
+            assert!((5..=16).contains(&(pair[1] - pair[0])));
+        }
     }
 
     struct Only(u32);

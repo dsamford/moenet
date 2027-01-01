@@ -14,7 +14,6 @@ fn rows(len: usize, stride: usize) -> Result<usize> {
     Ok(n)
 }
 
-#[cfg(any(test, feature = "qualification"))]
 pub(super) fn encode(x: &[f32]) -> Result<Vec<u8>> {
     encode_streams::<1>(x)
 }

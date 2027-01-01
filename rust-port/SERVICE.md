@@ -11,7 +11,7 @@
 }
 ```
 
-`plan` and `draft` are those of a [generation request](NATIVE-ROUND.md), with an empty `tokens` list. All stages must be local. The worker prints `serving,ADDRESS` when it is ready.
+`plan` and `draft` are those of a [generation request](NATIVE-ROUND.md), with an empty `tokens` list. `remote` can move layers to [other machines](#layers-on-other-machines). The worker prints `serving,ADDRESS` when it is ready.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -23,6 +23,8 @@
 | `body_mib` | 16 | Largest request. Lists and objects may be 64 deep |
 | `timeout_ms` | 30000 | To receive a request, and for a write to a slow client |
 | `state_mib` | 1024 | Host memory for conversation states. 0 reads every prompt in full |
+| `remote` | none | Layers on other machines |
+| `stop_with_stdin` | false | Stop at the end of standard input, for systems without SIGTERM |
 
 ## Requests
 
@@ -46,12 +48,27 @@ There is no login and no encryption. The worker therefore refuses to listen on o
 
 Every local user can still connect to a TCP port. Use a Unix socket on a shared machine. Logs contain counts and times, no text and no tokens.
 
+## Layers on other machines
+
+`remote` is a list of ranges in layer order, with the same fields as in a `generate` request: `first`, `end`, `residual_only`, `network`, `feature_format`, `link_format` and `endpoint`. The worker at the other end runs `moenet-gpu prefill` with `"prompt_tokens": 0`, since every answer has another length. Limits: Nano only, a `tile` of 16, a capacity that is a power of two.
+
+One connection serves any number of answers. If it is lost:
+
+* The running answer ends with status 503 and "a remote machine was lost, try again". A stream that has already started ends with the same message. Nothing is sent twice.
+* The local layers stay loaded. The next request opens the links again and tries for 30 seconds, plus the time the worker needs to load.
+* A link that was lost between two requests is opened again without an error for the client.
+
+Standard error shows `remote_lost,FIRST,END,REASON` and `remote_back,FIRST,END`.
+
+The state of remote layers can't be saved yet. With `remote`, every prompt is read in full.
+
 ## Continued conversations
 
-The worker keeps the state of the newest conversation. A prompt that begins with the same tokens continues from the last saved tile boundary instead of row 0. `usage.prompt_tokens_details.cached_tokens` shows how many rows were not read again.
+The worker keeps the state of the newest conversation. A prompt that begins with the same tokens continues from the last saved boundary instead of row 0. `usage.prompt_tokens_details.cached_tokens` shows how many rows were not read again.
 
-* Attention rows stay on the cards. Recurrent states and the drafter's state are copied to host memory at two tile boundaries of each prompt: before its newest user message, and at its end. This is about 30 MiB per state for Nano (calculated), and 20 MiB more with DFlash2. Above `state_mib`, the least recently used state is dropped.
+* Attention rows stay on the cards. Recurrent states and the drafter's state are copied to host memory at up to three tile boundaries of each prompt: before its newest message, before its last rows, and at its end. This is about 30 MiB per state for Nano (calculated), and 20 MiB more with DFlash2. Above `state_mib`, the least recently used state is dropped.
+* With more than 256 prompt rows per tile, a tile also ends with a message of the user or of a tool, if it then has at least 256 rows. The next turn of a chat can continue there. The cut follows from the earlier tokens alone, so a full read makes the same cuts.
 * The model's previous answer is read again as part of the new prompt, in the same tiles as in a new process. An answer therefore does not depend on earlier requests.
-* **Only one conversation is kept.** Switching to another one overwrites its attention rows, and the first one is then read in full: about 5.5 s for 32,768 tokens at 6,000 tokens/s. A client that alternates between two conversations pays this each time.
+* **Only one conversation is kept.** Switching to another one overwrites its attention rows, and the first one is then read in full: 7.0 s for 32,400 tokens on two Radeon AI PRO R9700s with 1,024 prompt rows, against 0.35 s for 656 new tokens on top of a kept state (medians of 3). A client that alternates between two conversations pays this each time.
 * After an error, the worker keeps nothing and reads the next prompt in full. After a cancel it keeps only finished tiles. Two failed answers in a row end the process.
 * With DFlash2, a state from an overlapped prompt has no drafter rows. It is used only if 2,048 or more prompt rows follow it.

@@ -179,7 +179,6 @@ impl Contract {
         }
         .map_err(|_| "residual write failed".into())
     }
-    #[cfg(any(test, feature = "qualification"))]
     pub fn read_packed(self, r: impl Read, rows: u32) -> Result<Vec<f32>> {
         if !self.packed() {
             return Err("unexpected packed residual".into());
@@ -305,14 +304,12 @@ pub(crate) fn write_words(w: &mut impl Write, x: &[f32]) -> std::io::Result<()> 
     }
 }
 
-#[cfg(any(test, feature = "qualification"))]
 pub(crate) struct Batch {
     contract: Contract,
     pos: u32,
     rows: u32,
     taps: Vec<Tap>,
 }
-#[cfg(any(test, feature = "qualification"))]
 impl Batch {
     pub fn capture(contract: Contract, pos: u32, rows: u32, taps: Vec<Tap>) -> Result<Self> {
         if rows == 0

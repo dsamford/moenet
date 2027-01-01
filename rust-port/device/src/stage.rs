@@ -1224,11 +1224,9 @@ impl Segment {
         }
         Ok(())
     }
-    #[cfg(feature = "qualification")]
     pub(crate) fn enable_readouts(&mut self) {
         self.ctx.taps = Some(Vec::new());
     }
-    #[cfg(feature = "qualification")]
     pub(crate) fn take_readouts(&mut self) -> Result<Vec<draft::speculate::Tap>> {
         Ok(std::mem::take(
             self.ctx.taps.as_mut().ok_or("readouts disabled")?,

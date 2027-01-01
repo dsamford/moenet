@@ -42,8 +42,11 @@ const POLL: Duration = Duration::from_millis(100);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    /// As for `generate`, with an empty `tokens`. All stages are local.
+    /// As for `generate`, with an empty `tokens`.
     plan: Plan,
+    /// Layers on other machines, as for `generate`.
+    #[serde(default)]
+    remote: Vec<answer::remote::Peer>,
     draft: Option<draft::speculate::Options>,
     /// `127.0.0.1:PORT`, `[::1]:PORT` or `unix:/absolute/path`.
     listen: String,
@@ -65,6 +68,13 @@ struct Config {
     /// Host memory for conversation states. 0 reads every prompt in full.
     #[serde(default = "state_mib")]
     state_mib: usize,
+    /// Stop at the end of standard input, where no signal exists.
+    #[serde(default)]
+    stop_with_stdin: bool,
+}
+static CLOSED: AtomicBool = AtomicBool::new(false);
+fn stopping() -> bool {
+    lifetime::cancelled() || CLOSED.load(Relaxed)
 }
 fn queue() -> usize {
     8
@@ -152,8 +162,17 @@ impl Sink for Live<'_> {
         !self.reply.stopped() && self.fault.is_none()
     }
     fn cancelled(&mut self) -> bool {
-        self.job.cancel.load(Relaxed) || lifetime::cancelled()
+        self.job.cancel.load(Relaxed) || stopping()
     }
+}
+
+/// Fewest prompt rows between two cuts at message ends.
+fn cut_rows() -> Result<usize> {
+    #[cfg(feature = "qualification")]
+    if let Some(n) = answer::option("MOENET_CUT_ROWS")? {
+        return n.parse().map_err(|_| "invalid MOENET_CUT_ROWS".into());
+    }
+    Ok(256)
 }
 
 /// Answer one job. An error means that the cards or the program failed.
@@ -168,6 +187,8 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
     let clock = Instant::now();
     let rules = ask.rules.as_ref();
     let mut limited = rules.map(|r| Limited::new(r, &ask.prompt, ask.sampling));
+    let ends = ["[/INST]", "[/TOOL_RESULTS]"].map(|name| tok.control(name));
+    let ends: Vec<u32> = ends.into_iter().flatten().collect();
     let turn = Turn {
         prompt: &ask.prompt,
         cap: ask.cap,
@@ -175,6 +196,10 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         rule: limited.as_mut().map(|l| Checked::new(l)),
         audit: false,
         newest: Some(ask.newest),
+        cuts: answer::Cuts {
+            ends: &ends,
+            least: cut_rows()?,
+        },
         clock,
     };
     let a: Answer = loaded.answer(turn, &mut live)?;
@@ -204,6 +229,9 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         a.prefilled.as_millis(),
         (a.decoded - a.prefilled).as_millis()
     );
+    if let Some(d) = loaded.draft_report() {
+        eprintln!("draft,{},{},{}", d["rounds"], d["guesses"], d["accepted"]);
+    }
     if let Some(l) = &limited {
         let c = l.constraint().counts();
         eprintln!("constraint,{},{},{}", c.checked, c.replaced, c.cut);
@@ -272,14 +300,21 @@ pub(crate) fn run(path: &Path) -> Result<()> {
         Setup {
             longest: plan.capacity,
             plan,
-            remote: vec![],
+            remote: config.remote,
             draft: config.draft,
             pipeline: None,
             state_bytes,
+            many: true,
         },
         files,
         &shared.tok,
     )?;
+    if config.stop_with_stdin {
+        std::thread::spawn(|| {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            CLOSED.store(true, Relaxed);
+        });
+    }
     shared.ready.store(true, Relaxed);
     eprintln!("serving,{address}");
     let served = serve(&mut loaded, &shared.tok, &work_list);
@@ -301,7 +336,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
 /// service: the cards are then no longer trusted.
 fn serve(loaded: &mut Loaded, tok: &Tokenizer, jobs: &Receiver<Job>) -> Result<()> {
     let mut failed = false;
-    while !lifetime::cancelled() {
+    while !stopping() {
         let job = match jobs.recv_timeout(POLL) {
             Ok(job) => job,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -312,8 +347,15 @@ fn serve(loaded: &mut Loaded, tok: &Tokenizer, jobs: &Receiver<Job>) -> Result<(
         }
         match work(loaded, tok, &job) {
             Ok(()) => failed = false,
-            Err(_) if lifetime::cancelled() => {
+            Err(_) if stopping() => {
                 let _ = job.events.send(Event::Failed("the service is stopping"));
+            }
+            // The cards are fine. The next answer opens the link again.
+            Err(e) if e.starts_with(answer::remote::LOST) => {
+                eprintln!("answer_failed,{e}");
+                let _ = job
+                    .events
+                    .send(Event::Failed("a remote machine was lost, try again"));
             }
             Err(e) => {
                 eprintln!("answer_failed,{e}");
