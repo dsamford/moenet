@@ -26,7 +26,6 @@ pub(super) struct Links {
 
 pub(super) enum Extra {
     Border(Vec<u8>),
-    #[cfg(feature = "qualification")]
     Taps(crate::stage::remote_wire::Batch),
 }
 type Response = Result<(Vec<f32>, Option<Extra>)>;
@@ -137,16 +136,12 @@ fn retire(
                 .write_all(&frame.header)
                 .map_err(|_| "worker header write failed")?;
             if local.is_none() {
-                #[cfg(feature = "qualification")]
                 if let Some(contract) = s.remote {
                     contract.write_residual(&mut output, payload)?;
                 } else {
                     write_words(&mut output, payload).map_err(|_| "worker reply failed")?;
                 }
-                #[cfg(not(feature = "qualification"))]
-                write_words(&mut output, payload).map_err(|_| "worker reply failed")?;
             }
-            #[cfg(feature = "qualification")]
             if let Some(Extra::Taps(batch)) = &extra {
                 batch.send(&mut output, frame.seq, frame.pos, frame.rows)?;
             }

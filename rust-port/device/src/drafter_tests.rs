@@ -176,3 +176,155 @@ fn native_drafters_take_wide_tiles() -> Result<()> {
     }
     Ok(())
 }
+
+/// `draft_far` on embeddings in host memory against `draft_pair` on the card.
+#[test]
+#[ignore = "requires idle native HIP GPU"]
+fn native_far_embeddings_match() -> Result<()> {
+    let width = FAR_WIDTH;
+    let mut e = crate::stage::grouped_tests::engine(16)?;
+    let (arena, s) = (e.arena, e.s);
+    let mut seed = 5u32;
+    // Normal BF16 values between 2^-8 and 2^8, other rows in every chunk.
+    let chunk: Vec<u8> = (0..(8 << 20) - 3)
+        .flat_map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = (seed >> 16 & 0x807f) | (119 + (seed >> 8 & 15)) << 7;
+            (v as u16).to_le_bytes()
+        })
+        .collect();
+    let size = VOCAB as usize * width as usize * 2;
+    let far = e.gpu.host_buffer(size)?.ok_or("no host buffers")?;
+    let near = e.gpu.alloc(size)?;
+    for at in (0..size).step_by(chunk.len()) {
+        let part = &chunk[..chunk.len().min(size - at)];
+        e.gpu.write(near, at, part)?;
+        e.gpu.write(far, at, part)?;
+    }
+    let floats: Vec<f32> = (0..8 * width)
+        .map(|i| (i % 977) as f32 / 311. - 1.5)
+        .collect();
+    let (ids, norms, carry) = (s.ids, s.q, s.more);
+    e.gpu.write(arena, carry as usize * 4, raw(&floats))?;
+    e.gpu.write(
+        arena,
+        norms as usize * 4,
+        raw(&floats[7..][..2 * width as usize]),
+    )?;
+    for tokens in [[0u32, VOCAB - 1, 1, 77_777], [131_072, 9, VOCAB - 2, VOCAB]] {
+        let words: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        e.gpu.write(arena, ids as usize * 4, &words)?;
+        let mut run = |name: &str, table: u32| -> Result<Vec<u8>> {
+            let mut out = vec![0; 8 * width as usize * 4];
+            e.gpu
+                .write(arena, s.residual as usize * 4, &vec![255; out.len()])?;
+            let p = [ids, carry, norms, norms + width, s.residual, width, 1];
+            e.launch(name, 8, 256, table, &p)?;
+            e.gpu.read(arena, s.residual as usize * 4, &mut out)?;
+            Ok(out)
+        };
+        let expected = run("draft_pair", near)?;
+        // The last row of the second set has no such token.
+        let valid = if tokens[3] < VOCAB { 8 } else { 6 } * width as usize * 4;
+        assert!(finite(&expected[..valid]));
+        assert!(expected == run("draft_pair", far)?);
+        assert!(expected == run("draft_far", far)?);
+    }
+    e.gpu.finish()
+}
+
+/// Weights that two queues of one card use, in either closing order.
+#[test]
+#[ignore = "requires idle native HIP GPU"]
+fn native_lent_weights_survive_their_owner() -> Result<()> {
+    let data: Vec<u8> = (0..1u32 << 20).flat_map(|v| v.to_le_bytes()).collect();
+    for owner_first in [true, false] {
+        let mut a = crate::stage::grouped_tests::engine(16)?;
+        let mut b = crate::stage::grouped_tests::engine(16)?;
+        let buffer = a.gpu.alloc_weight(data.len())?;
+        a.gpu.write(buffer, 0, &data)?;
+        let lent = a.gpu.lend(buffer, &mut b.gpu)?.ok_or("not lent")?;
+        assert!(a.gpu.lend(buffer, &mut b.gpu)?.is_some());
+        let keep = if owner_first {
+            drop(a);
+            (b, lent)
+        } else {
+            drop(b);
+            (a, buffer)
+        };
+        let (mut e, id) = keep;
+        let arena = e.arena;
+        let to = e.s.residual;
+        e.launch("half_copy", 32, 256, id, &[4096, to, 8192])?;
+        let mut out = vec![0; 8192 * 4];
+        e.gpu.read(arena, to as usize * 4, &mut out)?;
+        assert!(out == data[4096 * 4..][..out.len()]);
+        assert!(e.gpu.write(id, 0, &data[..4]).is_err());
+    }
+    Ok(())
+}
+
+/// MTP with embeddings in system memory and with the target's output matrix
+/// against MTP with its own copies. All bits must agree.
+#[test]
+#[ignore = "requires idle native HIP GPU and the published container"]
+fn native_mtp_needs_no_copies() -> Result<()> {
+    let env = |name: &str| std::env::var(name).map_err(|_| format!("set {name}"));
+    let rad = moenet_reference::rad::Rad::open(&PathBuf::from(env("MOENET_RAD")?))?;
+    let mut files = [Gguf::from_rad(rad, Family::Nano)?];
+    let device: Value =
+        serde_json::from_str(&env("MOENET_BLOCK_DEVICE")?).map_err(|e| e.to_string())?;
+    let quick = std::env::var_os("MOENET_TEST_QUICK").is_some();
+    let table = files[0].load_tensor("token_embd.weight", u64::MAX)?;
+    let mut target = crate::stage::grouped_tests::engine(16)?;
+    let shapes = draft_weights::shapes(Family::Nano)?;
+    let shape = shapes.iter().find(|s| s.name == "output.weight").unwrap();
+    let w = files[0].load_tensor("output.weight", u64::MAX)?;
+    let (kind, rows) = device_rows(&w)?;
+    let head = target.upload(shape, kind, &rows, None)?;
+    let mut expected = None;
+    for (far, shared) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut p: Plan = serde_json::from_value(
+            json!({"family":"nano","strategy":"mtp","device":device,"capacity":4096,"host_embeddings":far}),
+        )
+        .map_err(|e| e.to_string())?;
+        p.target_head = shared;
+        p.inside = true;
+        p.prompt_rows = ROWS;
+        p.select(Family::Nano)?;
+        let mut file = files[0].mtp()?;
+        let lent = shared.then_some((&mut target, &head));
+        let mut s = Session::load_beside(Family::Nano, &p, &mut file, lent, Engine::open)?;
+        let mut out = vec![];
+        propose(&table, 1, |r| {
+            s.round(r)?;
+            out.push((
+                s.proposal.as_ref().map(|p| p.tokens.clone()),
+                s.read(s.hidden, r.depth * 3072)?,
+            ));
+            Ok(vec![])
+        })?;
+        // One confirmed row and three guesses per round, as while decoding.
+        let mut times = vec![];
+        for i in 0..if quick { 2 } else { 400 } {
+            let v = s.round(&Round {
+                tokens: vec![5000 + 611 * i],
+                states: table.row(0, 9000 + i as usize)?,
+                pending: 900 + 433 * i,
+                depth: 3,
+            })?;
+            times.push(v["timing_ns"].as_u64().ok_or("no time")?);
+            out.push((s.proposal.as_ref().map(|p| p.tokens.clone()), vec![]));
+        }
+        times.sort();
+        println!(
+            "host embeddings {far}, target matrix {shared}: {} device bytes, three guesses median {} p10 {} us",
+            s.device_bytes,
+            times[times.len() / 2] / 1000,
+            times[times.len() / 10] / 1000
+        );
+        drop(s);
+        assert!(*expected.get_or_insert(out.clone()) == out);
+    }
+    Ok(())
+}

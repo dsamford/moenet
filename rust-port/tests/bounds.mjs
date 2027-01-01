@@ -14,11 +14,15 @@ import {join} from 'node:path';
 
 const hash=text=>createHash('sha256').update(text).digest('hex').slice(0,16);
 
+// The compiler numbers these names through the whole module, so a new kernel
+// elsewhere would change every digest.
+const numbered=/(\$L__BB|__local_depot|anon_\$_(?=[0-9a-f]+_\$_))(?:[0-9a-f]+_\$_)?\d+/g;
+
 /** Kernel name -> text digest, from a build's OUT_DIR. */
 export function builtKernels(maker,text){
   const out=new Map();
   if(maker==='cuda'){
-    for(const m of text.matchAll(/^(?:\.visible |\.weak )?\.entry ([A-Za-z0-9_$]+)[\s\S]*?^\}/gm)) out.set(m[1],hash(m[0]));
+    for(const m of text.matchAll(/^(?:\.visible |\.weak )?\.entry ([A-Za-z0-9_$]+)[\s\S]*?^\}/gm)) out.set(m[1],hash(m[0].replace(numbered,'$1')));
     return out;
   }
   // A kernel's digest covers itself, every function it can reach, and all text

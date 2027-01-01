@@ -136,6 +136,12 @@ impl Tokenizer {
         &[2]
     }
 
+    /// The ID of a control token by its name, such as `[INST]`.
+    pub fn control(&self, name: &str) -> Option<u32> {
+        let id = *self.vocab.get(name.as_bytes())?;
+        ((id as usize) < CONTROLS).then_some(id)
+    }
+
     /// Mirrors the native worker's prompt policy. Only explicitly templated
     /// instruction prompts opt in to interpreting embedded control tokens.
     pub fn prompt(&self, text: &str) -> Result<Vec<u32>> {
@@ -264,6 +270,22 @@ impl Work {
             self.enqueue(&tokenizer.rules, left);
         }
         out.extend(self.symbols.iter().map(|s| s.id).filter(|&id| id != NONE));
+    }
+}
+
+impl crate::grammar::Vocabulary for Tokenizer {
+    fn size(&self) -> usize {
+        self.pieces.len()
+    }
+    fn text(&self, id: u32) -> Option<&[u8]> {
+        let piece = self.pieces.get(id as usize)?;
+        (id >= CONTROLS as u32).then_some(piece)
+    }
+    fn ends(&self, id: u32) -> bool {
+        self.eog().contains(&id)
+    }
+    fn named(&self, text: &str) -> Option<u32> {
+        self.vocab.get(text.as_bytes()).copied()
     }
 }
 

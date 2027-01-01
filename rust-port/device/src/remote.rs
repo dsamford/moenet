@@ -4,6 +4,7 @@ use super::super::draft::speculate::Tap;
 use super::super::remote_wire::{self as wire, Contract, STRIDE};
 use super::*;
 use serde_json::Value;
+use std::time::{Duration, Instant};
 #[path = "remote_pipe.rs"]
 mod pipe;
 
@@ -34,7 +35,15 @@ pub(crate) struct Session {
     rewinds: u64,
 }
 
-fn admit(b: &[u8], c: Contract, capacity: usize, prompt: usize, depth: u32) -> Result<usize> {
+/// `prompt` is None for a service, whose answers all have another length. The
+/// worker must then declare that it does not know it either.
+fn admit(
+    b: &[u8],
+    c: Contract,
+    capacity: usize,
+    prompt: Option<usize>,
+    depth: u32,
+) -> Result<usize> {
     if b.len() != 88 {
         return Err("invalid remote handshake length".into());
     }
@@ -47,7 +56,7 @@ fn admit(b: &[u8], c: Contract, capacity: usize, prompt: usize, depth: u32) -> R
         || (lo | hi) == 0
         || !(1..=128).contains(&window)
         || !(1..=128).contains(&depth)
-        || (declared != 0 && declared as usize != prompt)
+        || (declared != 0 && Some(declared as usize) != prompt)
         || c.hello(declared, window) != b[24..]
     {
         return Err("remote readiness, checkpoint, prompt or interval mismatch".into());
@@ -90,47 +99,149 @@ pub(super) fn place(plan: &mut Plan, family: Family, peers: &[Peer]) -> Result<(
     Ok(())
 }
 
-pub(super) fn connect(
-    plan: &Plan,
-    stages: &mut [Segment],
-    peers: Vec<Peer>,
+/// The start of every error that ended the link to a worker. The cards here
+/// are fine, and a new connection makes the next answer possible.
+pub(crate) const LOST: &str = "a remote machine was lost: ";
+
+/// How long a request waits for a lost worker. Loading comes on top.
+const RETURN: Duration = Duration::from_secs(30);
+
+struct Link {
+    stage: usize,
+    contract: Contract,
+    endpoint: pipe::Endpoint,
+}
+impl Link {
+    fn open(&self, capacity: usize, prompt: Option<usize>, depth: u32) -> Result<Session> {
+        let c = self.contract;
+        let io = self.endpoint.open(c)?;
+        let depth = admit(&io.read()?, c, capacity, prompt, depth)?;
+        Ok(Session::new(c, io, depth, capacity))
+    }
+}
+/// How to reach every remote interval, in layer order.
+pub(super) struct Links {
+    links: Vec<Link>,
+    capacity: usize,
     depth: u32,
-) -> Result<()> {
-    let dflash2 = stages.iter().any(|s| s.ctx.taps.is_some());
-    // Check every override and endpoint before opening any link.
-    let contracts = peers
-        .iter()
-        .map(|p| {
-            let c = Contract::new(p.first, p.end, &plan.shards[0].sha256)?
+}
+impl Links {
+    /// Check every override and endpoint, then open all links.
+    pub(super) fn open(
+        plan: &Plan,
+        stages: &mut [Segment],
+        peers: Vec<Peer>,
+        depth: u32,
+        prompt: Option<usize>,
+    ) -> Result<Self> {
+        let dflash2 = stages.iter().any(|s| s.ctx.taps.is_some());
+        let mut links = vec![];
+        for p in peers {
+            let contract = Contract::new(p.first, p.end, &plan.shards[0].sha256)?
                 .with_mode(p.residual_only, dflash2)?
                 .formats(p.network, p.link_format, p.feature_format)?;
             p.endpoint.validate()?;
-            Ok(c)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    for (p, c) in peers.into_iter().zip(contracts) {
-        let idx = plan
-            .stages
-            .iter()
-            .position(|s| s.offloaded.contains(&(p.first..p.end)))
-            .ok_or("missing remote placement")?;
-        let io = p.endpoint.open(c)?;
-        let window = admit(&io.read()?, c, plan.capacity, plan.tokens.len(), depth)?;
-        stages[idx].remote.push(Session {
-            contract: c,
-            io,
-            depth: window,
-            sequence: 0,
-            end: 0,
+            links.push(Link {
+                stage: plan
+                    .stages
+                    .iter()
+                    .position(|s| s.offloaded.contains(&(p.first..p.end)))
+                    .ok_or("missing remote placement")?,
+                contract,
+                endpoint: p.endpoint,
+            });
+        }
+        for l in &links {
+            let session = l.open(plan.capacity, prompt, depth)?;
+            stages[l.stage].remote.push(session);
+        }
+        Ok(Self {
+            links,
             capacity: plan.capacity,
-            rows: 0,
-            rewinds: 0,
-        });
+            depth,
+        })
     }
-    Ok(())
+    pub(super) fn is_empty(&self) -> bool {
+        self.links.is_empty()
+    }
+    /// Before an answer: open again what ended since the last one. Nobody has
+    /// to fail for a link that was lost while the service was idle. False: the
+    /// client left while a worker was away.
+    pub(super) fn ready(
+        &self,
+        stages: &mut [Segment],
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<bool> {
+        let mut lists: Vec<_> = stages.iter_mut().map(|s| &mut s.remote).collect();
+        let open = |l: &Link| l.open(self.capacity, None, self.depth);
+        self.reopen(&mut lists, open, cancelled, RETURN)
+    }
+    fn reopen(
+        &self,
+        lists: &mut [&mut Vec<Session>],
+        open: impl Fn(&Link) -> Result<Session>,
+        mut cancelled: impl FnMut() -> bool,
+        patience: Duration,
+    ) -> Result<bool> {
+        for list in lists.iter_mut() {
+            list.retain_mut(|r| r.io.idle());
+        }
+        for l in &self.links {
+            let list = &mut *lists[l.stage];
+            let first = l.contract.first;
+            let at = list.partition_point(|r| r.contract.first < first);
+            if list.get(at).is_some_and(|r| r.contract.first == first) {
+                continue;
+            }
+            // A worker needs a moment to connect again after a session.
+            let until = Instant::now() + patience;
+            let session = loop {
+                match open(l) {
+                    Ok(session) => break session,
+                    Err(e) if Instant::now() >= until || lifetime::cancelled() => {
+                        return Err(lost(l.contract, &e));
+                    }
+                    Err(_) if cancelled() => return Ok(false),
+                    Err(_) => std::thread::sleep(Duration::from_secs(1)),
+                }
+            };
+            list.insert(at, session);
+            eprintln!("remote_back,{first},{}", l.contract.end);
+        }
+        Ok(true)
+    }
+    /// After an error a reply may still be on its way, so no link is used again.
+    pub(super) fn drop_all(stages: &mut [Segment]) {
+        for s in stages {
+            s.remote.clear();
+        }
+    }
+}
+fn lost(c: Contract, e: &str) -> String {
+    eprintln!("remote_lost,{},{},{e}", c.first, c.end);
+    format!("{LOST}{e}")
 }
 
 impl Session {
+    fn new(contract: Contract, io: pipe::Pipe, depth: usize, capacity: usize) -> Self {
+        Self {
+            contract,
+            io,
+            depth,
+            sequence: 0,
+            end: 0,
+            capacity,
+            rows: 0,
+            rewinds: 0,
+        }
+    }
+    /// Whether the final position fits that of the cards here. A link that came
+    /// back while another one didn't may end before any answer used it.
+    fn ended_at(&self, retained: usize) -> bool {
+        self.sequence == 0
+            || (retained..=retained + 7).contains(&self.end)
+                && self.rows == self.rewinds + self.end as u64
+    }
     fn exchange(
         &mut self,
         pos: usize,
@@ -142,7 +253,7 @@ impl Session {
             || (taps.is_some() && self.contract.residual_only)
             || !(1..=256).contains(&rows)
             || pos > self.end
-            || self.end - pos > 7
+            || (pos != 0 && self.end - pos > 7)
             || pos + rows > self.capacity
             || !all_finite(data)
         {
@@ -174,11 +285,14 @@ impl Session {
                 let mut encoded = Vec::with_capacity(self.contract.request_size(n)?);
                 encoded.extend(self.contract.header(seq, at, n)?);
                 self.contract.write_residual(&mut encoded, &data[range])?;
-                self.io.send(encoded)?;
+                self.io.send(encoded).map_err(|e| lost(self.contract, &e))?;
                 sent += 1;
             }
             let (seq, at, n, range) = span(retired);
-            let (next, features) = self.contract.parse(&self.io.read()?, seq, at, n)?;
+            let reply = self.io.read();
+            let (next, features) = reply
+                .and_then(|b| self.contract.parse(&b, seq, at, n))
+                .map_err(|e| lost(self.contract, &e))?;
             if let Some(out) = taps.as_mut() {
                 out.extend(features);
             }
@@ -254,12 +368,12 @@ pub(super) fn close(stages: &mut [Segment]) -> Result<Vec<Value>> {
             // No final commit is needed for the rejected suffix of the last
             // speculative batch. It cannot be observed after the peer exits.
             let retained = s.window.end as usize;
-            if r.end < retained || r.end - retained > 7 || r.rows != r.rewinds + r.end as u64 {
+            if !r.ended_at(retained) {
                 return Err("remote final position mismatch".into());
             }
             output.push(
                 json!({"first":c.first,"end":c.end,"tap_mask":c.mask,"frames":r.sequence,
-                "rows":r.rows,"rewound":r.rewinds,"discarded":r.end-retained,"retained":retained,
+                "rows":r.rows,"rewound":r.rewinds,"discarded":r.end.saturating_sub(retained),"retained":retained,
                 "feature_bytes":r.rows*u64::from(c.mask.count_ones())*c.feature_format.bytes() as u64,
                 "feature_format":c.feature_format.label(),"link_format":c.link_format.label(),
                 "residual_bytes_each_way":r.rows*3*c.link_format.bytes() as u64,
@@ -270,13 +384,63 @@ pub(super) fn close(stages: &mut [Segment]) -> Result<Vec<Value>> {
     Ok(output)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "qualification"))]
 #[path = "remote_fixture.rs"]
 pub(crate) mod fixture;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A link to a program that only waits for the end of its input.
+    #[cfg(unix)]
+    fn idle(first: u32) -> Session {
+        let c = Contract::new(first as usize, first as usize + 1, &"ab".repeat(32)).unwrap();
+        let child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let io = pipe::Pipe::start(child, c, Duration::from_secs(5)).unwrap();
+        Session::new(c, io, 2, 4096)
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_is_back_may_end_unused() {
+        let link = |first: u32| {
+            Link {
+            stage: 0,
+            contract: Contract::new(first as usize, first as usize + 1, &"ab".repeat(32)).unwrap(),
+            endpoint: serde_json::from_value(json!({
+                "transport":{"file":"/x","sha256":"ab"},"link":{"file":"/y","sha256":"cd"},"timeout_ms":5000
+            }))
+            .unwrap(),
+        }
+        };
+        let links = Links {
+            links: vec![link(4), link(8)],
+            capacity: 4096,
+            depth: 2,
+        };
+        let mut list = vec![];
+        let away = |l: &Link| match l.contract.first {
+            4 => Ok(idle(4)),
+            _ => Err("not connected".into()),
+        };
+        // The second one fails, then a client leaves while it is away.
+        let now = Duration::ZERO;
+        let got = links.reopen(&mut [&mut list], away, || false, now);
+        assert!(got.unwrap_err().starts_with(LOST) && list.len() == 1);
+        let long = Duration::from_secs(9);
+        let got = links.reopen(&mut [&mut list], away, || true, long);
+        assert!(got == Ok(false) && list.len() == 1);
+        assert!(list[0].ended_at(700), "unused, so its end doesn't matter");
+        // Both are here, and an answer has used the first one.
+        let back = |l: &Link| Ok(idle(l.contract.first));
+        let got = links.reopen(&mut [&mut list], back, || false, now);
+        assert!(got == Ok(true) && list.len() == 2);
+        (list[0].sequence, list[0].rows, list[0].end) = (1, 16, 16);
+        assert!(list[0].ended_at(12) && !list[0].ended_at(17) && !list[0].ended_at(8));
+    }
     #[test]
     fn feature_suppression_is_pinned_even_for_intervals_without_taps() {
         for (first, end) in [(3, 38), (7, 12)] {
@@ -286,10 +450,10 @@ mod tests {
             assert_eq!(control.mask, 0);
             let mut bytes = wire::words([0x33474452, c.layers(), 4096, wire::READY, 1, 0]);
             bytes.extend(control.hello(64, 4));
-            assert!(admit(&bytes, c, 4096, 64, 2).is_err());
-            assert_eq!(admit(&bytes, control, 4096, 64, 2).unwrap(), 2);
+            assert!(admit(&bytes, c, 4096, Some(64), 2).is_err());
+            assert_eq!(admit(&bytes, control, 4096, Some(64), 2).unwrap(), 2);
             bytes[24..].copy_from_slice(&c.hello(64, 4));
-            assert!(admit(&bytes, control, 4096, 64, 2).is_err());
+            assert!(admit(&bytes, control, 4096, Some(64), 2).is_err());
         }
     }
 
@@ -321,7 +485,7 @@ mod tests {
         let c = Contract::new(3, 38, &"af".repeat(32)).unwrap();
         let mut bytes = wire::words([0x33474452, c.layers(), 4096, wire::READY, 1, 0]);
         bytes.extend(c.hello(256, 16));
-        let check = |b: &[u8]| admit(b, c, 4096, 256, 8);
+        let check = |b: &[u8]| admit(b, c, 4096, Some(256), 8);
         assert_eq!(check(&bytes).unwrap(), 8);
         assert!(check(&bytes[..87]).is_err());
         for index in [0, 4, 8, 12, 15, 16, 24, 28, 32, 36, 40, 44, 51, 52, 56, 87] {
@@ -329,9 +493,9 @@ mod tests {
             assert!(check(&bytes).is_err(), "accepted modified byte {index}");
             bytes[index] ^= 1;
         }
-        assert!(admit(&bytes, c, 4096, 255, 8).is_err());
-        assert!(admit(&bytes, c, 4096, 256, 0).is_err());
-        assert!(admit(&bytes, c, 8192, 256, 4).is_err());
+        assert!(admit(&bytes, c, 4096, Some(255), 8).is_err());
+        assert!(admit(&bytes, c, 4096, Some(256), 0).is_err());
+        assert!(admit(&bytes, c, 8192, Some(256), 4).is_err());
     }
 
     #[test]
