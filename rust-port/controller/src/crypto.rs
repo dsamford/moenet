@@ -1,19 +1,14 @@
 //! Keys, certificates, proofs, digests, random numbers and the TLS provider.
 //! No other file of this crate names a cryptographic library or an algorithm.
+//! The TLS provider and the signatures come from the crate `moenet-tls`.
 //!
 //! Everything that authenticates or encrypts a connection resists a quantum
 //! computer: X25519MLKEM768, ML-DSA-65 and AES-256. There is no fallback.
 use crate::{rules::Digest, Result};
 use base64ct::{Base64, Encoding};
-use hmac::{Hmac, Mac};
-use ml_dsa::{MlDsa65, Signature, SigningKey, VerifyingKey};
-use rustls::{
-    client::ClientConnection,
-    crypto::{CryptoProvider, WebPkiSupportedAlgorithms},
-    pki_types::{alg_id, AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgorithm},
-    sign::{Signer, SigningKey as TlsKey},
-    CipherSuite, Error, NamedGroup, ServerConnection, SignatureAlgorithm, SignatureScheme,
-};
+use hmac::{Hmac, KeyInit, Mac};
+use moenet_tls::{raw_key, verify};
+use rustls::{client::ClientConnection, crypto::CryptoProvider, ServerConnection};
 use sha2::{Digest as _, Sha256};
 use std::sync::{Arc, OnceLock};
 use subtle::ConstantTimeEq;
@@ -35,52 +30,7 @@ pub const SUITE: &str = "X25519MLKEM768 ML-DSA-65 AES-256-GCM-SHA384";
 /// The TLS provider for the whole controller. To change it, change this file.
 pub fn provider() -> Arc<CryptoProvider> {
     static ONE: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-    ONE.get_or_init(|| {
-        let mut p = rustls_pure::provider();
-        p.cipher_suites
-            .retain(|s| s.suite() == CipherSuite::TLS13_AES_256_GCM_SHA384);
-        // Only the hybrid, never one of its parts or a plain curve.
-        p.kx_groups.retain(|g| g.name() == NamedGroup::X25519MLKEM768);
-        p.signature_verification_algorithms = WebPkiSupportedAlgorithms {
-            all: &[&MlDsa],
-            mapping: &[(SignatureScheme::ML_DSA_65, &[&MlDsa])],
-        };
-        Arc::new(p)
-    })
-    .clone()
-}
-
-/// ML-DSA-65 (FIPS 204) for certificates and TLS 1.3 handshakes.
-#[derive(Debug)]
-struct MlDsa;
-
-impl SignatureVerificationAlgorithm for MlDsa {
-    fn verify_signature(
-        &self,
-        key: &[u8],
-        message: &[u8],
-        signature: &[u8],
-    ) -> std::result::Result<(), InvalidSignature> {
-        if verify(key, &[], message, signature) {
-            Ok(())
-        } else {
-            Err(InvalidSignature)
-        }
-    }
-    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
-        alg_id::ML_DSA_65
-    }
-    fn signature_alg_id(&self) -> AlgorithmIdentifier {
-        alg_id::ML_DSA_65
-    }
-}
-
-/// Every key and signature has one length and one encoding.
-fn verify(key: &[u8], context: &[u8], message: &[u8], signature: &[u8]) -> bool {
-    let (Ok(key), Ok(signature)) = (key.try_into(), Signature::<MlDsa65>::try_from(signature)) else {
-        return false;
-    };
-    VerifyingKey::<MlDsa65>::decode(key).verify_with_context(message, context, &signature)
+    ONE.get_or_init(|| Arc::new(moenet_tls::provider())).clone()
 }
 
 pub fn random<const N: usize>() -> Result<[u8; N]> {
@@ -125,7 +75,7 @@ pub fn from_base64(s: &str, n: usize) -> Result<Vec<u8>> {
     }
 }
 
-pub const SIGNATURE: usize = 3309;
+pub const SIGNATURE: usize = moenet_tls::SIGNATURE_LEN;
 
 /// Takes the same time wherever two secrets differ.
 pub fn equal_secrets(a: &str, b: &str) -> bool {
@@ -188,93 +138,40 @@ pub fn cert_der(pem: &str) -> Result<Vec<u8>> {
     Ok(dearmor("CERTIFICATE", pem)?.to_vec())
 }
 
-// SubjectPublicKeyInfo and the seed form of PKCS #8 (RFC 9881), without the
-// key itself. OpenSSL 3.5 reads and writes the same.
-const SPKI: &str = "308207b2300b0609608648016503040312038207a100";
-const PKCS8: &str = "3034020100300b06096086480165030403120422 8020";
-
-fn prefix(hex: &str) -> Vec<u8> {
-    let digits: Vec<u8> = hex.bytes().filter(|c| *c != b' ').collect();
-    let value = |c: u8| (c as char).to_digit(16).unwrap() as u8;
-    digits.chunks(2).map(|c| value(c[0]) << 4 | value(c[1])).collect()
-}
-
 /// An ML-DSA-65 key. It is kept as its seed and wiped when dropped.
-#[derive(Clone)]
-pub struct Key(Arc<SigningKey<MlDsa65>>);
+#[derive(Clone, Debug)]
+pub struct Key(moenet_tls::Key);
 
 impl Key {
-    fn from_seed(seed: &[u8; 32]) -> Self {
-        Self(Arc::new(SigningKey::from_seed(seed.into())))
-    }
-
     pub fn new() -> Result<Self> {
-        Ok(Self::from_seed(&Zeroizing::new(random::<32>()?)))
+        Ok(Self(moenet_tls::Key::new()?))
     }
 
     pub fn from_pem(pem: &str) -> Result<Self> {
-        let bad = "expected an ML-DSA-65 private key";
-        let der = dearmor("PRIVATE KEY", pem)?;
-        let seed = der.strip_prefix(&prefix(PKCS8)[..]).ok_or(bad)?;
-        Ok(Self::from_seed(seed.try_into().map_err(|_| bad)?))
+        let key = moenet_tls::Key::from_pkcs8(&dearmor("PRIVATE KEY", pem)?);
+        Ok(Self(key.ok_or("expected an ML-DSA-65 private key")?))
     }
 
     pub fn pem(&self) -> Zeroizing<String> {
-        let mut der = Zeroizing::new(Vec::with_capacity(64));
-        der.extend(prefix(PKCS8));
-        der.extend_from_slice(self.0.as_seed());
-        armor("PRIVATE KEY", &der)
+        armor("PRIVATE KEY", &self.0.to_pkcs8()[..])
     }
 
     pub fn spki(&self) -> Vec<u8> {
-        let mut der = prefix(SPKI);
-        der.extend_from_slice(&self.0.expanded_key().verifying_key().encode());
-        der
+        self.0.to_spki()
     }
 
-    /// Hedged: a fault or a weak generator alone doesn't reveal the key.
+    pub fn for_tls(&self) -> Arc<moenet_tls::Key> {
+        Arc::new(self.0.clone())
+    }
+
     fn sign(&self, context: &[u8], message: &[u8]) -> Result<Vec<u8>> {
-        let length = u8::try_from(context.len())?;
-        let noise = Zeroizing::new(random::<32>()?);
-        let parts: [&[u8]; 3] = [&[0, length], context, message];
-        let signature = self.0.expanded_key().sign_internal(&parts, (&*noise).into());
-        Ok(signature.encode().to_vec())
-    }
-}
-
-impl std::fmt::Debug for Key {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("Key")
-    }
-}
-
-impl TlsKey for Key {
-    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
-        offered
-            .contains(&SignatureScheme::ML_DSA_65)
-            .then(|| Box::new(self.clone()) as Box<dyn Signer>)
-    }
-    /// Used by TLS 1.2 only.
-    fn algorithm(&self) -> SignatureAlgorithm {
-        SignatureAlgorithm::Unknown(0)
-    }
-}
-
-impl Signer for Key {
-    fn sign(&self, message: &[u8]) -> std::result::Result<Vec<u8>, Error> {
-        Key::sign(self, &[], message).map_err(|_| Error::General("signing failed".into()))
-    }
-    fn scheme(&self) -> SignatureScheme {
-        SignatureScheme::ML_DSA_65
+        Ok(self.0.sign(context, message)?)
     }
 }
 
 /// The raw key from its one accepted encoding.
 fn raw(spki: &[u8]) -> Result<&[u8]> {
-    match spki.strip_prefix(&prefix(SPKI)[..]) {
-        Some(k) if k.len() == 1952 => Ok(k),
-        _ => Err("expected an ML-DSA-65 public key".into()),
-    }
+    raw_key(spki).ok_or_else(|| "expected an ML-DSA-65 public key".into())
 }
 
 // What both ends of one TLS connection know and nobody else does (RFC 8446

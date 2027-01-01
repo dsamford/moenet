@@ -2,7 +2,7 @@
 
 Joins computers for the Rust engine. The coordinator has one open port. Workers connect to it, so they need none. The owner of the coordinator approves every worker.
 
-**Not for the internet yet.** The TLS provider `rustls-pure` and the library `ml-dsa` have no independent audit. Until the provider's code is in this repository and reviewed, use it on your own network only.
+**Not for the internet yet.** The cryptography comes from [`moenet-tls`](../tls/README.md), which still waits for an independent review. Until then, use it on your own network only.
 
 ## Use
 
@@ -75,7 +75,7 @@ Proofs are compared in constant time. A proof from another connection, the other
 - 32 logins at a time, 4 per address, 10 seconds each. 16 requests may wait, 256 workers may be members, revoked ones included.
 - Many attackers together can keep new logins out. They can't end a connection that is already in use.
 - Certificates last 30 days. `list` shows the days left. Then enrol again in a new folder.
-- The Windows part has never been compiled or run.
+- Windows: the code passes the compiler's checks for `x86_64-pc-windows-msvc`. It has never been linked or run there. That covers the state folder's rights, the local control channel and stopping. An existing folder's rights aren't checked on Windows.
 
 ## Checks
 

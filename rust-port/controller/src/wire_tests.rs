@@ -129,6 +129,14 @@ fn nesting_is_limited() {
         assert!(parse::<Request>(b.as_bytes()).is_err());
         assert!(parse::<serde_json::Value>(b.as_bytes()).is_err());
     }
+    // RUSTSEC-2026-0650: a marker for nested text got past the limit.
+    let mut text = "1".to_string();
+    while text.len() < 1 << 20 {
+        let inner = format!("{}{text}{}", "[".repeat(120), "]".repeat(120));
+        text = format!("{{\"$serde_json::private::RawValue\":{}}}", serde_json::to_string(&inner).unwrap());
+    }
+    let _ = parse::<serde_json::Value>(text.as_bytes());
+    assert!(parse::<Request>(text.as_bytes()).is_err());
 }
 
 #[test]

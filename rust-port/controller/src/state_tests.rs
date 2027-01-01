@@ -23,21 +23,31 @@ impl Drop for Folder {
     }
 }
 
+/// Windows has no such bits. There the folder's own rights count.
+fn assert_private(path: &std::path::Path) {
+    let m = std::fs::metadata(path).unwrap();
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777, 0o600);
+    assert!(m.is_file());
+}
+
 #[test]
 fn files_are_private_and_complete() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Folder::new();
     Lock::take(&f.0).unwrap();
     Identity::open(&f.0).unwrap();
     for name in ["ca.key", "ca.crt", "coordinator.key", "coordinator.crt"] {
-        let m = std::fs::metadata(folder(&f.0).join("authority").join(name)).unwrap();
-        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        assert_private(&folder(&f.0).join("authority").join(name));
     }
     assert_eq!(std::fs::read_dir(folder(&f.0)).unwrap().count(), 2);
     let pin = |i: Identity| crypto::text(crypto::sha(&i.cert_der));
     assert_eq!(pin(Identity::open(&f.0).unwrap()), pin(Identity::open(&f.0).unwrap()));
-    std::fs::set_permissions(&f.0, std::fs::Permissions::from_mode(0o750)).unwrap();
-    assert!(platform::private_dir(&f.0).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&f.0, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(platform::private_dir(&f.0).is_err());
+    }
     // An error names the file, never its content.
     std::fs::write(f.0.join("x.json"), "{\"secret\":\"hunter2\"").unwrap();
     let e = load::<Control>(&f.0.join("x.json")).err().unwrap().to_string();
@@ -106,8 +116,7 @@ async fn a_code_lives_for_a_limited_time() {
         assert!(crypto::equal_secrets(&m.secret, &member.secret.text()));
         assert!(crate::rules::same(m.digest().unwrap(), crypto::sha(&member.cert_der)));
         for path in [Credentials::path(&b.0), Credentials::key_path(&b.0), record_path(&a.0, crypto::parse_code(&id).unwrap())] {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_private(&path);
         }
         // Joining again only logs in, and changes nothing.
         assert!(join().await.unwrap().contains("already"));

@@ -1,6 +1,7 @@
 use super::*;
 use crate::{state::{Credentials, Identity}, tls};
-use rustls::{crypto::CryptoProvider, ClientConfig, ServerConfig};
+use rustls::{CipherSuiteCommon, ClientConfig, ServerConfig, Tls13CipherSuite};
+use rustls::{CipherSuite, NamedGroup, SignatureScheme, SupportedCipherSuite};
 
 /// FIPS 180-4 and RFC 4231 (2). Node checks ML-DSA and the certificates in
 /// tests/loopback.mjs.
@@ -11,7 +12,7 @@ fn known_answers() {
     mac.update(b"what do ya want for nothing?");
     let expected = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
     assert_eq!(hex(&mac.finalize().into_bytes()), expected);
-    let key = Key::from_seed(&[7; 32]);
+    let key = Key::new().unwrap();
     assert_eq!(key.spki(), Key::from_pem(&key.pem()).unwrap().spki());
 }
 
@@ -177,55 +178,39 @@ fn a_signed_request_fits_one_connection() {
     assert!(check_request(&Key::new().unwrap().spki(), &s, pin, request, &signature).is_err());
 }
 
-/// Neither side falls back, whatever the other one offers.
+/// A day of batches is more than one key may encrypt. rustls then changes the
+/// key in the running connection. 20 records per key instead of 2^24.
 #[test]
-fn a_side_without_the_hybrid_is_refused() {
+fn a_connection_outlives_its_keys() {
     let p = Pair::new();
-    let ours = || tls::client(p.ids().0, Some(&p.worker)).unwrap();
-    let weak = |keep: fn(&mut CryptoProvider)| {
-        let mut w = (*provider()).clone();
-        let all = rustls_pure::provider();
-        (w.kx_groups, w.cipher_suites) = (all.kx_groups, all.cipher_suites);
-        keep(&mut w);
-        Arc::new(w)
-    };
-    let changes: [(fn(&mut CryptoProvider), bool); 6] = [
-        (|p| p.kx_groups.retain(|g| g.name() == NamedGroup::X25519), false),
-        (|p| p.kx_groups.retain(|g| g.name() == NamedGroup::secp256r1), false),
-        (|p| p.kx_groups.retain(|g| g.name() == NamedGroup::secp384r1), false),
-        (|p| p.kx_groups.retain(|g| g.name() != NamedGroup::X25519MLKEM768), false),
-        (|p| p.cipher_suites.retain(|s| s.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256), false),
-        // More groups than needed are fine. The hybrid is used.
-        (|_| (), true),
-    ];
-    for (i, (keep, ok)) in changes.into_iter().enumerate() {
-        let w = weak(keep);
-        if w.kx_groups.is_empty() {
-            continue; // this library doesn't have the group
+    let mut few = (*provider()).clone();
+    let s = few.cipher_suites[0].tls13().unwrap();
+    few.cipher_suites = vec![SupportedCipherSuite::Tls13(Box::leak(Box::new(Tls13CipherSuite {
+        common: CipherSuiteCommon { suite: s.common.suite, hash_provider: s.common.hash_provider, confidentiality_limit: 20 },
+        hkdf_provider: s.hkdf_provider,
+        aead_alg: s.aead_alg,
+        quic: None,
+    })))];
+    let client = tls::client(p.ids().0, Some(&p.worker)).unwrap();
+    let mut short = ClientConfig::builder_with_provider(Arc::new(few))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(tls::roots(p.worker.ca_der.clone()).unwrap())
+        .with_client_cert_resolver(client.client_auth_cert_resolver.clone());
+    short.alpn_protocols = client.alpn_protocols.clone();
+    let (mut c, mut s) = shake(Arc::new(short), tls::server(&p.coordinator).unwrap()).unwrap();
+    for i in 0..1000u32 {
+        use std::io::{Read, Write};
+        c.writer().write_all(&i.to_be_bytes()).unwrap();
+        let mut b = vec![];
+        while c.wants_write() {
+            c.write_tls(&mut b).unwrap();
         }
-        let mut client = (*ours()).clone();
-        client = {
-            let mut c = ClientConfig::builder_with_provider(w.clone())
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_root_certificates(tls::roots(p.worker.ca_der.clone()).unwrap())
-                .with_client_cert_resolver(client.client_auth_cert_resolver.clone());
-            c.alpn_protocols = client.alpn_protocols.clone();
-            c
-        };
-        let got = shake(Arc::new(client), tls::server(&p.coordinator).unwrap());
-        assert_eq!(got.is_ok(), ok, "client {i}");
-        if let Ok((c, _)) = got {
-            assert_eq!(c.negotiated_key_exchange_group().unwrap().name(), NamedGroup::X25519MLKEM768);
-        }
-        let strong = tls::server(&p.coordinator).unwrap();
-        let mut server = ServerConfig::builder_with_provider(w)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_cert_resolver(strong.cert_resolver.clone());
-        server.alpn_protocols = strong.alpn_protocols.clone();
-        assert_eq!(shake(ours(), Arc::new(server)).is_ok(), ok, "server {i}");
+        s.read_tls(&mut b.as_slice()).unwrap();
+        s.process_new_packets().unwrap();
+        let mut got = [0; 4];
+        s.reader().read_exact(&mut got).unwrap();
+        assert_eq!(got, i.to_be_bytes());
     }
 }
 

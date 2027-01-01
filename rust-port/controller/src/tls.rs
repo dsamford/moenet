@@ -21,10 +21,10 @@ use std::sync::Arc;
 use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::{client::TlsStream, TlsConnector};
 
-/// One certificate, and our own key type behind it.
+/// One certificate and its key.
 fn identity(cert: &[u8], key: &crypto::Key) -> Arc<SingleCertAndKey> {
     let chain = vec![CertificateDer::from(cert.to_vec())];
-    Arc::new(CertifiedKey::new(chain, Arc::new(key.clone())).into())
+    Arc::new(CertifiedKey::new(chain, key.for_tls()).into())
 }
 
 pub fn roots(ca: Vec<u8>) -> Result<Arc<RootCertStore>> {
