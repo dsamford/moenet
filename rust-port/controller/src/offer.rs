@@ -1,6 +1,6 @@
 //! What a worker's owner allows, and how a coordinator's request becomes the
 //! engine's start file. Only the owner names programs, files and cards.
-use crate::{crypto, report, selftest::Subject, session_rules, state, wire::LIMITS, Result};
+use crate::{crypto, mac, report, selftest::Subject, session_rules, state, wire::LIMITS, Result};
 use moenet_reference::Family;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -251,6 +251,7 @@ impl Allowed {
         if d.budget_mib == 0 || d.budget_mib > 1 << 24 || d.product.is_empty() || d.pci.is_empty() || d.backend.starts_with('-') {
             return Err("invalid device in the offer".into());
         }
+        mac::check(&d.backend, d.index, &d.pci)?;
         if !(1..=3).contains(&d.paths.len()) || !d.paths.iter().all(|p| known_path(p)) {
             return Err("`paths` may name auto, matrix and direct".into());
         }
