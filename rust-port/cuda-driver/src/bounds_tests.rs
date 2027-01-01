@@ -595,3 +595,65 @@ fn planted_faults_on_a_card() -> Result<(), String> {
     // SAFETY: ends all work and memory of this test.
     d.check("end", unsafe { (d.destroy)(context) })
 }
+
+/// The Q8 and FP16 expert pairs, direct and in groups. Each buffer holds
+/// exactly one pair, so the last row of `down` ends with the buffer.
+#[test]
+#[ignore = "requires a native SM80+ CUDA device and available VRAM"]
+fn expert_pairs_on_a_card() -> crate::Result<()> {
+    use crate::{Device, Format, Group};
+    let ordinal = std::env::var("MOENET_TEST_GPU_0").map_or(0, |s| s.parse().unwrap());
+    let gpu = Device::open(ordinal)?;
+    for (k, n) in [(768usize, 4096usize), (1536, 7168)] {
+        for format in [Format::Q8, Format::F16] {
+            let size = match format {
+                Format::Q8 => k / 32 * 34 * n,
+                _ => 2 * k * n,
+            };
+            let mut raw: Vec<u8> = (0..size * 2).map(|i| (i * 167 % 251) as u8).collect();
+            if format == Format::Q8 {
+                raw.chunks_exact_mut(34)
+                    .for_each(|b| b[..2].copy_from_slice(&0x1400u16.to_le_bytes()));
+            } else {
+                raw.chunks_exact_mut(2)
+                    .for_each(|b| b[1] = b[1] & 0x80 | 0x24);
+            }
+            let mut plain = gpu.alloc(size * 2)?;
+            plain.write(0, &raw)?;
+            let mut tiled = gpu.alloc(size * 2)?;
+            if format == Format::Q8 {
+                tiled.retile(0, &raw[..size], format, k, n)?;
+                tiled.retile(size, &raw[size..], format, n, k)?;
+            } else {
+                tiled.write(0, &raw)?;
+            }
+            for jobs in [1usize, 7, 160] {
+                let latent: Vec<f32> = (0..jobs * k).map(|i| (i % 97) as f32 / 97. - 0.4).collect();
+                let single: Vec<_> = (0..jobs).map(|j| (&plain, 0, size, j)).collect();
+                let a = gpu.pair(format, &single, k, n, &latent)?;
+                let rows: Vec<_> = (0..jobs).map(|j| (j, j)).collect();
+                let groups: Vec<_> = rows
+                    .chunks(8)
+                    .map(|jobs| Group {
+                        buffer: &tiled,
+                        up: 0,
+                        down: size,
+                        jobs,
+                    })
+                    .collect();
+                let b = gpu.grouped_pair(format, &groups, k, n, &latent)?;
+                assert!(a.iter().any(|&x| x != 0.));
+                let (mut d, mut q) = (0f64, 0f64);
+                for (x, y) in a.iter().zip(&b) {
+                    d += f64::from(x - y).powi(2);
+                    q += f64::from(*x).powi(2);
+                }
+                let rel = (d / q).sqrt();
+                eprintln!("{format:?} {k}x{n}, {jobs} jobs: groups differ by {rel:.1e}");
+                assert!(rel < 1e-5);
+            }
+        }
+    }
+    assert_eq!(super::guard::violation(), None);
+    Ok(())
+}
