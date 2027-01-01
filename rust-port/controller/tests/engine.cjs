@@ -107,7 +107,10 @@ async function serve(file) {
     console.error('answered,3');
   };
   await three();
-  process.on('SIGTERM', async () => {
+  // Like the real one: after a signal it can't end its links in order.
+  process.on('SIGTERM', () => fail('stopped by a signal'));
+  assert.equal(config.stop_with_stdin, true);
+  process.stdin.resume().on('end', async () => {
     stopping = true;
     const codes = lost ? [] : await close();
     process.exit(codes.some(Boolean) ? 1 : 0);

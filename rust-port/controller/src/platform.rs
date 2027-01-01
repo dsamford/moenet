@@ -2,7 +2,7 @@
 //! and whether another process still runs.
 use crate::Result;
 use std::path::Path;
-use tokio::process::{Child, ChildStdin};
+use tokio::process::Child;
 
 #[cfg(unix)]
 mod system {
@@ -91,7 +91,7 @@ mod system {
     }
 
     /// Asks an engine to end in order.
-    pub fn stop(child: &Child, _stdin: Option<ChildStdin>) -> Result<()> {
+    pub fn stop(child: &Child) -> Result<()> {
         let pid = child.id().and_then(|n| rustix::process::Pid::from_raw(n as i32));
         // Without an ID it has already ended.
         pid.map_or(Ok(()), |pid| Ok(rustix::process::kill_process(pid, rustix::process::Signal::TERM)?))
@@ -237,9 +237,8 @@ mod system {
         let _ = tokio::signal::ctrl_c().await;
     }
 
-    /// The end of its input is the only request that Windows has for this.
-    pub fn stop(_: &Child, stdin: Option<ChildStdin>) -> Result<()> {
-        drop(stdin);
+    /// Windows has nothing for this. The engine ends once it has loaded.
+    pub fn stop(_: &Child) -> Result<()> {
         Ok(())
     }
 }

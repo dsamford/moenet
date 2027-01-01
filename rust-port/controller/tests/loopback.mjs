@@ -863,7 +863,11 @@ try {
   for (const [name, test] of Object.entries(cases)) {
     if (!name.includes(process.env.ONLY ?? '')) continue;
     const t = performance.now();
-    await test();
+    const end = new AbortController();
+    const late = delay(200_000, null, {signal: end.signal}).then(() => assert.fail(name + ' takes too long'));
+    late.catch(() => {});
+    await Promise.race([test(), late]);
+    end.abort();
     console.log('Passed ' + name + ' (' + ((performance.now() - t) / 1000).toFixed(1) + ' s)');
   }
 } finally {

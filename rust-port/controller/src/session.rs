@@ -16,6 +16,10 @@ use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -197,10 +201,8 @@ fn write(folder: &Path, s: &Session, Chosen { all, ranges }: &Chosen) -> Result<
     }
     let mut config = s.serve.clone();
     config["remote"] = remote.into();
-    // Windows has no signal for this, so the engine gets the end of its input.
-    if cfg!(windows) {
-        config["stop_with_stdin"] = true.into();
-    }
+    // A signal would also cut its links, and it would report a failure.
+    config["stop_with_stdin"] = true.into();
     let file = dir.join("serve.json");
     state::save(&file, &config)?;
     Ok(file)
@@ -249,7 +251,11 @@ async fn once(folder: &Path, s: &Session, next: Option<Chosen>, stop: &mut watch
         },
     };
     let config = write(folder, s, &chosen)?;
-    let mut child = Command::new(&s.engine.file)
+    let mut engine = Command::new(&s.engine.file);
+    // Ctrl-C in a terminal is for this program only.
+    #[cfg(unix)]
+    engine.process_group(0);
+    let mut child = engine
         .arg("serve")
         .arg(&config)
         .stdin(Stdio::piped())
@@ -257,11 +263,12 @@ async fn once(folder: &Path, s: &Session, next: Option<Chosen>, stop: &mut watch
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| "the engine doesn't start")?;
-    // `wait` would close it, and on Windows that means stop.
+    // `wait` would close it, and that means stop.
     let stdin = child.stdin.take();
     let log = child.stderr.take().ok_or("no log from the engine")?;
     let (lost, mut losses) = mpsc::channel(1);
-    let log = tokio::spawn(follow(log, lost));
+    let serving = Arc::new(AtomicBool::new(false));
+    let log = tokio::spawn(follow(log, lost, serving.clone()));
     let next = tokio::select! {
         r = child.wait() => {
             let _ = timeout(Duration::from_secs(5), log).await;
@@ -270,7 +277,7 @@ async fn once(folder: &Path, s: &Session, next: Option<Chosen>, stop: &mut watch
         _ = stop.wait_for(|s| *s) => None,
         c = replacement(folder, s, &chosen, &mut losses) => Some(c),
     };
-    finish(&mut child, stdin).await?;
+    finish(&mut child, stdin, serving.load(Ordering::Relaxed)).await?;
     let _ = timeout(Duration::from_secs(5), log).await;
     eprintln!("moenet_session,{}", if next.is_some() { "changed" } else { "ok" });
     Ok(next)
@@ -338,8 +345,12 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate]) -> Result<Chosen
 
 /// The engine ends its links in order. It is never killed: a card may be
 /// working.
-async fn finish(child: &mut Child, stdin: Option<ChildStdin>) -> Result<()> {
-    platform::stop(child, stdin)?;
+async fn finish(child: &mut Child, stdin: Option<ChildStdin>, serving: bool) -> Result<()> {
+    drop(stdin);
+    if !serving {
+        // While it loads, it doesn't look at its input yet.
+        platform::stop(child)?;
+    }
     loop {
         match timeout(STABLE, child.wait()).await {
             Ok(r) => {
@@ -351,13 +362,14 @@ async fn finish(child: &mut Child, stdin: Option<ChildStdin>) -> Result<()> {
 }
 
 /// The engine's log goes to ours. Long lines are cut.
-async fn follow(log: impl tokio::io::AsyncRead + Unpin, lost: mpsc::Sender<()>) {
+async fn follow(log: impl tokio::io::AsyncRead + Unpin, lost: mpsc::Sender<()>, serving: Arc<AtomicBool>) {
     let mut log = BufReader::new(log);
     let mut line = vec![];
     while let Ok(1..) = (&mut log).take(4096).read_until(b'\n', &mut line).await {
         let text = String::from_utf8_lossy(&line);
         eprintln!("{}", text.trim_end());
         if let Some(address) = text.strip_prefix("serving,") {
+            serving.store(true, Ordering::Relaxed);
             eprintln!("moenet_serving,{}", address.trim_end());
         }
         if text.starts_with("remote_lost,") {
