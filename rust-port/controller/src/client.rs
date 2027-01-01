@@ -119,7 +119,7 @@ pub async fn join(j: Join) -> Result<String> {
 }
 
 /// Connects as a member. Both sides prove the secret before anything else.
-async fn login(
+pub async fn login(
     server: &Address,
     pin: Digest,
     c: &Credentials,
@@ -189,8 +189,11 @@ pub async fn work(w: Work, mut stop: watch::Receiver<bool>) -> Result<()> {
         }
         let mut welcome = false;
         let c = Credentials::load(&w.state)?;
-        if let n @ ..=7 = crypto::days_left(&c.cert_der)? {
-            eprintln!("moenet_expires,{n} days. The coordinator renews this by itself once it is reachable");
+        match crypto::days_left(&c.cert_der)? {
+            n if n < -(tls::LATE as i64) => eprintln!(
+                "moenet_expired,{} days ago. That is too late to renew it. The coordinator's owner has to revoke this worker. Then enrol it in a new --state folder", -n),
+            n @ ..=7 => eprintln!("moenet_expires,{n} days. The coordinator renews this by itself once it is reachable"),
+            _ => (),
         }
         let result = session(&w, &e.server, pin, &c, &code, &mut welcome, &mut stop).await;
         match result {
@@ -305,7 +308,7 @@ async fn session(
                         (plan_sha256, timeout_ms, assignment),
                     Ask::Open { .. } => return Err("unknown request from the coordinator".into()),
                     ask => {
-                        let r = inform(w, c, ask, r, &mut out).await?;
+                        let r = inform(w, c, ask, r, &mut out, welcome).await?;
                         incoming = Box::pin(message(r));
                         continue;
                     }
@@ -341,6 +344,7 @@ async fn inform<R: AsyncRead + Unpin>(
     ask: Ask,
     r: R,
     out: &mut (impl AsyncWrite + Unpin),
+    welcome: &mut bool,
 ) -> Result<R> {
     match ask {
         Ask::Offer {} => {
@@ -365,6 +369,8 @@ async fn inform<R: AsyncRead + Unpin>(
                 Ok(()) => eprintln!("moenet_renewed"),
                 Err(e) => eprintln!("moenet_not_renewed,{e}"),
             }
+            // Otherwise the pause before the next connection grows.
+            *welcome = saved.is_ok();
             put(out, &Renewed { saved: saved.is_ok() }).await?;
         }
         Ask::Echo {} | Ask::Open { .. } => put(out, &Took { ms: 0. }).await?,

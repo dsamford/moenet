@@ -3,7 +3,7 @@ use crate::{
     client::{self, Join},
     link, server,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{cell::Cell, time::Duration};
 use tokio::{sync::oneshot, task::LocalSet};
 
@@ -143,34 +143,61 @@ async fn a_code_lives_for_a_limited_time() {
     assert!(!Control::path(&a.0).exists());
 }
 
-/// A worker with an old certificate gets a new one when it connects.
 /// One worker whose own certificate ends in `mine` days, and ours of it in
-/// `theirs`. Returns both after a while.
-async fn renewal(mine: i64, theirs: i64, read_only: bool, end: impl Fn([i64; 2], bool) -> bool) -> [i64; 2] {
-    let (a, b) = (Folder::new(), Folder::new());
-    Lock::take(&a.0).unwrap();
-    Lock::take(&b.0).unwrap();
-    let id = Identity::open(&a.0).unwrap();
-    let key = Key::new().unwrap();
-    let spki = key.spki();
-    let request = Request::new(&spki, "w", &["gpu0".into()]).unwrap();
-    let cert = |days| id.authority.issue_for(days, Role::Worker, &spki).unwrap();
-    let old = Granted { ca: id.authority.ca.clone(), certificate: cert(mine) };
-    let secret = Secret::from_text(&"5".repeat(64)).unwrap();
-    write(&Credentials::key_path(&b.0), &key.pem()).unwrap();
-    Credentials::check(key, &old.ca, &old.certificate, secret.clone()).unwrap().save(&b.0, &old).unwrap();
-    platform::private_dir(&folder(&a.0).join("workers")).unwrap();
-    let path = record_path(&a.0, crypto::code(&spki));
-    let member = Member { certificate: cert(theirs), secret: secret.text(), address: None };
-    save(&path, &Record { request: request.clone(), member: Some(member), farewell: None }).unwrap();
+/// `theirs`.
+struct Aged {
+    ours: Folder,
+    its: Folder,
+    id: Identity,
+    request: Request,
+    secret: Secret,
+}
 
+impl Aged {
+    fn new(mine: i64, theirs: i64) -> Self {
+        let (a, b) = (Folder::new(), Folder::new());
+        Lock::take(&a.0).unwrap();
+        Lock::take(&b.0).unwrap();
+        let id = Identity::open(&a.0).unwrap();
+        let key = Key::new().unwrap();
+        let spki = key.spki();
+        let request = Request::new(&spki, "w", &["gpu0".into()]).unwrap();
+        let cert = |days| id.authority.issue_for(days, Role::Worker, &spki).unwrap();
+        let old = Granted { ca: id.authority.ca.clone(), certificate: cert(mine) };
+        let secret = Secret::from_text(&"5".repeat(64)).unwrap();
+        write(&Credentials::key_path(&b.0), &key.pem()).unwrap();
+        Credentials::check(key, &old.ca, &old.certificate, secret.clone()).unwrap().save(&b.0, &old).unwrap();
+        platform::private_dir(&folder(&a.0).join("workers")).unwrap();
+        let member = Member { certificate: cert(theirs), secret: secret.text(), address: None };
+        let path = record_path(&a.0, crypto::code(&spki));
+        save(&path, &Record { request: request.clone(), member: Some(member), farewell: None }).unwrap();
+        Self { ours: a, its: b, id, request, secret }
+    }
+}
+
+/// Runs both programs. Returns the days of both certificates after a while.
+async fn renewal(mine: i64, theirs: i64, read_only: bool, end: impl Fn([i64; 2], &Value, u32) -> bool) -> [i64; 2] {
+    let Aged { ours: a, its: b, id, request, secret } = Aged::new(mine, theirs);
+    let path = record_path(&a.0, crypto::code(&request.check().unwrap()));
     let set = LocalSet::new();
     let (tx, rx) = oneshot::channel();
     let listen = Address { host: "127.0.0.1".into(), port: 0 };
     let options = server::Options { state: a.0.clone(), listen, ttl: Duration::from_secs(1) };
     set.spawn_local(server::serve(options, move |port| tx.send(port).unwrap()));
     let days = set.run_until(async {
-        let server = Address { host: "127.0.0.1".into(), port: rx.await.unwrap() };
+        // A way in between that counts the connections.
+        let port: u16 = rx.await.unwrap();
+        let way = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = Address { host: "127.0.0.1".into(), port: way.local_addr().unwrap().port() };
+        let seen = std::rc::Rc::new(Cell::new(0));
+        let count = seen.clone();
+        let way = tokio::task::spawn_local(async move {
+            while let Ok((mut a, _)) = way.accept().await {
+                count.set(count.get() + 1);
+                let mut b = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                tokio::task::spawn_local(async move { tokio::io::copy_bidirectional(&mut a, &mut b).await });
+            }
+        });
         save(&Enrolment::path(&b.0), &Enrolment { server, pin: crypto::text(id.pin()), request }).unwrap();
         let exe = std::env::current_exe().unwrap();
         let sha256 = crypto::text(crypto::sha(&std::fs::read(&exe).unwrap()));
@@ -190,10 +217,9 @@ async fn renewal(mine: i64, theirs: i64, read_only: bool, end: impl Fn([i64; 2],
             m.map(|c| crypto::days_left(&crypto::cert_der(&c).unwrap()).unwrap())
         };
         let (r, ()) = tokio::join!(client::work(w, stopped), async {
-            for _ in 0..3000 {
+            for _ in 0..6000 {
                 let (_, list) = link::call(&a.0, json!({"command": "list"})).await.unwrap();
-                let ready = list["workers"][0]["status"] == "ready";
-                if end(days(), ready) {
+                if end(days(), &list, seen.get()) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -203,6 +229,7 @@ async fn renewal(mine: i64, theirs: i64, read_only: bool, end: impl Fn([i64; 2],
         r.unwrap();
         #[cfg(unix)]
         rights(0o700);
+        way.abort();
         // The same identity and secret still work, now with the new one.
         let c = Credentials::load(&b.0).unwrap();
         assert!(crypto::equal_secrets(&c.secret.text(), &secret.text()));
@@ -218,16 +245,28 @@ async fn renewal(mine: i64, theirs: i64, read_only: bool, end: impl Fn([i64; 2],
 async fn a_waiting_worker_is_renewed() {
     // Near the end, a folder from a backup, and a home that was offline.
     for (mine, theirs) in [(5, 5), (5, 30), (30, 5), (-1, -1), (-170, -170)] {
-        let days = renewal(mine, theirs, false, |d, _| d.iter().all(|d| *d >= 29)).await;
+        let days = renewal(mine, theirs, false, |d, _, _| d.iter().all(|d| *d >= 29)).await;
         assert!(days.iter().all(|d| *d >= 29), "{mine} {theirs}: {days:?}");
+    }
+}
+
+/// True some seconds after the first connection. Before it, the worker checks
+/// its programs, which takes a while in a test build.
+fn after_first(seconds: u64) -> impl Fn(u32) -> bool {
+    let first = Cell::new(None);
+    move |connections| {
+        if connections > 0 && first.get().is_none() {
+            first.set(Some(std::time::Instant::now()));
+        }
+        first.get().is_some_and(|t| t.elapsed() > Duration::from_secs(seconds))
     }
 }
 
 /// Later only the owner can help. The worker keeps trying until then.
 #[tokio::test(flavor = "current_thread")]
 async fn after_half_a_year_there_is_no_renewal() {
-    let began = std::time::Instant::now();
-    let days = renewal(-182, -182, false, move |_, _| began.elapsed() > Duration::from_secs(4)).await;
+    let over = after_first(4);
+    let days = renewal(-182, -182, false, |_, _, n| over(n)).await;
     assert!(days.iter().all(|d| *d < -180), "{days:?}");
 }
 
@@ -236,16 +275,45 @@ async fn after_half_a_year_there_is_no_renewal() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn an_expired_worker_has_to_renew_first() {
-    let began = std::time::Instant::now();
-    let (away, longest) = (Cell::new(began), Cell::new(Duration::ZERO));
-    let days = renewal(-1, -1, true, |_, ready| {
-        if !ready {
-            away.set(std::time::Instant::now());
-        }
-        longest.set(longest.get().max(away.get().elapsed()));
-        began.elapsed() > Duration::from_secs(12)
+    let (over, seen) = (after_first(12), Cell::new(0));
+    let days = renewal(-1, -1, true, |_, list, n| {
+        assert_ne!(list["workers"][0]["status"], "ready");
+        seen.set(n);
+        over(n)
     });
     let days = days.await;
     assert!(days.iter().all(|d| *d < 0), "{days:?}");
-    assert!(longest.get() < Duration::from_secs(5), "connected for {:?}", longest.get());
+    // The pauses grow.
+    assert!((2..=6).contains(&seen.get()), "{} connections", seen.get());
+}
+
+/// Signs of life don't replace the answer. No session waits for this worker.
+#[tokio::test(flavor = "current_thread")]
+async fn a_silent_expired_worker_is_dropped() {
+    let old = Aged::new(-1, -1);
+    let set = LocalSet::new();
+    let (tx, rx) = oneshot::channel();
+    let listen = Address { host: "127.0.0.1".into(), port: 0 };
+    let options = server::Options { state: old.ours.0.clone(), listen, ttl: Duration::from_secs(1) };
+    set.spawn_local(server::serve(options, move |port| tx.send(port).unwrap()));
+    let test = set.run_until(async {
+        let server = Address { host: "127.0.0.1".into(), port: rx.await.unwrap() };
+        let c = Credentials::load(&old.its.0).unwrap();
+        let mut tls = client::login(&server, old.id.pin(), &c).await.unwrap().ok().unwrap();
+        let began = std::time::Instant::now();
+        let m: Value = crate::wire::get(&mut tls, crate::wire::MEMBER).await.unwrap();
+        assert!(m.to_string().contains("certificate"), "{m}");
+        let (_, list) = link::call(&old.ours.0, json!({"command": "list"})).await.unwrap();
+        let w = &list["workers"][0];
+        assert_eq!(w["status"], "renewing");
+        let asked = json!({"command": "inspect", "id": w["id"], "peer_sha256": w["fingerprint"]});
+        assert_eq!(link::call(&old.ours.0, asked).await.err().unwrap().to_string(), link::RENEWING);
+        while crate::wire::beat(&mut tls).await.is_ok() && began.elapsed() < Duration::from_secs(30) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!((9..15).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
+        link::call(&old.ours.0, json!({"command": "stop"})).await.unwrap();
+    });
+    test.await;
+    set.await;
 }

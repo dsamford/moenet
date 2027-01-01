@@ -68,7 +68,7 @@ pub fn server(id: &Identity) -> Result<Configs> {
 /// Days after its end for which a worker's certificate still gets it a new
 /// one, and nothing else. A home may be offline for months. Its key is checked
 /// here, its secret and whether it was revoked at the login.
-const LATE: u64 = 180;
+pub const LATE: u64 = 180;
 
 /// Everything as rustls checks it, but a certificate that ended less than
 /// `LATE` days ago counts as on its last day.

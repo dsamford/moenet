@@ -77,6 +77,8 @@ struct Live {
     session: u64,
     jobs: mpsc::Sender<Job>,
     end: watch::Sender<bool>,
+    /// Its certificate has expired. Until it has a new one, it gets no work.
+    renewing: bool,
 }
 
 struct Hub {
@@ -103,6 +105,8 @@ struct Hub {
 type Shared = Rc<RefCell<Hub>>;
 
 const MINUTE: Duration = Duration::from_secs(60);
+/// For a worker to save its new certificate.
+const SAVE: Duration = Duration::from_secs(10);
 /// After a worker couldn't save its new certificate.
 const HOUR: Duration = Duration::from_secs(3600);
 const NOBODY: Digest = Digest { hi: 0, lo: 0 };
@@ -270,6 +274,7 @@ impl Hub {
             let Some(m) = &r.member else { continue };
             let mut v = describe(*code, &r.request);
             v["status"] = json!(match (online, busy) {
+                _ if self.live.get(code).is_some_and(|l| l.renewing) => "renewing",
                 (_, true) => "running",
                 (true, _) => "ready",
                 _ => "offline",
@@ -514,6 +519,14 @@ struct Online {
     session: u64,
 }
 
+impl Online {
+    fn renewed(&self) {
+        if let Some(l) = self.hub.borrow_mut().live.get_mut(&self.code).filter(|l| l.session == self.session) {
+            l.renewing = false;
+        }
+    }
+}
+
 impl Drop for Online {
     fn drop(&mut self) {
         let mut h = self.hub.borrow_mut();
@@ -543,7 +556,9 @@ async fn worker(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proo
         let connected = says(&m.secret, Says::Connected).ok();
         match h.registry.login(code, cert) {
             Some(session) => {
-                h.live.insert(code, Live { session, jobs, end });
+                let shown = c.peer_certificates().and_then(|c| c.first());
+                let renewing = shown.is_none_or(|c| crypto::in_force(c).is_err());
+                h.live.insert(code, Live { session, jobs, end, renewing });
                 h.remember(code, ip);
                 Ok((Online { hub: hub.clone(), code, session }, answer))
             }
@@ -695,7 +710,8 @@ async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>)
             if let Some(new) = new.unwrap_or_else(|e| { eprintln!("moenet_warning,{e}"); None }) {
                 let certificate = new.certificate.clone();
                 put(&mut w, &Ask::Renew(new)).await?;
-                let (r, m) = answer(incoming, &mut w).await?;
+                let answer = timeout(SAVE, answer(incoming, &mut w)).await;
+                let (r, m) = answer.map_err(|_| "the worker doesn't answer to its new certificate")??;
                 incoming = Box::pin(message(r));
                 if parse::<Renewed>(&m)?.saved {
                     shown = crypto::cert_der(&certificate)?;
@@ -708,6 +724,7 @@ async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>)
             if crypto::in_force(&shown).is_err() {
                 return Err("the worker's certificate has expired, and it didn't save a new one".into());
             }
+            online.renewed();
         }
         let deadline = job.as_ref().map_or_else(Instant::now, |(_, at)| *at);
         tokio::select! {
@@ -880,6 +897,9 @@ fn open(hub: &Shared, c: Command, s: platform::Stream) -> std::result::Result<()
         Err(e) => return Err((s, e)),
     };
     let mut h = hub.borrow_mut();
+    if h.live.get(&code).is_some_and(|l| l.renewing) {
+        return Err((s, link::RENEWING.into()));
+    }
     let Some(session) = h.registry.claim(code, identity) else {
         let why = match h.registry.state(code) {
             None => "unknown worker",

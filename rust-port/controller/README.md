@@ -2,7 +2,14 @@
 
 Joins computers for the Rust engine. The coordinator has one open port. Workers connect to it, so they need none. The owner of the coordinator approves every worker.
 
-**Not for the internet yet.** The cryptography comes from [`moenet-tls`](../tls/README.md), which one other agent has reviewed twice, with attacks. No human cryptographer has looked at it. The fixes of the second round wait for a last check. Until then, use it on your own network only.
+**Fit for the internet on Linux, for a small group of machines that you know.** A second AI agent reviewed it in three rounds, with attacks. No human cryptographer has looked at it, and it has never run on Windows. The review's conditions:
+
+- Open enrolment only while you expect somebody.
+- Compare the pin and the worker's code over a channel that you trust.
+- Revoke a lost or stolen machine at once.
+- The coordinator needs the real source addresses and a correct clock.
+
+The cryptography comes from [`moenet-tls`](../tls/README.md).
 
 ## Use
 
@@ -119,9 +126,10 @@ Proofs are compared in constant time. A proof from another connection, the other
 Certificates last 30 days and are renewed by themselves after 15. **The keys stay, only the dates change.** What people compared is the public key, so the pin, the worker's code and the shared secret stay valid. A new key would prove nothing more, because only the old one could vouch for it. To change a key, enrol again in a new folder.
 
 - A worker gets its new certificate on its waiting connection, where both sides have already proven their key and the secret. It accepts it only for its own key, from the same authority key, and if it ends no earlier. Until it is saved, the old one stays in use.
-- The coordinator renews its own certificates at the start and every hour, also if they have expired. Running sessions go on.
-- A worker may come back up to 180 days after its certificate ended. It still has to prove its key and the secret, and it gets nothing but a new certificate until it has saved that. After that, or if it is revoked, only a new enrolment in a new folder helps.
-- So a stolen worker folder also renews itself. It works until you revoke the worker.
+- The coordinator renews its own certificates at the start and every minute if it is time, also if they have expired. Running sessions go on.
+- A worker may come back up to 180 days after its certificate ended. It still has to prove its key and the secret, and it gets nothing but a new certificate until it has saved that. Meanwhile `list` shows it as `renewing`. After 180 days, or if it is revoked, only a new enrolment in a new folder helps.
+- **After you restore the coordinator's folder from a backup, revoke again.** A worker that was revoked after the backup is a member again. The program can't notice that, because everything it knows is in this folder.
+- A stolen worker folder also renews itself. It works until you revoke the worker.
 - A wrong clock on either side only delays this. Both programs keep trying, and check their certificates every minute.
 
 ### Strangers

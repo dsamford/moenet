@@ -37,6 +37,7 @@ pub struct Link {
 /// The coordinator's answers that may change by themselves.
 pub const BUSY: &str = "this worker already runs a session";
 pub const AWAY: &str = "this worker isn't connected";
+pub const RENEWING: &str = "this worker has to renew its certificate first";
 /// A worker connects again after each session. All links of a chain have to
 /// meet, so each waits instead of failing at once.
 const WAIT: Duration = Duration::from_secs(30);
@@ -81,7 +82,7 @@ pub async fn run(path: &Path) -> Result<()> {
     let socket = loop {
         match call(&link.state, command.clone()).await {
             Ok((s, _)) => break s,
-            Err(e) if Instant::now() < end && [BUSY, AWAY].contains(&e.to_string().as_str()) => sleep(AGAIN).await,
+            Err(e) if Instant::now() < end && [BUSY, AWAY, RENEWING].contains(&e.to_string().as_str()) => sleep(AGAIN).await,
             Err(e) => return Err(e),
         }
     };
