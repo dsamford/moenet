@@ -766,19 +766,26 @@ const cases = {
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
     // Its engine starts now, but fails during every second answer. It comes
-    // back each time, and after three losses others take its layers. The
-    // other engines need 3 s to end. So after each loss, the healthy worker is
-    // away for longer than it then works, and most looks would miss it.
+    // back each time, and after three losses others take its layers. After the
+    // third one it's away at each look, and the healthy worker for 8 s too.
     delete cards.broken;
     cards.flaky = 2;
-    cards.lingers = 3000;
     set();
     for (const id of ids) await ready(s, id);
     const first = ({log}) => log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).some(l => l.includes(ids[2]));
     run = plan({required: []});
     await run.line('moenet_serving,');
     assert.ok(first(run), 'the fast worker takes part');
+    const [[, from], [healthy]] = run.log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).map(l => l.split(',').slice(1))
+      .sort(([id]) => id === ids[2] ? -1 : 1);
+    await until(() => run.log.filter(l => l.startsWith(`remote_lost,${from},`)).length >= 3, 'three losses', 60_000);
+    const at = ids.indexOf(healthy), third = Date.now();
+    for (const i of [2, at]) running[i].kill('SIGKILL');
+    for (const i of [2, at]) await running[i].done;
+    await new Promise(r => setTimeout(r, 8000));
+    running[at] = work(states[at], {args: allow(at)});
     await run.line('moenet_session,changed', 180_000);
+    console.log(`  another chain ${((Date.now() - third) / 1000).toFixed(0)} s after the third loss`);
     await run.line('answered,3');
     assert.match(run.log.join('\n'), new RegExp('moenet_doubt,' + ids[2] + ',its part failed repeatedly,left out'));
     assert.ok(!run.log.join('\n').includes('repeatedly,used'));
@@ -786,8 +793,9 @@ const cases = {
     assert.ok(run.log.filter(l => l.startsWith('remote_back,')).length >= 2);
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
+    running[2] = work(states[2], {args: allow(2, {layer_ms: {prompt: 0.1, answer: 0.1}, states_mib: 64, chats_mib: 0})});
+    await ready(s, ids[2]);
     delete cards.flaky;
-    delete cards.lingers;
     cards.broken = 2;
     set();
     // If it has to take part, the reason names it.
