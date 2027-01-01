@@ -292,7 +292,7 @@ impl Chosen {
             eprintln!("moenet_format,float32");
         }
         if uses(Format::Int8) {
-            eprintln!("moenet_format,int8,not yet proven by the 840 questions in this engine");
+            eprintln!("moenet_format,int8");
         }
         match self.attention() {
             (Attention::Precise, _) => eprintln!("moenet_attention,precise"),

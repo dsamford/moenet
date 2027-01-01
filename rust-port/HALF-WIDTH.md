@@ -1,6 +1,6 @@
 # Two HIP cards, half of every Nano block each
 
-`half_width` is an opt-in layout for two R9700s. Both cards run every block of a stage together. It halves the weight memory per card. On seven blocks it took 4% less time than one card at one row, 12% less at four and about 20% less at 16. It changes the rounding of some sums, and **no quality test has been run yet**. Without the option, nothing changes.
+`half_width` is an opt-in layout for two R9700s. Both cards run every block of a stage together. It halves the weight memory per card. On seven blocks it took 4% less time than one card at one row, 12% less at four and about 20% less at 16. It changes the rounding of some sums. Together with `fold`, `halves` and `online,precise` it passed 840 questions ([below](#layout)). **Other combinations and long documents haven't been tested.** Without the option, nothing changes.
 
 ## Use
 
@@ -33,9 +33,9 @@ With `halves` in `MOENET_GFX1201` each card also keeps its own half in its arena
 
 `fold`, also in `MOENET_GFX1201` and off by default, saves launches in batches of up to 16 rows. A kernel that produces the next product's input packs it itself, with the bits of `pack_codes`. It helps whole blocks per card as well.
 
-`online,precise` computes attention in one launch here too, if it is asked for. Its usual kernel needs a multiple of 16 heads, and a card has 8 of Nano's 16. So `amd_attn_half` takes one row per group, and each matrix instruction carries the large and the small parts of 8 heads side by side. Batches of more than 512 rows keep the older kernels, because larger ones haven't run on the CPU stand-in yet. It changes the last bits, so it stays off by default.
+`online,precise` computes attention in one launch here too, if it is asked for. Its usual kernel needs a multiple of 16 heads, and a card has 8 of Nano's 16. So `amd_attn_half` takes one row per group, and each matrix instruction carries the large and the small parts of 8 heads side by side. Batches of up to 1,024 rows have run on the CPU stand-in, with every access inside its buffer and the same bytes as batches of 16; larger ones keep the older kernels. It changes the last bits, so it stays off by default.
 
-An earlier build passed 840 questions with two seeds each: the split with `fold`, `halves` and `online,precise` got 90.42% right, whole blocks per card with the default kernels 90.71%. The difference is −0.30 points, 95% interval −1.31 to +0.71, limit −2. The prompts were short, about 120 tokens. Long documents haven't been tested in this layout.
+An earlier build passed 840 questions with two seeds each: the split with `fold`, `halves` and `online,precise` got 90.42% right, whole blocks per card with the default kernels 90.71%. The difference is −0.30 points, 95% interval −1.31 to +0.71, limit −2. The prompts were short, about 120 tokens. `amd_attn_half` has been rewritten since. The new one isn't the same machine code, but its output was equal in all tests: on cards, blocks 3–9 with 4,096 rows in batches of 1, 4 and 16, and 32 chat prompts with MTP; on the stand-in, batches of 128, 256 and 512 rows. Long documents haven't been tested in this layout.
 
 Both together, switched from batch to batch in one process on blocks 3–9, with equal output:
 
@@ -89,7 +89,7 @@ Nano blocks 3–9, calibrated Q8_0 trunk, MXFP4 experts, 4,096 recorded rows. Tw
 ## Before any wider use
 
 1. Time it with `wide`, `ahead` and `many`.
-2. Run the paired 840-question comparison that the [handoff](R9700-HANDOFF.md) requires. The lower 95% bound must be above −2 percentage points.
+2. Run long documents. The paired 840-question comparison that the [handoff](R9700-HANDOFF.md) requires has passed for `fold`, `halves` and `online,precise` together.
 3. Keep the exact layouts selectable.
 
 ## Checked so far
@@ -103,12 +103,11 @@ Run with commit 374bbe1 on two R9700s, which has the same split code except for 
 * a reset, a second prompt, save and restore, serial and overlapped: the same bytes as new stages
 * whole Nano with MTP through `serve`, 32 chat prompts, with and without overlap: all answers equal those of an earlier version
 
-With the limit raised to 1,024 rows, blocks 3-9 gave the same bytes on two R9700s with 16, 128 and 1,024 rows per batch, and blocks 3-4 with 1,100 rows in batches of 16 and 1,024. That was without `online,precise`.
+With the limit raised to 1,024 rows, blocks 3-9 gave the same bytes on two R9700s with 16, 128 and 1,024 rows per batch, and blocks 3-4 with 1,100 rows in batches of 16 and 1,024. With `fold`, `halves` and `online,precise`, blocks 3-9 gave the same bytes with 1, 4, 16, 512 and 1,024 rows per batch. In the whole model, 32 chat prompts with MTP gave the tokens of the earlier version, and documents of 16K and 124K tokens, read 1,024 rows at a time, gave the same 16 answers whether they were kept or read again. Peak memory was 28.2 and 29.0 GiB.
 
 Not run yet in this version:
 
 * two split stages, or a split stage next to whole blocks, on real cards. Both pass on the stand-in
-* a whole model with more than 128 rows per batch
 * DFlash2, which is refused
 * IQ8R files on real cards. On the CPU stand-in, blocks 3 and 4 of such a file pass: a reset, a second prompt, save and restore, and overlap all give the bytes of new stages. Compared with whole layers, 22 rows differ by a median of 0.06% (worst 0.33%). Changing the last bit of the input moves whole layers by 0.35%
 

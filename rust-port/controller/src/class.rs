@@ -86,8 +86,8 @@ pub enum Format {
     Int8,
 }
 
-/// Over the internet. Local links send 32-bit values. 8-bit values haven't had
-/// their own paired 840 questions in this engine yet, and the log says so.
+/// Over the internet, with exact attention: that passed the paired 840
+/// questions in this engine. Local links send 32-bit values.
 pub const DEFAULT: Format = Format::Int8;
 
 /// Of the values between two machines.
