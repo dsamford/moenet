@@ -75,9 +75,7 @@ fn device_rows_repeat_the_scale_and_keep_every_code() {
     assert!(dtype(DType::Uint2Group).is_err());
 }
 
-#[test]
-#[ignore = "requires idle native GPU"]
-fn native_grouped_products() -> Result<()> {
+fn engine(max_rows: usize) -> Result<Engine> {
     let backend = std::env::var("MOENET_TEST_BACKEND").map_err(|_| "set MOENET_TEST_BACKEND")?;
     let index = std::env::var("MOENET_TEST_DEVICE")
         .unwrap_or_else(|_| "0".into())
@@ -87,14 +85,14 @@ fn native_grouped_products() -> Result<()> {
     let native = gpu.select_path("auto")?;
     let limits = Limits {
         capacity: 4096,
-        max_rows: 40,
+        max_rows,
         max_rollback: 7,
         max_bytes: u64::MAX,
     };
     let plan = layout(0..0, Family::Nano, limits)?;
     let arena = gpu.alloc(plan.words as usize * 4)?;
     let dummy = gpu.alloc(4)?;
-    let mut e = Engine {
+    Ok(Engine {
         gpu,
         arena,
         dummy,
@@ -105,7 +103,14 @@ fn native_grouped_products() -> Result<()> {
         dispatches: 0,
         fusion: super::graph::Fusion::All,
         matrix: native,
-    };
+    })
+}
+
+#[test]
+#[ignore = "requires idle native GPU"]
+fn native_grouped_products() -> Result<()> {
+    let mut e = engine(40)?;
+    let (arena, native) = (e.arena, e.matrix);
     let s = e.s;
     for kind in [DType::Int8Rotated, DType::Int8Group] {
         let rotated = kind == DType::Int8Rotated;
@@ -305,6 +310,58 @@ fn native_grouped_blocks() -> Result<()> {
         }
         drop(block);
         x = reference;
+    }
+    Ok(())
+}
+
+/// Time of the input step as its own launch, by width of the batch.
+#[test]
+#[ignore = "requires idle native GPU"]
+fn native_grouped_step_cost() -> Result<()> {
+    let mut e = engine(512)?;
+    let s = e.s;
+    let k = 3072;
+    // One launch is enough for a kernel emulator.
+    let launches: u32 = match std::env::var("MOENET_STEP_LAUNCHES") {
+        Ok(n) => n.parse().map_err(|_| "invalid MOENET_STEP_LAUNCHES")?,
+        Err(_) => 200,
+    };
+    let shape = Shape {
+        name: "step",
+        k,
+        n: 16,
+        m: 1,
+        linear: true,
+    };
+    let w = rows(DType::Int8Rotated, k, 16);
+    let (_, data) = device_rows(&w)?;
+    // The same bytes under each kind. Only the input step runs.
+    let kinds = [
+        ("plain 32", 8),
+        ("plain 128", GROUPED + 1),
+        ("rotated 128", ROTATED),
+    ];
+    for count in [1, 4, 16, 512] {
+        let x = input(count * k);
+        e.gpu.write(e.arena, s.x as usize * 4, raw(&x))?;
+        for (name, kind) in kinds {
+            let m = e.upload(&shape, kind, &data, None)?;
+            let mut times = Vec::new();
+            for _ in 0..9 {
+                e.gpu.finish()?;
+                let start = std::time::Instant::now();
+                for _ in 0..launches {
+                    e.pack_input(&m, s.x, count as u32)?;
+                }
+                e.gpu.finish()?;
+                times.push(start.elapsed().as_secs_f64() * 1e6 / f64::from(launches));
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{name}, {count} rows: {:.2} us (fastest {:.2}, slowest {:.2})",
+                times[4], times[0], times[8]
+            );
+        }
     }
     Ok(())
 }

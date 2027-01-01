@@ -14,6 +14,20 @@ pub(super) struct Raw {
     pub merges: Vec<String>,
 }
 
+/// The same vocabulary from a RAD file, whose rules are pairs of token IDs.
+pub(super) fn read_rad(file: std::fs::File) -> Result<Raw> {
+    let v = crate::rad::vocabulary(file, VOCAB, CONTROLS, MERGES)?;
+    let merges = v
+        .merges
+        .iter()
+        .map(|&[l, r]| format!("{} {}", v.tokens[l as usize], v.tokens[r as usize]))
+        .collect();
+    Ok(Raw {
+        tokens: v.tokens,
+        merges,
+    })
+}
+
 struct Header<R>(Take<BufReader<R>>);
 
 impl<R: Read> Header<R> {

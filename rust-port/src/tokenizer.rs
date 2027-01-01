@@ -1,5 +1,5 @@
 //! Byte-level Tekken-num3 BPE for the NemoChonk Nano and Flash profiles.
-//! Reads the vocabulary from a trusted GGUF without loading model weights.
+//! Reads the vocabulary from a trusted GGUF or RAD file without loading model weights.
 //! No chat template execution, text normalization or lossy UTF-8 conversion.
 mod classes;
 mod header;
@@ -19,6 +19,7 @@ const NONE: u32 = u32::MAX;
 type Vocab = HashMap<Arc<[u8]>, u32>;
 type Rules = HashMap<(u32, u32), (u32, u32)>; // pair -> (rank, replacement)
 
+#[derive(PartialEq)]
 pub struct Tokenizer {
     pieces: Vec<Arc<[u8]>>,
     vocab: Vocab,
@@ -70,7 +71,12 @@ fn rules(vocab: &Vocab, merges: Vec<String>) -> Result<Rules> {
 impl Tokenizer {
     /// Use the first source shard or a standalone layer with full metadata.
     pub fn open(path: &Path) -> Result<Self> {
-        let raw = header::read(File::open(path).map_err(|e| e.to_string())?)?;
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let raw = if crate::rad::Rad::magic(path)? {
+            header::read_rad(file)?
+        } else {
+            header::read(file)?
+        };
         let mut vocab = Vocab::with_capacity(VOCAB);
         let mut pieces = Vec::with_capacity(VOCAB);
         let mut max_control = 0;

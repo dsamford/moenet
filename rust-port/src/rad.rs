@@ -728,6 +728,76 @@ fn section(
     Ok(data)
 }
 
+/// The text side of a vocabulary section: pieces in the GPT-2 byte alphabet
+/// and BPE rules as pairs of token IDs, in rank order.
+pub(crate) struct Vocabulary {
+    pub tokens: Vec<String>,
+    pub merges: Vec<[u32; 2]>,
+}
+
+/// Read the vocabulary without the tensor directory. `controls` counts the
+/// control tokens, which have to come first.
+pub(crate) fn vocabulary(
+    mut file: impl Read + Seek,
+    count: usize,
+    controls: usize,
+    merges: usize,
+) -> Result<Vocabulary> {
+    let size = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let head = section(&mut file, size, 0, 1, HEADER, 1)?;
+    if u32_at(&head, 0) != MAGIC || u32_at(&head, 4) != 2 {
+        return Err("not a version 2 RAD file".into());
+    }
+    let field = |i: usize| u64_at(&head, 8 + 8 * i);
+    let strings = section(&mut file, size, field(6), field(7), 1, MAX_STRINGS)?;
+    let end = field(16)
+        .checked_add(field(17))
+        .ok_or("RAD vocabulary outside the file")?;
+    let info = section(&mut file, end.min(size), field(16), 1, 128, 1)?;
+    // Version, sizes and the byte-level BPE family, then the special tokens
+    // (start, end, end of turn, padding, unknown) and the two insertion flags.
+    if [0, 4, 8, 12].map(|at| u32_at(&info, at)) != [1, count as u32, merges as u32, 3]
+        || [56, 60, 64, 68, 72].map(|at| u32_at(&info, at)) != [1, 2, 2, 11, 0]
+        || [80, 84].map(|at| u32_at(&info, at)) != [1, 0]
+    {
+        return Err("unsupported RAD vocabulary".into());
+    }
+    let mut part = |at: usize, n: usize, width: u64| {
+        if u64_at(&info, at) < field(16) + 128 {
+            return Err("RAD vocabulary table outside its section".into());
+        }
+        section(
+            &mut file,
+            end.min(size),
+            u64_at(&info, at),
+            n as u64,
+            width,
+            n as u64,
+        )
+    };
+    let (names, kinds, pairs) = (
+        part(16, count, 8)?,
+        part(32, count, 1)?,
+        part(40, merges, 8)?,
+    );
+    let kind = |i: usize| if i < controls { 3 } else { 1 };
+    if kinds.iter().enumerate().any(|(i, &k)| k != kind(i)) {
+        return Err("wrong RAD control token layout".into());
+    }
+    let tokens = names
+        .chunks_exact(8)
+        .map(|b| string(&strings, u64_at(b, 0), 4096).map(str::to_owned))
+        .collect::<Result<_>>()?;
+    let merges: Vec<_> = pairs
+        .chunks_exact(8)
+        .map(|b| [u32_at(b, 0), u32_at(b, 4)])
+        .collect();
+    if merges.iter().flatten().any(|&id| id as usize >= count) {
+        return Err("RAD merge rule outside the vocabulary".into());
+    }
+    Ok(Vocabulary { tokens, merges })
+}
+
 /// Put each group's scale in front of its codes.
 fn join(format: Format, planes: &[Vec<u8>]) -> Result<Vec<u8>> {
     let mut out = Vec::new();

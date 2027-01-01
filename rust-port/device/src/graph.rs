@@ -505,7 +505,7 @@ impl Engine {
     }
     /// The input codes of an int8 matrix, in the buffers and the layout that
     /// every product reads.
-    fn pack_input(&mut self, m: &Matrix, input: u32, rows: u32) -> Result<()> {
+    pub(super) fn pack_input(&mut self, m: &Matrix, input: u32, rows: u32) -> Result<()> {
         let s = self.s;
         let (name, units) = if m.kind >= GROUPED {
             ("pack_rotated", rows * (m.k / 128))

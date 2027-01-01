@@ -882,3 +882,78 @@ fn real_directory_names_what_loading_returns() {
             .unwrap();
     }
 }
+
+/// Four tokens, two of them controls, and one rule.
+fn small_vocabulary() -> Vec<u8> {
+    let mut b = vec![0u8; HEADER as usize];
+    b[..4].copy_from_slice(&MAGIC.to_le_bytes());
+    b[4] = 2;
+    let names = [0u64, 2, 4, 6];
+    let strings = b"a\0b\0c\0d\0";
+    let (text, info) = (HEADER, HEADER + 8);
+    let tables = info + 128;
+    for (i, v) in [(6, text), (7, 8), (16, info), (17, 128 + 32 + 4 + 8)] {
+        b[8 + 8 * i..16 + 8 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    b.extend(strings);
+    let mut v = vec![0u8; 128];
+    for (at, x) in [
+        (0, 1u32),
+        (4, 4),
+        (8, 1),
+        (12, 3),
+        (56, 1),
+        (60, 2),
+        (64, 2),
+        (68, 11),
+        (80, 1),
+    ] {
+        v[at..at + 4].copy_from_slice(&x.to_le_bytes());
+    }
+    for (at, x) in [(16, tables), (32, tables + 32), (40, tables + 36)] {
+        v[at..at + 8].copy_from_slice(&x.to_le_bytes());
+    }
+    b.extend(v);
+    b.extend(names.iter().flat_map(|v| v.to_le_bytes()));
+    b.extend([3, 3, 1, 1]);
+    b.extend([2u32, 3].iter().flat_map(|v| v.to_le_bytes()));
+    b
+}
+
+#[test]
+fn a_vocabulary_keeps_its_order_and_refuses_damage() {
+    let good = small_vocabulary();
+    let load = |b: &[u8]| vocabulary(Cursor::new(b.to_vec()), 4, 2, 1);
+    let v = load(&good).unwrap();
+    assert_eq!(v.tokens, ["a", "b", "c", "d"]);
+    assert_eq!(v.merges, [[2, 3]]);
+    let info = HEADER as usize + 8;
+    let tables = info + 128;
+    for (at, bit) in [
+        (0, 1),            // magic
+        (info, 2),         // version
+        (info + 4, 1),     // size
+        (info + 12, 1),    // family
+        (info + 60, 1),    // end token
+        (info + 80, 1),    // start token not inserted
+        (info + 17, 0x40), // table outside the section
+        (tables + 1, 1),   // name outside the strings
+        (tables + 32, 2),  // control token layout
+        (tables + 36, 4),  // rule outside the vocabulary
+    ] {
+        let mut bad = good.clone();
+        bad[at] ^= bit;
+        assert!(load(&bad).is_err(), "byte {at}");
+    }
+    for n in [0, 100, info + 50, good.len() - 1] {
+        assert!(load(&good[..n]).is_err(), "{n} bytes");
+    }
+}
+
+#[test]
+#[ignore = "requires the published IQ8R file and the public Nano MXFP4 GGUF"]
+fn real_vocabulary_equals_the_public_gguf() {
+    let path = |name| std::path::PathBuf::from(std::env::var_os(name).expect(name));
+    let open = |name| crate::tokenizer::Tokenizer::open(&path(name)).unwrap();
+    assert!(open("MOENET_RAD") == open("MOENET_NANO_MX"));
+}
