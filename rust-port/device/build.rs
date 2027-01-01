@@ -227,7 +227,11 @@ fn main() {
             source.push('\n');
             source.push_str(&fs::read_to_string(shader).expect("native matrix shader"));
             if target == "metal" {
-                for kernel in ["apple_packed.metal", "apple_tensor.metal"] {
+                for kernel in [
+                    "apple_packed.metal",
+                    "apple_tensor.metal",
+                    "apple_head.metal",
+                ] {
                     println!("cargo:rerun-if-changed={kernel}");
                     source.push_str(&fs::read_to_string(kernel).expect("Apple shader"));
                 }

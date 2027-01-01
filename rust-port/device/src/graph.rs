@@ -114,7 +114,7 @@ impl Engine {
             "layernorm" => dump("idx", p[3], groups * p[4]),
             "ggml_attention" if p[21] == 1 => dump("value", p[13], p[14] * p[17] * 256),
             "attn_softmax" => dump("prob", p[11], groups * p[19]),
-            "route" => {
+            "route" | "apple_route" => {
                 dump("ids", p[2], groups * 10)?;
                 dump("weights", p[3], groups * 10)
             }
@@ -217,10 +217,10 @@ impl Engine {
         if bits == 0 || !self.matrix || self.ggml {
             return None;
         }
-        let tensor = bits & metal::TENSOR != 0;
-        let form = metal::choose(rows, p[8] != 0, tensor, tensor, None);
+        let form = self.gpu.apple_form(rows, p[8] != 0);
         if p[8] != 0 {
-            return m.apple_packed.then(|| metal::expert(p, form)).flatten();
+            let table = p[17] != 0;
+            return (m.apple_packed.then(|| metal::expert(p, bits, table, form))).flatten();
         }
         // Absent rows of a tensor tile are read from the regions that follow
         // the codes. `partials` is behind all of them.
@@ -430,8 +430,15 @@ impl Engine {
                 s.groups,
                 0,
             ];
-            if let Some((name, groups, threads)) = self.apple(m, &p, rows) {
-                self.launch(name, groups, threads, bank.buffer, &p)?;
+            let mut params = [0; 20];
+            params[..16].copy_from_slice(&p);
+            if m.apple_packed && mode != 0 && rows > 16 {
+                let (hist, _, records) = crate::matrix_bounds::grouped_layout(jobs)
+                    .ok_or("invalid Apple expert records")?;
+                params[17] = s.groups + records + hist;
+            }
+            if let Some((name, groups, threads)) = self.apple(m, &params, rows) {
+                self.launch(name, groups, threads, bank.buffer, &params)?;
                 continue;
             }
             if m.apple_packed {
@@ -1450,11 +1457,17 @@ impl Engine {
     /// The ten best experts of every row from all 512 sums.
     fn route(&mut self, l: &Layer, d: &Config, rows: u32) -> Result<()> {
         let s = self.s;
-        let fast = self.gpu.gfx1201(r9700::ROUTER);
+        let (name, threads) = if self.gpu.gfx1201(r9700::ROUTER) {
+            ("amd_route", 32)
+        } else if !self.ggml && self.gpu.apple() & crate::driver::metal::ROUTE != 0 {
+            ("apple_route", 32)
+        } else {
+            ("route", 256)
+        };
         self.launch(
-            if fast { "amd_route" } else { "route" },
+            name,
             rows,
-            if fast { 32 } else { 256 },
+            threads,
             self.dummy,
             &[
                 s.logits,
