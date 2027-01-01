@@ -115,8 +115,9 @@ async function edgeCases() {
   const tile = config.plan?.tile || Number(/^prompt_rows,(\d+)/m.exec(log)?.[1]);
   const room = (await call('GET', '/v1/models')).json.data[0].context_length - 100;
   if (!(tile >= 16)) throw new Error('the service names no prompt rows');
-  const long = Math.min(room, Math.max(12 * tile, 12_000));
-  if (long < 4 * tile || long < 2049 + 2 * tile) throw new Error('the context is too short for these cases');
+  // The service reports its progress each 8,192 rows. Enough must follow.
+  const long = 8192 + 5 * tile;
+  if (long > room) throw new Error('the context is too short for these cases');
   const digest = createHash('sha256');
   const before = n => Math.floor((n - 1) / tile) * tile;
   let next = 0;
@@ -160,7 +161,7 @@ async function edgeCases() {
     check(name, line.exec(log.slice(from))[1] === 'cancelled');
     await expect(`${name}, asked again`, prompt, key);
   }
-  await leave('cancel in a prompt', words(4, long), 'c', new RegExp(`^prefill_progress,${2 * tile},`, 'm'));
+  await leave('cancel in a prompt', words(4, long), 'c', /^prefill_progress,/m);
   await leave('cancel in an answer', words(5, 2049), 'd', /^generation_progress,/m);
   check('clean end', ...await stop());
   console.log(`answers ${digest.digest('hex').slice(0, 16)}`);
