@@ -73,14 +73,24 @@ struct Pass {
 /// The results for all kernels that a worker's owner allows, by their `path`.
 pub type Results = Vec<(String, Tested)>;
 
-/// Tests a worker's card with each of them. None if the owner stops it.
+/// Tests a worker's cards with each of them. None if the owner stops it.
 pub async fn all(folder: &Path, a: &Allowed, stop: watch::Receiver<bool>) -> Result<Option<Results>> {
     let mut all = vec![];
-    for path in &a.device.paths {
-        let Some(tested) = check(folder, a.subject(path), stop.clone()).await? else { return Ok(None) };
-        all.push((path.clone(), tested));
+    for path in a.paths() {
+        let Some(tested) = each(folder, a.subjects(&path), &stop).await? else { return Ok(None) };
+        all.push((path, tested));
     }
     Ok(Some(all))
+}
+
+/// One card after the other, and one result for the report.
+pub async fn each(folder: &Path, cards: Vec<Subject<'_>>, stop: &watch::Receiver<bool>) -> Result<Option<Tested>> {
+    let mut all: Option<Tested> = None;
+    for card in cards {
+        let Some(t) = check(folder, card, stop.clone()).await? else { return Ok(None) };
+        all = Some(all.map_or(t, |a| a.and(t)));
+    }
+    Ok(all)
 }
 
 /// None if the owner stops the program meanwhile.
@@ -177,7 +187,7 @@ fn attends(block: usize) -> bool {
 /// The attention kernels that a session can ask this card for. None: an engine
 /// that can't be told.
 fn kinds(card: &Value, path: &str, owner: Option<Attention>) -> Vec<Option<&'static str>> {
-    match offer::attention(card, path, owner) {
+    match offer::attention(std::slice::from_ref(card), path, owner) {
         Some(Attention::Precise) => vec![Some("exact"), Some("precise")],
         Some(Attention::Exact) => vec![Some("exact")],
         None => vec![None],

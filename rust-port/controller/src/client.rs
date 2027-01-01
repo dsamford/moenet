@@ -6,11 +6,12 @@ use crate::{
     limit::Limited,
     modules::{self, Notes},
     platform,
-    offer::{Allowed, Assignment},
+    offer::{self, Allowed, Assignment},
     report::{self, Counted, Outbox, Part, Reason, Running, Shared, Tested},
     rules::{pause, Digest},
     selftest,
     server::{collect, message, ticker},
+    share,
     state::{self, Credentials, Enrolment, Lock},
     tls,
     wire::{self, *},
@@ -135,8 +136,26 @@ pub async fn login(
     c: &Credentials,
     purpose: Purpose,
 ) -> Result<std::result::Result<TlsStream<TcpStream>, Refusal>> {
+    prove(tls::dial(server, tls::client(pin, Some(c))?).await?, pin, c, purpose).await
+}
+
+/// The same on a connection that is open already.
+pub async fn login_on(
+    tcp: TcpStream,
+    pin: Digest,
+    c: &Credentials,
+    purpose: Purpose,
+) -> Result<std::result::Result<TlsStream<TcpStream>, Refusal>> {
+    prove(tls::over(async { Ok(tcp) }, tls::client(pin, Some(c))?).await?, pin, c, purpose).await
+}
+
+async fn prove(
+    mut tls: TlsStream<TcpStream>,
+    pin: Digest,
+    c: &Credentials,
+    purpose: Purpose,
+) -> Result<std::result::Result<TlsStream<TcpStream>, Refusal>> {
     let cert = crypto::identity(&c.cert_der)?;
-    let mut tls = tls::dial(server, tls::client(pin, Some(c))?).await?;
     let proof = c.secret.prove(tls.get_ref().1, Says::WorkerLogin, pin, cert)?;
     put(&mut tls, &Hello { proof, purpose }).await?;
     let w: Welcome = timeout(STEP, get(&mut tls, STRANGER))
@@ -176,6 +195,9 @@ pub struct Work {
     pub state: PathBuf,
     pub plan: Plan,
     pub once: bool,
+    pub direct: crate::peers::Options,
+    /// Model files that the coordinator's owner may fetch.
+    pub share: Option<std::sync::Arc<share::Shared>>,
 }
 
 /// What the worker's owner allows.
@@ -240,7 +262,7 @@ async fn sessions(w: &Work, notes: &mut Option<Notes>, mut stop: watch::Receiver
         let pin = crypto::digest(&e.pin)?;
         let notes = match notes {
             Some(n) => n,
-            None => notes.insert(modules::worker(w.state.clone(), e.server.clone(), pin)?),
+            None => notes.insert(modules::worker(w.state.clone(), e.server.clone(), pin, w.direct.clone(), w.share.clone())?),
         };
         let _ = notes.here.reports.tested.set(tested.clone());
         let mut welcome = false;
@@ -362,7 +384,7 @@ async fn prepare(w: &Work, digest: &str, assignment: Option<&str>) -> std::resul
 }
 
 /// Signs of life while this worker is busy with something else.
-async fn meanwhile<T>(out: &mut (impl AsyncWrite + Unpin), work: impl Future<Output = T>) -> Result<T> {
+pub async fn meanwhile<T>(out: &mut (impl AsyncWrite + Unpin), work: impl Future<Output = T>) -> Result<T> {
     let mut beat = ticker();
     tokio::pin!(work);
     loop {
@@ -376,19 +398,22 @@ async fn meanwhile<T>(out: &mut (impl AsyncWrite + Unpin), work: impl Future<Out
 /// The report goes on without its file if the disk is full.
 fn begin(w: &Work, asked: Option<&Assignment>, here: &Outbox) -> (Option<Running>, Shared<Part>) {
     let product = match &w.plan {
-        Plan::Offer(a) => a.device.product.as_str(),
-        Plan::Fixed(..) => "",
+        Plan::Offer(a) => {
+            let all: Vec<_> = a.cards().collect();
+            offer::products(all.iter().map(|d| d.product.as_str()))
+        }
+        Plan::Fixed(..) => String::new(),
     };
     let blocks = asked.map_or((0, 0), |a| (a.first as u32, a.end as u32));
     let session = asked.and_then(|a| a.session.as_deref());
     let path = asked.map_or("", |a| a.path.as_str());
     let all = here.tested.get().map_or(&[][..], Vec::as_slice);
     let tested = all.iter().find(|(p, _)| p == path).map_or(Tested::UNKNOWN, |(_, t)| *t);
-    let (running, part) = match here.begin(session, blocks, product, tested) {
+    let (running, part) = match here.begin(session, blocks, &product, tested) {
         Ok(r) => (Some(r.clone()), r.part),
         Err(e) => {
             eprintln!("moenet_warning,no report: {e}");
-            (None, Shared::new(report::part(blocks, product, tested).into()))
+            (None, Shared::new(report::part(blocks, &product, tested).into()))
         }
     };
     report::lock(&part).attention = asked.map(|a| a.attention);
@@ -449,6 +474,7 @@ async fn session(
                 let timing = relay::Timing { idle, heartbeat: Some(heartbeat(idle)) };
                 let (r, out) = (Cut::new(r, &end), Cut::new(out, &end));
                 let grace = Duration::from_secs(30);
+                let _running = share::running(&w.state);
                 let (running, part) = begin(w, asked.as_ref(), &notes.here.reports);
                 let log = part.clone();
                 let line = move |l: &str| report::lock(&log).line(l);

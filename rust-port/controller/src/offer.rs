@@ -5,6 +5,7 @@ use moenet_reference::Family;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -43,7 +44,109 @@ pub struct Device {
     /// Kernels that a coordinator may ask for.
     #[serde(default = "paths")]
     pub paths: Vec<String>,
+    /// If this card isn't as fast as the file's `layer_ms` says.
+    #[serde(default)]
+    pub layer_ms: Option<Speed>,
+    /// Further cards that hold some experts of this card's layers.
+    #[serde(default)]
+    pub helpers: Vec<Helper>,
 }
+
+/// A card with experts only. Its owner chooses them, for each model block by
+/// their numbers. Nobody else can.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Helper {
+    pub backend: String,
+    pub index: usize,
+    pub product: String,
+    pub pci: String,
+    pub budget_mib: u64,
+    #[serde(deserialize_with = "blocks")]
+    pub blocks: BTreeMap<usize, Vec<usize>>,
+}
+
+/// Inside of `Cards`, serde can't read numbers as names by itself.
+fn blocks<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<BTreeMap<usize, Vec<usize>>, D::Error> {
+    let named = BTreeMap::<String, Vec<usize>>::deserialize(d)?;
+    let number = |(name, ids): (String, _)| {
+        let n: usize = name.parse().ok().filter(|n: &usize| n.to_string() == name)?;
+        Some((n, ids))
+    };
+    named.into_iter().map(number).collect::<Option<_>>().ok_or_else(|| serde::de::Error::custom("expected block numbers in `blocks`"))
+}
+
+impl Device {
+    /// As the engine's files describe a card.
+    fn engine(&self, budget: u64, path: &str) -> Value {
+        json!({"backend": self.backend, "index": self.index, "product": self.product, "pci": self.pci, "path": path, "budget_mib": budget})
+    }
+
+    /// The card itself, then its helpers. They calculate with its kernels.
+    pub fn all(&self) -> impl Iterator<Item = Self> + '_ {
+        let helper = |h: &Helper| Self {
+            backend: h.backend.clone(), index: h.index, product: h.product.clone(), pci: h.pci.clone(), budget_mib: h.budget_mib,
+            paths: self.paths.clone(), layer_ms: None, helpers: vec![],
+        };
+        std::iter::once(Self { helpers: vec![], ..self.clone() }).chain(self.helpers.iter().map(helper))
+    }
+
+    /// Every expert has one place, and the card itself keeps some of each layer.
+    fn check_helpers(&self) -> Result<()> {
+        let routed = Family::Nano.routed();
+        let mut away: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for h in &self.helpers {
+            if h.blocks.is_empty() {
+                return Err("a helper card needs experts in `blocks`".into());
+            }
+            for (block, ids) in &h.blocks {
+                let all = away.entry(*block).or_default();
+                if !routed.contains(block) || ids.is_empty() || !ids.iter().all(|i| *i < EXPERTS && all.insert(*i)) {
+                    return Err(format!("the helper cards' experts of block {block} are empty, unknown or named twice").into());
+                }
+                if all.len() == EXPERTS {
+                    return Err(format!("the card itself has to keep some experts of block {block}").into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Experts of each routed block.
+const EXPERTS: usize = 512;
+
+/// Gives a stage its blocks. Experts of other blocks don't stay on helpers,
+/// and a helper without any isn't used, as in the engine.
+pub fn place(stage: &mut Value, first: usize, end: usize) {
+    stage["first"] = first.into();
+    stage["end"] = end.into();
+    let Some(helpers) = stage.get_mut("helpers").and_then(Value::as_array_mut) else { return };
+    helpers.retain_mut(|h| {
+        let whole = h["tensor_parallel"] == true || h["half_width"] == true;
+        let Some(blocks) = h.get_mut("blocks").and_then(Value::as_object_mut) else { return true };
+        // The engine refuses other names itself.
+        blocks.retain(|b, _| b.parse().map_or(true, |b| (first..end).contains(&b)));
+        whole || !blocks.is_empty()
+    });
+}
+
+/// One card, or a list. Each card of the list gets layers.
+fn cards<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Device>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "expected one card or a list of cards in `device`")]
+    enum Cards {
+        One(Device),
+        Many(Vec<Device>),
+    }
+    Ok(match Cards::deserialize(d)? {
+        Cards::One(d) => vec![d],
+        Cards::Many(all) => all,
+    })
+}
+
+/// Most cards of one worker, helpers included.
+pub const CARDS: usize = 8;
 
 fn paths() -> Vec<String> {
     vec!["auto".into()]
@@ -77,13 +180,15 @@ impl Attention {
     }
 }
 
-/// The best kind that this card may use, from the engine's `probe`. None for
-/// an engine that can't be told, which always uses the exact kernels.
-pub fn attention(probe: &Value, path: &str, owner: Option<Attention>) -> Option<Attention> {
-    let all = probe["attention"].as_array()?;
+/// The best kind that all these cards of a computer may use, from the
+/// engine's `probe` for each. None for an engine that can't be told, which
+/// always uses the exact kernels.
+pub fn attention(cards: &[Value], path: &str, owner: Option<Attention>) -> Option<Attention> {
+    let all: Option<Vec<_>> = cards.iter().map(|c| c["attention"].as_array()).collect();
+    let all = all.filter(|a| !a.is_empty())?;
     // The engine refuses a start file that contradicts these.
     let own = ["MOENET_GFX1201", "MOENET_KERNELS"].iter().any(|k| std::env::var_os(k).is_some());
-    let precise = all.iter().any(|k| k == "precise") && path != "direct" && owner != Some(Attention::Exact) && !own;
+    let precise = all.iter().all(|c| c.iter().any(|k| k == "precise")) && path != "direct" && owner != Some(Attention::Exact) && !own;
     Some(if precise { Attention::Precise } else { Attention::Exact })
 }
 
@@ -94,7 +199,8 @@ pub struct Allowed {
     pub engine: File,
     /// The target's GGUF. The engine checks its digest at every start.
     pub model: File,
-    pub device: Device,
+    #[serde(deserialize_with = "cards")]
+    pub device: Vec<Device>,
     /// The largest context.
     pub capacity: u32,
     /// Host memory for waiting batches.
@@ -161,18 +267,48 @@ pub struct Offer {
     /// Version of the engine's messages, if the engine reports one.
     pub session: Option<u32>,
     pub model_sha256: String,
+    pub capacity: u32,
+    /// Allowed on all of its cards.
+    pub paths: Vec<String>,
+    /// The best kind that a coordinator may ask for, on all of its cards.
+    /// Older programs don't know the word, so the usual one isn't sent.
+    #[serde(default, skip_serializing_if = "Attention::is_exact")]
+    pub attention: Attention,
+    /// In the order in which they get layers. The worker uses all or none.
+    pub cards: Vec<Card>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Card {
     pub product: String,
     /// Free now, and allowed by the owner.
     pub budget_mib: u64,
-    pub capacity: u32,
     pub layer_ms: Option<Speed>,
-    pub paths: Vec<String>,
-    /// The best kind that a coordinator may ask for. Older programs don't know
-    /// the word, so the usual one isn't sent.
-    #[serde(default, skip_serializing_if = "Attention::is_exact")]
-    pub attention: Attention,
-    /// For each context from 4096 up to `capacity`, doubled each time.
+    /// How many further cards hold experts of its layers.
+    #[serde(default, skip_serializing_if = "none")]
+    pub helpers: usize,
+    /// For each context from 4096 up to the offer's, doubled each time.
     pub reach: Vec<Vec<usize>>,
+}
+
+fn none(n: &usize) -> bool {
+    *n == 0
+}
+
+/// One text for all cards of a computer, with "2x" for equal ones.
+pub fn products<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let mut all: Vec<(&str, u32)> = vec![];
+    for name in names {
+        match all.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, count)) => *count += 1,
+            None => all.push((name, 1)),
+        }
+    }
+    let text = |(name, count): &(&str, u32)| if *count == 1 { name.to_string() } else { format!("{count}x {name}") };
+    let all = all.iter().map(text).collect::<Vec<_>>().join(" + ");
+    // The report allows no longer one.
+    all.chars().take(128).collect()
 }
 
 /// Contexts of `reach`.
@@ -181,27 +317,39 @@ fn contexts(capacity: u32) -> Vec<u32> {
 }
 
 impl Offer {
-    /// For each layer, where the longest range from there ends that fits.
-    pub fn ends(&self, capacity: u32) -> Option<&Vec<usize>> {
+    /// For each card and layer, where the longest range from there ends that
+    /// fits.
+    pub fn ends(&self, capacity: u32) -> Option<Vec<&Vec<usize>>> {
         let at = contexts(self.capacity).iter().position(|c| *c == capacity)?;
-        self.reach.get(at)
+        self.cards.iter().map(|c| c.reach.get(at)).collect()
+    }
+
+    pub fn products(&self) -> String {
+        let helper = |c: &Card| vec!["helper card"; c.helpers.min(CARDS)];
+        products(self.cards.iter().map(|c| c.product.as_str()).chain(self.cards.iter().flat_map(helper)))
     }
 
     /// A member wrote this, but it still gets into logs and sums.
     pub fn check(self) -> Result<Self> {
         crypto::digest(&self.engine_sha256)?;
         crypto::digest(&self.model_sha256)?;
-        self.layer_ms.map(Speed::check).transpose()?;
-        let printable = self.product.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
         if !(1..=3).contains(&self.paths.len()) || !self.paths.iter().all(|p| known_path(p)) {
             return Err("unknown kernels in the offer".into());
         }
-        if self.product.len() > 128 || !printable || self.budget_mib > 1 << 24 {
-            return Err("invalid offer".into());
+        let helpers = self.cards.iter().fold(0usize, |n, c| n.saturating_add(c.helpers));
+        if self.cards.is_empty() || self.cards.len().saturating_add(helpers) > CARDS {
+            return Err("invalid number of cards in the offer".into());
         }
         let n = Family::Nano.routed().len();
-        if self.reach.len() != contexts(self.capacity).len() || !self.reach.iter().all(|e| session_rules::sound(e, n)) {
-            return Err("invalid list of layers in the offer".into());
+        for c in &self.cards {
+            c.layer_ms.map(Speed::check).transpose()?;
+            let printable = c.product.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
+            if c.product.len() > 128 || !printable || c.budget_mib > 1 << 24 {
+                return Err("invalid offer".into());
+            }
+            if c.reach.len() != contexts(self.capacity).len() || !c.reach.iter().all(|e| session_rules::sound(e, n)) {
+                return Err("invalid list of layers in the offer".into());
+            }
         }
         Ok(self)
     }
@@ -218,6 +366,9 @@ pub struct Assignment {
     /// Model blocks, as in the engine's stages.
     pub first: usize,
     pub end: usize,
+    /// Where the worker's next card begins, one less than it has cards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cuts: Vec<usize>,
     pub capacity: u32,
     pub network: String,
     /// Only the DFlash2 drafter needs the states inside of the range.
@@ -247,12 +398,25 @@ impl Allowed {
         a.engine.check()?;
         a.model.check()?;
         a.layer_ms.map(Speed::check).transpose()?;
-        let d = &a.device;
-        if d.budget_mib == 0 || d.budget_mib > 1 << 24 || d.product.is_empty() || d.pci.is_empty() || d.backend.starts_with('-') {
-            return Err("invalid device in the offer".into());
+        let all: Vec<Device> = a.cards().collect();
+        if !(1..=CARDS).contains(&all.len()) {
+            return Err(format!("expected 1 to {CARDS} cards in the offer, helpers included").into());
         }
-        if !(1..=3).contains(&d.paths.len()) || !d.paths.iter().all(|p| known_path(p)) {
-            return Err("`paths` may name auto, matrix and direct".into());
+        a.device.iter().try_for_each(Device::check_helpers)?;
+        for (i, d) in all.iter().enumerate() {
+            if d.budget_mib == 0 || d.budget_mib > 1 << 24 || d.product.is_empty() || d.pci.is_empty() || d.backend.starts_with('-') {
+                return Err("invalid device in the offer".into());
+            }
+            if !(1..=3).contains(&d.paths.len()) || !d.paths.iter().all(|p| known_path(p)) {
+                return Err("`paths` may name auto, matrix and direct".into());
+            }
+            d.layer_ms.map(Speed::check).transpose()?;
+            if all[..i].iter().any(|o| o.pci.eq_ignore_ascii_case(&d.pci)) {
+                return Err("the offer names a card twice".into());
+            }
+        }
+        if a.paths().is_empty() {
+            return Err("the cards of the offer have no kernels in common".into());
         }
         if a.capacity < 4096 || !a.capacity.is_power_of_two() || a.available_mib == 0 || a.available_mib > 1 << 24 {
             return Err("invalid capacity or available_mib in the offer".into());
@@ -266,14 +430,23 @@ impl Allowed {
         Ok(a)
     }
 
-    /// For the test before the first use, with one of the allowed `paths`.
-    pub fn subject(&self, path: &str) -> Subject<'_> {
-        let mut device = json!(self.device);
-        if let Some(d) = device.as_object_mut() {
-            d.remove("paths");
-            d.insert("path".into(), path.into()); // as in `stage`
-        }
-        Subject { engine: &self.engine, model: &self.model, device, attention: self.attention, skip: self.skip_selftest }
+    /// Every card for the test before the first use, with one of `paths`.
+    pub fn subjects(&self, path: &str) -> Vec<Subject<'_>> {
+        let subject = |d: Device| {
+            let device = d.engine(d.budget_mib, path);
+            Subject { engine: &self.engine, model: &self.model, device, attention: self.attention(), skip: self.skip_selftest }
+        };
+        self.cards().map(subject).collect()
+    }
+
+    /// Every card that the engine may use.
+    pub fn cards(&self) -> impl Iterator<Item = Device> + '_ {
+        self.device.iter().flat_map(Device::all)
+    }
+
+    /// The owner's choice. Nobody has tried `precise` with helper cards yet.
+    fn attention(&self) -> Option<Attention> {
+        if self.device.iter().any(|d| !d.helpers.is_empty()) { Some(Attention::Exact) } else { self.attention }
     }
 
     pub async fn verify(&self) -> Result<()> {
@@ -281,10 +454,15 @@ impl Allowed {
         tokio::task::spawn_blocking(move || moenet_transport::verify(&e.file, moenet_transport::digest(&e.sha256)?)).await?
     }
 
+    /// Kernels that the owner allows on every card.
+    pub fn paths(&self) -> Vec<String> {
+        let all = |p: &&String| self.device.iter().all(|d| d.paths.contains(p));
+        self.device[0].paths.iter().filter(all).cloned().collect()
+    }
+
     /// The owner's limit, or less if the card has less free memory.
     /// Also what the engine says about the card.
-    async fn budget(&self) -> Result<(u64, Value)> {
-        let d = &self.device;
+    async fn budget(&self, d: &Device) -> Result<(u64, Value)> {
         let v = probe(&self.engine.file, &d.backend, d.index).await?;
         if v["product"] != d.product.as_str() || v["pci"] != d.pci.as_str() {
             return Err("the card isn't the one in the offer".into());
@@ -299,38 +477,48 @@ impl Allowed {
         }
     }
 
-    fn stage(&self, first: usize, end: usize, budget: u64, path: &str) -> Value {
-        let d = &self.device;
-        json!({"first": first, "end": end, "device": {"backend": d.backend, "index": d.index,
-            "product": d.product, "pci": d.pci, "path": path, "budget_mib": budget}})
+    /// A card and its helpers with what each can use now, for `place`, and what
+    /// the engine says about the card itself.
+    async fn stage(&self, d: &Device, path: &str) -> Result<(Value, Value)> {
+        let (budget, card) = self.budget(d).await?;
+        let mut stage = json!({"first": 0, "end": 1, "device": d.engine(budget, path)});
+        let mut helpers = vec![];
+        for (card, h) in d.all().skip(1).zip(&d.helpers) {
+            helpers.push(json!({"device": card.engine(self.budget(&card).await?.0, path), "blocks": h.blocks}));
+        }
+        if !helpers.is_empty() {
+            stage["helpers"] = helpers.into();
+        }
+        Ok((stage, card))
     }
 
-    async fn reach(&self, budget: u64, path: &str, contexts: &[u32]) -> Result<Vec<Vec<usize>>> {
-        reach(&self.engine.file, &self.model.file, self.stage(0, 1, budget, path), contexts, self.tile_rows, false).await
+    async fn reach(&self, stage: &Value, contexts: &[u32]) -> Result<Vec<Vec<usize>>> {
+        reach(&self.engine.file, &self.model.file, stage.clone(), contexts, self.tile_rows, Place::Worker).await
     }
 
     pub async fn offer(&self) -> Result<Offer> {
         self.verify().await?;
-        let (budget_mib, card) = self.budget().await?;
+        let (paths, contexts) = (self.paths(), contexts(self.capacity));
+        let (mut cards, mut all) = (vec![], vec![]);
+        for d in &self.device {
+            let (stage, card) = self.stage(d, &paths[0]).await?;
+            all.push(card);
+            let reach = self.reach(&stage, &contexts).await?;
+            let budget_mib = stage["device"]["budget_mib"].as_u64().unwrap_or_default();
+            cards.push(Card { product: d.product.clone(), budget_mib, layer_ms: d.layer_ms.or(self.layer_ms), helpers: d.helpers.len(), reach });
+        }
+        let path = paths.iter().find(|p| *p != "direct").map_or("direct", String::as_str);
+        let attention = attention(&all, path, self.attention()).unwrap_or_default();
         Offer {
             engine_sha256: self.engine.sha256.clone(),
             session: version(&self.engine.file).await,
             model_sha256: self.model.sha256.clone(),
-            product: self.device.product.clone(),
-            budget_mib,
             capacity: self.capacity,
-            layer_ms: self.layer_ms,
-            paths: self.device.paths.clone(),
-            attention: self.attention(&card, None).unwrap_or_default(),
-            reach: self.reach(budget_mib, &self.device.paths[0], &contexts(self.capacity)).await?,
+            attention,
+            paths,
+            cards,
         }
         .check()
-    }
-
-    /// For the kernels `path`, or for all that the owner allows.
-    fn attention(&self, card: &Value, path: Option<&str>) -> Option<Attention> {
-        let other = || self.device.paths.iter().find(|p| *p != "direct").map_or("direct", String::as_str);
-        attention(card, path.unwrap_or_else(other), self.attention)
     }
 
     /// Refuses every request outside of the offer.
@@ -350,34 +538,47 @@ impl Allowed {
         if a.target_sha256 != self.model.sha256 {
             return Err("the assignment is for another model".into());
         }
-        if !self.device.paths.contains(&a.path) {
+        if !self.paths().contains(&a.path) {
             return Err("the assignment asks for kernels that the owner doesn't allow".into());
         }
         if !session_rules::allowed(first, end, n, a.capacity, self.capacity) {
             return Err("the assignment is outside of what the owner allows".into());
+        }
+        if a.cuts.len() + 1 != self.device.len() || !session_rules::rising(&a.cuts, a.first, a.end) || a.cuts.iter().any(|b| layer(*b).is_none()) {
+            return Err("the assignment doesn't fit the worker's cards".into());
         }
         Ok(a)
     }
 
     /// The engine's start file, or a refusal before it reads the whole model.
     pub async fn admission(&self, a: &Assignment) -> Result<Value> {
-        let (budget, card) = self.budget().await?;
-        let best = self.attention(&card, Some(&a.path));
+        let bounds: Vec<usize> = [a.first].into_iter().chain(a.cuts.iter().copied()).chain([a.end]).collect();
+        let mut stages = vec![];
+        let mut cards = vec![];
+        for (d, r) in self.device.iter().zip(bounds.windows(2)) {
+            let (mut stage, card) = self.stage(d, &a.path).await?;
+            cards.push(card);
+            let ends = self.reach(&stage, &[a.capacity]).await?.pop().ok_or("no answer from the engine")?;
+            let first = layer(r[0]).ok_or("the assignment cuts through a layer")?;
+            if ends.get(first).is_none_or(|most| Some(r[1]) > block(*most)) {
+                return Err("these layers don't fit on the card".into());
+            }
+            place(&mut stage, r[0], r[1]);
+            stages.push(stage);
+        }
+        let best = attention(&cards, &a.path, self.attention());
         if a.attention != Attention::Exact && best != Some(a.attention) {
-            return Err("the assignment asks for attention kernels that this card or its owner doesn't allow".into());
+            return Err("the assignment asks for attention kernels that these cards or their owner don't allow".into());
         }
-        let ends = self.reach(budget, &a.path, &[a.capacity]).await?.pop().ok_or("no answer from the engine")?;
-        let first = layer(a.first).ok_or("the assignment cuts through a layer")?;
-        if ends.get(first).is_none_or(|most| Some(a.end) > block(*most)) {
-            return Err("these layers don't fit on the card".into());
-        }
+        let cards: usize = stages.iter().map(|s| 1 + s["helpers"].as_array().map_or(0, Vec::len)).sum();
+        let more = stages.split_off(1);
         let mut v = json!({
             "family": "nano",
             "shards": [self.model],
-            "stage": self.stage(a.first, a.end, budget, &a.path), "tile_rows": self.tile_rows,
+            "stage": stages.pop(), "more": more, "tile_rows": self.tile_rows,
             "capacity": a.capacity, "rows": 16, "rollback": 7, "prompt_tokens": 0,
             "depth": "auto", "prefillWindowRows": 2048, "peers": [{"v": 1, "rows": 2048}],
-            "host_cards": 1, "available_bytes": self.available_mib << 20,
+            "host_cards": cards, "available_bytes": self.available_mib << 20,
             "dflash2_target_sha256": a.target_sha256, "network": a.network, "residual_only": !a.readouts,
         });
         for (name, mib) in [("states_mib", self.states_mib), ("chats_mib", self.chats_mib)] {
@@ -392,16 +593,26 @@ impl Allowed {
     }
 }
 
+/// The coordinator's first card also holds the blocks before the routed
+/// layers, and its last card those after them and the output matrix.
+pub enum Place {
+    Worker,
+    Coordinator { front: bool, tail: bool },
+}
+
 /// Which layers fit, for each context. The engine reads the model's header
-/// and calculates as it does at the start of a worker. With `whole`, the
-/// stage is the coordinator's, which holds the rest of the model too.
-pub async fn reach(exe: &Path, model: &Path, stage: Value, contexts: &[u32], rows: u32, whole: bool) -> Result<Vec<Vec<usize>>> {
+/// and calculates as it does at the start of a worker.
+pub async fn reach(exe: &Path, model: &Path, stage: Value, contexts: &[u32], rows: u32, place: Place) -> Result<Vec<Vec<usize>>> {
     #[derive(Deserialize)]
     struct One {
         capacity: u32,
         ends: Vec<usize>,
     }
-    let question = json!({"family": "nano", "shards": [model], "stage": stage, "capacities": contexts, "rows": [rows], "rollback": 7, "whole": whole});
+    let (front, tail) = match place {
+        Place::Worker => (false, false),
+        Place::Coordinator { front, tail } => (front, tail),
+    };
+    let question = json!({"family": "nano", "shards": [model], "stage": stage, "capacities": contexts, "rows": [rows], "rollback": 7, "front": front, "tail": tail});
     let mut v = ask(exe, &["reach"], &question.to_string())
         .await
         .map_err(|e| format!("the engine can't say which layers fit, maybe because it is an older one. {e}"))?;
@@ -457,3 +668,7 @@ pub fn same_engine(a: (Option<u32>, &str), b: (Option<u32>, &str)) -> bool {
 pub fn check_timeout(ms: u64) -> Result<u64> {
     if LIMITS.contains(&ms) { Ok(ms) } else { Err("timeout_ms must be between 1000 and 600000".into()) }
 }
+
+#[cfg(test)]
+#[path = "offer_tests.rs"]
+mod tests;

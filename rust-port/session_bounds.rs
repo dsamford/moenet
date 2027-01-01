@@ -119,6 +119,41 @@ pub fn allowed(first: usize, end: usize, n: usize, capacity: u32, most: u32) -> 
         && capacity & (capacity - 1) == 0
 }
 
+/// Where a worker's range changes from one of its cards to the next.
+pub open spec fn inside(cuts: Seq<usize>, first: int, end: int) -> bool {
+    &&& forall|i: int| 0 <= i < cuts.len() ==> first < #[trigger] cuts[i] < end
+    &&& forall|i: int, j: int| 0 <= i < j < cuts.len() ==> cuts[i] < cuts[j]
+}
+
+/// With increasing cuts inside of the range, every card has at least one
+/// block, and no two cards have the same one.
+pub fn rising(cuts: &Vec<usize>, first: usize, end: usize) -> (ok: bool)
+    ensures ok == inside(cuts@, first as int, end as int),
+{
+    let mut at = first;
+    let mut i = 0;
+    while i < cuts.len()
+        invariant
+            i <= cuts.len(),
+            at == if i == 0 { first } else { cuts@[i - 1] },
+            forall|j: int| 0 <= j < i ==> first < #[trigger] cuts@[j] < end,
+            forall|j: int, k: int| 0 <= j < k < i ==> cuts@[j] < cuts@[k],
+        decreases cuts.len() - i,
+    {
+        let c = cuts[i];
+        if c <= at || c >= end {
+            proof {
+                assert(cuts@[i as int] == c);
+                if i > 0 { assert(cuts@[i - 1] == at); }
+            }
+            return false;
+        }
+        at = c;
+        i += 1;
+    }
+    true
+}
+
 } // verus!
 
 #[allow(dead_code)]
@@ -132,6 +167,12 @@ pub fn check() {
     assert!(sound(&vec![2, 1, 3], 3) && sound(&vec![], 0));
     for bad in [vec![2, 1], vec![2, 0, 3], vec![4, 1, 3], vec![2, 1, 3, 3]] {
         assert!(!sound(&bad, 3));
+    }
+    for good in [vec![], vec![4], vec![4, 5, 8]] {
+        assert!(rising(&good, 3, 9));
+    }
+    for bad in [vec![3], vec![9], vec![5, 5], vec![5, 4], vec![2], vec![4, 10]] {
+        assert!(!rising(&bad, 3, 9));
     }
     assert!(allowed(1, 28, 28, 65536, 65536));
     for (a, b, c) in [(0, 9, 65536), (9, 9, 65536), (1, 29, 65536), (1, 9, 131072), (1, 9, 2048), (1, 9, 50000)] {

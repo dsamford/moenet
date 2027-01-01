@@ -87,7 +87,7 @@ impl Kernels {
     }
 }
 
-/// This site's card before the session.
+/// This site's cards before the session.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Tested {
@@ -99,6 +99,12 @@ pub struct Tested {
 impl Tested {
     pub const UNKNOWN: Self = Self { verdict: Verdict::Unknown, kernels: None };
     pub const SKIPPED: Self = Self { verdict: Verdict::Skipped, kernels: None };
+
+    /// For several cards. Different kernels can't be compared with a session's.
+    pub fn and(self, o: Self) -> Self {
+        let verdict = if self.verdict == o.verdict { self.verdict } else { Verdict::Unknown };
+        Self { verdict, kernels: self.kernels.filter(|k| o.kernels == Some(*k)) }
+    }
 
     /// The owner sees it at once, the others in the report.
     fn compare(self, now: Option<Kernels>) {
