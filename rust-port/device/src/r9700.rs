@@ -1,4 +1,5 @@
-//! Per-process A/B selection. An unset profile leaves the qualified path intact.
+//! Per-process choice of the gfx1201 kernels. Unset selects `selection::GFX1201`.
+//! Any explicit profile, also `off`, is an A/B run and leaves fusion as it is.
 //! Only gfx1201 code objects export these additional entry points.
 #[path = "../../amd_vocab_bounds.rs"]
 pub(crate) mod vocab_bounds;
@@ -61,7 +62,7 @@ fn items(value: &str) -> Option<u32> {
 }
 
 #[cfg(any(feature = "hip", test))]
-fn parse(value: &str) -> Option<u32> {
+pub(crate) fn parse_profile(value: &str) -> Option<u32> {
     match value {
         "off" => Some(0),
         "all" => Some(ALL),
@@ -87,7 +88,7 @@ fn parse(value: &str) -> Option<u32> {
 }
 
 #[cfg(feature = "hip")]
-static PROFILE: std::sync::OnceLock<Result<u32, String>> = std::sync::OnceLock::new();
+static PROFILE: std::sync::OnceLock<Result<(u32, bool), String>> = std::sync::OnceLock::new();
 
 // Price the same optional buffers during admission and allocation, even
 // when a dry-run layout is constructed before the first device opens.
@@ -95,7 +96,7 @@ pub(crate) fn pack_requested() -> Result<bool, String> {
     #[cfg(feature = "hip")]
     {
         initialize()?;
-        Ok(matches!(PROFILE.get(),Some(Ok(flags)) if flags & PACK != 0))
+        Ok(matches!(PROFILE.get(),Some(Ok((flags, _))) if flags & PACK != 0))
     }
     #[cfg(not(feature = "hip"))]
     Ok(false)
@@ -105,15 +106,19 @@ pub(crate) fn pack_requested() -> Result<bool, String> {
 pub(super) fn initialize() -> Result<(), String> {
     PROFILE
         .get_or_init(|| {
-            let value = std::env::var_os("MOENET_GFX1201").unwrap_or_else(|| "off".into());
-            let flags = value
-                .to_str()
-                .and_then(parse)
-                .ok_or("invalid MOENET_GFX1201 profile")?;
+            use crate::selection;
+            let explicit = selection::explicit("MOENET_GFX1201")?;
+            let tuned = explicit.is_none() && !selection::baseline()?;
+            let value = match &explicit {
+                Some(value) => value,
+                None if tuned => selection::GFX1201,
+                None => "off",
+            };
+            let flags = parse_profile(value).ok_or("invalid MOENET_GFX1201 profile")?;
             if flags != 0 {
-                eprintln!("rust_gfx1201,{}", value.to_string_lossy());
+                eprintln!("rust_gfx1201,{value}");
             }
-            Ok(flags)
+            Ok((flags, tuned))
         })
         .clone()
         .map(|_| ())
@@ -134,7 +139,7 @@ pub(crate) fn unfilled(groups: u32) -> u32 {
 pub(crate) fn requested(bit: u32) -> bool {
     #[cfg(feature = "hip")]
     if initialize().is_ok() {
-        return matches!(PROFILE.get(), Some(Ok(flags)) if flags & bit != 0);
+        return matches!(PROFILE.get(), Some(Ok((flags, _))) if flags & bit != 0);
     }
     let _ = bit;
     false
@@ -144,11 +149,19 @@ impl super::Gpu {
     #[inline]
     pub(crate) fn gfx1201(&self, bit: u32) -> bool {
         #[cfg(feature = "hip")]
-        if let Some(Ok(flags)) = PROFILE.get() {
+        if let Some(Ok((flags, _))) = PROFILE.get() {
             return flags & bit != 0
                 && matches!(self, Self::Other(d) if d.architecture() == Some("gfx1201"));
         }
         let _ = (bit, ALL);
+        false
+    }
+    /// Whether this card runs the automatic gfx1201 choice.
+    pub(crate) fn tuned_gfx1201(&self) -> bool {
+        #[cfg(feature = "hip")]
+        if let Some(Ok((_, tuned))) = PROFILE.get() {
+            return *tuned && matches!(self, Self::Other(d) if d.architecture() == Some("gfx1201"));
+        }
         false
     }
 }
@@ -163,40 +176,52 @@ mod tests {
 
     #[test]
     fn profile_is_explicit_and_composable() {
-        assert_eq!(parse("all"), Some(ALL));
-        assert_eq!(parse("off"), Some(0));
-        assert_eq!(parse("index,router"), Some(INDEX | ROUTER));
-        assert_eq!(parse("vocab,short"), Some(VOCAB | SHORT));
-        assert_eq!(parse("all,short"), Some(ALL | SHORT));
-        assert_eq!(parse("all,joined"), Some(ALL | JOINED));
-        assert_eq!(parse("all,short,joined"), Some(ALL | SHORT | JOINED));
-        assert_eq!(parse("dense,joined"), Some(DENSE | JOINED));
-        assert_eq!(parse("all,wide"), Some(ALL | WIDE));
-        assert_eq!(parse("all,joined,wide"), Some(ALL | JOINED | WIDE));
-        assert_eq!(parse("router,wide"), Some(ROUTER | WIDE));
-        assert_eq!(parse("all,joined,online"), Some(ALL | JOINED | ONLINE));
-        assert_eq!(parse("attention,online"), Some(ATTENTION | ONLINE));
-        assert_eq!(parse("all,beside"), Some(ALL | BESIDE));
-        assert_eq!(parse("all,joined,beside"), Some(ALL | JOINED | BESIDE));
-        assert_eq!(parse("beside"), Some(BESIDE));
+        assert_eq!(parse_profile("all"), Some(ALL));
+        assert_eq!(parse_profile("off"), Some(0));
+        assert_eq!(parse_profile("index,router"), Some(INDEX | ROUTER));
+        assert_eq!(parse_profile("vocab,short"), Some(VOCAB | SHORT));
+        assert_eq!(parse_profile("all,short"), Some(ALL | SHORT));
+        assert_eq!(parse_profile("all,joined"), Some(ALL | JOINED));
         assert_eq!(
-            parse("all,short,joined,online,precise,wide,beside"),
+            parse_profile("all,short,joined"),
+            Some(ALL | SHORT | JOINED)
+        );
+        assert_eq!(parse_profile("dense,joined"), Some(DENSE | JOINED));
+        assert_eq!(parse_profile("all,wide"), Some(ALL | WIDE));
+        assert_eq!(parse_profile("all,joined,wide"), Some(ALL | JOINED | WIDE));
+        assert_eq!(parse_profile("router,wide"), Some(ROUTER | WIDE));
+        assert_eq!(
+            parse_profile("all,joined,online"),
+            Some(ALL | JOINED | ONLINE)
+        );
+        assert_eq!(parse_profile("attention,online"), Some(ATTENTION | ONLINE));
+        assert_eq!(parse_profile("all,beside"), Some(ALL | BESIDE));
+        assert_eq!(
+            parse_profile("all,joined,beside"),
+            Some(ALL | JOINED | BESIDE)
+        );
+        assert_eq!(parse_profile("beside"), Some(BESIDE));
+        assert_eq!(
+            parse_profile("all,short,joined,online,precise,wide,beside"),
             Some(ALL | SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE)
         );
-        assert_eq!(parse("all,ahead"), Some(ALL | AHEAD));
-        assert_eq!(parse("all,joined,ahead"), Some(ALL | JOINED | AHEAD));
-        assert_eq!(parse("experts,ahead"), Some(EXPERTS | AHEAD));
-        assert_eq!(parse("router,ahead"), None);
-        assert_eq!(parse("all,scan,joined"), Some(ALL | JOINED | SCAN));
-        assert_eq!(parse("recurrent,scan"), Some(RECURRENT | SCAN));
+        assert_eq!(parse_profile("all,ahead"), Some(ALL | AHEAD));
+        assert_eq!(
+            parse_profile("all,joined,ahead"),
+            Some(ALL | JOINED | AHEAD)
+        );
+        assert_eq!(parse_profile("experts,ahead"), Some(EXPERTS | AHEAD));
+        assert_eq!(parse_profile("router,ahead"), None);
+        assert_eq!(parse_profile("all,scan,joined"), Some(ALL | JOINED | SCAN));
+        assert_eq!(parse_profile("recurrent,scan"), Some(RECURRENT | SCAN));
         for invalid in ["scan", "dense,scan", "all,", "all,all", "all,ahead,ahead"] {
-            assert_eq!(parse(invalid), None);
+            assert_eq!(parse_profile(invalid), None);
         }
-        assert_eq!(parse("all,pack"), Some(ALL | PACK));
-        assert_eq!(parse("experts,pack"), Some(EXPERTS | PACK));
-        assert_eq!(parse("all,pack,pack"), None);
-        assert_eq!(parse("pack"), None);
-        assert_eq!(parse("dense,pack"), None);
+        assert_eq!(parse_profile("all,pack"), Some(ALL | PACK));
+        assert_eq!(parse_profile("experts,pack"), Some(EXPERTS | PACK));
+        assert_eq!(parse_profile("all,pack,pack"), None);
+        assert_eq!(parse_profile("pack"), None);
+        assert_eq!(parse_profile("dense,pack"), None);
         assert_eq!(
             ALL & (SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE | AHEAD | SCAN | PACK),
             0
@@ -224,7 +249,7 @@ mod tests {
             "matrix,wide",
             "vocab,short,short",
         ] {
-            assert_eq!(parse(invalid), None);
+            assert_eq!(parse_profile(invalid), None);
         }
     }
 }

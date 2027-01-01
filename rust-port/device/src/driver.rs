@@ -1,6 +1,7 @@
 //! Private dispatch surface. Never accept a library or shader path in a plan.
 use moenet_reference::Result;
 #[path = "intel.rs"]
+#[cfg_attr(not(feature = "intel"), allow(dead_code))]
 pub(crate) mod intel;
 #[path = "../../isa_bounds.rs"]
 mod isa_bounds;
@@ -77,7 +78,10 @@ impl Gpu {
             #[cfg(feature = "hip")]
             (Self::Other(a), Self::Other(b)) => a.shared_host(b, bytes),
             #[allow(unreachable_patterns)]
-            _ => Ok(None),
+            _ => {
+                let _ = bytes;
+                Ok(None)
+            }
         }
     }
     /// Order earlier work on both devices before later work on both,

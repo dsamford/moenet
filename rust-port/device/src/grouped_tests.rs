@@ -93,6 +93,7 @@ pub(super) fn engine(max_rows: usize) -> Result<Engine> {
     let arena = gpu.alloc(plan.words as usize * 4)?;
     let dummy = gpu.alloc(4)?;
     Ok(Engine {
+        chain: None,
         gpu,
         arena,
         dummy,

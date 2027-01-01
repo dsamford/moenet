@@ -39,6 +39,9 @@ impl Fusion {
     }
     pub(super) fn select(gpu: &Gpu, matrix: bool) -> Result<Self> {
         let value = std::env::var_os("MOENET_FUSION").unwrap_or_else(|| "auto".into());
+        if matrix && value == "auto" && gpu.tuned_gfx1201() {
+            return Ok(Self::All);
+        }
         Self::parse(
             value.to_str().ok_or("invalid MOENET_FUSION")?,
             Self::qualified(matrix, gpu.architecture().as_deref(), gpu.name()),
@@ -164,14 +167,16 @@ impl Engine {
     }
     // Whether this CUDA engine uses the wider of two equal kernels.
     #[cfg(feature = "cuda")]
-    fn wide(&self, bit: u8) -> bool {
-        matches!(&self.gpu, Gpu::Cuda(_)) && crate::cuda::kernels::selected(bit)
+    fn wide(&self, bit: u8, rows: u32) -> bool {
+        matches!(&self.gpu, Gpu::Cuda(d)
+            if crate::cuda::kernels::selected(bit, rows, d.capability()))
     }
-    fn pack_name(&self) -> &'static str {
+    fn pack_name(&self, rows: u32) -> &'static str {
         #[cfg(feature = "cuda")]
-        if self.wide(crate::cuda::kernels::PACK) {
+        if self.wide(crate::cuda::kernels::PACK, rows) {
             return "pack_codes_wide";
         }
+        let _ = rows;
         "pack_codes"
     }
     pub(super) fn group(&mut self, rows: u32) -> Result<()> {
@@ -336,7 +341,7 @@ impl Engine {
                     } else if self.ggml {
                         "ggml_pack"
                     } else {
-                        self.pack_name()
+                        self.pack_name(input_rows)
                     },
                     if src.expert_pack.is_some() {
                         bounds::expert_grid(blocks.div_ceil(8), 256)
@@ -529,11 +534,12 @@ impl Engine {
                 }
                 #[cfg(feature = "cuda")]
                 if matches!(&self.gpu, Gpu::Cuda(_)) {
-                    let (name, tile) = if jobs >= 32 && self.wide(crate::cuda::kernels::ROUTER) {
-                        ("router_project_eight", 8)
-                    } else {
-                        ("router_project", 4)
-                    };
+                    let (name, tile) =
+                        if jobs >= 32 && self.wide(crate::cuda::kernels::ROUTER, jobs) {
+                            ("router_project_eight", 8)
+                        } else {
+                            ("router_project", 4)
+                        };
                     self.launch(name, jobs.div_ceil(tile) * 128, 128, bank.buffer, &p)?;
                     continue;
                 }
@@ -552,7 +558,7 @@ impl Engine {
                     && m.n.is_multiple_of(8)
                     && bank.first == 0
                     && bank.end == 1
-                    && matches!(&self.gpu, Gpu::Cuda(_))
+                    && self.wide(crate::cuda::kernels::DENSE, rows)
                 {
                     if let Some(groups) = crate::cuda::kernels::sixteen(m.n.div_ceil(64), rows) {
                         crate::matrix_bounds::wmma16_grid(m.n, rows)
@@ -714,7 +720,7 @@ impl Engine {
         let (name, units) = if m.kind >= GROUPED {
             ("pack_rotated", rows * (m.k / 128))
         } else {
-            (self.pack_name(), rows * (m.k / 32))
+            (self.pack_name(rows), rows * (m.k / 32))
         };
         let rotate = u32::from(m.kind == ROTATED);
         self.op(
@@ -822,7 +828,7 @@ impl Engine {
         self.op("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
         let paired = self.gpu.gfx1201(r9700::RECURRENT);
         #[cfg(feature = "cuda")]
-        let eight = self.wide(crate::cuda::kernels::RECURRENT);
+        let eight = self.wide(crate::cuda::kernels::RECURRENT, rows);
         #[cfg(not(feature = "cuda"))]
         let eight = false;
         if paired || eight || rows > 16 {
@@ -1082,7 +1088,7 @@ impl Engine {
                 continue;
             }
             #[cfg(feature = "cuda")]
-            if self.wide(crate::cuda::kernels::ATTENTION) {
+            if self.wide(crate::cuda::kernels::ATTENTION, rows) {
                 let (score, value) =
                     attention_bounds::wide_grid(count, h, end).ok_or("invalid attention grid")?;
                 self.op("attn_score_eight", score, &tile)?;

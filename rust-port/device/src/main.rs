@@ -15,6 +15,7 @@ mod matrix_bounds;
 mod prefill;
 #[cfg(feature = "qualification")]
 mod resident_check;
+mod selection;
 mod stage;
 include!("../../file_runner.rs");
 

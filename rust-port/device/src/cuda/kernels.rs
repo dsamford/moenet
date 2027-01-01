@@ -1,7 +1,8 @@
 //! Choice between the CUDA kernels that take several heads, state rows or
 //! positions per warp and the one-vector kernels they replace. Both write the
-//! same bits. `MOENET_CUDA_KERNELS` is read once per process: `all` when unset,
-//! `off`, or a comma-separated subset for comparisons.
+//! same bits. Unset, SM89 takes them, except attention and packing of a single
+//! row, where they were slower. `MOENET_CUDA_KERNELS` is `all`, `off` or a
+//! comma-separated subset for every card, read once per process.
 use std::sync::OnceLock;
 
 pub(crate) const ATTENTION: u8 = 1;
@@ -29,38 +30,61 @@ fn parse(value: &str) -> Option<u8> {
     }
 }
 
-static SELECTED: OnceLock<Result<u8, String>> = OnceLock::new();
+static SELECTED: OnceLock<Result<Option<u8>, String>> = OnceLock::new();
 
 pub(super) fn initialize() -> Result<(), String> {
     SELECTED
         .get_or_init(|| {
-            let value = std::env::var_os("MOENET_CUDA_KERNELS").unwrap_or_else(|| "all".into());
-            let flags = value
-                .to_str()
-                .and_then(parse)
-                .ok_or("invalid MOENET_CUDA_KERNELS")?;
-            eprintln!("cuda_kernels,{}", value.to_string_lossy());
-            Ok(flags)
+            let Some(value) = crate::selection::explicit("MOENET_CUDA_KERNELS")? else {
+                return Ok(if crate::selection::baseline()? {
+                    Some(0)
+                } else {
+                    None
+                });
+            };
+            let flags = parse(&value).ok_or("invalid MOENET_CUDA_KERNELS")?;
+            eprintln!("cuda_kernels,{value}");
+            Ok(Some(flags))
         })
         .clone()
         .map(|_| ())
 }
 
-pub(crate) fn selected(bit: u8) -> bool {
-    matches!(SELECTED.get(), Some(Ok(flags)) if flags & bit != 0)
+/// The measured choice. The RTX 4090 is the only card timed so far.
+fn measured(bit: u8, rows: u32, capability: (i32, i32)) -> bool {
+    capability == (8, 9) && (rows > 1 || bit & (ATTENTION | PACK) == 0)
+}
+
+pub(crate) fn selected(bit: u8, rows: u32, capability: (i32, i32)) -> bool {
+    match SELECTED.get() {
+        Some(Ok(Some(flags))) => flags & bit != 0,
+        Some(Ok(None)) => measured(bit, rows, capability),
+        _ => false,
+    }
 }
 
 /// Groups of a sixteen-row dense launch, or None for the eight-row kernel.
 /// The wider tile is faster only once its groups fill the card: on 128
 /// multiprocessors it lost below two groups each and won from there on.
+/// The caller has checked `selected(DENSE, ..)`.
 pub(crate) fn sixteen(tiles: u32, rows: u32) -> Option<u32> {
     let groups = tiles * rows.div_ceil(16);
-    (selected(DENSE) && groups >= 256).then_some(groups)
+    (groups >= 256).then_some(groups)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_choice_is_the_measured_one() {
+        for (_, bit) in NAMES {
+            assert!(measured(bit, 4, (8, 9)));
+            assert!(!measured(bit, 4, (12, 0)));
+        }
+        assert!(!measured(ATTENTION, 1, (8, 9)));
+        assert!(!measured(PACK, 1, (8, 9)));
+        assert!(measured(RECURRENT, 1, (8, 9)));
+    }
     #[test]
     fn selection_is_explicit() {
         assert_eq!(parse("all"), Some(ALL));

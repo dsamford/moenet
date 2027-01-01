@@ -481,7 +481,13 @@ impl Device {
             .then(|| vocab_bounds::mixer16(p[5], p[4], groups))
             .flatten();
         // Two kernels take 16 rows per tile. `paired` is the opt-in one.
-        let (name, grid) = match (paired, kernels::sixteen(p[0], p[5])) {
+        // Both only know the 34-byte Q8_0 block.
+        let plain = p[7] == 8;
+        let paired = paired.filter(|_| plain);
+        let sixteen = Some(())
+            .filter(|_| plain && kernels::selected(kernels::DENSE, p[5], self.capability))
+            .and_then(|_| kernels::sixteen(p[0], p[5]));
+        let (name, grid) = match (paired, sixteen) {
             (Some(n), _) => ("matrix_bundle16", n),
             (None, Some(n)) => ("matrix_bundle_sixteen", n),
             (None, None) => ("matrix_bundle", groups),

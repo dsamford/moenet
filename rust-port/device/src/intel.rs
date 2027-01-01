@@ -34,8 +34,12 @@ static PROFILE: std::sync::OnceLock<std::result::Result<[u8; 2], String>> =
 pub(super) fn initialize() -> Result<()> {
     PROFILE
         .get_or_init(|| {
-            let value = std::env::var_os("MOENET_INTEL").unwrap_or_else(|| "auto".into());
-            let value = value.to_str().ok_or("invalid MOENET_INTEL profile")?;
+            let value = match crate::selection::explicit("MOENET_INTEL")? {
+                Some(value) => value,
+                None if crate::selection::baseline()? => "off".into(),
+                None => "auto".into(),
+            };
+            let value = value.as_str();
             let flags = [parse(value, false), parse(value, true)];
             let [Some(other), Some(tested)] = flags else {
                 return Err("MOENET_INTEL must be auto, off, all, dense, experts, attention, float or recurrent".into());

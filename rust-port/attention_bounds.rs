@@ -220,6 +220,7 @@ pub proof fn value_shared(q:int,slot:int,keys:int,chunk:int,i:int)
 /// Groups of attn_score_eight (eight warps, each eight heads by 64 keys)
 /// and attn_value_sixteen (one 64-key chunk of sixteen heads).
 #[allow(clippy::manual_div_ceil)]
+#[allow(dead_code)]
 pub fn wide_grid(count:u32,heads:u32,end:u32) -> (out:Option<(u32,u32)>)
     ensures
         out.is_some() == (1<=count<=256 && (heads==16 || heads==32) && 1<=end<=1048576),
