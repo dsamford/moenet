@@ -71,6 +71,10 @@ trait Driver: std::any::Any {
     fn matrix_info(&self) -> Option<(&'static str, u32, u32)> {
         None
     }
+    /// Whether kernels with Metal's tensor operations can run.
+    fn tensors(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str;
     fn pci(&self) -> Option<String> {
         None
@@ -230,6 +234,10 @@ impl Device {
     }
     pub fn matrix_info(&self) -> Option<(&'static str, u32, u32)> {
         self.driver.matrix_info()
+    }
+    /// Whether kernels named `*_tensor` can run. Metal only.
+    pub fn tensors(&self) -> bool {
+        self.driver.tensors()
     }
     pub fn name(&self) -> &str {
         self.driver.name()

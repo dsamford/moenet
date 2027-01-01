@@ -12,6 +12,16 @@ kernel void mix(device uint *a [[buffer(0)]], device const uint *w [[buffer(1)]]
     const uint i = g.x * 32u + t;
     a[p[0] + i] = (a[p[0] + i] * 31u) ^ (a[p[1] + i] + w[p[2] + i] + p[3]);
 }
+#ifdef MOENET_APPLE_MATRIX
+kernel void matrix_project(device uint *a [[buffer(0)]]) { a[0] = 0; }
+#if MOENET_APPLE_MATRIX == 10
+kernel void mix_tensor(device uint *a [[buffer(0)]], device const uint *w [[buffer(1)]], constant uint *p [[buffer(2)]],
+                uint t [[thread_index_in_threadgroup]], uint3 g [[threadgroup_position_in_grid]]) {
+    const uint i = g.x * 32u + t;
+    a[p[0] + i] = (a[p[0] + i] * 31u) ^ (a[p[1] + i] + w[p[2] + i] + p[3]);
+}
+#endif
+#endif
 kernel void spin(device uint *a [[buffer(0)]], device const uint *w [[buffer(1)]], constant uint *p [[buffer(2)]],
                  uint t [[thread_index_in_threadgroup]], uint3 g [[threadgroup_position_in_grid]]) {
     const uint i = g.x * 32u + t;
@@ -201,6 +211,42 @@ fn a_shared_buffer_has_one_content_for_two_queues() {
     let mut seen = vec![0; expected.len()];
     b.read(arena, 0, &mut seen).unwrap();
     assert!(seen == expected);
+}
+
+/// From the second library, with the same buffers and order.
+#[test]
+fn kernels_with_tensor_operations_run_where_the_system_has_them() {
+    let mut run = Run::open();
+    #[cfg(apple_emulated)]
+    {
+        let set = |name| std::env::var(name).ok();
+        let old = set("APPLE_EMULATED_MACOS").is_some_and(|v| v.starts_with("14."));
+        let refused = set("APPLE_EMULATED_NO_TENSORS").is_some();
+        assert_eq!(run.gpu.tensors(), !old && !refused);
+        let apple9 = set("APPLE_EMULATED_FAMILY").as_deref() == Some("9");
+        let matrix = run.gpu.matrix_info().map(|m| m.0);
+        let expected = match (apple9, old || refused) {
+            (true, _) => Some("simdgroup-f32"),
+            (false, false) => Some("tensor-int8"),
+            (false, true) => None,
+        };
+        assert_eq!(matrix, expected);
+    }
+    println!("tensors: {}", run.gpu.tensors());
+    let mut p = [0; 32];
+    p[1] = WORDS as u32;
+    let buffers = [run.arena, run.weights];
+    for _ in 0..3 {
+        let result = run.gpu.launch("mix_tensor", [2, 1, 1], 32, &buffers, &p);
+        if !run.gpu.tensors() {
+            assert!(result.unwrap_err().contains("tensors unavailable"));
+            return;
+        }
+        result.unwrap();
+        run.memory.mix(0, 1, 0, 0);
+        run.launch(false, 1, 0, 0, 5);
+    }
+    run.check();
 }
 
 #[test]

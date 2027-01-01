@@ -18,7 +18,12 @@ check() { # NAME ARGUMENT... , with settings in $with
 with= check default
 with="APPLE_EMULATED_SIDE=start" check "unreadable page in front"
 with="APPLE_EMULATED_FAMILY=9" check "Apple9"
+with="APPLE_EMULATED_FAMILY=9 APPLE_EMULATED_NO_TENSORS=1" check "Apple9 without tensors"
+with="APPLE_EMULATED_FAMILY=9 APPLE_EMULATED_TILE16=1" check "Apple9 with 16-row tensors"
+with="APPLE_EMULATED_FAMILY=9 APPLE_EMULATED_MACOS=14.0.0" check "Apple9 with macOS 14"
 with="APPLE_EMULATED_MACOS=14.0.0" check "macOS 14"
+with="APPLE_EMULATED_NO_TENSORS=1" check "Apple10 without tensors"
+with="APPLE_EMULATED_TILE16=1" check "Apple10 with 16-row tensors"
 with="APPLE_EMULATED_NO_RESIDENCY=1" check "no residency set"
 with="MOENET_GPU_KEEP_AWAKE=0" check "no keep-awake"
 for n in 1 2 30 60; do
