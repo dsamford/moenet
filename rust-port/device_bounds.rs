@@ -47,6 +47,7 @@ pub proof fn draft_suffix(at: int, rows: int, next: int, n: int, total: int, win
 
 /// Keep the mandatory draft allocation available when sizing an optional
 /// expert block. The caller rounds the draft up to the Windows page size.
+#[allow(dead_code)]
 pub fn optional_pin_budget(physical:u64, commit:u64, cap:u64, page:u64, draft:u64) -> (r:u64)
     ensures
         r <= cap,
