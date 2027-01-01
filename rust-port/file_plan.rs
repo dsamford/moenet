@@ -5,6 +5,8 @@ struct Plan {
     shards: Vec<Artifact>,
     stages: Vec<Stage>,
     tokens: Vec<u32>,
+    /// Zero, or leaving it out, lets local generation choose. Everything else rejects it.
+    #[serde(default)]
     tile: usize,
     #[serde(default = "default_context")]
     capacity: usize,

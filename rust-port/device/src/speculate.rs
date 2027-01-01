@@ -14,6 +14,9 @@ pub(crate) struct Options {
     dflash2: Option<PathBuf>,
     device: Card,
     depth: u32,
+    /// The authenticated MTP file, from the first check until it is loaded.
+    #[serde(skip)]
+    mtp: Option<Gguf>,
 }
 
 pub(crate) struct Coordinator {
@@ -27,27 +30,17 @@ pub(crate) struct Coordinator {
     nanos: u64,
 }
 
-impl Coordinator {
-    pub(crate) fn open(
-        o: Options,
-        family: Family,
-        files: &mut [Gguf],
-        stages: &mut [Segment],
-        capacity: usize,
-        tile: u32,
-    ) -> Result<Self> {
-        if !(1..=7).contains(&o.depth) || !matches!(tile, 16 | 64 | 128 | 256) {
-            return Err("use depth 1..7 and 16/64/128/256 target rows".into());
-        }
+impl Options {
+    fn plan(&self, family: Family, capacity: usize, tile: u32) -> Result<Plan> {
         let mut p = Plan {
             family: String::new(),
-            strategy: o.strategy,
-            checkpoint: o.checkpoint,
-            dflash2: o.dflash2.map(|checkpoint| dflash::Model {
+            strategy: self.strategy,
+            checkpoint: self.checkpoint.clone(),
+            dflash2: self.dflash2.clone().map(|checkpoint| dflash::Model {
                 checkpoint,
                 target: vec![],
             }),
-            device: o.device,
+            device: self.device.clone(),
             capacity: u32::try_from(capacity).map_err(|_| "invalid draft capacity")?,
             ggml: false,
             fork_native_q8: false,
@@ -58,6 +51,75 @@ impl Coordinator {
             rounds: vec![],
         };
         p.select(family)?;
+        Ok(p)
+    }
+
+    pub(crate) fn backend(&self) -> &str {
+        &self.device.backend
+    }
+
+    /// Check the draft's own budget at this width. DFlash2 feeds itself in
+    /// 16-row steps, so only MTP grows with the tile.
+    pub(crate) fn fits(
+        &mut self,
+        family: Family,
+        files: &[Gguf],
+        capacity: usize,
+        tile: u32,
+    ) -> Result<()> {
+        let p = self.plan(family, capacity, tile)?;
+        if p.strategy == Strategy::Dflash2 {
+            return dflash::price(&p.device, files);
+        }
+        let path = &self.checkpoint;
+        let file = once(&mut self.mtp, || draft_weights::open(family, path))?;
+        Session::price(family, &p, file)
+    }
+
+    /// Bytes a budget may use on the draft's card now, if the target uses
+    /// this card too, as an owner or as a helper.
+    pub(crate) fn room(&self, stages: &[Stage]) -> Result<Option<u64>> {
+        let shared = stages
+            .iter()
+            .flat_map(Stage::cards)
+            .any(|c| self.device.same(c));
+        if shared {
+            self.device.room()
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// `target` has the bytes of every stage on each of its cards.
+    pub(crate) fn beside(&self, stages: &[Stage], target: &[Vec<u64>], room: u64) -> Result<()> {
+        let used = stages.iter().zip(target);
+        let used = used.flat_map(|(s, n)| s.cards().zip(n.iter().copied()));
+        self.device.admit_beside(used, room)
+    }
+}
+
+/// Authenticating a checkpoint reads all of it. Keep the open file for every
+/// later width and for loading.
+fn once<T>(slot: &mut Option<T>, open: impl FnOnce() -> Result<T>) -> Result<&mut T> {
+    if slot.is_none() {
+        *slot = Some(open()?);
+    }
+    slot.as_mut().ok_or("missing checkpoint".into())
+}
+
+impl Coordinator {
+    pub(crate) fn open(
+        mut o: Options,
+        family: Family,
+        files: &mut [Gguf],
+        stages: &mut [Segment],
+        capacity: usize,
+        tile: u32,
+    ) -> Result<Self> {
+        if !(1..=7).contains(&o.depth) || !matches!(tile, 16 | 64 | 128 | 256) {
+            return Err("use depth 1..7 and 16/64/128/256 target rows".into());
+        }
+        let p = o.plan(family, capacity, tile)?;
         let active = if p.strategy == Strategy::Dflash2 {
             for s in stages {
                 s.ctx.taps = Some(vec![]);
@@ -65,7 +127,17 @@ impl Coordinator {
             let path = &p.dflash2.as_ref().ok_or("missing DFlash2 file")?.checkpoint;
             Active::Dflash(Box::new(dflash::Session::load(&p, path, files)?))
         } else {
-            Active::open(family, &p)?
+            let mut file = match o.mtp.take() {
+                Some(file) => file,
+                None => draft_weights::open(family, &p.checkpoint)?,
+            };
+            let session = Session::load(family, &p, &mut file, Engine::open)?;
+            eprintln!(
+                "draft_selected,{:?},features,{}",
+                p.strategy,
+                p.width(family)
+            );
+            Active::Mtp(Box::new(session))
         };
         Ok(Self {
             active,
@@ -230,4 +302,20 @@ fn assemble_taps_across_stages_and_discard_rejected_rows() {
     assert!(combine(parts.clone().into_iter(), 20, 2, &last).is_err());
     parts.truncate(7);
     assert!(combine(parts.into_iter(), 20, 2, &last).is_err());
+}
+
+#[test]
+fn a_checkpoint_is_authenticated_once_for_all_widths() -> Result<()> {
+    let (mut slot, mut reads) = (None, 0);
+    for _width in [256, 128, 64, 16] {
+        *once(&mut slot, || {
+            reads += 1;
+            Ok(0)
+        })? += 1;
+    }
+    assert_eq!((slot.take(), reads), (Some(4), 1));
+    // A refused file is not kept.
+    assert!(once(&mut slot, || Err("untrusted".into())).is_err());
+    assert!(slot.is_none());
+    Ok(())
 }

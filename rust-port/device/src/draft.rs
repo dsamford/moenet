@@ -308,18 +308,35 @@ impl Drop for Session {
 }
 impl Session {
     fn open(f: Family, p: &Plan) -> Result<Self> {
-        Self::load(f, p, Engine::open)
+        Self::load(
+            f,
+            p,
+            &mut draft_weights::open(f, &p.checkpoint)?,
+            Engine::open,
+        )
+    }
+    /// Check the budgets of this plan against an authenticated file. Stops
+    /// before opening a device.
+    fn price(f: Family, p: &Plan, file: &mut Gguf) -> Result<()> {
+        let mut admitted = false;
+        match Self::load(f, p, file, |_, _, _, _| {
+            admitted = true;
+            Err("price only".into())
+        }) {
+            Err(e) if !admitted => Err(e),
+            _ => Ok(()),
+        }
     }
     fn load(
         f: Family,
         p: &Plan,
+        file: &mut Gguf,
         mut open: impl FnMut(&Card, &Layout, bool, &mut BTreeSet<Pci>) -> Result<Engine>,
     ) -> Result<Self> {
         if !(4096..=1048576).contains(&p.capacity) {
             return Err("invalid draft context".into());
         }
         let split = Split::draft(&p.helpers, f.blocks())?;
-        let mut file = draft_weights::open(f, &p.checkpoint)?;
         let config = f.config();
         let width = config.width as u32;
         let mut plan = layout(
@@ -1144,7 +1161,8 @@ mod tests {
         })).map_err(|e|e.to_string())?;
         p.helpers.push(helper);
         p.device.path = Some("matrix".into());
-        let mut s = Session::load(family, &p, |card, layout, multi, _| {
+        let mut file = draft_weights::open(family, &p.checkpoint)?;
+        let mut s = Session::load(family, &p, &mut file, |card, layout, multi, _| {
             assert!(multi);
             Engine::open(card, layout, true, &mut BTreeSet::new())
         })?;

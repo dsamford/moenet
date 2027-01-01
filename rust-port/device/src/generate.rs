@@ -68,13 +68,41 @@ fn greedy(logits: &[u8]) -> Result<u32> {
     Ok(id)
 }
 
+/// Bytes of every stage on its owner and helpers, checked against their
+/// budgets. The last owner also holds the vocabulary head.
+fn price(
+    stages: &[Stage],
+    family: Family,
+    files: &[Gguf],
+    limits: Limits,
+    head: u64,
+) -> Result<Vec<Vec<u64>>> {
+    let mut estimates = Vec::new();
+    for (i, s) in stages.iter().enumerate() {
+        let mut bytes = footprint(s, family, files, limits)?;
+        if i + 1 == stages.len() {
+            bytes[0] = bytes[0]
+                .checked_add(head)
+                .ok_or("target head budget overflow")?;
+        }
+        if bytes[0] > s.device.budget()? {
+            return Err(format!(
+                "target including vocabulary requires {} bytes on stage {i}",
+                bytes[0]
+            ));
+        }
+        estimates.push(bytes);
+    }
+    Ok(estimates)
+}
+
 pub fn run(path: &Path, output: &Path) -> Result<()> {
     let input = File::open(path).map_err(|e| e.to_string())?;
     let Request {
         plan: mut p,
         remote,
         return_completion,
-        draft,
+        mut draft,
         sampling,
         pipeline,
         cap,
@@ -91,7 +119,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     if p.shards.is_empty()
         || !p.tokens.is_empty()
         || p.input.is_some()
-        || p.tile < 8
+        || (p.tile != 0 && p.tile < 8)
         || !p.logits
         || prompt.is_empty()
     {
@@ -100,14 +128,50 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
                 .into(),
         );
     }
-    let policy = target_prefill::Prompt::new(
-        family,
-        p.tile,
-        pipeline,
-        option("MOENET_COORDINATOR_ROWS")?.as_deref(),
-    )?;
+    let setting = option("MOENET_COORDINATOR_ROWS")?;
     let start = Instant::now();
     let mut files = open_shards(&p.shards)?;
+    let cfg = family.config();
+    let limits = |rows| Limits {
+        capacity: p.capacity,
+        max_rows: rows,
+        max_rollback: 7,
+        max_bytes: u64::MAX,
+    };
+    let head_bytes = load::global_bytes(&files, "output.weight", [cfg.width, VOCAB, 1])?;
+    let automatic = p.tile == 0;
+    if automatic {
+        let local = family == Family::Nano
+            && remote.is_empty()
+            && pipeline.is_none()
+            && setting.is_none()
+            && p.stages.iter().all(Stage::is_hip)
+            && draft.as_ref().is_none_or(|d| d.backend() == "hip");
+        let shared = match &draft {
+            Some(d) if local => d.room(&p.stages)?,
+            _ => None,
+        };
+        let mut admit = |rows| -> Result<()> {
+            let target = price(&p.stages, family, &files, limits(rows), head_bytes)?;
+            if let Some(d) = &mut draft {
+                if let Some(room) = shared {
+                    d.beside(&p.stages, &target, room)?;
+                }
+                d.fits(family, &files, p.capacity, rows as u32)?;
+            }
+            Ok(())
+        };
+        p.tile = target_prefill::choose(local, |rows| {
+            admit(rows)
+                .inspect_err(|e| eprintln!("prompt_rows_refused,{rows},{e}"))
+                .is_ok()
+        });
+        if local && p.tile == 16 {
+            admit(16)?;
+        }
+        eprintln!("prompt_rows,{},automatic", p.tile);
+    }
+    let policy = target_prefill::Prompt::new(family, p.tile, pipeline, setting.as_deref())?;
     let tok = Tokenizer::open(&p.shards[0].file)?;
     p.tokens = tok.prompt(&prompt)?;
     topology(&p, family)?;
@@ -117,7 +181,6 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     if !valid(p.tokens.len(), cap, p.capacity) {
         return Err("reserve the complete generation window".into());
     }
-    let cfg = family.config();
     let limits = Limits {
         capacity: p.capacity,
         max_rows: policy.width as usize,
@@ -132,21 +195,11 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     ] {
         load::global_bytes(&files, name, [k, n, 1])?;
     }
-    let head_bytes = load::global_bytes(&files, "output.weight", [cfg.width, VOCAB, 1])?;
-    let mut estimates = Vec::new();
-    for (i, s) in p.stages.iter().enumerate() {
-        let mut bytes = preflight(s, family, &files, limits)?;
-        if i + 1 == p.stages.len() {
-            bytes = bytes
-                .checked_add(head_bytes)
-                .ok_or("target head budget overflow")?;
-        }
-        if bytes > s.device.budget()? {
-            return Err(format!(
-                "target including vocabulary requires {bytes} bytes on stage {i}"
-            ));
-        }
-        estimates.push(bytes);
+    let estimates = price(&p.stages, family, &files, limits, head_bytes)?;
+    let estimates: Vec<_> = estimates.iter().map(|bytes| bytes[0]).collect();
+    if let Some(d) = &mut draft {
+        // Also for a width from the user: refuse before the target loads.
+        d.fits(family, &files, p.capacity, policy.width)?;
     }
     eprintln!("generation_allocations,{estimates:?}");
     let embedding = load::global(&mut files, "token_embd.weight", 4 << 30)?;
@@ -346,7 +399,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         stage.audit()?;
     }
     let mut report = json!({"family":p.family,"prompt_tokens":p.tokens.len(),"generated":tokens.len(),"cap":cap,"eog":stopped,
-        "batchRows":policy.frame,"coordinatorRows":policy.width,"pipeline":policy.depth,
+        "batchRows":policy.frame,"batchRowsAutomatic":automatic,"coordinatorRows":policy.width,"pipeline":policy.depth,
         "last_input_exclusive":pos,"token_sha256":format!("{:x}",sha.finalize()),"capacity":p.capacity,"device_bytes":estimates,
         "setup_ms":opened,"prefill_ms":prefilled.as_millis()-opened,"decode_ns":(decoded-prefilled).as_nanos(),"ttft_ns":prefilled.as_nanos(),"wall_ms":start.elapsed().as_millis()});
     if !exchanges.is_empty() {

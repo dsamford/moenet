@@ -45,7 +45,10 @@ mod upload_bounds;
 use split::Split;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Deserialize)]
+/// Free device bytes that no budget may claim.
+const HEADROOM: u64 = 2 << 30;
+
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Card {
     backend: String,
@@ -67,6 +70,35 @@ impl Card {
         self.check(&gpu, multi, seen)?;
         Ok(gpu)
     }
+    fn same(&self, other: &Self) -> bool {
+        self.backend == other.backend && self.index == other.index
+    }
+    /// A draft opens after the target has loaded, and its whole budget must
+    /// still be free then. `target` lists the bytes on every card of the
+    /// target, helpers included. `room` is what a budget may use before.
+    fn admit_beside<'a>(
+        &self,
+        target: impl IntoIterator<Item = (&'a Card, u64)>,
+        room: u64,
+    ) -> Result<()> {
+        let used = target
+            .into_iter()
+            .filter(|(card, _)| self.same(card))
+            .try_fold(0u64, |sum, (_, n)| sum.checked_add(n))
+            .ok_or("target size overflow")?;
+        let left = room.saturating_sub(self.budget()?);
+        if used > left {
+            return Err(format!(
+                "the target needs {used} bytes on the draft's card, {left} are left beside the draft budget"
+            ));
+        }
+        Ok(())
+    }
+    /// Free bytes that a budget may use now, when the driver reports them.
+    fn room(&self) -> Result<Option<u64>> {
+        let free = Gpu::open(&self.backend, self.index)?.free_bytes();
+        Ok(free.map(|n| n.saturating_sub(HEADROOM)))
+    }
     fn check(&self, gpu: &Gpu, multi: bool, seen: &mut BTreeSet<Pci>) -> Result<()> {
         if self.product.is_empty() || self.product != gpu.name() {
             return Err("physical GPU product mismatch".into());
@@ -80,7 +112,7 @@ impl Card {
             return Err("multi-device plans require explicit physical bindings".into());
         }
         if let Some(free) = gpu.free_bytes() {
-            if self.budget()? > free.saturating_sub(2 << 30) {
+            if self.budget()? > free.saturating_sub(HEADROOM) {
                 return Err("GPU budget leaves insufficient headroom".into());
             }
         }
@@ -112,6 +144,14 @@ pub(crate) struct Probe {
     gpu: Gpu,
 }
 impl Stage {
+    /// The owner first, then its helpers, as in `footprint`.
+    fn cards(&self) -> impl Iterator<Item = &Card> {
+        std::iter::once(&self.device).chain(self.helpers.iter().map(|h| &h.device))
+    }
+    pub(crate) fn is_hip(&self) -> bool {
+        self.cards().all(|card| card.backend == "hip")
+    }
+
     // An externally supplied remainder can only lower the local budget.
     // Without that measurement, require a fresh device reading. Engine::open
     // checks binding and headroom once more before committing any allocation.
@@ -380,7 +420,7 @@ fn plan_segment(
     files: &[Gguf],
     limits: Limits,
     edges: &Borders,
-) -> Result<(Layout, u64)> {
+) -> Result<(Layout, Vec<u64>)> {
     if stage.expert_slots.is_some_and(|n| !(1..=512).contains(&n)) {
         return Err("expert_slots must be between 1 and 512".into());
     }
@@ -439,15 +479,16 @@ fn plan_segment(
             bytes[0] = bytes[0].checked_add(size).ok_or("segment size overflow")?;
         }
     }
-    for (size, card) in bytes
-        .iter()
-        .zip(std::iter::once(&stage.device).chain(stage.helpers.iter().map(|h| &h.device)))
-    {
+    for (size, card) in bytes.iter().zip(stage.cards()) {
         if *size > card.budget()? {
             return Err("insufficient device budget".into());
         }
     }
-    Ok((owner, bytes[0]))
+    Ok((owner, bytes))
+}
+/// Bytes on every card of a stage, in the order of `Stage::cards`.
+fn footprint(stage: &Stage, f: Family, files: &[Gguf], limits: Limits) -> Result<Vec<u64>> {
+    Ok(plan_segment(stage, f, files, limits, &Borders::default())?.1)
 }
 pub fn preflight(stage: &Stage, f: Family, files: &[Gguf], limits: Limits) -> Result<u64> {
     border_preflight(stage, f, files, limits, &Borders::default())
@@ -459,7 +500,7 @@ pub(crate) fn border_preflight(
     limits: Limits,
     edges: &Borders,
 ) -> Result<u64> {
-    Ok(plan_segment(stage, f, files, limits, edges)?.1)
+    Ok(plan_segment(stage, f, files, limits, edges)?.1[0])
 }
 fn dtype(t: DType) -> Result<u32> {
     match t {
@@ -735,6 +776,7 @@ impl Segment {
     ) -> Result<Self> {
         let d = f.config();
         let (mut plan, bytes) = plan_segment(stage, f, files, limits, &borders)?;
+        let bytes = bytes[0];
         let open = std::time::Instant::now();
         let mut engines = vec![Engine::open_probed(
             &stage.device,
