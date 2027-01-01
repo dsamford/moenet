@@ -919,7 +919,7 @@ const cases = {
     const fast = ({log}) => log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).some(l => l.includes(ids[2]));
     run = plan({required: []});
     await run.line('moenet_serving,');
-    assert.ok(fast(run), 'the fast worker takes part');
+    assert.ok(fast(run), 'the fast worker takes part: ' + run.log.join('\n'));
     const [[, from], [healthy]] = run.log.filter(l => l.startsWith('moenet_range,')).slice(0, 2).map(l => l.split(',').slice(1))
       .sort(([id]) => id === ids[2] ? -1 : 1);
     await until(() => run.log.filter(l => l.startsWith(`remote_lost,${from},`)).length >= 3, 'three losses', 60_000);
