@@ -92,6 +92,8 @@ pub(super) struct Ask {
     pub(super) stream: bool,
     pub(super) usage: bool,
     pub(super) ids: bool,
+    /// Who may use this request's states again.
+    pub(super) key: Option<[u8; 32]>,
 }
 
 /// Values that mean the same as leaving the field out.
@@ -269,6 +271,7 @@ pub(super) fn parse(
         stream: b.stream.unwrap_or(false),
         usage: b.stream_options.is_some_and(|o| o.include_usage),
         ids: b.return_token_ids.unwrap_or(false),
+        key: None,
         prompt,
     })
 }

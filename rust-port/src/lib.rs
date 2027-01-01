@@ -49,6 +49,9 @@ pub mod manifest;
 mod packed;
 #[cfg(feature = "mapped")]
 mod paging;
+/// Page size, physical and free bytes of this computer, where known.
+#[cfg(feature = "mapped")]
+pub use moenet_checkpoint_map::memory;
 #[path = "../pipeline.rs"]
 mod pipeline;
 pub use pipeline::{verified_block, verified_rows, Window};

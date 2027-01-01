@@ -1,6 +1,7 @@
 //! Local speculative coordination for the qualification generator. The
 //! target owns every emitted decision, including corrections and EOG.
 use super::*;
+use crate::private::Private;
 pub(crate) type Tap = (usize, usize, Vec<f32>);
 pub(crate) const BLOCKS: [usize; 4] = [3, 12, 22, 32];
 
@@ -40,7 +41,7 @@ pub(crate) struct Coordinator {
 pub(crate) struct Saved {
     pos: u32,
     since: usize,
-    data: Vec<u8>,
+    data: Private<u8>,
 }
 impl Saved {
     pub(crate) fn bytes(&self) -> usize {
@@ -271,8 +272,11 @@ impl Coordinator {
             Active::Mtp(s) => (0, s.save()?),
             Active::Dflash(s) => (self.since, s.save()?),
         };
-        let pos = at;
-        Ok(Saved { pos, since, data })
+        Ok(Saved {
+            pos: at,
+            since,
+            data: data.into(),
+        })
     }
     pub(crate) fn restore(&mut self, saved: &Saved) -> Result<()> {
         match &mut self.active {
@@ -282,6 +286,26 @@ impl Coordinator {
         self.since = saved.since;
         self.start();
         Ok(())
+    }
+
+    /// Bytes of one K/V row. DFlash2 has its last rows in every saved state.
+    pub(crate) fn row_bytes(&self) -> usize {
+        match &self.active {
+            Active::Mtp(_) => checkpoint::ROW_BYTES,
+            Active::Dflash(_) => 0,
+        }
+    }
+    pub(crate) fn read_rows(&mut self, at: usize, rows: usize) -> Result<Private<u8>> {
+        match &mut self.active {
+            Active::Mtp(s) => s.read_rows(at, rows),
+            Active::Dflash(_) => Ok(Private::default()),
+        }
+    }
+    pub(crate) fn write_rows(&mut self, at: usize, rows: usize, data: &[u8]) -> Result<()> {
+        match &mut self.active {
+            Active::Mtp(s) => s.write_rows(at, rows, data),
+            Active::Dflash(_) => Ok(()),
+        }
     }
 
     /// Called with exactly the prefix retained by every target stage.

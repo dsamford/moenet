@@ -7,6 +7,11 @@ use moenet_reference::{
     Family, Result,
 };
 use serde::Deserialize;
+use stage::generate::answer::{
+    chats::{self, Parked},
+    Parts,
+};
+use stage::remote_wire::control::{self, Control};
 use std::{
     collections::BTreeSet,
     env,
@@ -61,6 +66,18 @@ struct Admission {
     stream_marks: bool,
     #[serde(default)]
     cross_batch: bool,
+    /// Most rows that a remote coordinator may have computed at once. Without
+    /// it, the largest tile up to 512 rows that fits.
+    tile_rows: Option<u32>,
+    /// Host memory for the states of a remote coordinator.
+    #[serde(default = "states_mib")]
+    states_mib: u64,
+    /// Host memory for the attention rows of its waiting chats. Without it, a
+    /// quarter of the free memory, at most 4 GiB.
+    chats_mib: Option<usize>,
+}
+fn states_mib() -> u64 {
+    1024
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,6 +94,8 @@ struct Settings {
     timing: bool,
     flags: u32,
     remote: Option<stage::remote_wire::Contract>,
+    /// Tiles and states for a coordinator of session version 2.
+    offer: Option<control::Offer>,
 }
 
 fn setting<T: std::str::FromStr>(key: &str) -> Result<Option<T>> {
@@ -156,6 +175,7 @@ impl Admission {
             timing: false,
             flags: 0,
             remote,
+            offer: None,
         };
         Ok((f, window, settings, count))
     }
@@ -331,6 +351,27 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         Ok(bytes)
     })?;
     settings.cap = window.accept_worker(allowed, Some(width))?;
+    // A remote coordinator names every tile itself. The bits depend on the
+    // tile, so it can't follow from the time at which frames arrive.
+    let (width, bytes) = match remote {
+        Some(_) => {
+            let most = plan.tile_rows.unwrap_or(512);
+            if !(16..=control::MAX_TILE).contains(&most) || !most.is_power_of_two() {
+                return Err("tile_rows must be a power of two in 16..=1024".into());
+            }
+            fit(most.max(width), width, |w| {
+                let need = stage::preflight(stage, family, &files, settings.limits(w))?;
+                if need > budget {
+                    return Err("tile exceeds the budget".into());
+                }
+                Ok(need)
+            })?
+        }
+        None if plan.tile_rows.is_some() => {
+            return Err("tile_rows needs a pinned remote target".into());
+        }
+        None => (width, bytes),
+    };
     let incoming = borders
         .incoming
         .clone()
@@ -364,11 +405,25 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     } else {
         None
     };
-    if let Some(c) = remote {
+    let mut states = Vec::new();
+    let mut parked = Parked::default();
+    if remote.is_some() {
         settings.flags |= stage::remote_wire::FLAG;
-        if c.mask != 0 {
-            gpu.enable_readouts();
-        }
+        let room = plan.states_mib.saturating_mul(1 << 20) / gpu.saved_bytes().max(1);
+        // Blocks without attention need no memory for a chat.
+        let chunks = chats::budget(plan.chats_mib, 4)? / (chats::ROWS * gpu.row_bytes()).max(1);
+        parked.chunks = chunks.min(control::MAX_CHUNKS as usize);
+        let offer = control::Offer {
+            tile: width,
+            slots: room.min(u64::from(control::MAX_SLOTS)) as u32,
+            chunks: parked.chunks as u32,
+        };
+        eprintln!(
+            "remote_offer,rows,{},states,{},chunks,{}",
+            offer.tile, offer.slots, offer.chunks
+        );
+        states.resize_with(offer.slots as usize, || None);
+        settings.offer = Some(offer);
     }
     let mut stdout = io::stdout();
     stdout
@@ -378,6 +433,7 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     if let Some(contract) = remote {
         stdout
             .write_all(&contract.hello(settings.prompt, window.depth))
+            .and_then(|_| stdout.write_all(&settings.offer.unwrap().bytes()))
             .and_then(|_| stdout.flush())
             .map_err(|_| "cannot write readout handshake")?;
     }
@@ -395,8 +451,20 @@ pub(super) fn serve(path: &Path) -> Result<()> {
             slots,
             border: incoming,
         },
-        |frame, x| {
+        |job| {
+            let (frame, x) = match job {
+                queue::Job::Rows(frame, x) => (frame, x),
+                queue::Job::State(c) => {
+                    keep(&mut gpu, &mut states, &mut parked, c)?;
+                    return Ok((Vec::new(), None));
+                }
+            };
             let pos = frame.pos;
+            parked.active.cut(pos as usize);
+            let remote = remote.map(|c| if frame.plain { c.plain() } else { c });
+            if let Some(c) = remote {
+                gpu.collect_readouts(c.mask != 0);
+            }
             match frame.action {
                 wire::Action::Reset => gpu.reset()?,
                 wire::Action::Rewind => gpu.rollback(pos as usize)?,
@@ -438,6 +506,46 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         },
     )?;
     gpu.audit()
+}
+
+/// Carry out a message that the reader has already checked.
+fn keep(
+    gpu: &mut Segment,
+    states: &mut [Option<stage::checkpoint::Saved>],
+    parked: &mut Parked,
+    c: &Control,
+) -> Result<()> {
+    let wrong = "state message without a state";
+    match *c {
+        Control::Save { slot, pos } => {
+            let place = states.get_mut(slot as usize).ok_or(wrong)?;
+            // Free the old one first, so that the limit holds all the time.
+            *place = None;
+            let saved = gpu.save()?;
+            if saved.pos() != pos {
+                return Err("state at another position".into());
+            }
+            *place = Some(saved);
+        }
+        Control::Restore { slot, .. } => {
+            let saved = states.get(slot as usize).and_then(Option::as_ref);
+            gpu.restore(saved.ok_or(wrong)?)?;
+        }
+        Control::Drop { slot } => *states.get_mut(slot as usize).ok_or(wrong)? = None,
+        Control::Keep { chat, rows } => {
+            let draft = &mut None;
+            let stages = std::slice::from_mut(gpu);
+            parked.keep(chat, rows as usize, &mut Parts { stages, draft })?;
+        }
+        Control::Load { chat, rows } => {
+            let draft = &mut None;
+            let stages = std::slice::from_mut(gpu);
+            parked.load(chat, rows as usize, &mut Parts { stages, draft })?;
+        }
+        Control::Forget { chat } => parked.forget(chat),
+        Control::Tile { .. } => return Err(wrong.into()),
+    }
+    Ok(())
 }
 
 impl Admission {

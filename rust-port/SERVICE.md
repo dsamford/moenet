@@ -23,6 +23,8 @@
 | `body_mib` | 16 | Largest request. Lists and objects may be 64 deep |
 | `timeout_ms` | 30000 | To receive a request, and for a write to a slow client |
 | `state_mib` | 1024 | Host memory for conversation states. 0 reads every prompt in full |
+| `chats_mib` | a quarter of the free memory, at most 16384 | Host memory for waiting conversations. 0 turns them off |
+| `share_beginnings` | true | Whether requests may reuse the beginning of any conversation. false: only of those with the same `Authorization` header |
 | `remote` | none | Layers on other machines |
 | `stop_with_stdin` | false | Stop at the end of standard input, for systems without SIGTERM |
 
@@ -50,7 +52,7 @@ Every local user can still connect to a TCP port. Use a Unix socket on a shared 
 
 ## Layers on other machines
 
-`remote` is a list of ranges in layer order, with the same fields as in a `generate` request: `first`, `end`, `residual_only`, `network`, `feature_format`, `link_format` and `endpoint`. The worker at the other end runs `moenet-gpu prefill` with `"prompt_tokens": 0`, since every answer has another length. Limits: Nano only, a `tile` of 16, a capacity that is a power of two.
+`remote` is a list of ranges in layer order, with the same fields as in a `generate` request: `first`, `end`, `residual_only`, `network`, `feature_format`, `link_format` and `endpoint`. The worker at the other end runs `moenet-gpu prefill` with `"prompt_tokens": 0`, since every answer has another length. Limits: Nano only, a `tile` that is a multiple of 16 up to 1024 or automatic (0), a capacity that is a power of two.
 
 One connection serves any number of answers. If it is lost:
 
@@ -58,17 +60,29 @@ One connection serves any number of answers. If it is lost:
 * The local layers stay loaded. The next request opens the links again and tries for 30 seconds, plus the time the worker needs to load.
 * A link that was lost between two requests is opened again without an error for the client.
 
-Standard error shows `remote_lost,FIRST,END,REASON` and `remote_back,FIRST,END`.
+Standard error shows `remote_lost,FIRST,END,REASON` and `remote_back,FIRST,END`. When a link ends, it also shows `remote_total,FIRST,END,FRAMES,ROWS,REWOUND_ROWS,SENT_BYTES,RECEIVED_BYTES`. The bytes don't include TLS. A worker ends with `segment_total,FRAMES,ROWS,GPU_US,PEAK_DEVICE_BYTES`. The time includes copies to and from the card, and the peak is 0 because it isn't measured.
 
-The state of remote layers can't be saved yet. With `remote`, every prompt is read in full.
+A worker computes the same tiles as the cards here. The coordinator names each one before its rows, so the result doesn't depend on when they arrive. States and attention rows of remote layers stay on their worker, and a few bytes tell it to keep or restore them. They never travel. The worker's owner sets three limits in its admission file:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `tile_rows` | the largest power of two up to 512 that fits | Most rows at once, 16 to 1024. The service uses smaller tiles if a worker asks for them |
+| `states_mib` | 1024 | Host memory for conversation states, at most 64 of them. With less than two states, every prompt is read in full |
+| `chats_mib` | a quarter of the free memory, at most 4096 | Host memory for the attention rows of waiting conversations. 0 turns them off for the whole service |
+
+The worker checks every message against these limits before it computes or allocates anything. A wrong one ends the session. After a lost connection all states are gone, and the next prompt is read in full.
+
+Both programs need the same session version, which `moenet-gpu version` prints.
 
 ## Continued conversations
 
-The worker keeps the state of the newest conversation. A prompt that begins with the same tokens continues from the last saved boundary instead of row 0. `usage.prompt_tokens_details.cached_tokens` shows how many rows were not read again.
+The worker keeps the newest conversation on the cards and earlier ones in host memory. A prompt that begins with the same tokens continues from the last saved boundary instead of row 0. `usage.prompt_tokens_details.cached_tokens` shows how many rows were not read again.
 
 * Attention rows stay on the cards. Recurrent states and the drafter's state are copied to host memory at up to three tile boundaries of each prompt: before its newest message, before its last rows, and at its end. This is about 30 MiB per state for Nano (calculated), and 20 MiB more with DFlash2. Above `state_mib`, the least recently used state is dropped.
 * With more than 256 prompt rows per tile, a tile also ends with a message of the user or of a tool, if it then has at least 256 rows. The next turn of a chat can continue there. The cut follows from the earlier tokens alone, so a full read makes the same cuts. Measured on two Radeon AI PRO R9700s with 512 prompt rows and no drafter: the next turn of a 13,900-token chat starts after 0.14 s, and a full read of it takes 3.0 s. For 150 very short exchanges the shorter tiles make a full read 17% slower (2.14 instead of 1.83 s), for usual chats 1-4%.
 * The model's previous answer is read again as part of the new prompt, in the same tiles as in a new process. An answer therefore does not depend on earlier requests.
-* **Only one conversation is kept.** Switching to another one overwrites its attention rows, and the first one is then read in full: 7.0 s for 32,400 tokens on two Radeon AI PRO R9700s with 1,024 prompt rows, against 0.35 s for 656 new tokens on top of a kept state (medians of 3). A client that alternates between two conversations pays this each time.
+* When another conversation comes in, the attention rows of the current one are copied to host memory, in blocks of 1,024 rows. Conversations with the same beginning share its blocks. Between requests the worker copies the newest rows ahead, so that a switch has less to do. For Nano this is about 10 MiB per 1,024 rows, and 1.3 MiB more with MTP (calculated). Above `chats_mib`, the least recently used conversation is dropped. At most 64 wait.
+* With layers on other machines, every worker keeps its part of each waiting conversation, and the smallest offer counts for all. Their states share `states_mib` of the worker, so a small value there means fewer conversations. If one layer's experts are split with another machine, only the newest conversation is kept, and switching means a full read.
+* **Conversations are private.** They stay in memory, never go to a file, and are overwritten with zeros when they are dropped. Reuse can still be noticed: a fast answer shows that somebody sent the same beginning before. If several people use one service, set `share_beginnings` to false and give each an own `Authorization` header. The service doesn't check this key, it only keeps the conversations apart. Requests without the header share one group.
 * After an error, the worker keeps nothing and reads the next prompt in full. After a cancel it keeps only finished tiles. Two failed answers in a row end the process.
 * With DFlash2, a state from an overlapped prompt has no drafter rows. It is used only if 2,048 or more prompt rows follow it.

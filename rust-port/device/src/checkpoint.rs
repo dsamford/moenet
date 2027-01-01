@@ -4,6 +4,7 @@
 //! block keeps only its newest snapshots and convolution inputs, so a stage can
 //! return to an earlier position only with a copy of both.
 use super::*;
+use crate::private::Private;
 
 /// Inputs before the position that the four-tap convolution still reads.
 const TAPS: u32 = 3;
@@ -12,11 +13,16 @@ const TAPS: u32 = 3;
 /// half-width blocks, for the second card.
 pub(crate) struct Saved {
     pos: u32,
-    cards: Vec<Vec<u8>>,
+    cards: Vec<Private<u8>>,
+    /// The same state of each remote interval, which stays with its worker.
+    remote: Vec<std::sync::Arc<generate::remote::Slot>>,
 }
 impl Saved {
+    pub(crate) fn pos(&self) -> u32 {
+        self.pos
+    }
     pub(crate) fn bytes(&self) -> usize {
-        self.cards.iter().map(Vec::len).sum()
+        self.cards.iter().map(|c| c.len()).sum()
     }
 }
 
@@ -51,9 +57,15 @@ impl Segment {
             })
             .collect()
     }
+    /// Host bytes of one saved state, on all of its cards.
+    pub(crate) fn saved_bytes(&self) -> u64 {
+        let words: u32 = self.recurrent(0).iter().map(|r| r.1).sum();
+        let columns: u32 = self.recurrent(TAPS).iter().map(|r| r.1).sum();
+        4 * u64::from(words.max(columns)) * (1 + u64::from(self.twin.is_some()))
+    }
     fn whole(&self) -> Result<()> {
-        if !self.remote.is_empty() || self.borders.active() {
-            return Err("only stages with all of their state here can be saved".into());
+        if self.borders.active() {
+            return Err("a stage with a border cannot be saved".into());
         }
         Ok(())
     }
@@ -72,7 +84,7 @@ impl Segment {
         let mut cards = vec![];
         for e in self.owners() {
             e.gpu.finish()?;
-            let mut data = vec![0u8; size];
+            let mut data = Private::zeros(size);
             let mut rest = &mut data[..];
             for &(at, words) in &ranges {
                 let (part, next) = rest.split_at_mut(words as usize * 4);
@@ -81,7 +93,9 @@ impl Segment {
             }
             cards.push(data);
         }
-        Ok(Saved { pos, cards })
+        let remote = self.remote.iter_mut().map(|r| r.save(pos as usize));
+        let remote = remote.collect::<Result<_>>()?;
+        Ok(Saved { pos, cards, remote })
     }
 
     /// Go back to a saved position. The caller makes sure that the attention
@@ -93,6 +107,7 @@ impl Segment {
         let cards = 1 + usize::from(self.twin.is_some());
         if saved.pos > self.window.capacity
             || saved.cards.len() != cards
+            || saved.remote.len() != self.remote.len()
             || saved.cards.iter().any(|d| d.len() != size)
         {
             return Err("saved state of another plan".into());
@@ -109,7 +124,46 @@ impl Segment {
                 rest = next;
             }
         }
+        for (r, slot) in self.remote.iter_mut().zip(&saved.remote) {
+            r.restore(slot)?;
+        }
         self.window = Window::seek(saved.pos, self.window.capacity, self.rollback);
+        Ok(())
+    }
+
+    /// Word ranges of the attention rows `at..at + rows`. Each row is written
+    /// once, at a place that follows from its position.
+    fn attention(&self, at: usize, rows: usize) -> Result<Vec<(usize, usize)>> {
+        if at + rows > self.window.capacity as usize {
+            return Err("attention rows outside the context".into());
+        }
+        let layers = self.layers.iter();
+        let layers = layers.filter(|l| l.block.mixer == MixerKind::Attention);
+        Ok(layers
+            .flat_map(|l| cached(l.persistent, at, rows))
+            .collect())
+    }
+    /// Host bytes of one attention row.
+    pub(crate) fn row_bytes(&self) -> usize {
+        let blocks = self.layers.iter();
+        ROW_BYTES
+            * blocks
+                .filter(|l| l.block.mixer == MixerKind::Attention)
+                .count()
+    }
+    /// Two cards with half-width blocks hold the same keys and values, so one
+    /// copy is enough. Call it only between tiles, like `write_rows`.
+    pub(crate) fn read_rows(&mut self, at: usize, rows: usize) -> Result<Private<u8>> {
+        let ranges = self.attention(at, rows)?;
+        self.ctx.settle()?;
+        self.ctx.read_ranges(&ranges)
+    }
+    pub(crate) fn write_rows(&mut self, at: usize, rows: usize, data: &[u8]) -> Result<()> {
+        let ranges = self.attention(at, rows)?;
+        for e in self.owners() {
+            e.settle()?;
+            e.write_ranges(&ranges, data)?;
+        }
         Ok(())
     }
 
@@ -119,11 +173,41 @@ impl Segment {
         for h in &mut self.helpers {
             h.settle()?;
         }
+        self.remote.iter_mut().for_each(|r| r.clear());
         self.reset()
     }
 }
 
+/// Bytes of one position in one attention block: key, value and index key.
+pub(super) const ROW_BYTES: usize = (128 + 128 + 64) * 4;
+/// Word ranges of `rows` positions in one attention block.
+pub(super) fn cached([key, value, index]: [u32; 3], at: usize, rows: usize) -> [(usize, usize); 3] {
+    [(key, 128), (value, 128), (index, 64)].map(|(p, n)| (p as usize + at * n, rows * n))
+}
+
 impl Engine {
+    pub(super) fn read_ranges(&mut self, ranges: &[(usize, usize)]) -> Result<Private<u8>> {
+        let mut data = Private::zeros(ranges.iter().map(|r| r.1 * 4).sum());
+        let mut rest = &mut data[..];
+        for &(at, words) in ranges {
+            let (part, next) = rest.split_at_mut(words * 4);
+            self.gpu.read(self.arena, at * 4, part)?;
+            rest = next;
+        }
+        Ok(data)
+    }
+    pub(super) fn write_ranges(&mut self, ranges: &[(usize, usize)], data: &[u8]) -> Result<()> {
+        if data.len() != ranges.iter().map(|r| r.1 * 4).sum::<usize>() {
+            return Err("saved rows of another plan".into());
+        }
+        let mut rest = data;
+        for &(at, words) in ranges {
+            let (part, next) = rest.split_at(words * 4);
+            self.gpu.write(self.arena, at * 4, part)?;
+            rest = next;
+        }
+        Ok(())
+    }
     /// Wait for all work and forget what a tile left open between two blocks.
     pub(super) fn settle(&mut self) -> Result<()> {
         self.chain = None;

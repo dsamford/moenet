@@ -1,6 +1,7 @@
 //! Native DFlash2 and MTP sessions. A caller supplies only target-confirmed
 //! tokens and states. Draft KV writes after the cursor are never committed.
 use super::*;
+use crate::private::Private;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -568,6 +569,23 @@ impl Session {
         self.write(self.carry, carry)?;
         (self.pos, self.proposal, self.commit_limit) = (pos, None, self.prompt_rows);
         Ok(())
+    }
+    /// The K/V rows of confirmed positions, between answers only.
+    fn rows(&self, at: usize, rows: usize) -> Result<[(usize, usize); 3]> {
+        if at + rows > self.ctx.s.capacity as usize {
+            return Err("draft rows outside the context".into());
+        }
+        Ok(checkpoint::cached(self.layer.persistent, at, rows))
+    }
+    fn read_rows(&mut self, at: usize, rows: usize) -> Result<Private<u8>> {
+        let ranges = self.rows(at, rows)?;
+        self.ctx.settle()?;
+        self.ctx.read_ranges(&ranges)
+    }
+    fn write_rows(&mut self, at: usize, rows: usize, data: &[u8]) -> Result<()> {
+        let ranges = self.rows(at, rows)?;
+        self.ctx.settle()?;
+        self.ctx.write_ranges(&ranges, data)
     }
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<()> {
         self.ctx

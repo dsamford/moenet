@@ -13,6 +13,7 @@ mod long;
 #[path = "../../matrix_bounds.rs"]
 mod matrix_bounds;
 mod prefill;
+mod private;
 #[cfg(feature = "qualification")]
 mod resident_check;
 mod stage;
@@ -35,7 +36,7 @@ fn main() -> Result<()> {
         [cmd,eager,paged,dir] if cmd=="resident-check"=>resident_check::run(Path::new(eager),Path::new(paged),Path::new(dir)),
         // Grows with every change of the messages between two engines.
         [cmd] if cmd == "version" => {
-            println!("{}", serde_json::json!({"session":1}));
+            println!("{}", serde_json::json!({"session":2}));
             Ok(())
         }
         [cmd, config] if cmd == "serve" => stage::serve::run(Path::new(config)),

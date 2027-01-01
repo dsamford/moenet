@@ -170,15 +170,14 @@ pub fn can_append(start:u32, current_rows:u32, next_pos:u32, next_rows:u32, limi
         && start<=next_pos && next_pos-start==current_rows
 }
 
-/// Valid output is either a singleton (including a tail or verification)
-/// or a sequence of whole prompt frames. Return half-open word indices.
+/// Valid output is a sequence of whole frames, of which only the last one can
+/// be short, also as the only one. Return half-open word indices.
 #[allow(clippy::manual_is_multiple_of)]
 pub fn reply_span(total_rows:u32, offset_rows:u32, rows:u32, stride:u32)
     -> (out:Option<(u32,u32)>)
     ensures
         out.is_some() == (1<=stride<=1048576 && 1<=rows<=16 && offset_rows+rows<=total_rows<=1024
-            && ((offset_rows==0 && rows==total_rows)
-                || (total_rows%16==0 && offset_rows%16==0 && rows==16))),
+            && offset_rows%16==0 && (rows==16 || offset_rows+rows==total_rows)),
         out.is_some() ==> ({
             let (lo,hi)=out.unwrap();
             &&& lo==offset_rows*stride && hi==(offset_rows+rows)*stride
@@ -188,8 +187,7 @@ pub fn reply_span(total_rows:u32, offset_rows:u32, rows:u32, stride:u32)
 {
     if stride==0 || stride>1048576 || rows==0 || rows>16 || total_rows>1024 || offset_rows>total_rows
         || offset_rows+rows>total_rows {return None;}
-    if (offset_rows!=0 || rows!=total_rows)
-        && (total_rows%16!=0 || offset_rows%16!=0 || rows!=16) {return None;}
+    if offset_rows%16!=0 || (rows!=16 && offset_rows+rows!=total_rows) {return None;}
     proof {
         vstd::arithmetic::mul::lemma_mul_upper_bound(total_rows as int,1024,stride as int,1048576);
         vstd::arithmetic::mul::lemma_mul_inequality(offset_rows+rows,total_rows as int,stride as int);
