@@ -44,7 +44,7 @@ Send SIGTERM or SIGINT to the worker itself. It finishes the step the cards are 
 * `POST /v1/completions` with `prompt`, a text or a list of token IDs.
 * `GET /v1/models`, and `GET /health`, which has status 503 while the model loads.
 
-Both POST paths accept `max_tokens`, `stop`, `stream`, `stream_options.include_usage`, `temperature`, `top_p`, `top_k`, `min_p` and `seed`. `return_token_ids` adds the IDs of the answer. Without sampling fields the worker uses Mistral's recommendation, temperature 1 with min-p 0.005. Temperature 0 is greedy. `top_p` and `top_k` work on the 32 most likely tokens and cannot be combined with `min_p`. A field that would change the answer and is not supported, such as `tools`, is an error.
+Both POST paths accept `max_tokens` (or `max_completion_tokens`), `stop`, `stream`, `stream_options.include_usage`, `temperature`, `top_p`, `top_k`, `min_p` and `seed`. `return_token_ids` adds the IDs of the answer. Without sampling fields the worker uses Mistral's recommendation, temperature 1 with min-p 0.005. Temperature 0 is greedy. `top_p` and `top_k` work on the 32 most likely tokens and cannot be combined with `min_p`. A field that would change the answer and is not supported, such as `tools`, is an error.
 
 An answer can be limited to a [grammar or a JSON schema](GRAMMAR.md) with `grammar`, `json_schema` or `response_format`.
 
@@ -60,6 +60,7 @@ For the calibration pilot, an approved full-window plan can use `capacity: 10485
 
 * Completion responses include `id` and `moenet_session`. The same pair follows the finish reason in the coordinator's `answer` line. If an accepted job fails in the engine, its `answer_failed` line begins with the pair. A rejected request has no answer record.
 * `usage.prompt_tokens_details.cached_tokens` reports rows reused. The three fields of `usage.completion_tokens_details` sum to `completion_tokens`. `reasoning_tokens` counts thinking delimiters and thinking text, even at a cutoff. `visible_tokens` counts generated text-bearing IDs outside thinking before stop-text filtering, including tool text. `control_tokens` accounts for the remainder, including EOG and any unused suffix after a stop. These are emitted IDs, so a split UTF-8 character can count more than once.
+* Without `max_tokens`, or with `null`, an answer runs until the model ends it or the context is full. Only the operator's `max_output` can end it earlier. `finish_reason` is `stop` for an answer that ended by itself and `length` otherwise. Then `moenet.limited_by` names the limit: `max_tokens`, `max_output` or `context`.
 * `timings.prompt_ms` measures time in the engine through the first token, including any state restoration. `timings.predicted_ms` covers the remaining decode. Neither includes HTTP parsing or queue wait. `moenet.batch_rows`, `moenet.coordinator_rows` and `moenet.pipeline` are the loaded engine's prefill policy, as in `generate`. Use worker reports for actual batches and link traffic. For streams, timings appear on the finish chunk and counts on the optional usage chunk.
 
 ## Who can reach it

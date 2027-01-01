@@ -1897,3 +1897,77 @@ fn closed_objects_are_told_apart() {
         &["\"1.2.3.4\"", "\"a b\""],
     );
 }
+
+/// Limits of any size are counted in a frame, not written out.
+#[test]
+fn lengths_are_counted() {
+    let words = |n: usize| vec!["word"; n].join(" ");
+    for (min, max) in [(650usize, 950usize), (100_000, 100_003)] {
+        // The first word stands outside the repetition.
+        let g = gbnf(&format!(
+            "root ::= w (s w){{{},{}}}\nw ::= [^ \\n]+\ns ::= [ \\n]+",
+            min - 1,
+            max - 1
+        ));
+        for (n, fit) in [(min - 1, false), (min, true), (max, true), (max + 1, false)] {
+            assert_eq!(fits(&g, &words(n)), fit, "{n} of {min} to {max}");
+        }
+    }
+    let spec = |schema: serde_json::Value| {
+        Grammar::schema(&schema.to_string(), Schema::default(), &Small::new())
+            .unwrap()
+            .0
+    };
+    let g = spec(serde_json::json!({"type":"string","minLength":649,"maxLength":50_000}));
+    for (n, fit) in [(648, false), (649, true), (50_000, true), (50_001, false)] {
+        assert_eq!(fits(&g, &format!("\"{}\"", "é".repeat(n))), fit);
+    }
+    let g = spec(
+        serde_json::json!({"type":"array","minItems":649,"maxItems":50_000,
+        "items":{"type":"integer"}}),
+    );
+    for (n, fit) in [(648, false), (649, true), (50_000, true), (50_001, false)] {
+        assert_eq!(fits(&g, &format!("[{}]", vec!["7"; n].join(","))), fit);
+    }
+}
+
+/// The limit is for the answer. Thinking of any length comes before it.
+#[test]
+fn lengths_do_not_count_the_thinking() {
+    const QUOTE: u32 = b'"' as u32;
+    for (spec, answer) in [
+        (r#"{"grammar":"root ::= \"a\"{2,3}"}"#, &[A, A, A][..]),
+        (
+            r#"{"json_schema":{"type":"string","minLength":2,"maxLength":3}}"#,
+            &[QUOTE, A, A, A, QUOTE],
+        ),
+    ] {
+        let mut c = rules(spec).unwrap().answer(&[THINK]);
+        for _ in 0..5000 {
+            c.accept(A).unwrap();
+        }
+        assert!(!c.fits(END).unwrap());
+        c.accept(ANSWER).unwrap();
+        // Too short, then long enough, then nothing but the end.
+        c.accept(answer[0]).unwrap();
+        assert!(!c.fits(END).unwrap());
+        for &t in &answer[1..] {
+            assert!(!c.must_end());
+            c.accept(t).unwrap();
+        }
+        assert!(c.fits(END).unwrap() && !c.fits(A).unwrap());
+    }
+}
+
+/// The work for an answer grows with its length, so a long one is not cut.
+#[test]
+fn a_long_answer_has_work_for_every_token() {
+    let r = rules(r#"{"grammar":"root ::= [a-z]{1,999999}"}"#).unwrap();
+    let mut c = r.answer(&[]);
+    c.counts.work = super::matcher::ANSWER_WORK;
+    for _ in 0..50_000 {
+        c.accept(A).unwrap();
+    }
+    c.counts.work += 50_001 * super::matcher::TOKEN_WORK;
+    assert!(matches!(c.accept(A), Err(Error::Limit(_))));
+}
