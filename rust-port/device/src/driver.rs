@@ -333,6 +333,11 @@ impl Gpu {
     pub fn finish(&mut self) -> Result<()> {
         call!(self, finish())
     }
+    /// Whether everything launched is complete. See `Device::idle`.
+    #[allow(dead_code)] // until the pipeline uses it
+    pub(crate) fn idle(&mut self) -> Result<bool> {
+        call!(self, idle())
+    }
 }
 
 fn valid_tile(label: &str, columns: u32, threads: u32) -> bool {

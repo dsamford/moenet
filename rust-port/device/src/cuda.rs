@@ -27,6 +27,7 @@ use sys::{Driver, Handle};
 
 type Result<T> = std::result::Result<T, String>;
 type Clear = unsafe extern "system" fn(u64, u8, usize) -> i32;
+type Query = unsafe extern "system" fn(Handle) -> i32;
 type Location = unsafe extern "system" fn(*mut std::ffi::c_char, i32, i32) -> i32;
 
 fn canonical_bus_id(label: &str) -> Option<String> {
@@ -70,9 +71,10 @@ fn location(library: &Library, gpu: i32) -> Option<String> {
     canonical_bus_id(label)
 }
 
-// The shared expert driver does not need a memset. Resolve this additional
-// symbol here to zero large resident allocations without host staging.
-fn zero_api() -> Result<(Library, Clear)> {
+// The shared expert driver needs neither a memset nor a query. Resolve them
+// here: one zeroes large resident allocations without host staging, the other
+// asks for completion without waiting.
+fn extra_api() -> Result<(Library, Clear, Query)> {
     #[cfg(windows)]
     let library: Library = {
         use libloading::os::windows::{Library as WinLibrary, LOAD_LIBRARY_SEARCH_SYSTEM32};
@@ -91,7 +93,13 @@ fn zero_api() -> Result<(Library, Clear)> {
             .get::<Clear>(b"cuMemsetD8_v2\0")
             .map_err(|e| e.to_string())?
     };
-    Ok((library, clear))
+    // SAFETY: the signature matches cuStreamQuery(CUstream), held as above.
+    let query = unsafe {
+        *library
+            .get::<Query>(b"cuStreamQuery\0")
+            .map_err(|e| e.to_string())?
+    };
+    Ok((library, clear, query))
 }
 
 struct Context {
@@ -181,6 +189,7 @@ pub struct Device {
     kernels: BTreeMap<String, Handle>,
     buffers: Vec<Buffer>,
     clear: Clear,
+    query: Query,
     library: Library,
     uploads: pinned::Uploads,
     multiprocessors: i32,
@@ -265,7 +274,7 @@ impl Device {
         };
 
         let api = Driver::get()?;
-        let (library, clear) = zero_api()?;
+        let (library, clear, query) = extra_api()?;
         let steps = step::Steps::from_env(&library)?.map(Box::new);
         let mut gpu = 0;
         let (mut major, mut minor) = (0, 0);
@@ -310,6 +319,7 @@ impl Device {
             kernels: BTreeMap::new(),
             buffers: vec![],
             clear,
+            query,
             library,
             uploads: pinned::Uploads::New,
             multiprocessors: sms,
@@ -631,6 +641,22 @@ impl Device {
         self.ctx.run(|api| {
             // SAFETY: synchronizes only the current private context.
             api.check("finish", unsafe { (api.sync)() })
+        })
+    }
+
+    /// Whether everything launched is complete.
+    pub fn idle(&mut self) -> Result<bool> {
+        const NOT_READY: i32 = 600;
+        if self.peer.active() {
+            // Copies between cards use a stream of their own.
+            return self.finish().map(|()| true);
+        }
+        self.ctx.run(|api| {
+            // SAFETY: queries the default stream of the current context.
+            match unsafe { (self.query)(null_mut()) } {
+                NOT_READY => Ok(false),
+                status => api.check("query", status).map(|()| true),
+            }
         })
     }
 }

@@ -944,6 +944,18 @@ impl Driver for Host {
         self.drain()?;
         self.queue.ready()
     }
+    fn idle(&mut self) -> Result<bool> {
+        if !self.queue.alone() {
+            // A peer may still read this device's buffers.
+            return self.finish().map(|()| true);
+        }
+        self.queue.ready()?;
+        let _guard = self.watch.arm();
+        self.select()?;
+        // SAFETY: a live stream of the selected device. The query never waits.
+        let status = unsafe { (self.api.query)(self.queue.stream) };
+        fence::query_status(self.ordinal, status).inspect_err(|_| self.queue.quarantine())
+    }
 }
 
 impl Host {
