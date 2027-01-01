@@ -85,6 +85,16 @@ pub struct PinGuard(*mut c_void);
 
 impl PinGuard {
     pub fn acquire() -> Option<Self> {
+        Self::wait(1000)
+    }
+
+    /// Optional storage can try again on the next tensor without adding
+    /// a full timeout for every remaining layer.
+    pub fn try_acquire() -> Option<Self> {
+        Self::wait(0)
+    }
+
+    fn wait(milliseconds: u32) -> Option<Self> {
         let name: Vec<_> = "Local\\Moenet.CudaHostPin.1\0".encode_utf16().collect();
         // SAFETY: local NUL-terminated UTF-16 name and default handle security.
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
@@ -93,7 +103,10 @@ impl PinGuard {
         }
         // SAFETY: this handle stays open for the wait. An abandoned mutex
         // grants ownership too. There is no persistent shared state to repair.
-        if matches!(unsafe { WaitForSingleObject(handle, 1000) }, 0 | 0x80) {
+        if matches!(
+            unsafe { WaitForSingleObject(handle, milliseconds) },
+            0 | 0x80
+        ) {
             Some(Self(handle))
         } else {
             // SAFETY: acquisition failed. We still own the handle.

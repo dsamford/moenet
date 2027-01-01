@@ -913,6 +913,23 @@ fn check_trace_tiles() {
 }
 
 fn check_device_bounds() {
+    for total in [1usize, 17, 2047, 2048, 2049, 2561, 4096, 4115, 131072, usize::MAX] {
+        for window in [0usize, 1, 2048, usize::MAX] {
+            for at in [0, total.saturating_sub(window), total - 1, total] {
+                for n in [0, 1, 512, total - at, usize::MAX] {
+                    let got = device_bounds::draft_tile(at,n,total,window);
+                    assert_eq!(got.is_some(), n > 0 && n <= total - at);
+                    if let Some(v) = got {
+                        let end = at + n;
+                        let keep = window != 0 && end > total.saturating_sub(window);
+                        assert_eq!(v.capture, keep);
+                        assert_eq!(v.enter, keep && window <= total - at);
+                        assert_eq!(v.feed, end < total && (window == 0 || keep));
+                    }
+                }
+            }
+        }
+    }
     for free in [0, (8u64<<30)-1, 8<<30, (8<<30)+4095, (8<<30)+4096, 64<<30, u64::MAX] {
         for commit in [0, 8<<30, (8<<30)+8191, 16<<30, u64::MAX] {
             for limit in [0, 4095, 4096, 49152<<20, u64::MAX] {

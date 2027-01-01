@@ -143,6 +143,19 @@ impl Options {
         Session::price(family, &p, file)
     }
 
+    /// Same encoded bytes that Session::load passes to host_buffer. Only
+    /// the selected, authenticated MTP file can supply this reservation.
+    #[cfg(all(windows, feature = "cuda"))]
+    pub(crate) fn host_bytes(&self) -> Result<u64> {
+        if !self.host_embeddings || self.taps_target() {
+            return Ok(0);
+        }
+        self.mtp
+            .as_ref()
+            .ok_or("missing MTP embedding metadata")?
+            .tensor_bytes("token_embd.weight")
+    }
+
     /// Bytes a budget may use on the draft's card now, if the target uses
     /// this card too, as an owner or as a helper.
     pub(crate) fn room(&self, stages: &[Stage]) -> Result<Option<u64>> {
@@ -240,6 +253,14 @@ impl Coordinator {
     /// Start at `pos` without the rows before it. The caller then commits
     /// at least `window` rows before asking for a proposal.
     pub(crate) fn skip(&mut self, stages: &mut [Segment], pos: usize, total: usize) -> Result<()> {
+        self.skip_to(pos, total)?;
+        self.listen(stages);
+        Ok(())
+    }
+
+    /// A layer-major pass may already have collected the next tile's
+    /// readouts. Move only the cursor, without clearing those readouts.
+    pub(crate) fn skip_to(&mut self, pos: usize, total: usize) -> Result<()> {
         let window = self.window().ok_or("this drafter needs every prompt row")?;
         if total < pos || pos > 0 && total - pos < window {
             return Err("drafter window would miss confirmed rows".into());
@@ -253,9 +274,6 @@ impl Coordinator {
         }
         if to > s.pos {
             (s.pos, self.since) = (to, pos);
-        }
-        for stage in stages {
-            stage.ctx.taps = Some(vec![]);
         }
         Ok(())
     }
