@@ -111,7 +111,7 @@ pub(crate) fn pack_requested() -> Result<bool, String> {
 pub(super) fn initialize() -> Result<(), String> {
     PROFILE
         .get_or_init(|| {
-            use crate::selection;
+            use crate::driver::selection;
             let explicit = selection::explicit("MOENET_GFX1201")?;
             let tuned = explicit.is_none() && !selection::baseline()?;
             let value = match &explicit {
@@ -177,6 +177,13 @@ mod tests {
     #[test]
     fn short_head_grid_and_tail_writers() {
         vocab_bounds::check();
+    }
+
+    #[test]
+    fn the_gfx1201_default_keeps_the_bits() {
+        let flags = parse_profile(crate::driver::selection::GFX1201).unwrap();
+        assert_eq!(flags & (ONLINE | PRECISE | SHORT | PACK | SCAN | MANY), 0);
+        assert_ne!(flags & BESIDE, 0);
     }
 
     #[test]

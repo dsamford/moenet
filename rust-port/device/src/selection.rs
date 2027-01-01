@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 /// gfx1201, all measured on R9700s. `wide` starts above 64 rows, `ahead`
 /// ends at 16. `online` and `precise` write other last bits. `scan`, `short`
 /// and `pack` have no proven gain.
-#[cfg(any(feature = "hip", test))]
+#[allow(dead_code)]
 pub(crate) const GFX1201: &str = "all,joined,beside,wide,ahead";
 
 fn parse(value: Option<&str>) -> Result<bool, String> {
@@ -67,12 +67,5 @@ mod tests {
         for v in ["", "off", "all", "Baseline"] {
             assert!(parse(Some(v)).is_err());
         }
-    }
-    #[test]
-    fn the_gfx1201_default_keeps_the_bits() {
-        use crate::driver::r9700::*;
-        let flags = parse_profile(GFX1201).unwrap();
-        assert_eq!(flags & (ONLINE | PRECISE | SHORT | PACK | SCAN | MANY), 0);
-        assert_ne!(flags & BESIDE, 0);
     }
 }

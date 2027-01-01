@@ -5,6 +5,11 @@
 //! comma-separated subset for every card, read once per process.
 use std::sync::OnceLock;
 
+// Its own copy, because the peer test builds this file without the driver.
+#[allow(clippy::duplicate_mod)]
+#[path = "../selection.rs"]
+mod selection;
+
 pub(crate) const ATTENTION: u8 = 1;
 pub(crate) const RECURRENT: u8 = 2;
 pub(crate) const DENSE: u8 = 4;
@@ -35,8 +40,8 @@ static SELECTED: OnceLock<Result<Option<u8>, String>> = OnceLock::new();
 pub(super) fn initialize() -> Result<(), String> {
     SELECTED
         .get_or_init(|| {
-            let Some(value) = crate::selection::explicit("MOENET_CUDA_KERNELS")? else {
-                return Ok(if crate::selection::baseline()? {
+            let Some(value) = selection::explicit("MOENET_CUDA_KERNELS")? else {
+                return Ok(if selection::baseline()? {
                     Some(0)
                 } else {
                     None

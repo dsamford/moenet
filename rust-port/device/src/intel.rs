@@ -34,9 +34,9 @@ static PROFILE: std::sync::OnceLock<std::result::Result<[u8; 2], String>> =
 pub(super) fn initialize() -> Result<()> {
     PROFILE
         .get_or_init(|| {
-            let value = match crate::selection::explicit("MOENET_INTEL")? {
+            let value = match crate::driver::selection::explicit("MOENET_INTEL")? {
                 Some(value) => value,
-                None if crate::selection::baseline()? => "off".into(),
+                None if crate::driver::selection::baseline()? => "off".into(),
                 None => "auto".into(),
             };
             let value = value.as_str();
@@ -134,7 +134,7 @@ mod tests {
                         seen[r as usize] += 1;
                     }
                 }
-                assert!(g % tiles == 0 && seen.iter().all(|&x| x == 1));
+                assert!(g.is_multiple_of(tiles) && seen.iter().all(|&x| x == 1));
             }
         }
         for (n, rows) in [(0, 1), (96, 1), (262208, 1), (64, 0), (64, 4097)] {

@@ -241,9 +241,9 @@ mod tests {
                 }
                 // Nothing better was left out.
                 let kept: Vec<_> = rows.chunks_exact(2).map(|p| p[0]).collect();
-                for t in g * 512..g * 512 + 512 {
-                    let out = !kept.contains(&(t as u32));
-                    assert!(!out || want[t] <= last.0 + size * 1e-6);
+                for (i, &score) in want[g * 512..][..512].iter().enumerate() {
+                    let out = !kept.contains(&((g * 512 + i) as u32));
+                    assert!(!out || score <= last.0 + size * 1e-6);
                 }
             }
             let mut all: Vec<_> = pairs

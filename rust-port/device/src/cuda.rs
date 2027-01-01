@@ -12,6 +12,8 @@ mod peer;
 mod pinned;
 #[path = "../../cuda-driver/src/sys.rs"]
 mod sys;
+// The executable guards are written in the prover's subset.
+#[allow(clippy::manual_is_multiple_of, clippy::manual_range_contains)]
 #[path = "../../vocab_bounds.rs"]
 pub(crate) mod vocab_bounds;
 
@@ -484,9 +486,8 @@ impl Device {
         // Both only know the 34-byte Q8_0 block.
         let plain = p[7] == 8;
         let paired = paired.filter(|_| plain);
-        let sixteen = Some(())
-            .filter(|_| plain && kernels::selected(kernels::DENSE, p[5], self.capability))
-            .and_then(|_| kernels::sixteen(p[0], p[5]));
+        let wide = plain && kernels::selected(kernels::DENSE, p[5], self.capability);
+        let sixteen = wide.then(|| kernels::sixteen(p[0], p[5])).flatten();
         let (name, grid) = match (paired, sixteen) {
             (Some(n), _) => ("matrix_bundle16", n),
             (None, Some(n)) => ("matrix_bundle_sixteen", n),

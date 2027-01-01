@@ -7,6 +7,8 @@ pub(crate) mod intel;
 mod isa_bounds;
 #[path = "r9700.rs"]
 pub(crate) mod r9700;
+#[path = "selection.rs"]
+pub(crate) mod selection;
 #[cfg(not(any(
     feature = "cuda",
     feature = "hip",
