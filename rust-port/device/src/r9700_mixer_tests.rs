@@ -447,7 +447,11 @@ fn online(q: &mut Queue, heads: u32, pos: u32, rows: u32, gain: f32, precise: bo
     q.launch("amd_attn_online", units / 16 + 2, &p)?;
     let batch = q.read(p[13], units * 256)?;
     let after = worst(&floats(&batch), &exact);
-    eprintln!("online {heads} heads, {rows} rows at {pos}, gain {gain}, precise {precise}: before {before:.2e}, now {after:.2e}");
+    // Two versions of the kernel that should give the same bits print the same.
+    let bits = batch.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
+    eprintln!("online {heads} heads, {rows} rows at {pos}, gain {gain}, precise {precise}: before {before:.2e}, now {after:.2e}, bits {bits:016x}");
     let limit = if precise { 5e-6 } else { 2e-3 };
     assert!(after < limit, "attention error {after}");
     for row in 0..rows {
@@ -788,6 +792,12 @@ fn gfx1201_recorded_index() -> Result<()> {
             let all = std::env::var_os("MOENET_TEST_ALL").is_some();
             if quick && !all && held != 4096 && held != 32_768 {
                 continue;
+            }
+            // MOENET_TEST_HELD=32768,130048 times only these lengths.
+            if let Ok(only) = std::env::var("MOENET_TEST_HELD") {
+                if !only.split(',').any(|x| x == held.to_string()) {
+                    continue;
+                }
             }
             let file = |held: u32, name: &str| {
                 let pos = held - rows;

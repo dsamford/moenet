@@ -35,9 +35,32 @@ pub(crate) fn narrow(kind: u32, data: &[u8], k: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// What `narrow` may add to a router of `n` columns in the file. An F32
+/// router is quoted as it is: BF16 and norms are smaller, but only its
+/// values tell whether they fit, and a quote reads no weights.
+pub(crate) fn norm_bytes(kind: u32, n: usize) -> u64 {
+    if cfg!(any(feature = "hip", test)) && kind == 30 {
+        4 * n as u64
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::narrow;
+    use super::{narrow, norm_bytes};
+
+    #[test]
+    fn the_quote_covers_what_is_uploaded() {
+        let (k, n) = (128, 6);
+        for (kind, width) in [(30, 2), (0, 4)] {
+            let data = vec![0; k * n * width];
+            let quoted = data.len() as u64 + norm_bytes(kind, n);
+            let uploaded = narrow(kind, &data, k).unwrap().len() as u64;
+            assert!(uploaded <= quoted);
+            assert_eq!(kind == 30, uploaded == quoted);
+        }
+    }
 
     #[test]
     fn only_exact_values_become_shorter() {

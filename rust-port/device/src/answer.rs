@@ -386,6 +386,21 @@ fn marks(bounds: &[usize], total: usize, newest: usize) -> Vec<usize> {
     marks
 }
 
+/// Whether `online,precise` attention passed the paired 840 questions in a
+/// session like this one. Anything else, also a half-width stage, keeps the
+/// kernels that write the same bits as the earlier ones.
+fn scored(family: Family, local: bool, head: DType, stages: &[Stage]) -> bool {
+    family == Family::Nano
+        && local
+        && head == DType::Q8_0
+        && !stages.is_empty()
+        && !stages.iter().any(Stage::halved)
+        && stages
+            .iter()
+            .flat_map(Stage::cards)
+            .all(|c| c.backend == "hip")
+}
+
 impl Loaded {
     /// Load once. `files` are the plan's own shards, already authenticated.
     pub(crate) fn open(setup: Setup, mut files: Vec<Gguf>, tok: &Tokenizer) -> Result<Self> {
@@ -423,6 +438,10 @@ impl Loaded {
             max_rollback: 7,
             max_bytes: u64::MAX,
         };
+        let head = load::global_kind(&files, "output.weight")?;
+        if scored(family, remote.is_empty(), head, &p.stages) {
+            crate::driver::r9700::scored_session()?;
+        }
         let head_bytes = head_bytes(&files, family)?;
         p.stages.last_mut().ok_or("no stages")?.later = head_bytes;
         let automatic = p.tile == 0;
@@ -984,6 +1003,11 @@ impl Loaded {
             if let Some(c) = draft.as_mut() {
                 let last = head.readout(&residual)?;
                 let mut guesses = c.commit(stages, input, last, anchor, cap - tokens.len())?;
+                // To compare two drafters. These are tokens, so only on request.
+                #[cfg(feature = "qualification")]
+                if std::env::var_os("MOENET_TEST_PROPOSALS").is_some() {
+                    eprintln!("draft_proposal,{pos},{anchor},{guesses:?}");
+                }
                 if let Some(r) = &mut rule {
                     let keep = r.rule.keep(&guesses);
                     guesses.truncate(r.note(keep).unwrap_or(0));
@@ -1130,6 +1154,35 @@ fn spread(row: &[f32], out: &mut [f32]) {
             dst.fill(*v);
         }
     }
+}
+
+#[test]
+fn only_a_session_like_the_scored_one_takes_other_bits() -> Result<()> {
+    let stage = |owner: &str, helper: Option<&str>| -> Result<Stage> {
+        let card = |b: &str| json!({"backend":b,"index":0,"product":"test","budget_mib":1,"pci":"0000:01:00.0"});
+        let mut s = json!({"first":0,"end":20,"device":card(owner)});
+        if let Some(b) = helper {
+            s["helpers"] = json!([{"device":card(b),"blocks":{}}]);
+        }
+        serde_json::from_value(s).map_err(|e| e.to_string())
+    };
+    let hip = [stage("hip", None)?, stage("hip", Some("hip"))?];
+    let (nano, q8) = (Family::Nano, DType::Q8_0);
+    assert!(scored(nano, true, q8, &hip));
+    assert!(!scored(Family::Flash, true, q8, &hip));
+    assert!(!scored(nano, false, q8, &hip));
+    for other in [DType::BF16, DType::Int8Rotated, DType::Int8Group] {
+        assert!(!scored(nano, true, other, &hip));
+    }
+    assert!(!scored(nano, true, q8, &[]));
+    let mut split = json!({"first":0,"end":20,"device":{"backend":"hip","index":0,"product":"test","budget_mib":1,"pci":"0000:01:00.0"}});
+    split["helpers"] = json!([{"half_width":true,"blocks":{},"device":{"backend":"hip","index":1,"product":"test","budget_mib":1,"pci":"0000:02:00.0"}}]);
+    let split: Stage = serde_json::from_value(split).map_err(|e| e.to_string())?;
+    assert!(!scored(nano, true, q8, &[stage("hip", None)?, split]));
+    for mixed in [stage("cuda", None)?, stage("hip", Some("intel"))?] {
+        assert!(!scored(nano, true, q8, &[stage("hip", None)?, mixed]));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
