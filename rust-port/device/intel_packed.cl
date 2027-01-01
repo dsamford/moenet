@@ -229,4 +229,85 @@ void intel_expert(__global uint *a, __global const uint *w, mn_parameters params
     else if (live <= 16u) mn_expert(a, w, p, record, live, 8u, 2u);
     else mn_expert(a, w, p, record, live, 8u, 4u);
 }
+
+// 16 blocks of 32 floats per subgroup to codes and scales, as in
+// pack_codes. Nothing leaves the subgroup.
+__attribute__((reqd_work_group_size(32,1,1)))
+__kernel __attribute__((intel_reqd_sub_group_size(16)))
+void intel_pack_codes(__global uint *a, __global const uint *w, mn_parameters params) {
+    __private const uint *p = params.words;
+    const uint lane = (uint)get_sub_group_local_id();
+    const uint first = ((uint)get_group_id(0) * 2u + (uint)get_sub_group_id()) * 16u;
+    for (uint b = first; b < min(first + 16u, p[3]); ++b) {
+        const float2 x = as_float2(intel_sub_group_block_read_ui2(a + p[0] + b * 32u));
+        float m = fmax(fabs(x.s0), fabs(x.s1));
+        #pragma unroll
+        for (uint step = 1u; step < 16u; step <<= 1u) m = fmax(m, intel_sub_group_shuffle(m, lane ^ step));
+        float scale = m / 127.0f;
+        if (!(scale >= as_float(0x00800000u))) scale = 0.0f;
+        uchar2 codes = (uchar2)(0);
+        if (scale != 0.0f) {
+            const float inverse = 1.0f / scale;
+            codes = (uchar2)((uchar)mn_round8(x.s0 * inverse), (uchar)mn_round8(x.s1 * inverse));
+        }
+        intel_sub_group_block_write_uc2((__global uchar *)(a + p[1] + b * 8u), codes);
+        if (lane == 0u) a[p[2] + b] = as_uint(scale);
+    }
+}
+
+// Q8_0 matrices whose outputs fill no whole panels keep the file layout.
+// Two blocks are 17 words: scale and codes of the even one are shifted by
+// half a word, those of the odd one start at word 8.5 and 9.
+static inline __attribute__((always_inline))
+void mn_thin(__global uint *a, __global const uint *w, __private const uint *p, const uint m, const uint sets) {
+    const uint lane = (uint)get_sub_group_local_id(), blocks = p[4] / 32u, tiles = (p[5] + 15u) / 16u;
+    const uint group = (uint)get_group_id(0) * 2u + (uint)get_sub_group_id();
+    const uint first = group / tiles * 16u, out = group % tiles * 16u + lane;
+    if (first >= p[13]) return;
+    uint at[2][8];
+    #pragma unroll
+    for (uint i = 0; i < 2u; ++i)
+        #pragma unroll
+        for (uint r = 0; r < 8u; ++r) at[i][r] = min(first + i * 8u + r, p[13] - 1u) * blocks;
+    float8 acc[2] = {(float8)(0.0f), (float8)(0.0f)};
+    __global const uint *src = w + (size_t)min(out, p[5] - 1u) * (blocks / 2u * 17u);
+    for (uint j = 0; j < blocks; j += 2u) {
+        const uint8 u = vload8(0, src + j / 2u * 17u), v = vload8(0, src + j / 2u * 17u + 9u);
+        const uint mid = src[j / 2u * 17u + 8u];
+        int8 codes[2];
+        codes[0] = as_int8((u >> 16u) | ((uint8)(u.s1234, u.s567, mid) << 16u));
+        codes[1] = as_int8(v);
+        const float scale[2] = {mn_widen(u.s0 & 65535u), mn_widen(mid >> 16u)};
+        #pragma unroll
+        for (uint b = 0; b < 2u; ++b)
+            #pragma unroll
+            for (uint i = 0; i < sets; ++i) {
+                short8 x = (short8)(0);
+                float8 steps = (float8)(0.0f);
+                #pragma unroll
+                for (uint r = 0; r < m; ++r) {
+                    const uint q = at[i][r] + j + b;
+                    x[r] = as_short(intel_sub_group_block_read_us((__global const ushort *)(a + p[2] + q * 8u)));
+                    steps[r] = as_float(a[p[3] + q]);
+                }
+                acc[i] = mn_block(x, codes[b], steps, scale[b], acc[i], m);
+            }
+    }
+    #pragma unroll
+    for (uint i = 0; i < sets; ++i)
+        #pragma unroll
+        for (uint r = 0; r < m; ++r)
+            if (first + i * 8u + r < p[13] && out < p[5])
+                a[p[1] + (first + i * 8u + r) * p[6] + out] = as_uint(p[12] ? mn_act(acc[i][r]) : acc[i][r]);
+}
+
+__attribute__((reqd_work_group_size(32,1,1)))
+__kernel __attribute__((intel_reqd_sub_group_size(16)))
+void intel_narrow(__global uint *a, __global const uint *w, mn_parameters params) {
+    __private const uint *p = params.words;
+    if (p[13] > 8u) mn_thin(a, w, p, 8u, 2u);
+    else if (p[13] > 4u) mn_thin(a, w, p, 8u, 1u);
+    else if (p[13] > 2u) mn_thin(a, w, p, 4u, 1u);
+    else mn_thin(a, w, p, p[13] > 1u ? 2u : 1u, 1u);
+}
 #endif

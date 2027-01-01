@@ -84,6 +84,15 @@ pub(crate) fn expert_grid(n: u32, records: u32) -> Option<u32> {
     groups.checked_mul(THREADS).is_some().then_some(groups)
 }
 
+/// One subgroup computes 16 outputs, the last one fewer, for 16 rows.
+pub(crate) fn narrow_grid(k: u32, n: u32, rows: u32) -> Option<u32> {
+    if k == 0 || !k.is_multiple_of(64) || n == 0 || n > 262144 || rows == 0 || rows > 4096 {
+        return None;
+    }
+    let groups = n.div_ceil(16).checked_mul(rows.div_ceil(16))?.div_ceil(2);
+    groups.checked_mul(THREADS).is_some().then_some(groups)
+}
+
 /// One subgroup computes 4 outputs for up to eight rows. None leaves the
 /// product to float_project.
 pub(crate) fn float_grid(k: u32, n: u32, rows: u32) -> Option<u32> {
@@ -129,6 +138,25 @@ mod tests {
         }
     }
     /// The byte positions the packer writes are those the kernel reads.
+    #[test]
+    fn other_grids_cover_every_row_and_output() {
+        for rows in [1, 3, 8, 9, 16, 17, 512, 4096] {
+            for n in [1, 24, 72, 120, 512] {
+                // Two subgroups per group, as the kernels count them.
+                let narrow = narrow_grid(4096, n, rows).unwrap() * 2;
+                assert!(narrow >= n.div_ceil(16) * rows.div_ceil(16));
+                let float = float_grid(4096, n, rows).unwrap() * 2;
+                assert!(float >= n.div_ceil(4) * rows.div_ceil(8));
+            }
+            assert_eq!(expert_grid(768, rows), Some(24 * rows));
+        }
+        for (k, n, rows) in [(0, 8, 1), (48, 8, 1), (64, 0, 1), (64, 8, 0), (64, 8, 4097)] {
+            assert_eq!(narrow_grid(k, n, rows), None);
+            assert_eq!(float_grid(k, n, rows), None);
+        }
+        assert_eq!(expert_grid(48, 1), None);
+    }
+
     #[test]
     fn panels_keep_every_code_and_scale() {
         let mut seen = [false; 544];

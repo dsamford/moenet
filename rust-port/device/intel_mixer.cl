@@ -152,6 +152,15 @@ void mn_float(__global uint *a, __global const uint *w, __private const uint *p,
     #pragma unroll
     for (uint i = 0; i < 4u * m; ++i) lo[i] = hi[i] = 0.0f;
     for (uint j = 0; j < k; j += 32u) {
+        // Few rows wait for the weights of every step. Fetch them early.
+        if (j + 64u < k) {
+            #pragma unroll
+            for (uint c = 0; c < 4u; ++c) {
+                const ulong far = (ulong)min(col + c, n - 1u) * k + j + 64u;
+                if (kind == 0u) MN_FETCH_Q8(w + far);
+                else MN_FETCH_LINE((__global const ushort *)w + far);
+            }
+        }
         float2 x[8];
         #pragma unroll
         for (uint r = 0; r < m; ++r) x[r] = as_float2(intel_sub_group_block_read_ui2(a + row[r] + j));
@@ -256,5 +265,54 @@ void intel_rnn_update(__global uint *a, __global const uint *w, mn_parameters pa
             for (uint u = 0; u < MN_UNITS; ++u) intel_sub_group_block_write_ui8(slot + u * 128u, as_uint8(z[u]));
         }
     }
+}
+
+// Index scores of one row by 64 keys per subgroup, the sums of attn_find.
+// Eight rows of a group read the same keys.
+static inline __attribute__((always_inline))
+void mn_find(__global uint *a, __private const uint *p, const uint heads) {
+    const uint lane = (uint)get_sub_group_local_id(), keys = 16u / heads, mine = lane / heads;
+    const uint spans = (p[16] + p[17] + 63u) / 64u, gid = (uint)get_group_id(0);
+    const uint row = gid / spans * 8u + (uint)get_sub_group_id(), first = gid % spans * 64u;
+    const uint held = p[16] + row + 1u;
+    if (row >= p[17] || held <= p[19]) return;
+    float8 q[8];
+    float weight[8];
+    #pragma unroll
+    for (uint h = 0; h < heads; ++h) {
+        q[h] = as_float8(intel_sub_group_block_read_ui8(a + p[4] + (row * heads + h) * 128u));
+        weight[h] = as_float(a[p[5] + row * heads + h]);
+    }
+    const float norm = sqrt((float)(heads * 128u));
+    for (uint c = first; c < min(first + 64u, held); c += keys) {
+        float lo[16], hi[16];
+        #pragma unroll
+        for (uint n = 0; n < keys; ++n) {
+            const float8 k = convert_float8(as_half8(intel_sub_group_block_read_us8((__global const ushort *)(a + p[8]) + min(c + n, held - 1u) * 128u)));
+            #pragma unroll
+            for (uint h = 0; h < heads; ++h) {
+                float x = fma(q[h].s0, k.s0, 0.0f), y = fma(q[h].s1, k.s1, 0.0f);
+                x = fma(q[h].s2, k.s2, x);
+                y = fma(q[h].s3, k.s3, y);
+                x = fma(q[h].s4, k.s4, x);
+                y = fma(q[h].s5, k.s5, y);
+                lo[n * heads + h] = fma(q[h].s6, k.s6, x);
+                hi[n * heads + h] = fma(q[h].s7, k.s7, y);
+            }
+        }
+        const float sum = fmax(mn_gather(lo, 16u) + mn_gather(hi, 16u), 0.0f);
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint h = 0; h < heads; ++h) acc = fma(weight[h], intel_sub_group_shuffle(sum, mine * heads + h), acc);
+        if (lane % heads == 0u && c + mine < held) a[p[9] + row * p[18] + c + mine] = as_uint(acc / norm + 0.0f);
+    }
+}
+
+__attribute__((reqd_work_group_size(128,1,1)))
+__kernel __attribute__((intel_reqd_sub_group_size(16)))
+void intel_find(__global uint *a, __global const uint *w, mn_parameters params) {
+    __private const uint *p = params.words;
+    if (p[15] == 4u) mn_find(a, p, 4u);
+    else if (p[15] == 8u) mn_find(a, p, 8u);
 }
 #endif
