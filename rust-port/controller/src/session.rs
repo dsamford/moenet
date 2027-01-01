@@ -5,7 +5,7 @@ use crate::{
     crypto,
     link::{self, call},
     offer::{self, Assignment, File, Offer, Speed},
-    plan::{self, Card, Link, Remote},
+    plan::{self, Card, Format, Link, Remote},
     platform,
     rules::pause,
     state, Final, Result,
@@ -37,8 +37,11 @@ struct Session {
     /// The engine's own configuration for `serve`, without `remote`.
     serve: Value,
     layer_ms: Speed,
-    /// "wan" sends 8-bit values, "lan" sends 32-bit values.
+    /// "wan" for the internet, "lan" for a local network.
     network: String,
+    /// What the links send in both directions.
+    #[serde(default = "link_format")]
+    link_format: Format,
     timeout_ms: u64,
     /// Codes of workers that have to take part. Others may.
     #[serde(default)]
@@ -46,6 +49,12 @@ struct Session {
     /// From older files, only to refuse it with a reason.
     #[serde(default)]
     layers_mib: Value,
+}
+
+/// Also over the internet. 8-bit values need their own paired 840 questions in
+/// this engine first. Then this is the line to change.
+fn link_format() -> Format {
+    Format::Float32
 }
 
 const FAMILY: &str = "nano";
@@ -101,6 +110,14 @@ impl Session {
             return Err("the context has to be a power of two from 4096".into());
         }
         Ok(s)
+    }
+
+    /// The engine and the workers call 8-bit links "wan", and 32-bit links "lan".
+    fn wire(&self) -> &'static str {
+        match self.link_format {
+            Format::Int8 => "wan",
+            Format::Float32 => "lan",
+        }
     }
 
     fn target(&self) -> Result<&str> {
@@ -320,7 +337,7 @@ fn write(folder: &Path, s: &Session, Chosen { all, plan, .. }: &Chosen) -> Resul
             first: r.first,
             end: r.end,
             capacity: s.capacity()?,
-            network: s.network.clone(),
+            network: s.wire().into(),
             readouts,
             path: s.kernels().into(),
         };
@@ -333,7 +350,7 @@ fn write(folder: &Path, s: &Session, Chosen { all, plan, .. }: &Chosen) -> Resul
         let file = dir.join(format!("link-{i}.json"));
         state::save(&file, &link)?;
         let link = json!({"file": file, "sha256": file_digest(&file)?});
-        remote.push(json!({"first": r.first, "end": r.end, "network": s.network, "residual_only": !readouts,
+        remote.push(json!({"first": r.first, "end": r.end, "network": s.wire(), "residual_only": !readouts,
             "endpoint": {"transport": transport, "link": link, "timeout_ms": s.timeout_ms}}));
     }
     let mut config = s.serve.clone();
@@ -353,6 +370,10 @@ fn file_digest(path: &Path) -> Result<String> {
 pub async fn run(folder: PathBuf, path: &Path, mut stop: watch::Receiver<bool>) -> Result<()> {
     let s = Session::open(path)?;
     platform::one_engine(&folder)?;
+    match s.link_format {
+        Format::Float32 => eprintln!("moenet_format,float32"),
+        Format::Int8 => eprintln!("moenet_format,int8,not yet proven by the 840 questions in this engine"),
+    }
     let mut failures = 0;
     let mut starts = Starts::default();
     let mut next = None;
@@ -656,7 +677,7 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
             let speed = c.offer.layer_ms.unwrap_or(s.layer_ms);
             Remote { card: Card { ends: ends.cloned().unwrap_or_default(), speed }, link: c.link, required }
         });
-        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.network == "wan", s.rows())
+        plan::choose(&local, &remotes.collect::<Vec<_>>(), s.network == "wan", s.link_format, s.rows())
     };
     let plan = choose(true).or_else(|_| choose(false))?;
     // One that isn't connected at this moment is left out too.
