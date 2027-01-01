@@ -267,7 +267,7 @@ macro_rules! ok {
 ok! {
     cuCtxDestroy_v2(Handle);
     cuCtxSynchronize();
-    cuEventRecord(Handle, Handle); cuEventSynchronize(Handle); cuEventDestroy_v2(Handle); cuStreamDestroy_v2(Handle);
+    cuEventRecord(Handle, Handle); cuEventSynchronize(Handle); cuStreamQuery(Handle); cuEventDestroy_v2(Handle); cuStreamDestroy_v2(Handle);
     cuCtxEnablePeerAccess(Handle, c_uint); cuStreamWaitEvent(Handle, Handle, c_uint);
 }
 thread_local!(static STACK: std::cell::RefCell<Vec<Handle>> = const { std::cell::RefCell::new(vec![]) });
