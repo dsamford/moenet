@@ -427,6 +427,30 @@ fn route() {
     }
 }
 
+// [products, probabilities, output, latent, rows]. One 128-thread group
+// per row. Preserve the native slot order before any normalization.
+fn expert_sum() {
+    let row: u32 = group();
+    if row >= param(4) {
+        return;
+    }
+    let latent: u32 = param(3);
+    let part: u32 = param(0) + row * 10 * latent;
+    let weights: u32 = param(1) + row * 10;
+    let dst: u32 = param(2) + row * latent;
+    let mut e: u32 = id();
+    while e < latent {
+        let mut v: f32 = 0.0;
+        let mut i: u32 = 0;
+        while i < 10 {
+            v = fma(get(weights + i), get(part + i * latent + e), v);
+            i += 1;
+        }
+        put(dst + e, v);
+        e += threads();
+    }
+}
+
 // [products, probabilities, norm, output, latent]. Exactly 256 threads.
 // Stage the ordered sum in the output so normalization does not reread
 // the ten expert products. Each thread consumes only its own columns.

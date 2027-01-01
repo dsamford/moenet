@@ -4,6 +4,10 @@
 // cover the 512 expert bins. No atomics or device-to-host count read.
 fn group_histogram() {
     let bin: u32 = group() * 256 + id();
+    // A padded gfx1201 grid may include a few idle groups.
+    if bin >= param(17) - param(16) {
+        return;
+    }
     let expert: u32 = bin % 512;
     let first: u32 = (bin / 512) * 128;
     let mut i: u32 = first;

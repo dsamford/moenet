@@ -739,3 +739,263 @@ fn time(
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires an idle gfx1201 HIP GPU"]
+fn gfx1201_expert_pack() -> Result<()> {
+    let mut gpu = device()?;
+    for (k, n) in [(768u32, 64u32), (1536, 128), (768, 2048), (768, 4096)] {
+        // Directly generate ten packed MXFP4 experts. Vary the scales
+        // independently across each panel's sixteen columns.
+        let mut panels = vec![0u8; (10 * n / 16 * (k / 32) * 272) as usize];
+        for (i, panel) in panels.chunks_exact_mut(272).enumerate() {
+            for (j, b) in panel[..256].iter_mut().enumerate() {
+                *b = (17 * i + 129 * j + i * j) as u8;
+            }
+            for (j, b) in panel[256..].iter_mut().enumerate() {
+                *b = 116 + ((i + j * 7) % 10) as u8;
+            }
+        }
+        let weights = gpu.alloc(panels.len())?;
+        gpu.write(weights, 0, &panels)?;
+        let mut anchor = None;
+        for rows in (1..=17).chain([31, 32, 33, 63, 64, 65, 100, 130]) {
+            if n > 128 && !matches!(rows, 1 | 4 | 16 | 17 | 100) {
+                continue;
+            }
+            let first = expert_pack_case(&mut gpu, weights, k, n, rows)?;
+            exact(
+                anchor.get_or_insert_with(|| first.clone()),
+                &first,
+                "first expert row changed with batch composition",
+            );
+        }
+    }
+    gpu.finish()
+}
+
+fn expert_pack_case(gpu: &mut Gpu, weights: u32, k: u32, n: u32, rows: u32) -> Result<Vec<u8>> {
+    let jobs = rows * 10;
+    // One input per job also serves mode 2, which indexes by job.
+    let inputs = jobs;
+    let blocks = inputs * (k / 32);
+    let (hist, meta, records) = crate::matrix_bounds::grouped_layout(jobs).unwrap();
+    let mut p = [0; 32];
+    p[2] = inputs * k;
+    p[3] = p[2] + blocks * 8;
+    p[4..9].copy_from_slice(&[k, n, n, 39, 1]);
+    p[9] = p[3] + blocks;
+    p[10..14].copy_from_slice(&[2, 12, 1, jobs]);
+    p[14] = p[9] + jobs;
+    p[16] = p[14] + records;
+    p[17] = p[16] + hist;
+    p[18] = records / 10;
+    p[1] = p[16] + meta + GUARD;
+    p[20] = p[1] + jobs * n + 2 * GUARD;
+    p[22] = jobs * n / 32;
+    p[21] = p[20] + p[22] * 8 + GUARD;
+    let end = p[21] + p[22];
+    let arena = gpu.alloc((end + GUARD) as usize * 4)?;
+    let buffers = (arena, weights);
+    // Both excluded experts and sentinel slots must remain unwritten.
+    // Expert 2 receives the first job of every row.
+    let ids: Vec<_> = (0..jobs)
+        .map(|i| match i % 10 {
+            5 if i % 3 == 2 => u32::MAX,
+            7 if (i / 10) % 5 == 0 => 1,
+            slot => slot + 2,
+        })
+        .collect();
+    let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+    gpu.write(arena, (p[9] * 4) as usize, &bytes)?;
+    let mut x = floats(inputs * k, 23 + rows, 4.1e-10);
+    x[..k as usize * 4].copy_from_slice(&floats(k, 23, 4.1e-10));
+    if rows > 1 {
+        x[k as usize * 4..k as usize * 8].fill(0);
+    }
+    gpu.write(arena, 0, &x)?;
+    let mut pack = [0; 32];
+    pack[..4].copy_from_slice(&[0, p[2], p[3], blocks]);
+    gpu.launch("pack_codes", blocks / 8, 256, arena, weights, &pack)?;
+    if rows <= 16 {
+        gpu.launch("matrix_group", 1, 256, arena, weights, &p)?;
+    } else {
+        gpu.launch("group_histogram", hist / 256, 256, arena, weights, &p)?;
+        gpu.launch("group_prefix", 1, 256, arena, weights, &p)?;
+        gpu.launch("group_scatter", jobs.div_ceil(256), 256, arena, weights, &p)?;
+        p[19] = 16;
+    }
+    p[16] = 1;
+    let grid = (p[18] * (n / 64), 128);
+    let out = (p[1], jobs * n);
+    let label = format!("K={k} N={n} rows={rows}");
+    let mut activated = capture(gpu, "matrix_project", grid, buffers, &p, out)?;
+    if rows <= 16 {
+        let ahead = capture(gpu, "amd_expert_ahead", grid, buffers, &p, out)?;
+        exact(&activated, &ahead, &format!("up read-ahead {label}"));
+        let mut down = p;
+        down[8] = 2;
+        down[12] = 0;
+        let reference = capture(gpu, "matrix_project", grid, buffers, &down, out)?;
+        let ahead = capture(gpu, "amd_expert_ahead", grid, buffers, &down, out)?;
+        exact(&reference, &ahead, &format!("down read-ahead {label}"));
+    }
+    // Standalone packing visits every job. Replace inactive NaN sentinels
+    // with zeros for this launch, then restore their expected redzones.
+    let guard = GUARD as usize * 4;
+    let data = &mut activated[guard..guard + (jobs * n * 4) as usize];
+    let active = |id: &u32| (p[10]..p[11]).contains(id);
+    for (id, row) in ids.iter().zip(data.chunks_exact_mut(n as usize * 4)) {
+        if active(id) {
+            assert!(row
+                .chunks_exact(4)
+                .all(|x| f32::from_le_bytes(x.try_into().unwrap()).is_finite()));
+        } else {
+            assert!(row.iter().all(|&b| b == 0xff));
+            row.fill(0);
+        }
+    }
+    gpu.write(arena, p[1] as usize * 4, data)?;
+    pack[..4].copy_from_slice(&[p[1], p[20], p[21], p[22]]);
+    let mut expected = capture(
+        gpu,
+        "pack_codes",
+        (p[22].div_ceil(8), 256),
+        buffers,
+        &pack,
+        (p[20], end - p[20]),
+    )?;
+    let scales = guard + ((p[21] - p[20]) * 4) as usize;
+    assert!(expected[scales - guard..scales].iter().all(|&b| b == 0xff));
+    let scale_bytes = &expected[scales..scales + p[22] as usize * 4];
+    assert!(scale_bytes
+        .chunks_exact(4)
+        .all(|b| f32::from_le_bytes(b.try_into().unwrap()).is_finite()));
+    assert!(
+        scale_bytes.iter().any(|&b| b != 0),
+        "all scales zero {label}"
+    );
+    for (job, id) in ids.iter().enumerate() {
+        if !active(id) {
+            for (base, bytes) in [(guard, n as usize), (scales, n as usize / 8)] {
+                let start = base + job * bytes;
+                expected[start..start + bytes].fill(0xff);
+            }
+        }
+    }
+    // Poison the entire float destination too. The fused entry must
+    // write only the packed codes and scales, including on a two-tile grid.
+    let fused = capture(
+        gpu,
+        "amd_expert_pack",
+        grid,
+        buffers,
+        &p,
+        (p[1], end - p[1]),
+    )?;
+    let offset = ((p[20] - p[1]) * 4) as usize;
+    assert!(fused[..offset].iter().all(|&b| b == 0xff));
+    exact(&expected, &fused[offset..], &format!("expert pack {label}"));
+    if rows >= 32 && n.is_multiple_of(128) {
+        let tiles = jobs / 64 + 512;
+        let groups = tiles * (n / 128);
+        let mut down = p;
+        down[8] = 2;
+        down[12] = 0;
+        let reference = capture(gpu, "matrix_project", grid, buffers, &down, out)?;
+        let mut many = p;
+        many[16] = p[17] - hist;
+        many[18] = tiles;
+        gpu.launch("amd_expert_list", 1, 256, arena, weights, &many)?;
+        let all = (p[1], end - p[1]);
+        let wide = capture(gpu, "amd_expert_many", (groups, 256), buffers, &many, all)?;
+        assert!(wide[..offset].iter().all(|&b| b == 0xff));
+        exact(&expected, &wide[offset..], &format!("expert many {label}"));
+        many[8] = 2;
+        many[12] = 0;
+        many[20..23].fill(0);
+        let wide = capture(gpu, "amd_expert_many", (groups, 256), buffers, &many, out)?;
+        exact(&reference, &wide, &format!("down expert many {label}"));
+    }
+    let codes0 = &fused[offset + guard..offset + guard + 10 * n as usize];
+    let scales0 = &fused[offset + scales..offset + scales + 10 * n as usize / 8];
+    Ok([codes0, scales0].concat())
+}
+
+#[test]
+#[ignore = "requires an idle gfx1201 HIP GPU"]
+fn gfx1201_expert_sum() -> Result<()> {
+    let mut gpu = device()?;
+    let dummy = gpu.alloc(4)?;
+    for width in [768u32, 1536] {
+        // Reserve space for the padded launch on both sides. A missing
+        // row check then changes a sentinel without escaping the arena.
+        let capacity = 68;
+        let products = GUARD;
+        let probs = products + capacity * 10 * width;
+        let dst = probs + capacity * 10 + GUARD;
+        let arena = gpu.alloc(((dst + capacity * width + GUARD) * 4) as usize)?;
+        let first = floats(10 * width, 107, 4.1e-10);
+        let mut previous = Vec::new();
+        for (rows, seed, pad) in [
+            (1u32, 1u32, 0),
+            (4, 7, 0),
+            (4, 37, 3),
+            (16, 41, 1),
+            (65, 13, 3),
+        ] {
+            let mut x = floats(rows * 10 * width, seed, 4.1e-10);
+            x[..first.len()].copy_from_slice(&first);
+            let mut weights = Vec::new();
+            for job in 0..rows * 10 {
+                let offset = if job < 10 { 0 } else { seed };
+                let w = ((job * 19 + offset) % 37 + 1) as f32 / 59.0;
+                weights.extend_from_slice(&w.to_le_bytes());
+            }
+            gpu.write(arena, products as usize * 4, &x)?;
+            gpu.write(arena, probs as usize * 4, &weights)?;
+            let mut p = [0; 32];
+            p[..5].copy_from_slice(&[products, probs, dst, width, rows]);
+            let got = capture(
+                &mut gpu,
+                "expert_sum",
+                (rows + pad, 128),
+                (arena, dummy),
+                &p,
+                (dst, capacity * width),
+            )?;
+            let word = |bytes: &[u8], i: u32| {
+                let at = i as usize * 4;
+                f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+            };
+            let mut expected = vec![0xff; got.len()];
+            for row in 0..rows {
+                for col in 0..width {
+                    let mut v = 0.0f32;
+                    for slot in 0..10 {
+                        let job = row * 10 + slot;
+                        v = word(&weights, job).mul_add(word(&x, job * width + col), v);
+                    }
+                    let at = ((GUARD + row * width + col) * 4) as usize;
+                    expected[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            exact(
+                &expected,
+                &got,
+                &format!("expert sum width={width} rows={rows} pad={pad}"),
+            );
+            let row = &got[GUARD as usize * 4..(GUARD + width) as usize * 4];
+            if previous.is_empty() {
+                previous.extend_from_slice(row);
+            } else {
+                exact(
+                    &previous,
+                    row,
+                    "expert sum first row changed with neighbors",
+                );
+            }
+        }
+    }
+    gpu.finish()
+}
