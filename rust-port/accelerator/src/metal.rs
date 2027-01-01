@@ -1,12 +1,17 @@
 //! Apple Silicon GPU command encoding. The system Objective-C runtime and
 //! Metal framework are the only native interfaces. All Objective-C return
 //! types here are for 64-bit Darwin. No CPU or discrete GPU substitution.
-use super::{Driver, Launch, BYTES, QUEUE, WORDS};
+use super::apple_awake::{mode, Awake, Mode, System, TIMES};
+use super::apple_memory;
+use super::apple_passes::{full, passes};
+use super::apple_queue::{Command, Line};
+use super::{Driver, Launch, BYTES, WORDS};
 use std::{
     collections::BTreeMap,
     ffi::{c_char, c_void, CStr, CString},
     ops::Range,
     ptr::null_mut,
+    sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
 type Id = *mut c_void;
@@ -16,6 +21,16 @@ type ObjcBool = bool;
 #[cfg(not(target_arch = "aarch64"))]
 type ObjcBool = i8;
 
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(object: Id);
+}
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IOPSCopyPowerSourcesInfo() -> Id;
+    // A CFString that the caller does not own, or null.
+    fn IOPSGetProvidingPowerSourceType(info: Id) -> Id;
+}
 #[link(name = "Metal", kind = "framework")]
 extern "C" {
     fn MTLCopyAllDevices() -> Id;
@@ -115,9 +130,239 @@ unsafe fn failure(error: Id, what: &str) -> String {
     format!("{what} failed. {detail}")
 }
 
+/// Whether macOS is at least this version.
+fn at_least(major: isize, minor: isize) -> bool {
+    // SAFETY: the process information object lives as long as the process.
+    unsafe {
+        let info = msg!(objc_getClass(c"NSProcessInfo".as_ptr()),"processInfo";Id);
+        msg!(info,"isOperatingSystemAtLeastVersion:",Version(major,minor,0)=>Version;ObjcBool)
+            != ObjcBool::default()
+    }
+}
+
+/// The buffers of one queue, which Metal keeps ready for the GPU. Without
+/// it, every command buffer names its buffers and macOS may take the memory
+/// back in pauses. It changes no result.
+struct Residency {
+    set: Owned,
+    queue: Owned,
+    /// Added since the last commit.
+    changed: bool,
+}
+// SAFETY: Objective-C objects may be used and released by any thread. The
+// methods of a set are not safe to call at the same time, so a set is only
+// reached through its mutex.
+unsafe impl Send for Residency {}
+impl Residency {
+    /// None before macOS 15, or if Metal refuses. Every GPU that the driver
+    /// accepts is of a family that has residency sets.
+    fn new(raw: Id, queue: &Owned) -> Option<Self> {
+        if !at_least(15, 0) {
+            return None;
+        }
+        // SAFETY: the class and the methods exist since macOS 15.
+        unsafe {
+            let class = objc_getClass(c"MTLResidencySetDescriptor".as_ptr());
+            let descriptor = Owned::take(msg!(class,"new";Id), "residency").ok()?;
+            let mut error = null_mut();
+            let set = msg!(raw,"newResidencySetWithDescriptor:error:",descriptor.0=>Id,&mut error=>*mut Id;Id);
+            if set.is_null() {
+                eprintln!("{}", failure(error, "Metal residency set"));
+                return None;
+            }
+            let set = Owned(set);
+            msg!(queue.0,"addResidencySet:",set.0=>Id;());
+            Some(Self {
+                set,
+                queue: Owned(msg!(queue.0,"retain";Id)),
+                changed: false,
+            })
+        }
+    }
+    fn add(&mut self, buffer: &Buffer) {
+        // SAFETY: both are live objects of one device.
+        unsafe { msg!(self.set.0,"addAllocation:",buffer.raw.0=>Id;()) }
+        self.changed = true;
+    }
+    /// Before a command buffer is sent: make new buffers resident now.
+    fn update(&mut self) {
+        if std::mem::take(&mut self.changed) {
+            // SAFETY: a live set. Changes count from commit on.
+            unsafe { msg!(self.set.0,"commit";()) }
+            self.request();
+        }
+    }
+    fn request(&self) {
+        // SAFETY: a live set.
+        unsafe { msg!(self.set.0,"requestResidency";()) }
+    }
+}
+impl Drop for Residency {
+    fn drop(&mut self) {
+        // SAFETY: both objects are still alive.
+        unsafe {
+            msg!(self.set.0,"endResidency";());
+            msg!(self.queue.0,"removeResidencySet:",self.set.0=>Id;());
+        }
+    }
+}
+
+type Set = Arc<Mutex<Residency>>;
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+const COUNT: &str = "#include <metal_stdlib>
+using namespace metal;
+kernel void moenet_count(device uint *out [[buffer(0)]], uint t [[thread_position_in_grid]]) {
+    uint x = t + out[0];
+    for (uint i = 0; i < 300000u; ++i) x = x * 1664525u + 1013904223u;
+    out[t] = x;
+}
+";
+
+/// What the keep-awake thread uses: its own queue and buffer, and the
+/// residency sets of all open queues.
+struct Pulse {
+    /// Pipeline, queue and buffer of the counting kernel.
+    count: Option<[Owned; 3]>,
+    sets: Arc<Mutex<Vec<Weak<Mutex<Residency>>>>>,
+}
+// SAFETY: these objects are only used by the thread that gets them, and
+// Objective-C objects may be released by any thread.
+unsafe impl Send for Pulse {}
+impl Pulse {
+    fn count(device: &Device) -> Result<[Owned; 3]> {
+        // SAFETY: the device is alive. Storage mode 0 is shared, and the
+        // buffer has room for the 32 words.
+        unsafe {
+            let library = Device::compile(device.raw, COUNT, false)?;
+            let pipeline = device.pipeline(&library, "moenet_count")?.0;
+            let queue = Owned::take(msg!(device.raw,"newCommandQueue";Id), "second queue")?;
+            let word = Owned::take(
+                msg!(device.raw,"newBufferWithLength:options:",128=>usize,0=>usize;Id),
+                "keep-awake buffer",
+            )?;
+            let bytes = require(msg!(word.0,"contents";Id), "buffer contents")?;
+            bytes.cast::<u8>().write_bytes(0, 128);
+            Ok([pipeline, queue, word])
+        }
+    }
+}
+/// A value of NSProcessInfo.
+macro_rules! info {
+    ($name:literal; $ret:ty) => {{
+        let _pool = Pool::new();
+        // SAFETY: the object lives as long as the process, and both methods
+        // exist on every macOS with a GPU that the driver accepts.
+        unsafe {
+            let info = msg!(objc_getClass(c"NSProcessInfo".as_ptr()),"processInfo";Id);
+            msg!(info,$name;$ret)
+        }
+    }};
+}
+impl System for Pulse {
+    type Job = Sent;
+    fn residency(&mut self) {
+        let _pool = Pool::new();
+        let sets: Vec<_> = lock(&self.sets).iter().filter_map(Weak::upgrade).collect();
+        for set in sets {
+            lock(&set).request();
+        }
+    }
+    /// A Mac without a battery never reports this source.
+    fn battery(&mut self) -> bool {
+        let _pool = Pool::new();
+        // SAFETY: the copy is released after its last use. A CFString is an
+        // NSString too.
+        unsafe {
+            let info = IOPSCopyPowerSourcesInfo();
+            if info.is_null() {
+                return false;
+            }
+            let source = IOPSGetProvidingPowerSourceType(info);
+            let battery = !source.is_null() && text(source) == "Battery Power";
+            CFRelease(info);
+            battery
+        }
+    }
+    fn low_power(&mut self) -> bool {
+        info!("isLowPowerModeEnabled"; ObjcBool) != ObjcBool::default()
+    }
+    fn hot(&mut self) -> bool {
+        // NSProcessInfoThermalStateSerious is 2, Critical 3.
+        info!("thermalState"; isize) >= 2
+    }
+    fn start(&mut self) -> Option<Sent> {
+        let [pipeline, queue, word] = self.count.as_ref()?;
+        let _pool = Pool::new().ok()?;
+        // SAFETY: live objects of one device, one group of 32 threads that
+        // each write one word. The command buffer retains what it uses.
+        unsafe {
+            let cmd = require(msg!(queue.0,"commandBuffer";Id), "command buffer").ok()?;
+            let enc = require(msg!(cmd,"computeCommandEncoder";Id), "encoder").ok()?;
+            msg!(enc,"setComputePipelineState:",pipeline.0=>Id;());
+            msg!(enc,"setBuffer:offset:atIndex:",word.0=>Id,0=>usize,0=>usize;());
+            msg!(enc,"dispatchThreadgroups:threadsPerThreadgroup:",Size(1,1,1)=>Size,Size(32,1,1)=>Size;());
+            msg!(enc,"endEncoding";());
+            let sent = Sent(Owned(msg!(cmd,"retain";Id)));
+            msg!(cmd,"commit";());
+            Some(sent)
+        }
+    }
+    fn wait(&mut self, job: Sent) -> bool {
+        let _pool = Pool::new();
+        job.wait();
+        matches!(job.outcome(), Some(Ok(())))
+    }
+    fn say(&mut self, state: &str) {
+        eprintln!("MOENET_GPU_KEEP_AWAKE {state}");
+    }
+}
+
+/// One thread for all queues of a GPU: a second queue's batch is no pause.
+struct Keeper {
+    awake: Awake,
+    sets: Arc<Mutex<Vec<Weak<Mutex<Residency>>>>>,
+}
+static KEEPERS: Mutex<BTreeMap<usize, Weak<Keeper>>> = Mutex::new(BTreeMap::new());
+impl Keeper {
+    fn of(device: &Device, mode: Mode, set: Option<&Set>) -> Result<Arc<Self>> {
+        let mut all = lock(&KEEPERS);
+        let keeper = match all.get(&device.index).and_then(Weak::upgrade) {
+            Some(keeper) => keeper,
+            None => {
+                let count = match mode {
+                    Mode::Never => None,
+                    _ => Pulse::count(device)
+                        .inspect_err(|e| eprintln!("MOENET_GPU_KEEP_AWAKE off, {e}"))
+                        .ok(),
+                };
+                let mode = if count.is_some() { mode } else { Mode::Never };
+                let sets = Arc::new(Mutex::new(Vec::new()));
+                let pulse = Pulse {
+                    count,
+                    sets: Arc::clone(&sets),
+                };
+                let awake = Awake::start(pulse, mode, TIMES)?;
+                let keeper = Arc::new(Self { awake, sets });
+                all.insert(device.index, Arc::downgrade(&keeper));
+                keeper
+            }
+        };
+        if let Some(set) = set {
+            let mut sets = lock(&keeper.sets);
+            sets.retain(|s| s.strong_count() > 0);
+            sets.push(Arc::downgrade(set));
+        }
+        Ok(keeper)
+    }
+}
+
 struct Device {
     _devices: Owned,
     raw: Id,
+    index: usize,
     queue: Owned,
     library: Owned,
     apple10: bool,
@@ -156,6 +401,7 @@ impl Device {
             Ok(Self {
                 _devices: devices,
                 raw,
+                index,
                 queue,
                 library,
                 apple10,
@@ -178,10 +424,7 @@ impl Device {
             // functions on systems with the newer mathMode properties.
             msg!(options.0,"setFastMathEnabled:",ObjcBool::default()=>ObjcBool;());
             if metal4 {
-                let info = msg!(objc_getClass(c"NSProcessInfo".as_ptr()),"processInfo";Id);
-                if msg!(info,"isOperatingSystemAtLeastVersion:",Version(26,4,0)=>Version;ObjcBool)
-                    == ObjcBool::default()
-                {
+                if !at_least(26, 4) {
                     return Err("Apple10 INT8 tensor operations require macOS 26.4".into());
                 }
                 msg!(options.0,"setLanguageVersion:",4usize<<16=>usize;());
@@ -254,14 +497,19 @@ impl Device {
         Ok((info, pipeline))
     }
 
-    fn admit(&self, bytes: usize) -> Result<()> {
+    /// Bytes that this process has allocated on the GPU, and Metal's limit.
+    fn taken(&self) -> (usize, usize) {
         // SAFETY: NSUInteger and uint64_t use the same ABI on Apple Silicon.
-        let (used, cap) = unsafe {
+        unsafe {
             (
                 msg!(self.raw,"currentAllocatedSize";usize),
                 msg!(self.raw,"recommendedMaxWorkingSetSize";usize),
             )
-        };
+        }
+    }
+
+    fn admit(&self, bytes: usize) -> Result<()> {
+        let (used, cap) = self.taken();
         if bytes > self.limit || bytes.saturating_add(2 * FENCE) > cap.saturating_sub(used) {
             return Err(
                 "Metal allocation exceeds the buffer limit or recommended working set".into(),
@@ -276,6 +524,8 @@ struct Buffer {
     raw: Owned,
     bytes: usize,
     ptr: *mut u8,
+    /// Another queue reads it too, so nobody may change it.
+    lent: bool,
 }
 impl Buffer {
     fn new(d: &Device, bytes: usize) -> Result<Self> {
@@ -291,13 +541,44 @@ impl Buffer {
             ptr.write_bytes(CANARY, FENCE);
             ptr.add(FENCE).write_bytes(0, bytes);
             ptr.add(bytes + FENCE).write_bytes(CANARY, FENCE);
-            Ok(Self { raw, bytes, ptr })
+            Ok(Self {
+                raw,
+                bytes,
+                ptr,
+                lent: false,
+            })
         }
     }
-    fn data(&mut self) -> &mut [u8] {
-        // SAFETY: Buffer::new initializes the allocation. This borrow
-        // cannot outlive it, and CPU access happens only between commands.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(FENCE), self.bytes) }
+    /// The same memory for a second queue. The last owner frees it.
+    fn lend(&mut self) -> Self {
+        self.lent = true;
+        // SAFETY: retaining a live buffer returns it with one more owner.
+        let raw = Owned(unsafe { msg!(self.raw.0,"retain";Id) });
+        Self { raw, ..*self }
+    }
+    /// `Device` has checked that the region lies inside the allocation.
+    fn at(&self, region: Range<usize>) -> *mut u8 {
+        assert!(region.start <= region.end && region.end <= self.bytes);
+        // SAFETY: the sum stays inside the allocation.
+        unsafe { self.ptr.add(FENCE + region.start) }
+    }
+    fn put(&mut self, region: Range<usize>, data: &[u8]) -> Result<()> {
+        if self.lent {
+            return Err("lent weights cannot change".into());
+        }
+        let to = self.at(region);
+        // SAFETY: the checked region is as long as the data, and the caller
+        // makes sure that the GPU does not use it. Other parts of the buffer
+        // may be in use, so there is no reference to the region.
+        unsafe { to.copy_from_nonoverlapping(data.as_ptr(), data.len()) };
+        Ok(())
+    }
+    fn get(&self, region: Range<usize>, dst: &mut [u8]) {
+        // SAFETY: as above. Buffer::new has initialized every byte.
+        unsafe {
+            self.at(region)
+                .copy_to_nonoverlapping(dst.as_mut_ptr(), dst.len())
+        }
     }
     fn check(&self) -> Result<()> {
         for at in [0, FENCE + self.bytes] {
@@ -311,6 +592,32 @@ impl Buffer {
     }
 }
 
+/// A committed command buffer. The queue retains what it uses until it ends.
+struct Sent(Owned);
+impl Command for Sent {
+    fn outcome(&self) -> Option<Result<()>> {
+        // SAFETY: a live command buffer. Every caller holds a pool for the
+        // error text. 4 is Completed, 5 is Error.
+        unsafe {
+            let error = match msg!(self.0 .0,"status";usize) {
+                4 | 5 => msg!(self.0 .0,"error";Id),
+                _ => return None,
+            };
+            let good = msg!(self.0 .0,"status";usize) == 4 && error.is_null();
+            Some(if good {
+                Ok(())
+            } else {
+                Err(failure(error, "Metal command"))
+            })
+        }
+    }
+    fn wait(&self) {
+        // SAFETY: the buffer was committed, so this returns when it has
+        // completed or failed. The system ends buffers that run too long.
+        unsafe { msg!(self.0 .0,"waitUntilCompleted";()) }
+    }
+}
+
 struct Dispatch {
     entry: usize,
     arena: usize,
@@ -318,28 +625,54 @@ struct Dispatch {
     groups: usize,
     threads: usize,
     params: [u32; WORDS],
+    beside: bool,
 }
 
 pub(super) struct Host {
+    residency: Option<Set>,
+    /// From the first launch on.
+    keeper: Option<Arc<Keeper>>,
+    mode: Mode,
+    /// Whether the keeper knows that this queue has work.
+    busy: bool,
     device: Device,
     matrix: Option<Matrix>,
     index: BTreeMap<String, usize>,
     entries: Vec<(Owned, usize)>,
     buffers: Vec<Buffer>,
+    /// Launches that are not sent yet, and the buffers that are.
     pending: Vec<Dispatch>,
+    line: Line<Sent>,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // The GPU may still write to the shared memory of our buffers.
+        let _pool = Pool::new();
+        self.pending.clear();
+        self.line.drain();
+        self.rest();
+    }
 }
 
 impl Host {
     pub(super) fn open(index: usize, source: &[u8]) -> Result<Self> {
         let _pool = Pool::new()?;
         let source = std::str::from_utf8(source).map_err(|_| "invalid MSL text")?;
+        let mode = mode(std::env::var_os("MOENET_GPU_KEEP_AWAKE").as_deref())?;
+        let device = Device::open(index, source)?;
         let mut host = Self {
-            device: Device::open(index, source)?,
+            residency: Residency::new(device.raw, &device.queue).map(|r| Arc::new(Mutex::new(r))),
+            keeper: None,
+            mode,
+            busy: false,
+            device,
             matrix: None,
             index: BTreeMap::new(),
             entries: vec![],
             buffers: vec![],
-            pending: Vec::with_capacity(QUEUE),
+            pending: Vec::new(),
+            line: Line::new(),
         };
         match host.device.matrix_pipeline(source) {
             Ok((info, pipeline)) => {
@@ -367,35 +700,15 @@ impl Host {
         self.index.insert(name.to_string(), i);
         Ok(i)
     }
-}
 
-impl Driver for Host {
-    fn name(&self) -> &str {
-        &self.device.name
+    fn add(&mut self, buffer: Buffer) {
+        if let Some(residency) = &self.residency {
+            lock(residency).add(&buffer);
+        }
+        self.buffers.push(buffer);
     }
-    fn matrix_info(&self) -> Option<Matrix> {
-        self.matrix
-    }
-    fn max_allocation(&self) -> usize {
-        self.device.limit
-    }
-    fn allocate(&mut self, bytes: usize, _clear: bool) -> Result<()> {
-        let _pool = Pool::new()?;
-        self.device.admit(bytes)?;
-        self.buffers.push(Buffer::new(&self.device, bytes)?);
-        Ok(())
-    }
-    fn write(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
-        self.finish()?;
-        self.buffers[id].data()[region].copy_from_slice(data);
-        Ok(())
-    }
-    fn read(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()> {
-        self.finish()?;
-        dst.copy_from_slice(&self.buffers[id].data()[region]);
-        Ok(())
-    }
-    fn enqueue(&mut self, call: Launch<'_>) -> Result<()> {
+
+    fn record(&mut self, call: Launch<'_>, beside: bool) -> Result<()> {
         if call.name == MATRIX_PROJECT {
             let (_, columns, threads) = self.matrix.ok_or("Metal matrix unavailable")?;
             if call.threads != threads
@@ -403,9 +716,6 @@ impl Driver for Host {
             {
                 return Err("invalid native Metal matrix geometry".into());
             }
-        }
-        if self.pending.len() == QUEUE {
-            self.finish()?
         }
         let i = self.entry(call.name)?;
         let threads = call.threads as usize;
@@ -416,6 +726,10 @@ impl Driver for Host {
                 call.name
             ));
         }
+        if full(self.pending.len(), beside) {
+            self.submit()?;
+        }
+        self.work()?;
         self.pending.push(Dispatch {
             entry: i,
             arena: call.arena,
@@ -423,26 +737,85 @@ impl Driver for Host {
             threads,
             groups: call.groups as usize,
             params: *call.params,
+            beside,
         });
         Ok(())
     }
-    fn finish(&mut self) -> Result<()> {
+
+    /// The pause is over.
+    fn work(&mut self) -> Result<()> {
+        if !self.busy {
+            if self.keeper.is_none() {
+                let _pool = Pool::new()?;
+                let set = self.residency.as_ref();
+                self.keeper = Some(Keeper::of(&self.device, self.mode, set)?);
+            }
+            if let Some(keeper) = &self.keeper {
+                keeper.awake.begin();
+            }
+            self.busy = true;
+        }
+        Ok(())
+    }
+    /// After a wait: a pause begins if nothing is left to do.
+    fn rest(&mut self) {
+        if self.busy && self.line.empty() && self.pending.is_empty() {
+            if let Some(keeper) = &self.keeper {
+                keeper.awake.end();
+            }
+            self.busy = false;
+        }
+    }
+
+    /// Send the recorded launches without waiting for them.
+    fn submit(&mut self) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
         let _pool = Pool::new()?;
-        // SAFETY: all referenced buffers, pipeline states and 128-byte
-        // argument records stay live through completion. One serial encoder
-        // preserves data dependencies, including writes within the arena.
-        // No command is left running when control returns to Rust.
+        self.line.room()?;
+        if let Some(residency) = &self.residency {
+            lock(residency).update();
+        }
+        // SAFETY: the host keeps all referenced buffers and pipeline states
+        // until `line` has seen this command buffer end. A serial encoder runs
+        // its launches in order, and a concurrent one only holds launches
+        // that do not depend on each other. Between encoders, also of
+        // different command buffers of one queue, Metal keeps the order of
+        // accesses to these tracked buffers, which are all bound directly.
         unsafe {
             let cmd = require(
                 msg!(self.device.queue.0,"commandBuffer";Id),
                 "command buffer",
             )?;
-            let enc = require(msg!(cmd,"computeCommandEncoder";Id), "compute encoder")?;
-            let mut previous = None;
-            for item in &self.pending {
+            let beside: Vec<_> = self.pending.iter().map(|d| d.beside).collect();
+            for pass in passes(&beside) {
+                // 0 is Serial, 1 is Concurrent.
+                let kind = usize::from(pass.concurrent);
+                let enc = require(
+                    msg!(cmd,"computeCommandEncoderWithDispatchType:",kind=>usize;Id),
+                    "compute encoder",
+                )?;
+                self.encode(enc, &self.pending[pass.launches]);
+                msg!(enc,"endEncoding";());
+            }
+            // The pool would release the buffer, and the line outlives it.
+            let sent = Sent(Owned(msg!(cmd,"retain";Id)));
+            msg!(cmd,"commit";());
+            self.line.push(sent);
+        }
+        self.pending.clear();
+        Ok(())
+    }
+
+    /// # Safety
+    /// `enc` is an open compute encoder of this queue in a live pool.
+    unsafe fn encode(&self, enc: Id, launches: &[Dispatch]) {
+        let mut previous = None;
+        for item in launches {
+            // SAFETY: the objects belong to this device, and setBytes copies
+            // the 128-byte record.
+            unsafe {
                 if previous != Some(item.entry) {
                     let pipeline = self.entries[item.entry].0 .0;
                     msg!(enc,"setComputePipelineState:",pipeline=>Id;());
@@ -455,18 +828,123 @@ impl Driver for Host {
                 msg!(enc,"setBytes:length:atIndex:",item.params.as_ptr()=>*const u32,BYTES=>usize,2=>usize;());
                 msg!(enc,"dispatchThreadgroups:threadsPerThreadgroup:",Size(item.groups,1,1)=>Size,Size(item.threads,1,1)=>Size;());
             }
-            msg!(enc,"endEncoding";());
-            msg!(cmd,"commit";());
-            msg!(cmd,"waitUntilCompleted";());
-            let error = msg!(cmd,"error";Id);
-            if msg!(cmd,"status";usize) != 4 || !error.is_null() {
-                return Err(failure(error, "Metal command"));
-            }
         }
-        self.pending.clear();
-        for b in &self.buffers {
-            b.check()?
-        }
+    }
+
+    /// Only while the GPU has nothing to do.
+    fn guards(&self) -> Result<()> {
+        self.buffers.iter().try_for_each(Buffer::check)
+    }
+}
+
+impl Driver for Host {
+    fn name(&self) -> &str {
+        &self.device.name
+    }
+    fn matrix_info(&self) -> Option<Matrix> {
+        self.matrix
+    }
+    /// Apple GPUs have no PCI address. A Mac with Apple Silicon has one GPU,
+    /// so a fixed name binds a plan to it, also after a restart. registryID
+    /// is only promised to be the same for all processes.
+    fn pci(&self) -> Option<String> {
+        (self.device.index == 0).then(|| "metal:0".into())
+    }
+    fn free_bytes(&self) -> Option<u64> {
+        let (available, total) = apple_memory::system()?;
+        let (allocated, recommended) = self.device.taken();
+        Some(apple_memory::budget(
+            recommended as u64,
+            allocated as u64,
+            available,
+            total,
+        ))
+    }
+    fn max_allocation(&self) -> usize {
+        self.device.limit
+    }
+    fn allocate(&mut self, bytes: usize, _clear: bool) -> Result<()> {
+        let _pool = Pool::new()?;
+        self.device.admit(bytes)?;
+        let buffer = Buffer::new(&self.device, bytes)?;
+        self.add(buffer);
         Ok(())
+    }
+    fn write(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
+        self.finish()?;
+        self.buffers[id].put(region, data)
+    }
+    fn read(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()> {
+        self.finish()?;
+        self.buffers[id].get(region, dst);
+        Ok(())
+    }
+    /// All memory is shared here, so this is a buffer like any other.
+    fn host_buffer(&mut self, bytes: usize) -> Result<bool> {
+        self.allocate(bytes, true).map(|()| true)
+    }
+    fn lend(&mut self, id: usize, other: &mut dyn Driver) -> Result<bool> {
+        let Some(other) = (other as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return Ok(false);
+        };
+        // A queue only accepts resources of the device object that made it.
+        if self.device.raw != other.device.raw {
+            return Ok(false);
+        }
+        self.finish()?;
+        other.add(self.buffers[id].lend());
+        Ok(true)
+    }
+    fn transfers_beside(&self) -> bool {
+        true
+    }
+    fn mark(&mut self) -> Result<u64> {
+        // The GPU's writes are only promised to be visible to the processor
+        // when their command buffer has completed.
+        self.submit()?;
+        self.line.mark()
+    }
+    fn reach(&mut self, mark: u64) -> Result<()> {
+        let _pool = Pool::new()?;
+        let reached = self.line.reach(mark);
+        self.rest();
+        reached
+    }
+    /// Both sides use the same memory. The caller has reached a mark behind
+    /// the region's last use, and launches from here on are sent later.
+    fn write_beside(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
+        self.buffers[id].put(region, data)
+    }
+    fn read_beside(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()> {
+        self.buffers[id].get(region, dst);
+        Ok(())
+    }
+    fn enqueue(&mut self, call: Launch<'_>) -> Result<()> {
+        self.record(call, false)
+    }
+    fn enqueue_beside(&mut self, call: Launch<'_>) -> Result<()> {
+        self.record(call, true)
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.submit()
+    }
+    fn finish(&mut self) -> Result<()> {
+        self.submit()?;
+        let _pool = Pool::new()?;
+        let finished = self.line.finish();
+        self.rest();
+        finished?;
+        self.guards()
+    }
+    fn idle(&mut self) -> Result<bool> {
+        self.submit()?;
+        let _pool = Pool::new()?;
+        let idle = self.line.idle();
+        self.rest();
+        let idle = idle?;
+        if idle {
+            self.guards()?;
+        }
+        Ok(idle)
     }
 }
