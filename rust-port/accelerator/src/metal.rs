@@ -1,7 +1,8 @@
 //! Apple Silicon GPU command encoding. The system Objective-C runtime and
 //! Metal framework are the only native interfaces. All Objective-C return
 //! types here are for 64-bit Darwin. No CPU or discrete GPU substitution.
-use super::{Driver, Launch, BYTES, QUEUE, WORDS};
+use super::apple_queue::{Command, Line};
+use super::{Driver, Launch, BYTES, WORDS};
 use std::{
     collections::BTreeMap,
     ffi::{c_char, c_void, CStr, CString},
@@ -270,6 +271,9 @@ impl Device {
         Ok(())
     }
 }
+/// Launches in one command buffer. The GPU starts on the first buffer while
+/// the rest of the graph is still being built.
+const LAUNCHES: usize = 64;
 const FENCE: usize = 256;
 const CANARY: u8 = 0xa5;
 struct Buffer {
@@ -311,6 +315,32 @@ impl Buffer {
     }
 }
 
+/// A committed command buffer. The queue retains what it uses until it ends.
+struct Sent(Owned);
+impl Command for Sent {
+    fn outcome(&self) -> Option<Result<()>> {
+        // SAFETY: a live command buffer. Every caller holds a pool for the
+        // error text. 4 is Completed, 5 is Error.
+        unsafe {
+            let error = match msg!(self.0 .0,"status";usize) {
+                4 | 5 => msg!(self.0 .0,"error";Id),
+                _ => return None,
+            };
+            let good = msg!(self.0 .0,"status";usize) == 4 && error.is_null();
+            Some(if good {
+                Ok(())
+            } else {
+                Err(failure(error, "Metal command"))
+            })
+        }
+    }
+    fn wait(&self) {
+        // SAFETY: the buffer was committed, so this returns when it has
+        // completed or failed. The system ends buffers that run too long.
+        unsafe { msg!(self.0 .0,"waitUntilCompleted";()) }
+    }
+}
+
 struct Dispatch {
     entry: usize,
     arena: usize,
@@ -326,7 +356,17 @@ pub(super) struct Host {
     index: BTreeMap<String, usize>,
     entries: Vec<(Owned, usize)>,
     buffers: Vec<Buffer>,
+    /// Launches that are not sent yet, and the buffers that are.
     pending: Vec<Dispatch>,
+    line: Line<Sent>,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // The GPU may still write to the shared memory of our buffers.
+        let _pool = Pool::new();
+        self.line.drain();
+    }
 }
 
 impl Host {
@@ -339,7 +379,8 @@ impl Host {
             index: BTreeMap::new(),
             entries: vec![],
             buffers: vec![],
-            pending: Vec::with_capacity(QUEUE),
+            pending: Vec::with_capacity(LAUNCHES),
+            line: Line::new(),
         };
         match host.device.matrix_pipeline(source) {
             Ok((info, pipeline)) => {
@@ -366,6 +407,53 @@ impl Host {
             .push(self.device.pipeline(&self.device.library, name)?);
         self.index.insert(name.to_string(), i);
         Ok(i)
+    }
+
+    /// Send the recorded launches without waiting for them.
+    fn submit(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let _pool = Pool::new()?;
+        self.line.room()?;
+        // SAFETY: the host keeps all referenced buffers and pipeline states
+        // until `line` has seen this command buffer end, and setBytes copies
+        // the 128-byte records. A serial encoder runs its launches in order.
+        // Across command buffers of one queue, Metal keeps the order of
+        // accesses to these tracked buffers, which are all bound directly.
+        unsafe {
+            let cmd = require(
+                msg!(self.device.queue.0,"commandBuffer";Id),
+                "command buffer",
+            )?;
+            let enc = require(msg!(cmd,"computeCommandEncoder";Id), "compute encoder")?;
+            let mut previous = None;
+            for item in &self.pending {
+                if previous != Some(item.entry) {
+                    let pipeline = self.entries[item.entry].0 .0;
+                    msg!(enc,"setComputePipelineState:",pipeline=>Id;());
+                    previous = Some(item.entry);
+                }
+                for (i, id) in [item.arena, item.weights].into_iter().enumerate() {
+                    let buf = self.buffers[id].raw.0;
+                    msg!(enc,"setBuffer:offset:atIndex:",buf=>Id,FENCE=>usize,i=>usize;());
+                }
+                msg!(enc,"setBytes:length:atIndex:",item.params.as_ptr()=>*const u32,BYTES=>usize,2=>usize;());
+                msg!(enc,"dispatchThreadgroups:threadsPerThreadgroup:",Size(item.groups,1,1)=>Size,Size(item.threads,1,1)=>Size;());
+            }
+            msg!(enc,"endEncoding";());
+            // The pool would release the buffer, and the line outlives it.
+            let sent = Sent(Owned(msg!(cmd,"retain";Id)));
+            msg!(cmd,"commit";());
+            self.line.push(sent);
+        }
+        self.pending.clear();
+        Ok(())
+    }
+
+    /// Only while the GPU has nothing to do.
+    fn guards(&self) -> Result<()> {
+        self.buffers.iter().try_for_each(Buffer::check)
     }
 }
 
@@ -404,9 +492,6 @@ impl Driver for Host {
                 return Err("invalid native Metal matrix geometry".into());
             }
         }
-        if self.pending.len() == QUEUE {
-            self.finish()?
-        }
         let i = self.entry(call.name)?;
         let threads = call.threads as usize;
         let limit = self.entries[i].1;
@@ -424,49 +509,27 @@ impl Driver for Host {
             groups: call.groups as usize,
             params: *call.params,
         });
+        if self.pending.len() == LAUNCHES {
+            self.submit()?;
+        }
         Ok(())
     }
+    fn flush(&mut self) -> Result<()> {
+        self.submit()
+    }
     fn finish(&mut self) -> Result<()> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
+        self.submit()?;
         let _pool = Pool::new()?;
-        // SAFETY: all referenced buffers, pipeline states and 128-byte
-        // argument records stay live through completion. One serial encoder
-        // preserves data dependencies, including writes within the arena.
-        // No command is left running when control returns to Rust.
-        unsafe {
-            let cmd = require(
-                msg!(self.device.queue.0,"commandBuffer";Id),
-                "command buffer",
-            )?;
-            let enc = require(msg!(cmd,"computeCommandEncoder";Id), "compute encoder")?;
-            let mut previous = None;
-            for item in &self.pending {
-                if previous != Some(item.entry) {
-                    let pipeline = self.entries[item.entry].0 .0;
-                    msg!(enc,"setComputePipelineState:",pipeline=>Id;());
-                    previous = Some(item.entry);
-                }
-                for (i, id) in [item.arena, item.weights].into_iter().enumerate() {
-                    let buf = self.buffers[id].raw.0;
-                    msg!(enc,"setBuffer:offset:atIndex:",buf=>Id,FENCE=>usize,i=>usize;());
-                }
-                msg!(enc,"setBytes:length:atIndex:",item.params.as_ptr()=>*const u32,BYTES=>usize,2=>usize;());
-                msg!(enc,"dispatchThreadgroups:threadsPerThreadgroup:",Size(item.groups,1,1)=>Size,Size(item.threads,1,1)=>Size;());
-            }
-            msg!(enc,"endEncoding";());
-            msg!(cmd,"commit";());
-            msg!(cmd,"waitUntilCompleted";());
-            let error = msg!(cmd,"error";Id);
-            if msg!(cmd,"status";usize) != 4 || !error.is_null() {
-                return Err(failure(error, "Metal command"));
-            }
+        self.line.finish()?;
+        self.guards()
+    }
+    fn idle(&mut self) -> Result<bool> {
+        self.submit()?;
+        let _pool = Pool::new()?;
+        let idle = self.line.idle()?;
+        if idle {
+            self.guards()?;
         }
-        self.pending.clear();
-        for b in &self.buffers {
-            b.check()?
-        }
-        Ok(())
+        Ok(idle)
     }
 }
