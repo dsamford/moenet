@@ -52,6 +52,14 @@ A failed command buffer ends the session with Metal's reason. The driver first w
 
 The rules for batches, marks, memory and pauses are in `src/apple_*.rs`, and their tests run on every system. The driver has not run on a Mac yet.
 
+`tests/apple_driver.rs` compares random mixes of launches, pairs, marks and transfers with a model of memory. On Linux it runs with the emulated Metal in [tests/apple](../tests/apple), and `tests/apple/driver.sh` repeats it with every setting. On a Mac, run in this folder:
+
+- `cargo test --release --test apple_driver`: the same comparison on the real GPU. It includes two queues that share a buffer, and transfers next to memory that the GPU writes.
+- `cargo test --release --test apple_driver -- --ignored --nocapture measure_pairs`: whether `launch_beside` saves time.
+- `cargo test --release --test apple_driver -- --ignored --nocapture measure_calls`: the cost of `free_bytes`, and of small and large command buffers.
+- `cargo test --release --test apple_driver -- --ignored --nocapture measure_pauses`, once as it is and once with `MOENET_GPU_KEEP_AWAKE=0`: what the small kernel saves after a pause. Run `sudo powermetrics --samplers gpu_power` beside it for the power.
+- `cargo test --release --test apple_driver -- --ignored --nocapture runs_too_long`: whether macOS ends a launch that runs for minutes. The screen may stand still.
+
 ## Direct peer copies
 
 `try_peer_copy` accepts byte offsets in initialized buffers. It returns `Ok(false)` for unsupported pairs before submitting a payload copy. A failed submission invalidates both queues. Call `flush` to submit queued work without waiting, and `finish` when the host requires completion.
