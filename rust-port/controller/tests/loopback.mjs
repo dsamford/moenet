@@ -56,6 +56,7 @@ const freePort = async () => {
   await new Promise(r => s.close(r));
   return port;
 };
+const tool = run;
 async function serve(state, port = 0, enrol = '60') {
   port ||= await freePort();
   const s = start('serve', '--state', state, '--listen', host + ':' + port);
@@ -360,12 +361,21 @@ const cases = {
       assert.equal(await t.next(), null);
     }
     // The same proof for notes. Another module, and no proof.
-    for (const bad of ['proof', 'module', 'length']) {
+    const part = {first: 3, end: 4, product: 'x', tested: {verdict: 'passed', kernels: 'matrix'}, kernels: 'matrix', attention: null, started_s: 1, ended_s: 2, reason: 'done', links: 1, sent_bytes: 1,
+      received_bytes: 1, load_us: null, device_bytes: null, peak_bytes: null, frames: null, rows: null, gpu_us: null};
+    const reports = {
+      'a path': {part: {session: '0'.repeat(32), part: {...part, file: '/etc/passwd'}}},
+      'a line in a name': {part: {session: '0'.repeat(32), part: {...part, product: 'x\nmoenet_approved,1'}}},
+      'a large number': {part: {session: '0'.repeat(32), part: {...part, sent_bytes: 2 ** 53}}},
+      'a report': {report: {sha256: '0'.repeat(64), report: {}}},
+    };
+    for (const bad of ['proof', 'module', 'length', ...Object.keys(reports)]) {
       const t = await open();
       t.send({proof: bad === 'proof' ? '00'.repeat(32) : loginProof(t, m), purpose: 'notes'});
       const welcome = await t.next();
       assert.equal(welcome.accepted, bad !== 'proof', bad);
       if (bad === 'module') t.send({module: 'nothing', body: null});
+      if (reports[bad]) t.send({module: 'report', body: reports[bad]});
       if (bad === 'length') t.c.write(Buffer.from([0, 1, 0, 1]));
       await t.closed();
     }
@@ -596,7 +606,7 @@ const cases = {
       const file = folder('offer') + '.json';
       writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
         device: {backend: 'hip', index, product: 'Test card', pci: cards.cards[index].pci, budget_mib: 24_000, paths: ['auto', 'direct']},
-        capacity: 65536, available_mib: 4096, ...change}));
+        capacity: 65536, available_mib: 4096, skip_selftest: true, ...change}));
       return ['--offer', file];
     };
     const states = [folder('worker'), folder('worker'), folder('worker')], ids = [];
@@ -604,6 +614,10 @@ const cases = {
     // One link is local and the other one isn't, so their formats differ.
     await start('links', '--state', states[0], '--local', 'all').done;
     await start('links', '--state', states[1], '--internet', 'all').done;
+    // Without the owner's word, a card that can't be tested isn't used.
+    const untested = work(states[2], {args: allow(2, {skip_selftest: false})});
+    const failed = await untested.done;
+    assert.ok(failed.code && /this card failed its self-test/.test(failed.log), failed.log);
     const running = states.slice(0, 2).map((w, i) => work(w, {args: allow(i)}));
     // The third one has another model.
     running.push(work(states[2], {args: allow(2, {model: {file: model, sha256: '1'.repeat(64)}})}));
@@ -612,10 +626,26 @@ const cases = {
     const plan = ({device = {}, ...change} = {}) => {
       const file = folder('session') + '.json';
       writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha},
-        layer_ms: {prompt: 0.8, answer: 0.6}, network: 'wan', timeout_ms: 15_000, required: ids.slice(0, 2),
+        layer_ms: {prompt: 0.8, answer: 0.6}, network: 'wan', timeout_ms: 15_000, skip_selftest: true, required: ids.slice(0, 2),
         serve: {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}],
           stages: [{first: 0, end: 40, device: {budget_mib: 22_000, ...device}}]}, listen: '127.0.0.1:1'}, ...change}));
       return start('session', '--state', s.state, '--plan', file);
+    };
+    // The same bytes everywhere, and nothing private in them.
+    const report = async (one, ...sites) => {
+      const session = await one.line('moenet_reported,', 15_000);
+      const file = state => own(state, 'reports', 'report-' + session + '.json');
+      for (const w of sites) await until(() => existsSync(file(w)), 'no report for a worker');
+      const text = readFileSync(file(s.state), 'utf8');
+      for (const w of sites) assert.equal(readFileSync(file(w), 'utf8'), text);
+      for (const secret of [...ids, ...cards.cards.map(c => c.pci), host, root, 'gpu-', target]) assert.ok(!text.includes(secret), secret);
+      const all = JSON.parse(text);
+      for (const site of [all.coordinator, ...all.workers.map(w => w.part).filter(Boolean)]) {
+        assert.deepEqual(site.tested, {verdict: 'skipped', kernels: null});
+        assert.equal(site.kernels, 'matrix');
+        assert.equal(site.attention, 'exact');
+      }
+      return all;
     };
     const events = () => existsSync(join(root, 'events')) ? readFileSync(join(root, 'events'), 'utf8').trim().split('\n').map(JSON.parse) : [];
     let run = plan();
@@ -641,11 +671,24 @@ const cases = {
     let r = await run.done;
     assert.equal(r.code, 0, r.log);
     await until(() => events().filter(e => e.end).length === 2, 'orderly end');
+    // 24 batches of three answers. Two chats: tiles of 512 and 16 rows each, then three short answers.
+    const frames = 24 + 2 * 33 + 3, rows = 192 + 2 * 528 + 3 * 4;
     for (const {end} of events().filter(e => e.end)) {
-      // 24 batches of three answers. Two chats: tiles of 512 and 16 rows each, then three short answers.
-      assert.deepEqual([end.batches, end.resets, end.tiles], [24 + 2 * 33 + 3, 5, 4]);
+      assert.deepEqual([end.batches, end.resets, end.tiles], [frames, 5, 4]);
       assert.deepEqual(end.controls, {1: 4, 2: 5, 3: 3, 4: 2, 5: 5, 6: 3, 7: 2});
     }
+    let all = await report(run, states[0], states[1]);
+    const totals = {answers: 3, failed: 0, prompt: 112, reused: 0, output: 24, prompt_ms: 30, output_ms: 60, rounds: 12, guesses: 24, accepted: 7};
+    assert.deepEqual([all.coordinator.reason, all.coordinator.totals], ['stopped', totals]);
+    for (const [i, {part}] of all.workers.entries()) {
+      const r = all.coordinator.ranges[i];
+      assert.deepEqual([part.first, part.end, part.reason, part.links, part.frames, part.rows, part.load_us], [r.first, r.end, 'done', 1, frames, rows, 5000]);
+      assert.deepEqual([r.links, r.lost, r.stream.frames], [1, 0, frames]);
+      // Everything of the stream, and a little more for its frames.
+      const bytes = rows * 3 * 4 * 3072 + frames * 16;
+      for (const n of [part.sent_bytes, part.received_bytes]) assert.ok(n > bytes && n < bytes + 5000, n + ' of ' + bytes);
+    }
+    for (const state of [s.state, states[0]]) assert.match(await tool('report', '--state', state), /^Session [0-9a-f]{32}: stopped[^]*Prompt 112 tokens[^]*Worker 2: /);
 
     // The faster attention needs the yes of every machine, 32-bit values and
     // a Q8_0 file. Otherwise all of them use the usual one.
@@ -729,6 +772,11 @@ const cases = {
     assert.equal(run.log.filter(l => l.startsWith('moenet_serving,')).length, 1);
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
+    // One session over two connections, and over two processes of one worker.
+    all = await report(run, states[0], states[1]);
+    assert.equal(all.coordinator.totals.answers, 6);
+    assert.deepEqual(all.workers.map(w => [w.part.reason, w.part.links]), [['done', 2], ['done', 2]]);
+    assert.deepEqual(all.coordinator.ranges.map(r => r.lost).sort(), [0, 1]);
 
     // The other one stays away. A third worker takes its layers.
     for (const id of ids.slice(0, 2)) await ready(s, id);
@@ -785,6 +833,18 @@ const cases = {
     assert.deepEqual(run.log.filter(l => l.startsWith('moenet_range,')).slice(-2).map(l => l.split(',')[1]).sort(), ids.slice(0, 2).sort());
     run.kill('SIGTERM');
     assert.equal((await run.done).code, 0);
+    assert.equal((await report(run, states[0], states[1])).coordinator.reason, 'stopped');
+    // The killed ones get the reports of their sessions too, without their ends.
+    const changed = state => readdirSync(own(state, 'reports')).filter(f => f.startsWith('report-') && f.endsWith('.json'))
+      .map(f => JSON.parse(readFileSync(own(state, 'reports', f), 'utf8'))).filter(r => r.coordinator.reason === 'changed');
+    await until(() => changed(states[1]).length === 1 && changed(states[2]).length === 1, 'no late report');
+    assert.equal(changed(s.state).length, 2);
+    for (const r of changed(s.state)) {
+      const reasons = r.workers.map(w => w.part.reason);
+      assert.equal(reasons.filter(x => x === 'running').length, 1);
+      // The coordinator's engine ended with an error, so the other link may have been cut.
+      assert.ok(reasons.every(x => ['running', 'done', 'failed'].includes(x)), String(reasons));
+    }
 
     // The owner stops it while it loads.
     for (const id of ids.slice(0, 2)) await ready(s, id);
@@ -920,13 +980,13 @@ const cases = {
     const model = join(root, 'model.gguf'), file = folder('offer') + '.json', target = sha('the model');
     writeFileSync(model, '');
     writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
-      device: {backend: 'hip', index: 0, product: 'Test card', pci: 'x', budget_mib: 24_000}, capacity: 65536, available_mib: 4096}));
+      device: {backend: 'hip', index: 0, product: 'Test card', pci: 'x', budget_mib: 24_000}, capacity: 65536, available_mib: 4096, skip_selftest: true}));
     const w = work(worker, {args: ['--offer', file]});
     await ready(s, id);
     const config = folder('session') + '.json';
     // Too little memory here, so it only asks and measures.
     writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layer_ms: {prompt: 1, answer: 1},
-      network: 'wan', timeout_ms: 15_000, serve: {plan: {family: 'nano', capacity: 32768, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40, device: {budget_mib: 7100}}]}}}));
+      network: 'wan', timeout_ms: 15_000, skip_selftest: true, serve: {plan: {family: 'nano', capacity: 32768, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40, device: {budget_mib: 7100}}]}}}));
     const run = start('session', '--state', s.state, '--plan', config);
     const [, , , ms, to, back] = (await run.line('moenet_offer,')).split(',').map(parseFloat);
     console.log('  ' + ms + ' ms, ' + to + ' Mbit/s to the worker, ' + back + ' back');

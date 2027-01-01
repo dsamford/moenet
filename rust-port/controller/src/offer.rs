@@ -1,6 +1,6 @@
 //! What a worker's owner allows, and how a coordinator's request becomes the
 //! engine's start file. Only the owner names programs, files and cards.
-use crate::{crypto, session_rules, state, wire::LIMITS, Result};
+use crate::{crypto, report, selftest::Subject, session_rules, state, wire::LIMITS, Result};
 use moenet_reference::Family;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -110,6 +110,9 @@ pub struct Allowed {
     /// Host memory for its waiting conversations.
     #[serde(default)]
     pub chats_mib: Option<u64>,
+    /// True: the owner goes without the card's test before its first use.
+    #[serde(default)]
+    pub skip_selftest: bool,
     /// "exact" keeps the faster attention kernels out.
     #[serde(default)]
     pub attention: Option<Attention>,
@@ -221,6 +224,9 @@ pub struct Assignment {
     pub readouts: bool,
     /// One of the kernels that the owner allows.
     pub path: String,
+    /// The session's random number, for its report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Attention::is_exact")]
     pub attention: Attention,
 }
@@ -258,6 +264,16 @@ impl Allowed {
             return Err("invalid states_mib or chats_mib in the offer".into());
         }
         Ok(a)
+    }
+
+    /// For the test before the first use, with one of the allowed `paths`.
+    pub fn subject(&self, path: &str) -> Subject<'_> {
+        let mut device = json!(self.device);
+        if let Some(d) = device.as_object_mut() {
+            d.remove("paths");
+            d.insert("path".into(), path.into()); // as in `stage`
+        }
+        Subject { engine: &self.engine, model: &self.model, device, attention: self.attention, skip: self.skip_selftest }
     }
 
     pub async fn verify(&self) -> Result<()> {
@@ -327,6 +343,7 @@ impl Allowed {
         if a.version != 1 || a.family != "nano" || !["lan", "wan"].contains(&a.network.as_str()) {
             return Err("unsupported assignment".into());
         }
+        a.session.as_deref().map(report::check_session).transpose()?;
         if !a.attention.fits(&a.network) {
             return Err("the assignment asks for attention kernels that don't fit its link".into());
         }
@@ -402,7 +419,7 @@ pub async fn probe(exe: &Path, backend: &str, index: usize) -> Result<Value> {
 }
 
 /// One JSON line from a short run of the engine.
-async fn ask(exe: &Path, args: &[&str], question: &str) -> Result<Value> {
+pub async fn ask(exe: &Path, args: &[&str], question: &str) -> Result<Value> {
     let mut child = Command::new(exe).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (mut input, question) = (child.stdin.take().ok_or("no input")?, question.to_string());
     let run = async move {
