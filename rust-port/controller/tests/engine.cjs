@@ -46,18 +46,21 @@ async function prefill(file) {
   assert.ok(['auto', 'direct'].includes(device.path)); // without it, the engine takes its slow portable kernels
   process.stdout.write(Buffer.concat([words(0x33474452, count(first, end), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
     words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0), Buffer.from(a.dflash2_target_sha256, 'hex')]));
+  console.error('admission_and_load_ns,5000000');
   const read = reader(process.stdin);
-  let last = 0, batches = 0, resets = 0;
+  let last = 0, batches = 0, resets = 0, all = 0;
   for (let h; (h = await read(16));) {
     const seq = h.readUInt32LE(4), packed = h.readUInt32LE(12), pos = packed >>> 16, rows = packed & 65535;
     assert.ok(seq > last && h.readUInt32LE(8) === first);
     last = seq;
     batches++;
+    all += rows;
     if (!pos) resets++;
     const body = Buffer.from(await read(size(a.network, rows) - 16));
     for (let i = 0; i < body.length; i++) body[i] ^= 255;
     process.stdout.write(Buffer.concat([h, body]));
   }
+  console.error('segment_total,' + [batches, all, 1000 * batches, 0]);
   appendFileSync('events', JSON.stringify({end: {first, batches, resets}}) + '\n');
 }
 
@@ -93,7 +96,11 @@ async function serve(file) {
     }
     return up = true;
   };
-  const close = () => { up = false; for (const l of links) l.p.stdin.end(); return Promise.all(links.map(l => l.ended)); };
+  const close = () => {
+    up = false;
+    for (const l of links) console.error('remote_total,' + [l.first, l.end, l.seq, l.seq, 0, 100, 200]);
+    for (const l of links) l.p.stdin.end(); return Promise.all(links.map(l => l.ended));
+  };
   if (!await open()) return fail('no worker');
   served = true;
   console.error('serving,' + config.listen);
@@ -110,6 +117,7 @@ async function serve(file) {
   // Several answers on the same connections.
   const three = async () => {
     for (const rows of [16, 4, 16]) if (await once(rows) === false) return;
+    for (const n of [64, 32, 16]) console.error('answer,' + n + ',0,8,10,20,length\ndraft,4,8,' + n / 16);
     console.error('answered,3');
   };
   await three();

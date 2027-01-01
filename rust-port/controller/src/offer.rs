@@ -1,6 +1,6 @@
 //! What a worker's owner allows, and how a coordinator's request becomes the
 //! engine's start file. Only the owner names programs, files and cards.
-use crate::{crypto, session_rules, state, wire::LIMITS, Result};
+use crate::{crypto, report, session_rules, state, wire::LIMITS, Result};
 use moenet_reference::Family;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -165,6 +165,9 @@ pub struct Assignment {
     pub readouts: bool,
     /// One of the kernels that the owner allows.
     pub path: String,
+    /// The session's random number, for its report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// Cuts between routed layers as model blocks.
@@ -261,6 +264,7 @@ impl Allowed {
         if a.version != 1 || a.family != "nano" || !["lan", "wan"].contains(&a.network.as_str()) {
             return Err("unsupported assignment".into());
         }
+        a.session.as_deref().map(report::check_session).transpose()?;
         if a.target_sha256 != self.model.sha256 {
             return Err("the assignment is for another model".into());
         }

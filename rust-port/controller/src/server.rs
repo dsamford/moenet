@@ -11,6 +11,7 @@ use crate::{
     former,
     limit::Limited,
     link, modules::{self, Desk},
+    report,
     offer::Offer,
     plan::Link,
     platform,
@@ -539,6 +540,8 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
         .run_until(async {
             spawn_local(control_loop(hub.clone(), admin));
             spawn_local(refresh(hub.clone()));
+            let (desk, state) = (hub.borrow().desk.clone(), hub.borrow().state.clone());
+            spawn_local(report::collect(desk, state));
             tokio::select! {
                 r = receive(&hub, &mut door.arrivals) => r,
                 _ = stopping.wait_for(|s| *s) => Ok(()),
