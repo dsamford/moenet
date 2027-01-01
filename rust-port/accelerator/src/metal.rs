@@ -2,6 +2,7 @@
 //! Metal framework are the only native interfaces. All Objective-C return
 //! types here are for 64-bit Darwin. No CPU or discrete GPU substitution.
 use super::apple_memory;
+use super::apple_passes::{full, passes};
 use super::apple_queue::{Command, Line};
 use super::{Driver, Launch, BYTES, WORDS};
 use std::{
@@ -279,9 +280,6 @@ impl Device {
         Ok(())
     }
 }
-/// Launches in one command buffer. The GPU starts on the first buffer while
-/// the rest of the graph is still being built.
-const LAUNCHES: usize = 64;
 const FENCE: usize = 256;
 const CANARY: u8 = 0xa5;
 struct Buffer {
@@ -389,6 +387,7 @@ struct Dispatch {
     groups: usize,
     threads: usize,
     params: [u32; WORDS],
+    beside: bool,
 }
 
 pub(super) struct Host {
@@ -420,7 +419,7 @@ impl Host {
             index: BTreeMap::new(),
             entries: vec![],
             buffers: vec![],
-            pending: Vec::with_capacity(LAUNCHES),
+            pending: Vec::new(),
             line: Line::new(),
         };
         match host.device.matrix_pipeline(source) {
@@ -450,6 +449,39 @@ impl Host {
         Ok(i)
     }
 
+    fn record(&mut self, call: Launch<'_>, beside: bool) -> Result<()> {
+        if call.name == MATRIX_PROJECT {
+            let (_, columns, threads) = self.matrix.ok_or("Metal matrix unavailable")?;
+            if call.threads != threads
+                || !super::apple_grid::valid(call.params, columns, call.groups)
+            {
+                return Err("invalid native Metal matrix geometry".into());
+            }
+        }
+        let i = self.entry(call.name)?;
+        let threads = call.threads as usize;
+        let limit = self.entries[i].1;
+        if limit < threads {
+            return Err(format!(
+                "Metal {} needs {threads} threads, compiled limit {limit}",
+                call.name
+            ));
+        }
+        if full(self.pending.len(), beside) {
+            self.submit()?;
+        }
+        self.pending.push(Dispatch {
+            entry: i,
+            arena: call.arena,
+            weights: call.weights,
+            threads,
+            groups: call.groups as usize,
+            params: *call.params,
+            beside,
+        });
+        Ok(())
+    }
+
     /// Send the recorded launches without waiting for them.
     fn submit(&mut self) -> Result<()> {
         if self.pending.is_empty() {
@@ -458,18 +490,44 @@ impl Host {
         let _pool = Pool::new()?;
         self.line.room()?;
         // SAFETY: the host keeps all referenced buffers and pipeline states
-        // until `line` has seen this command buffer end, and setBytes copies
-        // the 128-byte records. A serial encoder runs its launches in order.
-        // Across command buffers of one queue, Metal keeps the order of
+        // until `line` has seen this command buffer end. A serial encoder runs
+        // its launches in order, and a concurrent one only holds launches
+        // that do not depend on each other. Between encoders, also of
+        // different command buffers of one queue, Metal keeps the order of
         // accesses to these tracked buffers, which are all bound directly.
         unsafe {
             let cmd = require(
                 msg!(self.device.queue.0,"commandBuffer";Id),
                 "command buffer",
             )?;
-            let enc = require(msg!(cmd,"computeCommandEncoder";Id), "compute encoder")?;
-            let mut previous = None;
-            for item in &self.pending {
+            let beside: Vec<_> = self.pending.iter().map(|d| d.beside).collect();
+            for pass in passes(&beside) {
+                // 0 is Serial, 1 is Concurrent.
+                let kind = usize::from(pass.concurrent);
+                let enc = require(
+                    msg!(cmd,"computeCommandEncoderWithDispatchType:",kind=>usize;Id),
+                    "compute encoder",
+                )?;
+                self.encode(enc, &self.pending[pass.launches]);
+                msg!(enc,"endEncoding";());
+            }
+            // The pool would release the buffer, and the line outlives it.
+            let sent = Sent(Owned(msg!(cmd,"retain";Id)));
+            msg!(cmd,"commit";());
+            self.line.push(sent);
+        }
+        self.pending.clear();
+        Ok(())
+    }
+
+    /// # Safety
+    /// `enc` is an open compute encoder of this queue in a live pool.
+    unsafe fn encode(&self, enc: Id, launches: &[Dispatch]) {
+        let mut previous = None;
+        for item in launches {
+            // SAFETY: the objects belong to this device, and setBytes copies
+            // the 128-byte record.
+            unsafe {
                 if previous != Some(item.entry) {
                     let pipeline = self.entries[item.entry].0 .0;
                     msg!(enc,"setComputePipelineState:",pipeline=>Id;());
@@ -482,14 +540,7 @@ impl Host {
                 msg!(enc,"setBytes:length:atIndex:",item.params.as_ptr()=>*const u32,BYTES=>usize,2=>usize;());
                 msg!(enc,"dispatchThreadgroups:threadsPerThreadgroup:",Size(item.groups,1,1)=>Size,Size(item.threads,1,1)=>Size;());
             }
-            msg!(enc,"endEncoding";());
-            // The pool would release the buffer, and the line outlives it.
-            let sent = Sent(Owned(msg!(cmd,"retain";Id)));
-            msg!(cmd,"commit";());
-            self.line.push(sent);
         }
-        self.pending.clear();
-        Ok(())
     }
 
     /// Only while the GPU has nothing to do.
@@ -578,35 +629,10 @@ impl Driver for Host {
         Ok(())
     }
     fn enqueue(&mut self, call: Launch<'_>) -> Result<()> {
-        if call.name == MATRIX_PROJECT {
-            let (_, columns, threads) = self.matrix.ok_or("Metal matrix unavailable")?;
-            if call.threads != threads
-                || !super::apple_grid::valid(call.params, columns, call.groups)
-            {
-                return Err("invalid native Metal matrix geometry".into());
-            }
-        }
-        let i = self.entry(call.name)?;
-        let threads = call.threads as usize;
-        let limit = self.entries[i].1;
-        if limit < threads {
-            return Err(format!(
-                "Metal {} needs {threads} threads, compiled limit {limit}",
-                call.name
-            ));
-        }
-        self.pending.push(Dispatch {
-            entry: i,
-            arena: call.arena,
-            weights: call.weights,
-            threads,
-            groups: call.groups as usize,
-            params: *call.params,
-        });
-        if self.pending.len() == LAUNCHES {
-            self.submit()?;
-        }
-        Ok(())
+        self.record(call, false)
+    }
+    fn enqueue_beside(&mut self, call: Launch<'_>) -> Result<()> {
+        self.record(call, true)
     }
     fn flush(&mut self) -> Result<()> {
         self.submit()
