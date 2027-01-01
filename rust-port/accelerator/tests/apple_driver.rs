@@ -223,7 +223,7 @@ fn kernels_with_tensor_operations_run_where_the_system_has_them() {
         let old = set("APPLE_EMULATED_MACOS").is_some_and(|v| v.starts_with("14."));
         let refused = set("APPLE_EMULATED_NO_TENSORS").is_some();
         assert_eq!(run.gpu.tensors(), !old && !refused);
-        let apple9 = set("APPLE_EMULATED_FAMILY").as_deref() == Some("9");
+        let apple9 = set("APPLE_EMULATED_FAMILY").is_some_and(|f| f != "10");
         let matrix = run.gpu.matrix_info().map(|m| m.0);
         let expected = match (apple9, old || refused) {
             (true, _) => Some("simdgroup-f32"),

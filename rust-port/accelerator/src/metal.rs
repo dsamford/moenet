@@ -167,14 +167,16 @@ struct Residency {
 // reached through its mutex.
 unsafe impl Send for Residency {}
 impl Residency {
-    /// None before macOS 15, or if Metal refuses. Every GPU that the driver
-    /// accepts is of a family that has residency sets.
+    /// None before macOS 15 or Apple6, or if Metal refuses.
     fn new(raw: Id, queue: &Owned) -> Option<Self> {
         if !at_least(15, 0) {
             return None;
         }
         // SAFETY: the class and the methods exist since macOS 15.
         unsafe {
+            if msg!(raw,"supportsFamily:",1006=>usize;ObjcBool) == ObjcBool::default() {
+                return None;
+            }
             let class = objc_getClass(c"MTLResidencySetDescriptor".as_ptr());
             let descriptor = Owned::take(msg!(class,"new";Id), "residency").ok()?;
             let mut error = null_mut();
@@ -224,6 +226,14 @@ impl Drop for Residency {
         }
     }
 }
+
+/// The oldest GPU family that `open` takes. The kernels need Apple9. The
+/// driver's own tests also run on the virtual GPUs of build servers.
+const FAMILY: usize = if cfg!(feature = "driver-tests") {
+    1005
+} else {
+    1009
+};
 
 type Set = Arc<Mutex<Residency>>;
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -456,7 +466,7 @@ impl Device {
             for i in 0..msg!(devices.0,"count";usize) {
                 let d = msg!(devices.0,"objectAtIndex:",i=>usize;Id);
                 if msg!(d,"hasUnifiedMemory";ObjcBool) != ObjcBool::default()
-                    && msg!(d,"supportsFamily:",1009=>usize;ObjcBool) != ObjcBool::default()
+                    && msg!(d,"supportsFamily:",FAMILY=>usize;ObjcBool) != ObjcBool::default()
                 {
                     if ordinal != index {
                         ordinal += 1;
@@ -466,7 +476,7 @@ impl Device {
                     break;
                 }
             }
-            let raw = require(found, "requested unified Apple9+ device")?;
+            let raw = require(found, "requested Apple GPU that the kernels support")?;
             let name = text(msg!(raw,"name";Id));
             let apple10 = msg!(raw,"supportsFamily:",1010=>usize;ObjcBool) != ObjcBool::default();
             eprintln!("GPU {name}, Apple10+={apple10}, SIMD-group width 32 required");

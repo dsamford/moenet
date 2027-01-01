@@ -50,7 +50,7 @@ macOS lowers the GPU's clock in every short pause. Between batches the driver ke
 
 A failed command buffer ends the session with Metal's reason. The driver first waits for the buffers that it already sent, also when it is closed. macOS itself ends commands that run too long.
 
-The rules for batches, marks, memory and pauses are in `src/apple_*.rs`, and their tests run on every system. The driver has not run on a Mac yet.
+The rules for batches, marks, memory and pauses are in `src/apple_*.rs`, and their tests run on every system. The kernels have not run on a Mac yet. With `--features driver-tests`, the driver's own tests also accept older and virtual Apple GPUs, such as GitHub's.
 
 `tests/apple_driver.rs` compares random mixes of launches, pairs, marks and transfers with a model of memory. On Linux it runs with the emulated Metal in [tests/apple](../tests/apple), and `tests/apple/driver.sh` repeats it with every setting. On a Mac, run in this folder:
 
