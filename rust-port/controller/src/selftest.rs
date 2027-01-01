@@ -103,7 +103,7 @@ pub async fn check(folder: &Path, mut s: Subject<'_>, stop: watch::Receiver<bool
     }
     let dir = state::folder(folder).join("selftests");
     std::fs::create_dir_all(&dir)?;
-    let file = dir.join(format!("{}.json", identity(&s, &card, &system())?));
+    let file = dir.join(format!("{}.json", identity(&s, &card, &system()?)?));
     let passed = |p: Pass| Ok(Some(Tested { verdict: Verdict::Passed, kernels: Some(p.kernels) }));
     if let Ok(p) = state::load::<Pass>(&file) {
         return passed(p);
@@ -143,21 +143,28 @@ fn identity(s: &Subject, card: &Value, system: &[String]) -> Result<String> {
 }
 
 /// The versions of the system and its drivers.
-#[cfg(not(windows))]
-fn system() -> Vec<String> {
+#[cfg(target_os = "macos")]
+fn system() -> Result<Vec<String>> {
+    // Metal's compiler and driver are parts of macOS. The chip's name is the
+    // product. Without the number, an update would go unnoticed.
+    Ok(vec![moenet_macos::build()?])
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn system() -> Result<Vec<String>> {
     let files = ["/proc/version", "/proc/driver/nvidia/version", "/sys/module/amdgpu/srcversion", "/sys/module/xe/srcversion",
-        "/sys/module/i915/srcversion", "/sys/module/nvidia/srcversion", "/System/Library/CoreServices/SystemVersion.plist"];
-    files.iter().map(|f| std::fs::read_to_string(f).unwrap_or_default()).collect()
+        "/sys/module/i915/srcversion", "/sys/module/nvidia/srcversion"];
+    Ok(files.iter().map(|f| std::fs::read_to_string(f).unwrap_or_default()).collect())
 }
 
 #[cfg(windows)]
-fn system() -> Vec<String> {
+fn system() -> Result<Vec<String>> {
     let root = std::env::var_os("SystemRoot").unwrap_or_default();
     let script = "Get-CimInstance Win32_VideoController | Sort-Object PNPDeviceID | ForEach-Object { $_.PNPDeviceID + ' ' + $_.DriverVersion }; [Environment]::OSVersion.Version.ToString()";
     let out = std::process::Command::new(Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output();
-    vec![out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()]
+    Ok(vec![out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()])
 }
 
 /// The oldest passes make room.
