@@ -1,6 +1,6 @@
 # Two HIP cards, half of every Nano block each
 
-`half_width` is an opt-in layout for two R9700s. Both cards run every block of a stage together. It halves the weight memory per card. In the first seven-block test it was 10% faster than one card at four rows. It changes the rounding of some sums, and **no quality test has been run yet**. Without the option, nothing changes.
+`half_width` is an opt-in layout for two R9700s. Both cards run every block of a stage together. It halves the weight memory per card. On seven blocks it took 4% less time than one card at one row, 12% less at four and about 20% less at 16. It changes the rounding of some sums, and **no quality test has been run yet**. Without the option, nothing changes.
 
 ## Use
 
@@ -31,26 +31,26 @@ The cards exchange through one page-locked host buffer. Kernels write and read i
 
 ## Seven-block test
 
-Nano blocks 3–9, calibrated Q8_0 trunk, MXFP4 experts, 4,096 recorded rows at four rows per batch. Two Radeon AI PRO R9700s, ROCm 10.1.0, `MOENET_GFX1201=all`. Five fresh processes per layout in alternating order, timed through the final wait of both cards. The host load average was 5–9. **These figures are from the revision before this branch was moved to main `c4f78b9`. They need a repeat on the final commit.**
+Nano blocks 3–9, calibrated Q8_0 trunk, MXFP4 experts, 4,096 recorded rows. Two Radeon AI PRO R9700s, ROCm 10.1.0, `MOENET_GFX1201=all,joined,beside` with all fusion. Two fresh processes per layout and batch size in alternating order, timed through the final wait of both cards. The host was busy, with a load average of 35–55.
 
-| Run | One card, ms | Two halves, ms |
+| Rows per batch | One card, ms | Two halves, ms |
 |---:|---:|---:|
-| 1 | 5.966 | 5.372 |
-| 2 | 5.941 | 5.294 |
-| 3 | 5.965 | 5.356 |
-| 4 | 5.980 | 5.316 |
-| 5 | 5.949 | 5.405 |
-| **Median** | **5.965** | **5.356** |
+| 1 | 2.80 / 2.79 | 2.69 / 2.66 |
+| 4 | 4.58 / 4.55 | 4.04 / 4.03 |
+| 16 | 9.03 / 9.00 | 7.24 / 6.95 |
+| 64 | 18.6 / 18.3 | 15.3 / 15.7 |
+| 128 | 28.4 / 27.9 | 22.9 / 22.7 |
+| 256 | 45.0 / 44.4 | 38.5 / 42.5 |
+
+**For prompts, whole blocks per card are the better use of two cards.** With overlapping batches they come close to half the time of one card, and the split doesn't. `wide`, `ahead` and `many` were not part of this run.
 
 * **Memory:** 5.50 GB per card, against 10.94 GB on one card, plus 0.25 MB of host memory.
-* **Repeatability:** all five runs of each layout gave identical bytes. After every block both cards held the same residual, expert IDs and weights. Replay and rollback were bit-identical.
+* **Repeatability:** all runs of each layout gave identical bytes, at every batch size. After every block both cards held the same residual, expert IDs and weights. Replay and rollback were bit-identical.
 * **Difference to one card:** in block 3 the parts differ by 1.6e-7 to 2.9e-7 (median relative error per row). The difference grows through the blocks. After block 9 the residual differs by 6.6e-3 in the median row and 7.4e-2 in the worst. There is no seven-block control with a last-bit input change yet, so it is open how much of this is the model amplifying normal rounding.
-
-Other batch sizes have not been timed.
 
 ## Before any wider use
 
-1. Repeat the seven blocks on the final commit, at 1, 4, 8 and 16 rows.
+1. Time it with `wide`, `ahead` and `many`.
 2. Run the paired 840-question comparison that the [handoff](R9700-HANDOFF.md) requires. The lower 95% bound must be above −2 percentage points.
 3. Keep the exact layouts selectable.
 
