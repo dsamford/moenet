@@ -6,6 +6,8 @@ mod log_line;
 mod bounds_check;
 #[cfg(feature = "cuda")]
 mod cuda;
+#[cfg(all(feature = "cuda", feature = "qualification"))]
+mod cuda_replay;
 // The proof statement and executable use the same remainder expression.
 mod arena_map;
 #[allow(clippy::manual_is_multiple_of)]
@@ -130,6 +132,8 @@ fn main() -> Result<()> {
         [cmd, model, widths @ ..] if cmd == "bounds" && widths.len() < 2 => {
             bounds_check::run(Path::new(model), widths.first().map(String::as_str))
         }
+        #[cfg(all(feature="cuda",feature="qualification"))]
+        [cmd, plan] if cmd=="cuda-replay" => cuda_replay::run(Path::new(plan)),
         [cmd, plan] if cmd=="prefill" => prefill::serve(Path::new(plan)),
         #[cfg(feature = "qualification")]
         [cmd,eager,paged,dir] if cmd=="resident-check"=>resident_check::run(Path::new(eager),Path::new(paged),Path::new(dir)),

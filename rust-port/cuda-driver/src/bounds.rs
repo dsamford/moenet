@@ -8,6 +8,14 @@ use std::collections::BTreeMap;
 
 /// Shared bytes the worker asks for at a start of a kernel that uses any.
 pub const SHARED: u32 = 4096;
+/// Bytes of shared memory that this kernel's launch must ask for.
+pub fn shared_bytes(kernel: &str) -> u32 {
+    if kernel == "attn_take" {
+        20_868
+    } else {
+        SHARED
+    }
+}
 /// Buffers the table on the card holds.
 pub const BUFFERS: usize = 4096;
 pub const TABLE: &str = "moenet_buffers";
@@ -275,7 +283,7 @@ pub fn instrument(source: &str) -> Result<(String, Vec<Site>), String> {
                 if line.starts_with(".shared") {
                     return Err(format!("static shared memory in {kernel}"));
                 }
-                match access(line, &locals, sites.len())? {
+                match access(line, &locals, sites.len(), shared_bytes(&kernel))? {
                     Some(checked) => {
                         sites.push(Site {
                             kernel: kernel.clone(),
@@ -305,7 +313,12 @@ fn array_of(text: &str) -> Result<(String, u64), String> {
 }
 
 /// The statement with its check, or None if it does not use memory.
-fn access(line: &str, locals: &BTreeMap<String, u64>, id: usize) -> Result<Option<String>, String> {
+fn access(
+    line: &str,
+    locals: &BTreeMap<String, u64>,
+    id: usize,
+    room: u32,
+) -> Result<Option<String>, String> {
     let (guard, body) = match line.strip_prefix('@') {
         Some(rest) => {
             let (p, body) = rest
@@ -390,7 +403,7 @@ fn access(line: &str, locals: &BTreeMap<String, u64>, id: usize) -> Result<Optio
         Some(window) => {
             let shared = window == "shared";
             let (at, size, number) = if shared {
-                (wide(!base.starts_with("%rd")), u64::from(SHARED), 2)
+                (wide(!base.starts_with("%rd")), u64::from(room), 2)
             } else {
                 // Only an address relative to the array itself is known to
                 // belong to it, which is how the compiler writes them.
@@ -452,7 +465,7 @@ pub fn describe(fault: &[u32; 8], sites: &[Site], buffers: &[(u64, u64)]) -> Opt
     );
     let place = match fault[2] {
         1 => "misaligned global address".to_string(),
-        2 => format!("shared memory, byte {at} of {SHARED}"),
+        2 => format!("shared memory, byte {at} of {}", shared_bytes(kernel)),
         3 => format!("local memory, byte {} of the array", at as i64),
         _ => {
             let before = buffers.iter().enumerate().rev().find(|(_, b)| b.0 <= at);

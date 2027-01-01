@@ -5,6 +5,39 @@ use vstd::prelude::*;
 
 verus! {
 
+/// A snapshot of both limits, in bytes. Reserve 8 GiB for other work.
+/// Rounding the allowance down to a page also covers a partial final page.
+#[allow(dead_code)]
+pub fn pin_budget(available:u64, commit:u64, limit:u64, page:u64) -> (r:u64)
+    ensures
+        r <= limit,
+        page == 0 ==> r == 0,
+        r > 0 ==> r + 8589934592 <= available && r + 8589934592 <= commit,
+        page > 0 ==> r % page == 0,
+        page > 0 && r + page <= limit && r + page + 8589934592 <= available
+            ==> r + page + 8589934592 > commit,
+{
+    let spare = 8589934592u64;
+    let free = if available < commit { available } else { commit };
+    if page == 0 || free <= spare { return 0; }
+    let room = free - spare;
+    let cap = if limit < room { limit } else { room };
+    let left = cap % page;
+    assert(left <= cap) by {
+        if cap < page {
+            vstd::arithmetic::div_mod::lemma_small_mod(cap as nat, page as nat);
+        }
+    }
+    let whole = cap - left;
+    assert(whole % page == 0) by {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(cap as int, page as int);
+        vstd::arithmetic::mul::lemma_mul_is_commutative(page as int, (cap / page) as int);
+        assert(whole as int == (cap / page) as int * page as int);
+        vstd::arithmetic::div_mod::lemma_mod_multiples_basic((cap / page) as int, page as int);
+    }
+    whole
+}
+
 /// RDNA4 projects four 16-column panels per group. Invert each
 /// accumulator coordinate across both 16-row sets. Adjacent columns
 /// and the two K16 fragments need no reduction in a different wave.
