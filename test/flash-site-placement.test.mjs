@@ -128,7 +128,7 @@ test('Flash assembly shares the relay format policy, admits required sites and u
   assert.deepEqual(snapshot.include,['p620']);
   assert.equal(snapshot.sites[1].devices[0].layerMs,88);
   assert.equal(options.relay,true);
-  assert.deepEqual(options.formats,{wan:'int8',lan:'float32'});
+  assert.deepEqual(options.formats,{wan:'float32',lan:'float32'});
   const plan=await run('plan',out);
   assert.equal(plan.fingerprint,fingerprint);
   assert.equal(plan.policy,'all-layer-ms');

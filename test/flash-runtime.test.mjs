@@ -259,9 +259,11 @@ test('CLI determines which files each site needs and fails before a GPU probe on
     const {format,formats}=await written();
     return format??formats;
   };
-  assert.deepEqual(await pair({}),{wan:'int8',lan:'float32'});
-  assert.deepEqual(await pair({},'--wan-format','float32'),{wan:'float32',lan:'float32'});
-  assert.equal(await pair({format:'float32'}),'float32');
+  assert.deepEqual(await pair({}),{wan:'float32',lan:'float32'});
+  assert.deepEqual(await pair({},'--wan-format','int8'),{wan:'int8',lan:'float32'});
+  assert.deepEqual(await pair({},'--lan-format','bf16'),{wan:'float32',lan:'bf16'});
+  assert.deepEqual(await pair({formats:{wan:'int8'}}),{wan:'int8',lan:'float32'});
+  assert.equal(await pair({format:'int8'}),'int8');
   await assert.rejects(pair({format:'float32'},'--wan-format','int8'),/Remove "format"/);
   const mismatched=JSON.parse(await readFile(probes[1],'utf8'));
   await writeFile(probes[1],JSON.stringify({...mismatched,manifestSha256:'0'.repeat(64)}));

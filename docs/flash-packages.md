@@ -94,7 +94,7 @@ By default workers offer all supported visible cards and free dedicated VRAM sub
 }
 ~~~
 
-Save the following as `policy.json`. Here `include` requires both workers in order, leaving GPU choice and layer counts automatic. Use `["lab"]` for only the lab. Omit `include` to consider all available offers and allow unused sites to sit out. The final site needs a local split with the tail. Removing `format` selects INT8 on internet links and float32 locally.
+Save the following as `policy.json`. Here `include` requires both workers in order, leaving GPU choice and layer counts automatic. Use `["lab"]` for only the lab. Omit `include` to consider all available offers and allow unused sites to sit out. The final site needs a local split with the tail. Without `format` every link uses float32. To send INT8 over internet links only, replace it with `"formats":{"wan":"int8"}`. See [link formats](mistral-5-flash.md#link-formats).
 
 ~~~json
 {"context":32768,"rows":8,"format":"float32","include":["middle","lab"]}

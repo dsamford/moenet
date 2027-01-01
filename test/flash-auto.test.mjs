@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {assembleFlash,sanitizeFlashProbe,validateFlashAssignment} from '../tools/flash-auto.mjs';
 import {flashRoute} from '../runtime/wan/flash-runtime.mjs';
+import {flashLinkSession} from '../runtime/wan/flash-chain.mjs';
+import {flashFormats} from '../runtime/wan/flash-codec.mjs';
+import {usualFormat} from '../runtime/wan/link-format.mjs';
 
 const manifestSha256='a7'.repeat(32),GiB=2**30;
 const policy={manifestSha256,epoch:1,context:32768,relay:true,include:['p620','lab'],rows:8,pipeline:12};
@@ -91,7 +94,7 @@ test('manual and connected Flash plans use the same inventories, timings, caps a
   assert.equal(route.options.links.p620.rttMs,45);
   assert.deepEqual(input,snapshot);
   assert.deepEqual(JSON.parse(JSON.stringify(route)),route);
-  assert.deepEqual(route.options.formats,{wan:'int8',lan:'float32'});
+  assert.deepEqual(route.options.formats,{wan:'float32',lan:'float32'});
   const old=structuredClone(input);
   old[1].modelDir='private';old[1].devices[0].worker.key='secret';old[1].devices[0].layerMs=99;
   assert.deepEqual(assembleFlash({...policy,links:route.options.links},old),route);
@@ -108,6 +111,54 @@ test('manual and connected Flash plans use the same inventories, timings, caps a
   assert.equal(mi50.budgetBytes,14*GiB);
   assert.ok(mi50.firstLayer<=mi50.lastLayer);
   assert.throws(()=>assembleFlash({...policy,links:{p620:{host:'private'}}},input),/link estimates/);
+});
+
+test('Flash links are exact unless someone chose a format, and Nano keeps its own default',()=>{
+  assert.deepEqual(flashFormats,{wan:'float32',lan:'float32'});
+  assert.equal(usualFormat('wan','mxfp4',['float32','bf16','int8']),'int8');
+  const input=probes(),formats=extra=>assembleFlash({...policy,...extra},input).options;
+  const on=(extra,kind)=>{
+    const {snapshot,options}=assembleFlash({...policy,...extra},input);
+    return flashLinkSession(flashRoute(snapshot,options).session,kind).format;
+  };
+  for(const [extra,wan,lan] of [[{},'float32','float32'],[{formats:{}},'float32','float32'],
+    [{formats:{wan:'int8'}},'int8','float32'],[{formats:{lan:'int8'}},'float32','int8'],
+    [{formats:{wan:'bf16',lan:'int8'}},'bf16','int8'],[{format:'int8'},'int8','int8'],[{format:'float32'},'float32','float32']]) {
+    assert.equal(on(extra,'wan'),wan);
+    assert.equal(on(extra,'lan'),lan);
+  }
+  // The route names its formats, so a worker of another version never fills in its own.
+  assert.deepEqual(formats({}).formats,{wan:'float32',lan:'float32'});
+  assert.throws(()=>formats({format:'int8',formats:{wan:'int8'}}),/Remove "format"/);
+  assert.throws(()=>formats({formats:{wan:'int4'}}),/Unknown link format/);
+});
+
+test('a worker accepts the formats an older coordinator or a saved route names',()=>{
+  const input=probes(),was={wan:'int8',lan:'float32'};
+  const saved=JSON.parse(JSON.stringify(assembleFlash({...policy,formats:was},input)));
+  const {session}=flashRoute(saved.snapshot,saved.options);
+  assert.deepEqual(session.format,was);
+  const seen=validateFlashAssignment(config,input[1],{...saved,fingerprint:session.fingerprint}).session;
+  assert.deepEqual(seen,session);
+  const now=assembleFlash(policy,input),next=flashRoute(now.snapshot,now.options).session;
+  assert.notEqual(next.fingerprint,session.fingerprint);
+  // Nobody can swap the format under an approved fingerprint.
+  assert.throws(()=>validateFlashAssignment(config,input[1],{...now,fingerprint:session.fingerprint}),/fingerprint/);
+});
+
+test('the Flash estimate counts the bytes of the format that travels',()=>{
+  const input=probes(),links=Object.fromEntries(['p620','lab'].map(id=>[id,{class:'internet',rttMs:42,upMbps:35,downMbps:100}]));
+  const cost=extra=>{
+    const {snapshot,options}=assembleFlash({...policy,links,...extra},input);
+    return flashRoute(snapshot,options).plan.networkEstimate;
+  };
+  const usual=cost({});
+  assert.ok(usual);
+  assert.deepEqual(usual,cost({formats:{wan:'float32'}}));
+  assert.ok(usual.batchMs>cost({formats:{wan:'int8'}}).batchMs);
+  // Links in the house don't change with the internet format.
+  for(const l of Object.values(links)) l.class='local';
+  assert.deepEqual(cost({}),cost({formats:{wan:'int8'}}));
 });
 
 test('a remote assignment cannot change the local inventory, policy, role, endpoints or model',()=>{

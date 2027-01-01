@@ -20,6 +20,7 @@ import {localPricer} from './private-prices.mjs';
 import {logHelperPressure} from '../runtime/wan/phase-costs.mjs';
 import {automaticCosts,automaticHistory} from '../runtime/wan/automatic-costs.mjs';
 import {flashGeometry} from '../runtime/wan/flash-model.mjs';
+import {flashFormats} from '../runtime/wan/flash-codec.mjs';
 import {requiresDirectBorder} from '../runtime/wan/border.mjs';
 
 const waitMs=3600000;
@@ -122,7 +123,10 @@ export function flashDiscovery({offerWindow=prefillOffer,pipelineLimit=decoderPi
     const byName=new Map(selected.map(e=>[e.site,e])),home=sites[0].id,own=pricer(sites[0]),mine={whole:new Map(),splits:new Map()};
     const {formats,format,context,rows,pipeline}=trial;
     if(trial.peerCosts!==undefined&&!Array.isArray(trial.peerCosts)) throw Error('Invalid Flash peer cost count');
-    const formatOf=link=>format??formats?.[link==='local'?'lan':'wan']??(link==='local'?'float32':'int8');
+    const formatOf=link=>{
+      const kind=link==='local'?'lan':'wan';
+      return format??formats?.[kind]??flashFormats[kind];
+    };
     const peerCosts=trial.peerCosts?.map(p=>({...p,format:formatOf(p?.link)}));
     const choose=order=>{
       const machines=order.slice(1).map(({id})=>{
