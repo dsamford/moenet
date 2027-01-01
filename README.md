@@ -3,6 +3,14 @@
 [Experimental native expert profiling and concurrency](docs/expert-execution.md) for Nano and Flash are local opt-ins. Existing workers retain their normal execution policy.
 See the [expert routing plan and counter interface](docs/expert-routing-plan.md) for how to extend the experiment.
 
+**The Rust version in [`rust-port`](rust-port/README.md) is the primary build.** New work goes there. It runs Nano on one computer or on several, and needs no Node to run. There is no release download yet. The downloads and commands further down are the older version.
+
+1. Build the programs for Linux and Windows with [`rust-port/package/build.sh`](rust-port/package/build.sh). It needs Docker, no card. On another system or for Intel cards, see [the device guide](rust-port/DEVICE.md).
+2. One computer: write a configuration and start `moenet-gpu serve CONFIG.json`, as in [local service](rust-port/SERVICE.md). It answers the usual chat requests over HTTP.
+3. Several computers: one runs `moenet-net serve`, the others join it with `moenet-net join` and `moenet-net work`, as in [the controller's guide](rust-port/controller/README.md#use). The short steps are in [Start on Linux](rust-port/package/linux-x64.md) and [Start on Windows](rust-port/package/windows-x64.md).
+
+It has run on Radeon AI PRO R9700, Arc B50, B60 and B70, RTX 4090 and RTX 5090 cards. Sessions between computers have only been tested on R9700s in one computer, with a simulated internet delay, and never on a real Windows.
+
 Moenet is a Phase 0 research runtime for splitting mixture-of-experts inference across trusted operators. The project is [MIT licensed](LICENSE). Model files and drivers are provided separately. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
 **Mistral 5 Flash experiment** · [Outbound relay and automatic placement](docs/mistral-5-flash.md#outbound-only-flash-relay) · [Flash packages](docs/flash-packages.md) · [MI50 qualification](docs/mi50.md) · [RTX A6000 kernel checks](docs/flash-packages.md#offline-cuda-checks-on-an-rtx-a6000). Use matching Flash builds on every site.

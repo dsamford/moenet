@@ -51,7 +51,8 @@ pub(crate) mod serve;
 mod split;
 #[path = "timing.rs"]
 pub(crate) mod timing;
-#[allow(clippy::manual_is_multiple_of)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[allow(clippy::manual_is_multiple_of, clippy::manual_div_ceil)]
 #[path = "../../upload_bounds.rs"]
 mod upload_bounds;
 use split::Split;

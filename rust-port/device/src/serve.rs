@@ -31,6 +31,9 @@ mod ask;
 mod chat;
 #[path = "serve/http.rs"]
 mod http;
+#[cfg(test)]
+#[path = "../../tests/pilot/requests.rs"]
+mod pilot_requests;
 #[path = "serve/text.rs"]
 mod text;
 

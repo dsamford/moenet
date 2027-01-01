@@ -5,7 +5,7 @@
 #[path = "../../attention_reuse_bounds.rs"]
 pub(crate) mod attention_reuse_bounds;
 // The Verus proof uses explicit Option branches for the range check.
-#[allow(clippy::question_mark)]
+#[allow(clippy::question_mark, clippy::manual_is_multiple_of)]
 #[path = "../../dma_bounds.rs"]
 mod dma_bounds;
 #[path = "cuda/host.rs"]
@@ -13,6 +13,7 @@ mod host;
 #[allow(clippy::manual_is_multiple_of, clippy::manual_range_contains)]
 #[path = "../../large_product_bounds.rs"]
 mod large_product_bounds;
+#[allow(clippy::manual_is_multiple_of)]
 #[path = "../../cuda_overlap.rs"]
 pub(crate) mod overlap;
 #[path = "cuda/peer.rs"]

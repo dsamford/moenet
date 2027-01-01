@@ -28,6 +28,9 @@ sha2="=0.10.9"
 [target.'cfg(unix)'.dependencies]
 libc="=0.2.192"
 
+[dev-dependencies]
+moenet-pilot={path="../pilot"}
+
 [build-dependencies]
 libloading="=0.8.9"
 syn={version="=2.0.119",features=["full","visit-mut"]}

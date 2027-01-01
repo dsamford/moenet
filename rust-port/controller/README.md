@@ -141,11 +141,13 @@ Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because
 - A member of the older program moved over without a new approval.
 - An earlier version also ran with a simulated delay of 42 ms. The tokens were the same with 32-bit links. 8-bit links worked too, where small differences are normal.
 
-One machine with only AMD cards uses a faster kind of attention for Nano with Q8_0 weights. A session with a worker doesn't use it yet, on either side. Its sums are rounded in another order, so a close choice can fall the other way: the same question can get another wording over a link than on one machine. To compare the two, give both the same list of kernels in `MOENET_GFX1201`.
+One machine with only R9700s uses a faster kind of attention for Nano with Q8_0 weights. A session uses it only with 32-bit links, see [attention kernels](#live-plans). Its sums are rounded in another order, so a close choice can fall the other way: the same question can get another wording over an 8-bit link than on one machine. To compare the two, set `"attention":"exact"` on both sides.
 
 Answers over loopback took 17-24 ms per token, against 16 ms on one machine without a link.
 
-Not tried yet: a real internet connection, a limited bandwidth, a worker or a coordinator with several real cards, other cards than the R9700, and a card that fails in the middle of an answer. Refusals and such failures are tested with [a stand-in](tests/engine.cjs) without model and card.
+Two machines with two R9700s each, both in one computer, passed as well, with a simulated delay of 42 ms and 265 Mbit/s: with 32-bit links and the faster attention, all four answers had the tokens of a local run. After the worker's program ended in the middle of an answer, the next one came after 122 s with the right tokens.
+
+Not tried yet: a real internet connection, other cards than the R9700 in a session, and a card that fails in the middle of an answer. Refusals and such failures are tested with [a stand-in](tests/engine.cjs) without model and card.
 
 ## Local network or internet
 
@@ -352,6 +354,7 @@ The coordinator divides the layers by the speed of the cards. The first of these
 - Windows: an engine is never killed. If it still works 5 s after its input has closed, it gets a request to stop between two batches. If that takes too long too, `moenet-net` reports an error and leaves it alone. It starts no other engine for the same state folder while that one lives, also after a restart. Two state folders don't know of each other. The Task Manager, a logoff or a shutdown can still end an engine while the card works.
 - Live plans: Nano with the MXFP4 file, at most 8 cards per worker and 8 workers in a chain. All cards of a worker need the same kernels, and batches go through the computer's memory from one to the next.
 - The coordinator and the workers need engines with the same message version (`moenet-gpu version`). Engines without this command have to be the same file.
+- The session's common report needs `moenet-net` of the same version at every site. A program from before `moenet_session` and `seq` were added refuses a report that has them, and keeps only its own part. Newer programs read older parts and reports.
 - If `moenet-net session` is killed, its engine ends by itself. If it is still loading, it finishes that first. Wait for its end before the next start.
 - If a worker is lost while nobody asks anything, two requests can fail before a refusing worker is replaced.
 

@@ -101,6 +101,7 @@ impl Pipe {
     }
 
     /// Only at construction failure or after successful context drain.
+    #[allow(clippy::boxed_local)]
     fn close(self: Box<Self>, api: &Driver) {
         // SAFETY: every non-null handle was acquired on this context and
         // ownership is consumed here, including on partial construction.
