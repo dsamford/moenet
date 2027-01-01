@@ -161,8 +161,29 @@ impl Twin {
                 persistent: layer.persistent,
                 vectors: layer.vectors.clone(),
                 matrices: BTreeMap::new(),
+                joined: None,
             };
-            for (full, half) in shapes(f, layer.block)? {
+            let all = shapes(f, layer.block)?;
+            let mixer: &[&str] = match layer.block.mixer {
+                MixerKind::Recurrent => &RECURRENT_MIXER,
+                MixerKind::Attention => &ATTENTION_MIXER,
+            };
+            // Each card packs its own halves of the mixer products.
+            let join = [&*a, &*b]
+                .iter()
+                .all(|e| e.matrix && !e.ggml && e.gpu.gfx1201(crate::driver::r9700::JOINED))
+                && all
+                    .iter()
+                    .filter(|(t, _)| mixer.contains(&t.name))
+                    .all(|(t, _)| {
+                        let name = format!("blk.{}.{}", layer.block.id, t.name);
+                        files
+                            .iter()
+                            .filter_map(|file| file.tensor_shape(&name).ok())
+                            .all(|t| dtype(t.0).is_ok_and(|kind| kind == 8))
+                    });
+            let mut joined = [BTreeMap::new(), BTreeMap::new()];
+            for (full, half) in all {
                 lifetime::boundary()?;
                 let name = format!("blk.{}.{}", layer.block.id, full.name);
                 let file = files
@@ -179,6 +200,10 @@ impl Twin {
                 {
                     if full.linear {
                         let data = cut(&full, &half, weight.encoded(), side)?;
+                        if join && mixer.contains(&full.name) {
+                            joined[side].insert(full.name, (half.k, half.n, data.into_owned()));
+                            continue;
+                        }
                         let m = e.upload(&half, dtype(weight.kind())?, &data, None)?;
                         l.matrices.insert(full.name, m);
                     } else {
@@ -187,6 +212,24 @@ impl Twin {
                         e.gpu
                             .write(e.arena, 4 * l.vectors[full.name] as usize, &data)?;
                     }
+                }
+            }
+            if join {
+                for (parts, (e, l)) in joined
+                    .iter()
+                    .zip([(&mut *a, &mut *layer), (&mut *b, &mut other)])
+                {
+                    let (mut k, mut n, mut data) = (0, 0, Vec::new());
+                    for name in mixer {
+                        let (input, columns, part) =
+                            parts.get(name).ok_or("missing mixer product")?;
+                        if n > 0 && *input != k {
+                            return Err("joined projection layout mismatch".into());
+                        }
+                        data.extend_from_slice(part);
+                        (k, n) = (*input, n + columns);
+                    }
+                    l.joined = Some(e.join_columns(k, n, &data)?);
                 }
             }
             twin.layers.push(other);

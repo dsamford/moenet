@@ -53,6 +53,8 @@ Both DFlash2 runs accepted 722 of 906 guesses. Compare equal drafters and report
 
 `MOENET_GFX1201` is read once in a new HIP process. Unset or `off` is the control. `all` keeps the previous candidate set. The short vocabulary projection requires explicit `vocab,short` or `all,short`. Use comma-separated subsets to isolate contributions. Matrix changes require a matrix or auto plan. The executable selects by actual ISA. There is no gfx override.
 
+`all,joined` (or `joined` with `dense`) stores the mixer weights that share an input as one packed matrix: six in a recurrent layer, four in an attention layer. They then need one launch instead of six or four. The joined matrix replaces the separate ones and takes the same memory, and the arithmetic is the same. It needs Q8_0 mixer weights, otherwise the layer keeps its separate matrices. Column splits do not divide these weights, so they work with it. Compare `all` against `all,joined` and require identical bits.
+
 | Flag | Change and exactness constraint |
 |---|---|
 | `matrix` | Use 16 live WMMA rows on eligible dense work. For compact expert batches pair adjacent eight-job records relative to each expert's first record. Keep the 10-word record and skip the second record in each pair. Short ungrouped prompts retain the old grouping. |
