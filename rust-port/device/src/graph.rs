@@ -1731,7 +1731,8 @@ impl Engine {
         let chain = self.chain.take().unwrap_or_default();
         mixer?;
         let (a, b) = (chain, experts?);
-        for (i, j) in beside::plan(&beside::costs(&a), &beside::costs(&b)) {
+        let wide = self.gpu.gfx1201(r9700::TIMES);
+        for (i, j) in beside::plan(&beside::costs(&a, wide), &beside::costs(&b, wide)) {
             let calls = [i.map(|i| &a[i]), j.map(|j| &b[j])];
             for (n, c) in calls.into_iter().flatten().enumerate() {
                 let (name, arena) = (&c.name, c.arena);

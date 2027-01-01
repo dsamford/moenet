@@ -1183,14 +1183,20 @@ fn expert_pack_case(gpu: &mut Gpu, weights: u32, k: u32, n: u32, rows: u32) -> R
         many[18] = tiles;
         gpu.launch("amd_expert_list", 1, 256, arena, weights, &many)?;
         let all = (p[1], end - p[1]);
+
         let wide = capture(gpu, "amd_expert_many", (groups, 256), buffers, &many, all)?;
         assert!(wide[..offset].iter().all(|&b| b == 0xff));
-        exact(&expected, &wide[offset..], &format!("expert many {label}"));
-        many[8] = 2;
-        many[12] = 0;
-        many[20..23].fill(0);
-        let wide = capture(gpu, "amd_expert_many", (groups, 256), buffers, &many, out)?;
-        exact(&reference, &wide, &format!("down expert many {label}"));
+        exact(
+            &expected,
+            &wide[offset..],
+            &format!("amd_expert_many {label}"),
+        );
+        let mut down = many;
+        down[8] = 2;
+        down[12] = 0;
+        down[20..23].fill(0);
+        let wide = capture(gpu, "amd_expert_many", (groups, 256), buffers, &down, out)?;
+        exact(&reference, &wide, &format!("down amd_expert_many {label}"));
     }
     let codes0 = &fused[offset + guard..offset + guard + 10 * n as usize];
     let scales0 = &fused[offset + scales..offset + scales + 10 * n as usize / 8];
@@ -1347,6 +1353,7 @@ fn gfx1201_expert_many_timing() -> Result<()> {
                 q[18] = tiles;
                 gpu.launch("amd_expert_list", 1, 256, arena, weights, &q)?;
                 gpu.finish()?;
+
                 let mut us = [0f64; 7];
                 for trial in 0..8usize {
                     let start = std::time::Instant::now();
@@ -1367,7 +1374,7 @@ fn gfx1201_expert_many_timing() -> Result<()> {
                 }
                 us.sort_by(f64::total_cmp);
                 eprintln!(
-                    "expert {k}x{n} rows {rows} experts {experts} us {:.0}",
+                    "amd_expert_many {k}x{n} rows {rows} experts {experts} us {:.0}",
                     us[3]
                 );
             }
