@@ -7,12 +7,12 @@
 use crate::{
     crypto::{self, Channel, Role, Says, Secret},
     door::{self, network, source, Arrival, Go, Noise, Sock},
-    link,
+    former, link,
     offer::Offer,
     plan::Link,
     platform,
-    rules::{Digest, Gate, Registry},
-    state::{self, Control, Identity, Lock, Member, Record},
+    rules::{Digest, Gate, Registry, Word},
+    state::{self, Control, Identity, Lock, Member, Record, ShutOut, Upgraded},
     tls,
     wire::{self, *},
     Result,
@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     net::IpAddr,
     path::PathBuf,
@@ -44,6 +44,8 @@ pub struct Options {
     pub listen: Address,
     /// How long a request waits for the owner.
     pub ttl: Duration,
+    /// Members of an older enrolment in the same folder may move here.
+    pub upgrade: bool,
 }
 
 struct Pending {
@@ -91,6 +93,11 @@ struct Hub {
     token: String,
     start: Instant,
     registry: Registry,
+    /// The older enrolment, while somebody may still come from there.
+    former: Option<former::Coordinator>,
+    shut_out: ShutOut,
+    /// The owner said yes to these old keys. Forgotten with each revocation.
+    may_come: HashSet<[u128; 2]>,
     records: HashMap<u128, Record>,
     pending: HashMap<u128, Pending>,
     live: HashMap<u128, Live>,
@@ -119,8 +126,8 @@ impl Hub {
     fn restore(&mut self) -> Result<()> {
         for (code, r) in state::records(&self.state)? {
             let cert = r.member.as_ref().map_or(Ok(NOBODY), Member::identity)?;
-            if !self.registry.restore(code, cert, r.member.is_none()) {
-                return Err("too many workers in this state folder".into());
+            if !self.registry.restore(code, cert, r.member.is_none(), r.former()?) {
+                return Err("too many workers in this state folder, or two from the same older one".into());
             }
             if let Some(ip) = r.member.as_ref().and_then(|m| m.address) {
                 self.door.orders().members.insert(code, ip);
@@ -155,7 +162,7 @@ impl Hub {
         let p = self.pending.get(&code).ok_or(none)?;
         let (request, ip) = (p.request.clone(), p.ip);
         let member = Member { certificate, secret: secret.text(), address: Some(ip) };
-        let record = Record { request, member: Some(member), farewell: None };
+        let record = Record { request, member: Some(member), farewell: None, upgraded: None };
         state::save(&state::record_path(&self.state, code), &record)?;
         if !self.registry.approve(code, cert, at) {
             return Err(none.into());
@@ -167,9 +174,153 @@ impl Hub {
         Ok(())
     }
 
+    fn word(&self, key: Digest) -> Word {
+        match key {
+            k if self.shut_out.has(k) => Word::No,
+            k if self.may_come.contains(&[k.hi, k.lo]) => Word::Yes,
+            _ => Word::Nothing,
+        }
+    }
+
+    /// A worker of that name joined here with a new approval, or somebody was
+    /// denied. It could be the same one.
+    fn doubt(&self, name: &str) -> bool {
+        self.shut_out.denied || self.records.values().any(|r| r.request.name == name && r.upgraded.is_none())
+    }
+
+    /// Who from the older enrolment may move to this new key now. Otherwise
+    /// the reason, and a line for the log.
+    fn mover(&self, shown: Digest, request: &Request, code: u128, now: u64) -> std::result::Result<former::Member, (NoMove, String)> {
+        let failed = |e: &str| (NoMove::Failed, format!("moenet_not_upgraded,{e}"));
+        let old = self.former.as_ref().ok_or_else(|| failed("upgrades are switched off"))?;
+        let old = old.holder(shown).map_err(|e| failed(&e.to_string()))?;
+        let m = old.ok_or_else(|| failed("this worker's older record is gone"))?;
+        let word = self.word(m.rules.key);
+        if m.rules.revoked || word == Word::No {
+            return Err((NoMove::Revoked, format!("moenet_not_upgraded,{},revoked", m.code)));
+        }
+        if let Some(new) = self.registry.successor(m.rules.key) {
+            let (old, new) = (&m.code, crypto::code_text(new));
+            return Err((NoMove::Taken, format!("moenet_not_upgraded,{old},another key already took its place as {new}. If its owner didn't reinstall this worker, somebody has a copy of its old key: revoke {new}")));
+        }
+        if m.name != request.name || m.devices != request.devices {
+            return Err(failed("the name or the cards differ from the older record"));
+        }
+        if !self.registry.may_move(m.rules, shown, now, code) {
+            return Err(failed("its old certificate has ended, this key is known already, or there are too many workers"));
+        }
+        if !self.registry.is_free(word, self.doubt(&m.name)) {
+            let (old, name) = (&m.code, &m.name);
+            return Err((NoMove::Approval, format!("moenet_older,{old},{name},waits for your yes, because somebody was revoked or denied here, or a worker with this name joined. If this is another machine, approve {old}. To shut it out, revoke {old}")));
+        }
+        Ok(m)
+    }
+
+    /// The worker has saved its side and proved it. Save ours, then admit, in
+    /// one step. All checks are made again, with the older record as it is now.
+    fn take_over(&mut self, shown: Digest, request: Request, certificate: String, cert: Digest, ip: IpAddr, secret: &Secret) -> Result<()> {
+        let (code, (on, now)) = (cert.hi, crypto::today());
+        let m = self.mover(shown, &request, code, now).map_err(|_| "the older enrolment changed meanwhile")?;
+        let (word, doubt) = (self.word(m.rules.key), self.doubt(&m.name));
+        let member = Member { certificate, secret: secret.text(), address: Some(ip) };
+        let upgraded = Upgraded { from: "P-256".into(), code: m.code.clone(), key: crypto::text(m.rules.key), on };
+        let record = Record { request, member: Some(member), farewell: None, upgraded: Some(upgraded) };
+        state::save(&state::record_path(&self.state, code), &record)?;
+        if !self.registry.upgrade(m.rules, shown, now, code, cert, word, doubt) {
+            return Err("the older enrolment changed meanwhile".into());
+        }
+        self.may_come.remove(&[m.rules.key.hi, m.rules.key.lo]);
+        self.records.insert(code, record);
+        self.door.orders().members.insert(code, ip);
+        eprintln!("moenet_upgraded,{},{}", m.code, crypto::code_text(code));
+        self.offer_upgrade(false);
+        Ok(())
+    }
+
+    /// Members of the older enrolment that could still move here. An error
+    /// stands for a record that can't be read right now.
+    fn older(&self) -> Vec<Result<former::Member>> {
+        let now = crypto::today().1;
+        let Some(old) = self.former.as_ref().filter(|old| now < old.ends) else { return vec![] };
+        let may = |m: &former::Member| {
+            let r = m.rules;
+            !r.revoked && now < r.ends && self.word(r.key) != Word::No && self.registry.successor(r.key).is_none()
+        };
+        old.members().filter(|m| m.as_ref().map_or(true, may)).collect()
+    }
+
+    /// Opens the way for members of the older enrolment only while somebody
+    /// can use it.
+    fn offer_upgrade(&mut self, first: bool) {
+        let all = self.older();
+        let n = all.iter().flatten().count();
+        let way = match &self.former {
+            Some(old) if !all.is_empty() => old.tls().map(|cfg| Some((cfg, old.pin))),
+            _ => Ok(None),
+        };
+        let way = way.unwrap_or_else(|e| {
+            eprintln!("moenet_warning,no upgrades,{e}");
+            None
+        });
+        if first && way.is_some() {
+            eprintln!("moenet_upgrades,{n} workers of the older enrolment can move here without joining again. `--upgrade no` switches this off");
+        }
+        self.door.orders().former = way;
+    }
+
+    /// The owner's word about a worker that hasn't moved yet, by its older code.
+    fn tell_older(&mut self, code: &str, yes: bool) -> Result<String> {
+        let m = former::member(&self.state, code)?.ok_or("no worker with that code in the older enrolment")?;
+        if let Some(new) = self.registry.successor(m.rules.key) {
+            return Err(format!("this worker has moved already, as {}", crypto::code_text(new)).into());
+        }
+        if !yes {
+            self.may_come.remove(&[m.rules.key.hi, m.rules.key.lo]);
+            self.shut_out.add(&self.state, m.rules.key).map_err(|e| format!("shut out until the next restart only, try again. {e}"))?;
+            self.offer_upgrade(false);
+            eprintln!("moenet_older,{code},shut out");
+            return Ok(format!("{code} can't move here any more. The older program's own files are unchanged"));
+        }
+        if m.rules.revoked || self.shut_out.has(m.rules.key) {
+            return Err("this worker was revoked. Only a new enrolment helps".into());
+        }
+        if self.former.is_none() {
+            return Err("upgrades are switched off".into());
+        }
+        self.may_come.insert([m.rules.key.hi, m.rules.key.lo]);
+        eprintln!("moenet_older,{code},approved");
+        Ok(format!("Approved {code}. It can move until you revoke or deny a worker, or end this program"))
+    }
+
+    /// After somebody was shut out: how the same person could still come.
+    fn back_doors(&self) -> String {
+        let all = self.older();
+        if all.is_empty() {
+            return String::new();
+        }
+        let names = all.iter().flatten().map(|m| format!("\n  {} {}", m.code, m.name)).collect::<String>();
+        format!("\nThe same person may have an approval of the older program too. These older workers haven't moved here yet:{names}\nTo shut one out: moenet-net revoke --state DIR --worker CODE, with the code from this list\nFrom now on, none of them moves without your yes.")
+    }
+
+    /// A worker that came from the older enrolment is also revoked there. If
+    /// that record is gone, this membership stays valid.
+    fn still_welcome(&mut self, code: u128) -> Result<()> {
+        let Some(r) = self.records.get(&code).filter(|r| r.member.is_some()) else { return Ok(()) };
+        let Some(u) = &r.upgraded else { return Ok(()) };
+        let old = former::member(&self.state, &u.code).map_err(|e| format!("cannot read this worker's older record: {e}"))?;
+        if old.is_some_and(|m| m.rules.revoked) {
+            eprintln!("moenet_revoked,{} in the older enrolment", u.code);
+            self.revoke(code)?;
+        }
+        Ok(())
+    }
+
     fn deny(&mut self, code: u128) -> Result<String> {
-        let p = self.pending.remove(&code).ok_or("no pending request with that code")?;
-        self.registry.withdraw(code, p.digest);
+        let p = self.pending.get(&code).ok_or("no pending request with that code")?.digest;
+        self.shut_out.deny(&self.state).map_err(|e| format!("not denied, try again. {e}"))?;
+        self.may_come.clear();
+        self.pending.remove(&code);
+        self.registry.withdraw(code, p);
         Ok(format!("Denied {}", crypto::code_text(code)))
     }
 
@@ -178,6 +329,7 @@ impl Hub {
     fn revoke(&mut self, code: u128) -> Result<String> {
         let text = crypto::code_text(code);
         self.registry.revoke(code);
+        self.may_come.clear();
         let r = self.records.get_mut(&code).ok_or("unknown worker")?;
         // With it goes the secret, here and in the file.
         if let Some(m) = r.member.take() {
@@ -190,7 +342,7 @@ impl Hub {
         eprintln!("moenet_revoked,{text}");
         state::save(&state::record_path(&self.state, code), r)
             .map_err(|e| format!("revoked {text} until the next restart only, try again. {e}"))?;
-        Ok(format!("Revoked {text}"))
+        Ok(format!("Revoked {text}{}", self.back_doors()))
     }
 
     /// How long strangers may still ask to join.
@@ -281,11 +433,22 @@ impl Hub {
             });
             v["fingerprint"] = json!(m.identity().map(crypto::text).ok());
             v["daysLeft"] = json!(days(&m.certificate).ok());
+            if let Some(u) = &r.upgraded {
+                v["upgraded"] = json!({"from": u.from, "code": u.code, "on": u.on});
+            }
             workers.push(v);
         }
         for list in [&mut pending, &mut workers] {
             list.sort_by_key(|v| v["id"].as_str().map(String::from));
         }
+        let older: Vec<_> = self.older().iter().flatten().map(|m| {
+            let status = match self.word(m.rules.key) {
+                Word::Yes => "approved",
+                w if self.registry.is_free(w, self.doubt(&m.name)) => "can move",
+                _ => "needs approval",
+            };
+            json!({"id": m.code, "name": m.name, "devices": m.devices, "status": status})
+        }).collect();
         json!({
             "controller": "rust",
             "bind": self.listen,
@@ -294,6 +457,8 @@ impl Hub {
             "daysLeft": days(&self.id.cert).unwrap_or(0),
             "refusedConnections": self.door.refused.load(Ordering::Relaxed),
             "enrolmentSeconds": self.enrolment(),
+            "upgrades": self.door.orders().former.is_some(),
+            "older": older,
             "pending": pending,
             "workers": workers,
         })
@@ -311,7 +476,17 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
     let file = Control::path(&options.state);
     let id = Identity::open(&options.state)?;
     let shared = door::Shared::new(&id)?;
-    let listener = TcpListener::bind((ip, options.listen.port)).await?;
+    let listener = TcpListener::bind((ip, options.listen.port)).await.map_err(|e| match e.kind() {
+        io::ErrorKind::AddrInUse => "this port is in use. If the older moenet program still runs, end it first".into(),
+        _ => crate::Error::from(e),
+    })?;
+    // Without them everything else still works.
+    let former = if options.upgrade { former::Coordinator::open(&options.state) } else { Ok(None) };
+    let former = former.unwrap_or_else(|e| {
+        eprintln!("moenet_warning,workers of the older enrolment can't move here: {e}");
+        None
+    });
+    let shut_out = ShutOut::load(&options.state)?;
     let port = listener.local_addr()?.port();
     let token = crypto::hex(&crypto::random::<32>()?);
     let name = format!("moenet-admin-{}", crypto::hex(&crypto::random::<16>()?));
@@ -326,6 +501,9 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
         token: token.clone(),
         start: Instant::now(),
         registry: Registry::new(),
+        former,
+        shut_out,
+        may_come: HashSet::new(),
         records: HashMap::new(),
         pending: HashMap::new(),
         live: HashMap::new(),
@@ -345,6 +523,7 @@ pub async fn serve(options: Options, ready: impl FnOnce(u16)) -> Result<()> {
         }
     }
     eprintln!("moenet_enrolment,closed. Open it with `moenet-net enrol`");
+    hub.offer_upgrade(true);
     let hub = Rc::new(RefCell::new(hub));
     let mut door = door::open(listener, shared)?;
     ready(port);
@@ -403,6 +582,7 @@ async fn receive(hub: &Shared, arrivals: &mut mpsc::Receiver<(Arrival, IpAddr)>)
                 match a {
                     Arrival::Enrol { request, spki, go } => enrol(&hub, go, request, spki, ip).await,
                     Arrival::Login { code, identity, hello, tls } => worker(&hub, tls, code, identity, &hello.proof, ip).await,
+                    Arrival::Move { shown, request, spki, tls } => move_in(&hub, tls, shown, request, spki, ip).await,
                 }
             };
             if let Err(e) = result.await {
@@ -425,6 +605,12 @@ async fn refresh(hub: Shared) {
             Ok(Some(configs)) => h.door.orders().configs = configs,
             Ok(None) => (),
             Err(e) => eprintln!("moenet_expires,{} days,{e}", crypto::days_left(&h.id.cert_der).unwrap_or(0)),
+        }
+        h.offer_upgrade(false);
+        for code in h.live.keys().copied().collect::<Vec<_>>() {
+            if let Err(e) = h.still_welcome(code) {
+                eprintln!("moenet_warning,{},{e}", crypto::code_text(code));
+            }
         }
     }
 }
@@ -513,6 +699,44 @@ async fn enrol(hub: &Shared, mut go: Go, request: Request, spki: Vec<u8>, ip: Ip
     }
 }
 
+/// A member of the older enrolment proved its exact certificate and its new
+/// key. The older approval counts once. Like an enrolment from here on.
+async fn move_in(hub: &Shared, mut tls: TlsStream, shown: Digest, request: Request, spki: Vec<u8>, ip: IpAddr) -> Result<()> {
+    tls.get_mut().0.move_here()?;
+    let cert = crypto::sha(&spki);
+    let (answer, pin) = {
+        let mut h = hub.borrow_mut();
+        let answer = match h.mover(shown, &request, cert.hi, crypto::today().1) {
+            Ok(_) => Move {
+                granted: Some(Granted {
+                    ca: h.id.authority.ca.clone(),
+                    certificate: h.id.authority.issue(Role::Worker, &spki)?,
+                }),
+                pin: Some(crypto::text(h.pin)),
+                reason: None,
+            },
+            Err((why, line)) => {
+                h.noise.note(ip, format_args!("{line}"));
+                Move { reason: Some(why), ..Move::default() }
+            }
+        };
+        (answer, h.pin)
+    };
+    put(&mut tls, &answer).await?;
+    if let Some(Granted { certificate, .. }) = answer.granted {
+        let secret = Secret::agree(tls.get_ref().1, pin, cert)?;
+        let saved: Saved = timeout(STEP, get(&mut tls, STRANGER)).await.map_err(|_| "the worker doesn't answer")??;
+        let c = tls.get_ref().1;
+        secret.check(c, Says::WorkerSaved, pin, cert, &saved.proof)?;
+        let proof = secret.prove(c, Says::CoordinatorSaved, pin, cert)?;
+        hub.borrow_mut().take_over(shown, request, certificate, cert, ip, &secret)?;
+        // If this gets lost, the worker finds out by logging in.
+        put(&mut tls, &Saved { proof }).await?;
+    }
+    let _ = timeout(STEP, tls.shutdown()).await;
+    Ok(())
+}
+
 struct Online {
     hub: Shared,
     code: u128,
@@ -541,6 +765,7 @@ impl Drop for Online {
 /// anything except no.
 async fn worker(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proof: &str, ip: IpAddr) -> Result<()> {
     tls.get_mut().0.move_here()?;
+    hub.borrow_mut().still_welcome(code)?;
     let text = crypto::code_text(code);
     let (jobs, queue) = mpsc::channel(1);
     let (end, mut ended) = watch::channel(false);
@@ -705,7 +930,7 @@ async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>)
     let mut check = Instant::now();
     loop {
         if job.is_none() && Instant::now() >= check {
-            check = Instant::now() + MINUTE;
+            check = Instant::now() + MINUTE.min(left(&shown)?);
             let new = online.hub.borrow().renewal(online.code, &shown);
             if let Some(new) = new.unwrap_or_else(|e| { eprintln!("moenet_warning,{e}"); None }) {
                 let certificate = new.certificate.clone();
@@ -717,7 +942,7 @@ async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>)
                     shown = crypto::cert_der(&certificate)?;
                     online.hub.borrow_mut().renewed(online.code, certificate)?;
                 } else {
-                    check = Instant::now() + HOUR;
+                    check = Instant::now() + HOUR.min(left(&shown)?);
                 }
             }
             // `tls::Late` let it in only for a new one.
@@ -747,7 +972,12 @@ async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>)
                 online.hub.borrow_mut().registry.free(online.code, online.session);
                 incoming = Box::pin(message(r));
             }
+            // No work for an expired worker, also if it expires while connected.
             Some(mut j) = queue.recv(), if job.is_none() => match &j.ask {
+                Some(_) if crypto::in_force(&shown).is_err() => {
+                    let _ = put(&mut j.local, &json!({"error": link::RENEWING})).await;
+                    return Err("the worker's certificate has expired".into());
+                }
                 Some(open) => {
                     put(&mut w, open).await?;
                     job = Some((j, Instant::now() + PREPARE));
@@ -764,6 +994,12 @@ async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>)
             _ = beat.tick(), if job.is_none() => wire::beat(&mut w).await?,
         }
     }
+}
+
+/// Until the certificate ends, and a second more.
+fn left(cert: &[u8]) -> Result<Duration> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    Ok(Duration::from_secs(crypto::end(cert)?.saturating_sub(now) + 1))
 }
 
 /// The local program and the worker check every byte themselves. This only
@@ -852,7 +1088,11 @@ async fn control(hub: Shared, mut s: platform::Stream) {
 
 /// Answers when the worker has confirmed, or failed to.
 async fn approve(hub: &Shared, c: Command) -> Result<Value> {
-    let code = crypto::parse_code(c.id.as_deref().unwrap_or_default())?;
+    let id = c.id.as_deref().unwrap_or_default();
+    if former::is_code(id) {
+        return Ok(hub.borrow_mut().tell_older(id, true)?.into());
+    }
+    let code = crypto::parse_code(id)?;
     let result = hub.borrow_mut().approve(code)?;
     result.await.map_err(|_| "the worker's connection ended")?
 }
@@ -865,9 +1105,13 @@ fn command(hub: &Shared, c: Command) -> Result<Value> {
         "stop" => return Ok("Stopping the coordinator".into()),
         _ => (),
     }
-    let code = crypto::parse_code(c.id.as_deref().unwrap_or_default())?;
+    let id = c.id.as_deref().unwrap_or_default();
+    if c.command == "revoke" && former::is_code(id) {
+        return Ok(h.tell_older(id, false)?.into());
+    }
+    let code = crypto::parse_code(id)?;
     Ok(Value::String(match c.command.as_str() {
-        "deny" => h.deny(code)?,
+        "deny" => h.deny(code)? + &h.back_doors(),
         "revoke" => h.revoke(code)?,
         _ => return Err("unknown command for this coordinator".into()),
     }))
@@ -897,6 +1141,9 @@ fn open(hub: &Shared, c: Command, s: platform::Stream) -> std::result::Result<()
         Err(e) => return Err((s, e)),
     };
     let mut h = hub.borrow_mut();
+    if let Err(e) = h.still_welcome(code) {
+        return Err((s, e));
+    }
     if h.live.get(&code).is_some_and(|l| l.renewing) {
         return Err((s, link::RENEWING.into()));
     }

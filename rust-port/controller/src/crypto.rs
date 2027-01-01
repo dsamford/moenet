@@ -1,6 +1,7 @@
 //! Keys, certificates, proofs, digests, random numbers and the TLS provider.
 //! No other file of this crate names a cryptographic library or an algorithm.
-//! The TLS provider and the signatures come from the crate `moenet-tls`.
+//! The TLS provider and the signatures come from the crate `moenet-tls`. The
+//! one exception is `former.rs`, which takes an older enrolment over.
 //!
 //! Everything that authenticates or encrypts a connection resists a quantum
 //! computer: X25519MLKEM768, ML-DSA-65 and AES-256. There is no fallback.
@@ -139,6 +140,11 @@ pub fn cert_der(pem: &str) -> Result<Vec<u8>> {
     Ok(dearmor("CERTIFICATE", pem)?.to_vec())
 }
 
+/// The PKCS #8 body of a private key.
+pub fn key_der(pem: &str) -> Result<Zeroizing<Vec<u8>>> {
+    dearmor("PRIVATE KEY", pem)
+}
+
 /// An ML-DSA-65 key. It is kept as its seed and wiped when dropped.
 #[derive(Clone, Debug)]
 pub struct Key(moenet_tls::Key);
@@ -149,7 +155,7 @@ impl Key {
     }
 
     pub fn from_pem(pem: &str) -> Result<Self> {
-        let key = moenet_tls::Key::from_pkcs8(&dearmor("PRIVATE KEY", pem)?);
+        let key = moenet_tls::Key::from_pkcs8(&key_der(pem)?);
         Ok(Self(key.ok_or("expected an ML-DSA-65 private key")?))
     }
 
@@ -231,6 +237,34 @@ pub fn check_request(
     } else {
         Err("invalid signature".into())
     }
+}
+
+const MOVE: &[u8] = b"EXPORTER-moenet-upgrade-request/1";
+const UPGRADE: &[u8] = b"moenet-upgrade/1";
+
+/// The exporter doesn't cover the client's certificate. So its context names
+/// both old certificates.
+fn move_text(c: &impl Channel, coordinator: Digest, worker: Digest, request: Digest) -> Result<Vec<u8>> {
+    let exporter = c.export(MOVE, &pair(coordinator, worker))?;
+    Ok([&exporter[..], &pair(request, request)[..32]].concat())
+}
+
+/// The new key asks for the place of an old one, on the connection on which
+/// the old one proved itself.
+pub fn sign_move(key: &Key, c: &impl Channel, coordinator: Digest, worker: Digest, request: Digest) -> Result<Vec<u8>> {
+    key.sign(UPGRADE, &move_text(c, coordinator, worker, request)?)
+}
+
+pub fn check_move(
+    spki: &[u8],
+    c: &impl Channel,
+    coordinator: Digest,
+    worker: Digest,
+    request: Digest,
+    signature: &[u8],
+) -> Result<()> {
+    let good = verify(raw(spki)?, UPGRADE, &move_text(c, coordinator, worker, request)?, signature);
+    good.then_some(()).ok_or_else(|| "invalid signature".into())
 }
 
 /// The second proof of a member. Both sides take it from the connection on
@@ -362,11 +396,11 @@ fn certificate(
     issuer: &[u8],
     subject: &str,
     spki: &[u8],
-    days: i64,
+    life: Duration,
     extensions: &[Vec<u8>],
 ) -> Result<Vec<u8>> {
     let now = OffsetDateTime::now_utc();
-    let end = now + Duration::days(days);
+    let end = now + life;
     // One hour back, because clocks in two homes differ a little.
     let life = tlv(SEQ, &[&moment(now.min(end) - Duration::HOUR), &moment(end)]);
     let mut serial = random::<16>()?;
@@ -428,7 +462,7 @@ impl Authority {
             extension(15, true, &[3, 2, 2, 4]),                   // signs certificates only
             extension(14, false, &tlv(OCTETS, &[&key_id(&spki)])),
         ];
-        let der = certificate(&key, &name(cn), cn, &spki, 400, &extensions)?;
+        let der = certificate(&key, &name(cn), cn, &spki, Duration::days(400), &extensions)?;
         Self::load(key, armor("CERTIFICATE", &der).to_string())
     }
 
@@ -457,10 +491,10 @@ impl Authority {
 
     /// The other side supplies only its public key, never names or rights.
     pub fn issue(&self, role: Role, spki: &[u8]) -> Result<String> {
-        self.issue_for(30, role, spki)
+        self.issue_for(Duration::days(30), role, spki)
     }
 
-    pub fn issue_for(&self, days: i64, role: Role, spki: &[u8]) -> Result<String> {
+    pub fn issue_for(&self, life: Duration, role: Role, spki: &[u8]) -> Result<String> {
         raw(spki)?;
         let usage = match role {
             Role::Coordinator => 1,
@@ -478,7 +512,7 @@ impl Authority {
             extension(14, false, &tlv(OCTETS, &[&key_id(spki)])),
             extension(35, false, &tlv(SEQ, &[&tlv(0x80, &[&self.key_id])])),
         ];
-        let der = certificate(&self.key, &self.issuer, role.name(), spki, days, &extensions)?;
+        let der = certificate(&self.key, &self.issuer, role.name(), spki, life, &extensions)?;
         Ok(armor("CERTIFICATE", &der).to_string())
     }
 }
@@ -492,10 +526,14 @@ pub fn parse(der: &[u8]) -> Result<X509Certificate<'_>> {
 
 /// Exactly this one name. No wildcard and no common name.
 pub fn has_role(der: &[u8], role: Role) -> Result<()> {
+    has_name(der, role.name())
+}
+
+pub fn has_name(der: &[u8], name: &str) -> Result<()> {
     let cert = parse(der)?;
     let names = cert.subject_alternative_name()?.ok_or("certificate without a name")?;
     match names.value.general_names.as_slice() {
-        [GeneralName::DNSName(n)] if *n == role.name() => Ok(()),
+        [GeneralName::DNSName(n)] if *n == name => Ok(()),
         _ => Err("certificate for another role".into()),
     }
 }
@@ -531,6 +569,12 @@ pub fn in_force(der: &[u8]) -> Result<()> {
 /// In seconds since 1970.
 pub fn end(der: &[u8]) -> Result<u64> {
     Ok(parse(der)?.validity().not_after.timestamp().try_into()?)
+}
+
+/// Today, in UTC, and now in seconds since 1970.
+pub fn today() -> (String, u64) {
+    let now = OffsetDateTime::now_utc();
+    (now.date().to_string(), now.unix_timestamp().try_into().unwrap_or(u64::MAX))
 }
 
 pub fn days_left(der: &[u8]) -> Result<i64> {
