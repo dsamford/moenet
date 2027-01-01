@@ -40,6 +40,7 @@ async function prefill(file) {
   assert.equal(a.prompt_tokens, 0);
   assert.equal(a.rows, 16);
   assert.ok(device.budget_mib > 0);
+  assert.equal(device.path, 'auto'); // without it, the engine takes its slow portable kernels
   process.stdout.write(Buffer.concat([words(0x33474452, count(first, end), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
     words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0), Buffer.from(a.dflash2_target_sha256, 'hex')]));
   const read = reader(process.stdin);

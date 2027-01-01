@@ -893,6 +893,30 @@ const cases = {
     const private_ = [member(worker).secret, ...['ca', 'coordinator'].map(k => readFileSync(own(s.state, 'authority', k + '.key'), 'utf8').split('\n')[1])];
     for (const x of private_) assert.ok(!(s.log.join() + w.log.join()).includes(x));
   },
+  /** Another 21 ms in each direction. The end of one direction must not end the other. */
+  async 'a session over a slow link ends in order'() {
+    const s = await serve(folder('far'));
+    const way = (a, b) => {
+      a.on('data', d => setTimeout(() => b.write(d), 21)).on('end', () => setTimeout(() => b.end(), 21));
+      a.on('error', () => b.destroy());
+    };
+    const relay = createServer({allowHalfOpen: true, noDelay: true}, c => {
+      const d = connect({port: s.port, host, allowHalfOpen: true, noDelay: true});
+      way(c, d);
+      way(d, c);
+    }).listen(0, host);
+    await new Promise(r => relay.once('listening', r));
+    const worker = folder('far-worker'), id = await enrol({...s, port: relay.address().port}, worker);
+    const e = engine('echo'), w = work(worker, e);
+    for (let i = 0; i < 5; i++) {
+      await ready(s, id);
+      await echo(s, id, e);
+    }
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+    relay.close();
+  },
 };
 
 try {
