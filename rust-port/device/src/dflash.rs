@@ -7,6 +7,8 @@ use crate::{open_shards, Artifact};
 use moenet_reference::{rad::Drafter, weights::row_bytes};
 
 pub(super) const FEATURES: usize = 5 * 3072;
+/// The words of the norms and biases, the last part of the arena.
+const VECTORS: u32 = 2 * 3072 + 5 * (2 * (3072 + 4 * 3072) + 2 * 128);
 const PIN: &str = "928390b772c95b052c76b27d497ac7e5ba568f4556c11dc439517a38f58bcf53";
 const SIZE: usize = 1_119_685_744;
 const HEADER: usize = 8_808;
@@ -395,7 +397,7 @@ impl Memory {
         let scratch = alloc(16 * 16 * 16 * 130)?;
         let features = alloc(16 * FEATURES as u32)?;
         let logits = alloc(16 * VOCAB)?;
-        let vectors = alloc(2 * 3072 + 5 * (2 * (3072 + 4 * 3072) + 2 * 128))?;
+        let vectors = alloc(VECTORS)?;
         let bytes = (4 + arena.words as u64 * 4)
             .checked_add(matrices)
             .and_then(|n| n.checked_add(own))
@@ -525,7 +527,7 @@ impl Session {
             ctx: &mut ctx,
             weights,
             next: vectors,
-            end: arena.words,
+            end: vectors + VECTORS,
         };
         let fc = loader.dense("fc", 15360, 3072)?;
         let rank = loader.dense("candidate_selector.hidden_projection", 3072, 256)?;

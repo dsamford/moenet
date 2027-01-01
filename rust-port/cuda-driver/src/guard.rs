@@ -55,7 +55,7 @@ struct Module {
 #[derive(Default)]
 struct State {
     /// Start to bytes and the parts inside.
-    live: BTreeMap<u64, (u64, Vec<(u64, u64)>)>,
+    live: BTreeMap<u64, (u64, Vec<(u64, u64)>, usize)>,
     version: u64,
     modules: BTreeMap<usize, Module>,
     functions: BTreeMap<usize, (usize, String)>,
@@ -189,7 +189,11 @@ unsafe extern "system" fn destroy(c: Handle) -> Status {
     for (name, (launches, groups, threads)) in std::mem::take(&mut s.seen) {
         eprintln!("cuda_bounds,kernel,{name},{launches},{groups},{threads}");
     }
+    // A context takes its buffers with it, and the driver gives out their
+    // addresses again.
     s.modules.retain(|_, m| m.context != c as usize);
+    s.live.retain(|_, b| b.2 != c as usize);
+    s.version += 1;
     // SAFETY: as above.
     unsafe { (real().destroy)(c) }
 }
@@ -219,7 +223,8 @@ unsafe extern "system" fn alloc(p: *mut u64, n: usize) -> Status {
     if status == 0 {
         let mut s = state();
         // SAFETY: the driver has set it.
-        s.live.insert(unsafe { *p }, (n as u64, parts(n)));
+        let (at, context) = unsafe { (*p, context()) };
+        s.live.insert(at, (n as u64, parts(n), context));
         s.version += 1;
     }
     status
@@ -323,7 +328,8 @@ unsafe extern "system" fn launch(
     if m.holds != Some((version, whole)) {
         m.buffers = live
             .iter()
-            .flat_map(|(&at, (bytes, parts))| match parts {
+            .filter(|(_, b)| b.2 == m.context)
+            .flat_map(|(&at, (bytes, parts, _))| match parts {
                 p if whole || p.is_empty() => vec![(at, at + bytes)],
                 p => p.iter().map(|(i, n)| (at + i, at + i + n)).collect(),
             })
