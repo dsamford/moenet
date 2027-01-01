@@ -184,7 +184,7 @@ fn sessions(net: &Net) {
     println!("ok  join: state folders, local pipe, code, approval");
 
     let echo = net.plan("echo", "echo");
-    let mut w = net.work(&worker, &echo);
+    let w = net.work(&worker, &echo);
     net.status(&server, "ready");
     net.echo(&server, &w, &echo);
     net.status(&server, "ready");
@@ -202,23 +202,29 @@ fn sessions(net: &Net) {
     net.echo(&server, &w, &echo);
     println!("ok  the coordinator was ended by force, the worker came back");
 
+    // The engine is in the middle of its work, doesn't read its input, and
+    // its link is lost: closed input, 5 s, then the request to stop.
     net.status(&server, "ready");
-    w.interrupt();
-    assert!(w.end(LIMIT).success(), "{}", w.text());
-    println!("ok  Ctrl-Break ends a waiting worker in order");
-
-    // The engine is in the middle of its work and doesn't read its input.
+    drop(w);
     let busy = net.plan("busy", "deaf");
-    let mut w = net.work(&worker, &busy);
+    let w = net.work(&worker, &busy);
     net.status(&server, "ready");
-    let _l = net.link(&server, &busy);
-    until("the engine never started", LIMIT, || Path::new(&busy.0).with_extension("log").exists());
-    thread::sleep(Duration::from_secs(1));
+    let l = net.link(&server, &busy);
+    until("the engine never started", LIMIT, || batches(&busy.0).is_none());
+    drop(l);
     let at = Instant::now();
-    w.interrupt();
-    w.end(LIMIT);
+    until("the worker never came back", LIMIT, || w.text().matches("moenet_connected").count() > 1);
     let n = batches(&busy.0).expect("a batch was cut");
-    println!("ok  Ctrl-Break during a session: {:.1?}, {n} complete batches", at.elapsed());
+    assert!(at.elapsed() < Duration::from_secs(15), "took {:?}\n{}", at.elapsed(), w.text());
+    println!("ok  a lost link stops a busy engine between two batches: {:.1?}, {n} complete batches", at.elapsed());
+    drop(w);
+
+    // Wine ends a program at Ctrl-Break, without asking its handler.
+    if wine() {
+        println!("SKIPPED  Ctrl-Break: Wine can't do it");
+    } else {
+        interrupts(net, &server, &worker);
+    }
 
     // Task Manager or a crash: the engine sees its closed input.
     let echo = net.plan("echo2", "echo");
@@ -235,6 +241,32 @@ fn sessions(net: &Net) {
     assert!(TcpStream::connect(&address).is_err());
     println!("ok  stop of the coordinator");
     rights(net, &worker);
+}
+
+/// The owner stops the worker, while it waits and while its engine works.
+fn interrupts(net: &Net, server: &str, worker: &str) {
+    let plan = net.plan("busy2", "deaf");
+    let mut w = net.work(worker, &plan);
+    net.status(server, "ready");
+    w.interrupt();
+    assert!(w.end(LIMIT).success(), "{}", w.text());
+    println!("ok  Ctrl-Break ends a waiting worker in order");
+
+    let mut w = net.work(worker, &plan);
+    net.status(server, "ready");
+    let _l = net.link(server, &plan);
+    until("the engine never started", LIMIT, || batches(&plan.0).is_none());
+    thread::sleep(Duration::from_secs(1));
+    let at = Instant::now();
+    w.interrupt();
+    w.end(LIMIT);
+    let n = batches(&plan.0).expect("a batch was cut");
+    assert!(w.text().contains("stopped at safe boundary"), "{}", w.text());
+    println!("ok  Ctrl-Break during a session: {:.1?}, {n} complete batches", at.elapsed());
+}
+
+fn wine() -> bool {
+    cfg!(windows) && std::env::var_os("WINEPREFIX").is_some()
 }
 
 /// Others may read a key: the program must refuse to start.
@@ -257,7 +289,7 @@ fn rights(net: &Net, worker: &str) {
     }
     #[cfg(windows)]
     {
-        if std::env::var_os("WINEPREFIX").is_some() {
+        if wine() {
             return println!("SKIPPED  rights of files: Wine doesn't keep them");
         }
         let icacls = |path: &Path, args: &[&str]| {
