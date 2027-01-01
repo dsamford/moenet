@@ -23,7 +23,12 @@ pub struct Waiting { code: u128, request: Digest, expires: u64 }
 
 /// `session` 0 means offline. `busy` means that one local user owns the link.
 #[derive(Clone, Copy)]
-pub struct Member { code: u128, cert: Digest, revoked: bool, session: u64, busy: bool }
+pub struct Member { code: u128, cert: Digest, revoked: bool, session: u64, busy: bool, former: Option<Digest> }
+
+/// A member of an older enrolment, as its record says now. `key` is the
+/// digest of its public key, which also a revoked record still has.
+#[derive(Clone, Copy)]
+pub struct Former { pub key: Digest, pub cert: Digest, pub revoked: bool, pub ends: u64 }
 
 pub struct Registry { waiting: Vec<Waiting>, members: Vec<Member>, next: u64 }
 
@@ -45,6 +50,24 @@ impl Registry {
             }
         &&& forall|i:int, j:int| #![auto] 0 <= i < j < self.members@.len() && self.members@[i].session != 0
                 ==> self.members@[i].session != self.members@[j].session
+        &&& forall|i:int, j:int| #![auto] 0 <= i < j < self.members@.len() && self.members@[i].former.is_some()
+                ==> self.members@[i].former != self.members@[j].former
+    }
+
+    /// Somebody came from this key, also if they were revoked since.
+    pub closed spec fn came(self, key: Digest) -> bool {
+        exists|i:int| 0 <= i < self.members@.len() && (#[trigger] self.members@[i]).former == Some(key)
+    }
+
+    pub closed spec fn movable(self, was: Former, shown: Digest, now: u64, code: u128) -> bool {
+        &&& !was.revoked && was.cert == shown && now < was.ends && !self.came(was.key)
+        &&& self.members@.len() < MAX_MEMBERS && !self.known(code)
+        &&& forall|i:int| 0 <= i < self.waiting@.len() ==> (#[trigger] self.waiting@[i]).code != code
+    }
+
+    pub closed spec fn came_as(self, key: Digest, code: u128) -> bool {
+        exists|i:int| 0 <= i < self.members@.len() && (#[trigger] self.members@[i]).former == Some(key)
+            && self.members@[i].code == code
     }
 
     /// No member is forgotten or renamed, and a revoked one stays as it is.
@@ -52,7 +75,7 @@ impl Registry {
         &&& self.members@.len() >= old.members@.len()
         &&& forall|i:int| 0 <= i < old.members@.len() ==> {
                 let (a, b) = (old.members@[i], #[trigger] self.members@[i]);
-                a.code == b.code && a.cert == b.cert && (a.revoked ==> a == b)
+                a.code == b.code && a.cert == b.cert && a.former == b.former && (a.revoked ==> a == b)
             }
     }
 
@@ -152,19 +175,82 @@ impl Registry {
         None
     }
 
+    /// Who came from this key.
+    pub fn successor(&self, key: Digest) -> (code: Option<u128>)
+        ensures match code {
+            Some(c) => self.came_as(key, c),
+            None => !self.came(key),
+        },
+    {
+        let mut i = 0usize;
+        while i < self.members.len()
+            invariant
+                i <= self.members@.len(),
+                forall|j:int| 0 <= j < i ==> (#[trigger] self.members@[j]).former != Some(key),
+            decreases self.members@.len() - i,
+        {
+            if let Some(f) = self.members[i].former {
+                if same(f, key) {
+                    let code = self.members[i].code;
+                    proof { assert(self.members@[i as int].code == code); }
+                    return Some(code);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// May this member of the older enrolment move to the key `code` now?
+    pub fn may_move(&self, was: Former, shown: Digest, now: u64, code: u128) -> (ok: bool)
+        ensures ok == self.movable(was, shown, now, code),
+    {
+        !was.revoked && same(was.cert, shown) && now < was.ends && self.successor(was.key).is_none()
+            && self.members.len() < MAX_MEMBERS && self.member(code).is_none() && self.candidate(code).is_none()
+    }
+
+    /// Without an approval, but only for somebody who proved that they hold
+    /// the exact certificate of an active member of the older enrolment.
+    /// That works once, whatever happens to the new member later. `shown` is
+    /// the leaf that TLS verified.
+    pub fn upgrade(&mut self, was: Former, shown: Digest, now: u64, code: u128, cert: Digest) -> (ok: bool)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(), final(self).kept(*old(self)),
+            ok == old(self).movable(was, shown, now, code),
+            ok ==> !was.revoked && was.cert == shown && now < was.ends && !old(self).came(was.key)
+                && !old(self).known(code)
+                && final(self).active(code, cert) && final(self).came_as(was.key, code)
+                && final(self).added(*old(self), code),
+            !ok ==> *final(self) == *old(self),
+    {
+        if !self.may_move(was, shown, now, code) { return false; }
+        self.members.push(Member { code, cert, revoked: false, session: 0, busy: false, former: Some(was.key) });
+        proof {
+            let last = self.members@.len() - 1;
+            assert(self.members@[last].code == code);
+            assert(self.members@.drop_last() =~= old(self).members@);
+        }
+        true
+    }
+
     /// A saved member, read before the listener starts.
-    pub fn restore(&mut self, code: u128, cert: Digest, revoked: bool) -> (ok: bool)
+    pub fn restore(&mut self, code: u128, cert: Digest, revoked: bool, former: Option<Digest>) -> (ok: bool)
         requires old(self).wf(),
         ensures
             final(self).wf(), final(self).kept(*old(self)),
             ok && !revoked ==> final(self).active(code, cert),
             ok && revoked ==> final(self).revoked(code),
+            ok && former.is_some() ==> final(self).came_as(former.unwrap(), code) && !old(self).came(former.unwrap()),
             !ok ==> *final(self) == *old(self),
     {
         if self.members.len() >= MAX_MEMBERS || self.member(code).is_some() || self.candidate(code).is_some() {
             return false;
         }
-        self.members.push(Member { code, cert, revoked, session: 0, busy: false });
+        if let Some(key) = former {
+            if self.successor(key).is_some() { return false; }
+        }
+        self.members.push(Member { code, cert, revoked, session: 0, busy: false, former });
         proof {
             let last = self.members@.len() - 1;
             assert(self.members@[last].code == code);
@@ -229,7 +315,7 @@ impl Registry {
         }
     }
 
-    /// The only way to become a member while the listener runs.
+    /// The way in for everybody new.
     pub fn approve(&mut self, code: u128, cert: Digest, now: u64) -> (ok: bool)
         requires old(self).wf(),
         ensures
@@ -241,7 +327,7 @@ impl Registry {
         if self.request(code, now).is_none() { return false; }
         let Some(i) = self.candidate(code) else { proof { assert(false); } return false; };
         let _ = self.waiting.remove(i);
-        self.members.push(Member { code, cert, revoked: false, session: 0, busy: false });
+        self.members.push(Member { code, cert, revoked: false, session: 0, busy: false, former: None });
         proof {
             let last = self.members@.len() - 1;
             assert(self.members@[last].code == code);
@@ -627,6 +713,34 @@ pub fn check() {
             let model = member[w].map(|(_, revoked, session, busy)| (session > 0, busy, revoked));
             assert_eq!(r.state(code), model);
         }
+    }
+    for _ in 0..200 {
+        // Older members move: key n with certificate n + 100, which ends at 50.
+        let mut r = Registry::new();
+        let (mut came, mut codes, mut gone) = ([None::<u128>; 6], [false; 12], [false; 6]);
+        for now in 0..60 {
+            let (k, c, shown) = (next(6) as usize, next(12) as u128, next(6) + 100);
+            if next(20) == 0 {
+                gone[k] = true;
+            }
+            let old = Former { key: digest(k as u64), cert: digest(k as u64 + 100), revoked: gone[k], ends: 50 };
+            let fits = !gone[k] && shown == k as u64 + 100 && now < 50 && came[k].is_none();
+            let fits = fits && !codes[c as usize];
+            assert_eq!(r.may_move(old, digest(shown), now, c), fits);
+            let ok = r.upgrade(old, digest(shown), now, c, digest(c as u64));
+            assert_eq!(ok, fits);
+            if ok {
+                (came[k], codes[c as usize]) = (Some(c), true);
+                if next(3) == 0 {
+                    assert!(r.revoke(c));
+                }
+            }
+            assert_eq!(r.successor(digest(k as u64)), came[k]);
+        }
+        let mut again = Registry::new();
+        assert!(again.restore(1, digest(1), true, Some(digest(5))));
+        assert!(!again.restore(2, digest(2), false, Some(digest(5))));
+        assert!(again.restore(2, digest(2), false, Some(digest(6))) && again.restore(3, digest(3), false, None));
     }
     let mut g = Gate::new(32, 4);
     let mut taken = [None; 32];

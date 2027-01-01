@@ -177,6 +177,29 @@ pub struct Record {
     pub member: Option<Member>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub farewell: Option<Zeroizing<String>>,
+    /// It came from an older enrolment. This stays after `revoke`, so that
+    /// the old key never brings in a second one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgraded: Option<Upgraded>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upgraded {
+    /// The old signature algorithm.
+    pub from: String,
+    /// The worker's code in the older program.
+    pub code: String,
+    /// The digest of its old public key.
+    pub key: String,
+    /// The day, in UTC.
+    pub on: String,
+}
+
+impl Record {
+    pub fn former(&self) -> Result<Option<Digest>> {
+        self.upgraded.as_ref().map(|u| crypto::digest(&u.key)).transpose()
+    }
 }
 
 /// The certificate, and what both sides took from the approved connection.
@@ -223,6 +246,7 @@ pub fn records(state: &Path) -> Result<Vec<(u128, Record)>> {
                 return Err(wrong().into());
             }
         }
+        r.former().map_err(|_| wrong())?;
         if let Some(s) = &r.farewell {
             Secret::from_text(s).map_err(|_| wrong())?;
         }
