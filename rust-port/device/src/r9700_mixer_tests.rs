@@ -442,10 +442,16 @@ fn online(q: &mut Queue, heads: u32, pos: u32, rows: u32, gain: f32, precise: bo
         q.launch("attn_gather", units, &p)?;
     }
     let before = worst(&floats(&q.read(p[13], units * 256)?), &exact);
-    q.write(p[13], &vec![0xa5; units as usize * 1024])?;
+    q.write(p[13], &vec![0xa5; (units as usize + 1) * 1024])?;
     // Groups past the last row must not write.
-    q.launch("amd_attn_online", units / 16 + 2, &p)?;
+    let (name, span) = match heads {
+        8 => ("amd_attn_half", 8),
+        _ => ("amd_attn_online", 16),
+    };
+    q.launch(name, units / span + 2, &p)?;
     let batch = q.read(p[13], units * 256)?;
+    let behind = q.read(p[13] + units * 256, 256)?;
+    assert!(behind.iter().all(|&b| b == 0xa5), "a write past the output");
     let after = worst(&floats(&batch), &exact);
     // Two versions of the kernel that should give the same bits print the same.
     let bits = batch.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
@@ -462,7 +468,7 @@ fn online(q: &mut Queue, heads: u32, pos: u32, rows: u32, gain: f32, precise: bo
         one[16] += row;
         one[17] = 1;
         q.write(one[13], &vec![0xa5; heads as usize * 1024])?;
-        q.launch("amd_attn_online", heads / 16, &one)?;
+        q.launch(name, heads / span, &one)?;
     }
     assert!(
         batch == q.read(p[13], units * 256)?,
@@ -485,9 +491,19 @@ fn gfx1201_online_attention() -> Result<()> {
         (32, 61, 5),
         (16, 2044, 9),
         (32, 4088, 3),
+        // Edges of a tile, of all eight waves, and of the chosen positions.
+        (8, 0, 1),
+        (8, 0, 19),
+        (8, 110, 4),
+        (8, 126, 5),
+        (8, 2046, 3),
+        (8, 4088, 7),
     ] {
         for gain in [1.0, 300.0, 1.0e-12] {
             for precise in [false, true] {
+                if heads == 8 && !precise {
+                    continue; // it has both parts only
+                }
                 online(&mut q, heads, pos, rows, gain, precise)?;
             }
         }

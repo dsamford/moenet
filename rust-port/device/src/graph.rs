@@ -1153,6 +1153,13 @@ impl Engine {
                 )?;
                 continue;
             }
+            // One card of a half-width pair: 8 heads, one group per row. Its
+            // accesses have been checked in batches of up to 512 rows.
+            if h == 8 && rows <= 512 && self.gpu.gfx1201(r9700::PRECISE) {
+                let groups = count + u32::from((253..=256).contains(&count));
+                self.op("amd_attn_half", groups, &tile)?;
+                continue;
+            }
             if self.gpu.gfx1201(r9700::ATTENTION) && count >= 8 {
                 // 8 heads reuse each key. Four heads share the 64-key
                 // value chains. The final ordered gather stays in registers.
