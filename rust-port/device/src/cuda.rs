@@ -882,9 +882,8 @@ impl Device {
         })
     }
 
-    /// Whether everything launched is complete. The scheduler that asks is
-    /// not in this tree yet.
-    #[allow(dead_code)]
+    /// Flush the recorded graph before polling the hop. Every staged weight
+    /// copy has a matching wait on this stream before its pack and products.
     pub fn idle(&mut self) -> Result<bool> {
         const NOT_READY: i32 = 600;
         self.submit()?;
