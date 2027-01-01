@@ -62,7 +62,10 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
         .lines()
         .filter(|line| line.trim_start().starts_with("MN_ENTRY void "))
         // Count only entries that survive the architecture guards.
-        .filter(|line| target == "gfx1201" || !line.trim_start().starts_with("MN_ENTRY void amd_"))
+        .filter(|line| {
+            let name = line.trim_start().trim_start_matches("MN_ENTRY void ");
+            target == "gfx1201" || !(name.starts_with("amd_") || name.starts_with("resid_turn("))
+        })
         .filter(|line| {
             arch.has_matrix()
                 || !line
