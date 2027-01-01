@@ -2,7 +2,9 @@
 //! another, with an HTTP interface like OpenAI's. Threads read and write the
 //! connections. The thread that loaded the model is the only one that uses the
 //! cards. Logs hold counts and times, never text or tokens.
-use super::generate::answer::{self, Answer, Loaded, Setup, Sink, Stop, Turn};
+use super::generate::answer::{
+    self, limited::Limited, Answer, Checked, Loaded, Setup, Sink, Stop, Turn,
+};
 use super::{draft, lifetime};
 use crate::{open_shards, Plan};
 use ask::{Ask, Limits};
@@ -114,7 +116,7 @@ struct Job {
 
 /// What the connection threads share.
 struct Shared {
-    tok: Tokenizer,
+    tok: Arc<Tokenizer>,
     gate: Gate,
     limits: Limits,
     model: String,
@@ -174,11 +176,13 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         fault: None,
     };
     let clock = Instant::now();
+    let rules = ask.rules.as_ref();
+    let mut limited = rules.map(|r| Limited::new(r, &ask.prompt, ask.sampling));
     let turn = Turn {
         prompt: &ask.prompt,
         cap: ask.cap,
         sampling: ask.sampling,
-        rule: None,
+        rule: limited.as_mut().map(|l| Checked::new(l)),
         audit: false,
         newest: Some(ask.newest),
         clock,
@@ -196,6 +200,7 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         output: a.tokens.len(),
     };
     let (finish, event) = match a.stop {
+        Stop::Eog if live.reply.calls() > 0 => ("tool_calls", None),
         Stop::Eog | Stop::Sink => ("stop", None),
         Stop::Cap => ("length", None),
         Stop::Cancelled => ("cancelled", Some("the answer was cancelled")),
@@ -209,6 +214,10 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         a.prefilled.as_millis(),
         (a.decoded - a.prefilled).as_millis()
     );
+    if let Some(l) = &limited {
+        let c = l.constraint().counts();
+        eprintln!("constraint,{},{},{}", c.checked, c.replaced, c.cut);
+    }
     let _ = job.events.send(match event {
         Some(message) => Event::Failed(message),
         None => Event::Done { finish, usage },
@@ -245,7 +254,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
     let listener = Listener::open(&config.listen)?;
     let _name = listener.cleanup();
     let files = open_shards(&plan.shards)?;
-    let tok = Tokenizer::open(&plan.shards[0].file)?;
+    let tok = Arc::new(Tokenizer::open(&plan.shards[0].file)?);
     let (jobs, work_list) = mpsc::sync_channel(config.queue);
     let shared = Arc::new(Shared {
         gate: Gate {
@@ -467,6 +476,7 @@ fn submit(
         stream: ask.stream,
         usage: ask.usage,
         ids: ask.ids,
+        ignored: ask.rules.as_ref().map_or(vec![], |r| r.ignored.clone()),
         id: format!(
             "{}-{}-{n}",
             if chat { "chatcmpl" } else { "cmpl" },
@@ -500,6 +510,8 @@ struct Out<'a> {
     stream: bool,
     usage: bool,
     ids: bool,
+    /// Keywords of the request's schema without an effect.
+    ignored: Vec<String>,
     id: String,
     model: &'a str,
     created: u64,
@@ -544,14 +556,15 @@ impl Out<'_> {
                     if c.closed() {
                         return Ok(());
                     }
-                    all.reasoning += &delta.reasoning;
-                    all.content += &delta.content;
+                    all.add(delta);
                     all_ids.extend(ids);
                 }
                 Event::Done { finish, usage } if self.stream => {
                     let mut last = self.part(&Delta::default(), &[]);
                     last["finish_reason"] = json!(finish);
-                    self.data(c, &self.chunk(last))?;
+                    let mut last = self.chunk(last);
+                    self.note(&mut last);
+                    self.data(c, &last)?;
                     if self.usage {
                         let mut chunk = self.chunk(Value::Null);
                         chunk["choices"] = json!([]);
@@ -582,6 +595,9 @@ impl Out<'_> {
             if !delta.content.is_empty() {
                 d["content"] = json!(delta.content);
             }
+            if !delta.calls.is_empty() {
+                d["tool_calls"] = self.calls(&delta.calls, true);
+            }
             choice["delta"] = d;
         } else {
             choice["text"] = json!(delta.content);
@@ -611,6 +627,12 @@ impl Out<'_> {
             if !all.reasoning.is_empty() {
                 m["reasoning_content"] = json!(all.reasoning);
             }
+            if !all.calls.is_empty() {
+                m["tool_calls"] = self.calls(&all.calls, false);
+                if all.content.is_empty() {
+                    m["content"] = Value::Null;
+                }
+            }
             choice["message"] = m;
         } else {
             choice["text"] = json!(all.content);
@@ -625,6 +647,29 @@ impl Out<'_> {
         });
         out["choices"] = json!([choice]);
         out["usage"] = usage.json();
+        self.note(&mut out);
         out
+    }
+    fn calls(&self, parts: &[text::Part], stream: bool) -> Value {
+        let one = |p: &text::Part| {
+            let mut call = json!({"function":{"arguments":p.arguments}});
+            if let Some(name) = &p.name {
+                // The name of a call stays unique in a conversation.
+                let id = self.id.replace("chatcmpl-", "call-");
+                call["id"] = json!(format!("{id}-{}", p.call));
+                call["type"] = json!("function");
+                call["function"]["name"] = json!(name);
+            }
+            if stream {
+                call["index"] = json!(p.call);
+            }
+            call
+        };
+        parts.iter().map(one).collect()
+    }
+    fn note(&self, out: &mut Value) {
+        if !self.ignored.is_empty() {
+            out["ignored_schema_keywords"] = json!(self.ignored);
+        }
     }
 }

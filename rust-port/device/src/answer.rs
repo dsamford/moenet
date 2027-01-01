@@ -11,6 +11,8 @@ use moenet_reference::prefill::CoordinatorBatch;
 use moenet_reference::{readout, tokenizer::Tokenizer};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
+#[path = "limited.rs"]
+pub(crate) mod limited;
 #[path = "line.rs"]
 mod line;
 #[path = "remote.rs"]
@@ -44,8 +46,6 @@ pub(crate) struct Checked<'a> {
     failed: Option<String>,
 }
 impl<'a> Checked<'a> {
-    /// The service sets no rule yet.
-    #[allow(dead_code)]
     pub(crate) fn new(rule: &'a mut dyn Rule) -> Self {
         Self { rule, failed: None }
     }

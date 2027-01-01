@@ -32,7 +32,9 @@
 * `POST /v1/completions` with `prompt`, a text or a list of token IDs.
 * `GET /v1/models`, and `GET /health`, which has status 503 while the model loads.
 
-Both POST paths accept `max_tokens`, `stop`, `stream`, `stream_options.include_usage`, `temperature`, `top_p`, `top_k`, `min_p` and `seed`. `return_token_ids` adds the IDs of the answer. Without sampling fields the worker uses Mistral's recommendation, temperature 1 with min-p 0.005. Temperature 0 is greedy. `top_p` and `top_k` work on the 32 most likely tokens and cannot be combined with `min_p`. A field that would change the answer and is not supported, such as `tools` or a JSON `response_format`, is an error.
+Both POST paths accept `max_tokens`, `stop`, `stream`, `stream_options.include_usage`, `temperature`, `top_p`, `top_k`, `min_p` and `seed`. `return_token_ids` adds the IDs of the answer. Without sampling fields the worker uses Mistral's recommendation, temperature 1 with min-p 0.005. Temperature 0 is greedy. `top_p` and `top_k` work on the 32 most likely tokens and cannot be combined with `min_p`. A field that would change the answer and is not supported, such as `tools`, is an error.
+
+An answer can be limited to a [grammar or a JSON schema](GRAMMAR.md) with `grammar`, `json_schema` or `response_format`.
 
 One request runs at a time. If its client closes the connection, the answer ends after the running tile or round.
 

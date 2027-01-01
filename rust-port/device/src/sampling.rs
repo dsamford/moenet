@@ -81,6 +81,77 @@ impl Options {
         // Rounding may leave a remainder after the last token.
         Ok(kept.last().ok_or("empty distribution")?.0)
     }
+    /// The tokens that a free draw can return, with their scores.
+    pub(crate) fn kept(self, scores: &[f32]) -> Vec<(u32, f32)> {
+        let mut all: Vec<(u32, f32)> = (0..).zip(scores.iter().copied()).collect();
+        if let Some(p) = self.min_p {
+            let best = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            // The same arithmetic as in `pick`.
+            let weight = |z: f32| ((z as f64 - best as f64) / self.temperature as f64).exp();
+            all.retain(|t| weight(t.1) >= p as f64);
+            return all;
+        }
+        let order = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        let k = (self.top_k as usize).min(all.len());
+        if k < all.len() {
+            all.select_nth_unstable_by(k, order);
+            all.truncate(k);
+        }
+        all.sort_unstable_by(order);
+        self.nucleus(all)
+    }
+    /// Cut a list, best first, after the entry that reaches `top_p`.
+    pub(crate) fn nucleus(self, mut all: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
+        let best = all.first().map_or(0., |t| t.1);
+        let weight = |z: f32| ((z - best) / self.temperature).exp();
+        let whole: f32 = all.iter().map(|t| weight(t.1)).sum();
+        let (mut sum, mut n) = (0., 0);
+        while n < all.len() && (n == 0 || sum < whole * self.top_p) {
+            sum += weight(all[n].1);
+            n += 1;
+        }
+        all.truncate(n);
+        all
+    }
+    /// For a list of other tokens: how many, and the lowest score.
+    pub(crate) fn reach(self, best: f32) -> (usize, f32) {
+        match self.min_p {
+            Some(p) => (32, best + p.ln() * self.temperature),
+            None => (self.top_k as usize, f32::NEG_INFINITY),
+        }
+    }
+    /// Random keys for a second draw among `all`. The token with the highest
+    /// key is a draw by probability, and so is the highest one of any part of
+    /// the list (Gumbel's method). The random numbers belong to seed, position
+    /// and token, so drafting does not change them, and they have nothing in
+    /// common with the first draw.
+    pub(crate) fn keys(self, all: &[(u32, f32)], position: usize) -> Vec<f32> {
+        let mix = |mut z: u64| {
+            z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let place = mix(mix(!self.seed) ^ position as u64);
+        let mut out = vec![f32::NEG_INFINITY; VOCAB];
+        for &(id, z) in all {
+            let u = ((mix(place ^ id as u64) >> 12) as f64 + 0.5) / (1u64 << 52) as f64;
+            out[id as usize] = (z as f64 / self.temperature as f64 - (-u.ln()).ln()) as f32;
+        }
+        out
+    }
+    /// A free draw from `kept`.
+    #[cfg(test)]
+    pub(crate) fn free(self, kept: &[(u32, f32)], position: usize) -> u32 {
+        let weight = |z: f32| ((z - kept[0].1) / self.temperature).exp();
+        let whole: f32 = kept.iter().map(|t| weight(t.1)).sum();
+        let mut left = self.draw(position) * whole;
+        let hit = kept.iter().find(|t| {
+            left -= weight(t.1);
+            left < 0.
+        });
+        hit.unwrap_or(&kept[kept.len() - 1]).0
+    }
     fn draw(self, position: usize) -> f32 {
         // The SplitMix64 output permutation indexed directly by position.
         // The top 24 bits form a binary32 fraction in [0,1).

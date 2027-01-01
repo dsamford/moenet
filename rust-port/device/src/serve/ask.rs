@@ -2,12 +2,16 @@
 //! that would change the answer and is not supported is an error, never
 //! ignored. Messages name fields, but never repeat their contents.
 use super::super::generate::answer::sampling;
-use super::chat::{self, Message};
+use super::chat::{self, Message, Offer, Settings};
 use super::http::{refuse, Refusal};
 use super::text::Marks;
-use moenet_reference::tokenizer::Tokenizer;
+use moenet_reference::{
+    grammar::{Choice, Rules, Spec, Tool},
+    tokenizer::Tokenizer,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use std::sync::Arc;
 type Checked<T> = std::result::Result<T, Refusal>;
 
 /// Mistral's recommended values for this model family.
@@ -62,6 +66,14 @@ struct Body {
     /// Also return the token IDs of the answer.
     #[serde(default)]
     return_token_ids: Option<bool>,
+    /// grammar, json_schema, response_format and their options.
+    #[serde(flatten)]
+    spec: Spec,
+    /// Show the schema to the model, in the place its template has for it.
+    schema_in_prompt: Option<bool>,
+    tools: Option<Vec<Offer>>,
+    tool_choice: Option<Value>,
+    parallel_tool_calls: Option<bool>,
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -72,6 +84,7 @@ pub(super) struct Ask {
     pub(super) newest: usize,
     pub(super) cap: usize,
     pub(super) sampling: Option<sampling::Options>,
+    pub(super) rules: Option<Rules>,
     pub(super) stops: Vec<String>,
     pub(super) marks: Option<Marks>,
     /// The prompt ends inside an open thinking part.
@@ -85,23 +98,59 @@ pub(super) struct Ask {
 fn harmless(name: &str, value: &Value) -> bool {
     match name {
         // About the account or the transport, not about the answer.
-        "user"
-        | "metadata"
-        | "store"
-        | "service_tier"
-        | "safety_identifier"
-        | "prompt_cache_key"
-        | "parallel_tool_calls" => true,
+        "user" | "metadata" | "store" | "service_tier" | "safety_identifier"
+        | "prompt_cache_key" => true,
         "n" | "best_of" => value.as_u64() == Some(1),
         "logprobs" | "echo" => value == &Value::Bool(false),
         "presence_penalty" | "frequency_penalty" | "top_logprobs" => value.as_f64() == Some(0.),
         "repetition_penalty" => value.as_f64() == Some(1.),
-        "response_format" => value.get("type").and_then(Value::as_str) == Some("text"),
-        "tool_choice" => value == "none",
-        "tools" | "functions" => value.as_array().is_some_and(Vec::is_empty),
+        "functions" => value.as_array().is_some_and(Vec::is_empty),
         "logit_bias" => value.as_object().is_some_and(Map::is_empty),
         _ => value.is_null(),
     }
+}
+
+/// The constraint of a request with tools. None: the model may not call any.
+fn tools(b: &Body, tok: &Arc<Tokenizer>) -> Checked<Option<Rules>> {
+    let offered = b.tools.as_deref().unwrap_or_default();
+    let name;
+    let choice = match &b.tool_choice {
+        None | Some(Value::Null) => Choice::Auto,
+        Some(Value::String(s)) if s == "auto" => Choice::Auto,
+        Some(Value::String(s)) if s == "none" => return Ok(None),
+        Some(Value::String(s)) if s == "required" => Choice::Required,
+        Some(o) if o["type"] == "function" && o["function"]["name"].is_string() => {
+            name = o["function"]["name"].clone();
+            Choice::Named(name.as_str().unwrap_or_default())
+        }
+        _ => {
+            return refuse(
+                400,
+                "tool_choice must be none, auto, required or a function",
+            )
+        }
+    };
+    if offered.is_empty() {
+        return match choice {
+            Choice::Auto => Ok(None),
+            _ => refuse(400, "tool_choice without tools"),
+        };
+    }
+    if b.spec.any() {
+        return refuse(400, "tools cannot be combined with a grammar or a schema");
+    }
+    if offered.iter().any(|t| t.kind != "function") {
+        return refuse(400, "only tools of type function are supported");
+    }
+    let all = offered.iter().map(|t| Tool {
+        name: t.function.name.clone(),
+        parameters: t.function.parameters.clone(),
+        strict: t.function.strict.unwrap_or(false),
+    });
+    let all: Vec<_> = all.collect();
+    let parallel = b.parallel_tool_calls.unwrap_or(true);
+    let rules = Rules::tools(&all, choice, parallel, tok.clone());
+    rules.map(Some).map_err(|e| Refusal(400, String::from(e)))
 }
 
 fn sample(b: &Body, seed: u64) -> Checked<Option<sampling::Options>> {
@@ -137,24 +186,43 @@ fn sample(b: &Body, seed: u64) -> Checked<Option<sampling::Options>> {
 pub(super) fn parse(
     body: &[u8],
     chat: bool,
-    tok: &Tokenizer,
+    tok: &Arc<Tokenizer>,
     model: &str,
     limits: &Limits,
     random: u64,
 ) -> Checked<Ask> {
     let mut b = fields(body, model)?;
+    let tools = tools(&b, tok)?;
+    if tools.is_some() && !chat {
+        return refuse(400, "tools need messages");
+    }
+    let call = tok.control("[TOOL_CALLS]").zip(tok.control("[ARGS]"));
+    let call = call.filter(|_| tools.is_some());
     let marks = match (tok.control("[THINK]"), tok.control("[/THINK]")) {
-        (Some(open), Some(close)) if chat => Some(Marks { open, close }),
+        (Some(open), Some(close)) if chat => Some(Marks { open, close, call }),
         _ => None,
     };
     let (prompt, newest) = match (chat, b.messages.take(), b.prompt.take()) {
         (true, Some(messages), None) => {
             let effort = b.reasoning_effort.as_deref().unwrap_or("high");
-            chat::prompt(tok, &messages, effort)?
+            let schema = match b.schema_in_prompt {
+                Some(true) => match b.spec.shown() {
+                    None => return refuse(400, "schema_in_prompt without a schema"),
+                    s => s,
+                },
+                _ => None,
+            };
+            let offered = b.tools.as_deref().filter(|_| tools.is_some());
+            let with = Settings {
+                effort,
+                schema: schema.as_deref(),
+                tools: offered.unwrap_or_default(),
+            };
+            chat::prompt(tok, &messages, &with)?
         }
         (false, None, Some(prompt)) => {
-            if b.reasoning_effort.is_some() {
-                return refuse(400, "reasoning_effort needs messages");
+            if b.reasoning_effort.is_some() || b.schema_in_prompt == Some(true) {
+                return refuse(400, "reasoning_effort and schema_in_prompt need messages");
             }
             let ids = match prompt {
                 Prompt::Ids(ids) => ids,
@@ -182,6 +250,9 @@ pub(super) fn parse(
         return refuse(400, "use up to 16 stop texts of 1 to 1024 bytes");
     }
     let sampling = sample(&b, b.seed.map_or(random, |s| s as u64))?;
+    // The messages name keywords and places, never the contents.
+    let rules = b.spec.rules(tok.clone());
+    let rules = rules.map_err(|e| Refusal(400, String::from(e)))?.or(tools);
     let last = prompt.iter().rev();
     let mut last = last.filter(|&&id| marks.is_some_and(|m| id == m.open || id == m.close));
     let thinking = last
@@ -191,6 +262,7 @@ pub(super) fn parse(
         newest,
         cap,
         sampling,
+        rules,
         stops,
         marks,
         thinking,
@@ -313,7 +385,8 @@ mod tests {
         for bad in [
             json!({"n":2}),
             json!({"tools":[{"secret":1}]}),
-            json!({"response_format":{"type":"json_object"}}),
+            json!({"functions":[{"secret":1}]}),
+            json!({"response_formats":{"type":"json_object"}}),
             json!({"frequency_penalty":0.5}),
             json!({"secret text":1}),
             json!({"temperature":"secret"}),
