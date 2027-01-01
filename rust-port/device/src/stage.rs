@@ -86,8 +86,9 @@ impl Card {
             .filter(|(card, _)| self.same(card))
             .try_fold(0u64, |sum, (_, n)| sum.checked_add(n))
             .ok_or("target size overflow")?;
-        let left = room.saturating_sub(self.budget()?);
-        if used > left {
+        let budget = self.budget()?;
+        if !exchange_bounds::shared_target_room(room, budget, used) {
+            let left = room.saturating_sub(budget);
             return Err(format!(
                 "the target needs {used} bytes on the draft's card, {left} are left beside the draft budget"
             ));
@@ -97,6 +98,9 @@ impl Card {
     /// Free bytes that a budget may use now, when the driver reports them.
     fn room(&self) -> Result<Option<u64>> {
         let free = Gpu::open(&self.backend, self.index)?.free_bytes();
+        if self.backend == "cuda" && free.is_none() {
+            return Err("CUDA free memory unavailable for prefill".into());
+        }
         Ok(free.map(|n| n.saturating_sub(HEADROOM)))
     }
     fn check(&self, gpu: &Gpu, multi: bool, seen: &mut BTreeSet<Pci>) -> Result<()> {
@@ -148,8 +152,16 @@ impl Stage {
     fn cards(&self) -> impl Iterator<Item = &Card> {
         std::iter::once(&self.device).chain(self.helpers.iter().map(|h| &h.device))
     }
-    pub(crate) fn is_hip(&self) -> bool {
-        self.cards().all(|card| card.backend == "hip")
+    /// A local automatic plan may lower a CUDA card's budget to the live
+    /// allowance. The engine checks product, binding and headroom again on open.
+    fn limit_cuda_prefill(&mut self) -> Result<()> {
+        for card in
+            std::iter::once(&mut self.device).chain(self.helpers.iter_mut().map(|h| &mut h.device))
+        {
+            let room = card.room()?.ok_or("CUDA prefill needs a memory reading")?;
+            card.budget_mib = (card.budget()?.min(room)) >> 20;
+        }
+        Ok(())
     }
 
     // An externally supplied remainder can only lower the local budget.

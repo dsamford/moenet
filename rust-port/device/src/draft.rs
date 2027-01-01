@@ -89,8 +89,8 @@ fn prompt_rows(f: Family, pipeline: Option<u32>, setting: Option<&str>, ggml: bo
 }
 
 fn request_limit(rows: u32, width: usize) -> u64 {
-    // A wide Nano commit can contain 256 * 3072 serialized target states.
-    // Keep the original stream cap for both families once decoding starts.
+    // The sidecar accepts at most 256 rows, including DFlash2 taps. Local
+    // generator commits never pass through the sidecar or its request buffer.
     (4 << 20).max(u64::from(rows) * width as u64 * 32 + 4096)
 }
 
@@ -1022,7 +1022,7 @@ mod tests {
 
     #[test]
     fn initial_prompt_commits_close_on_first_proposal() {
-        for limit in [64u32, 128, 256] {
+        for limit in [64u32, 128, 256, 512] {
             for n in [1, 16, 17, limit - 1, limit, limit + 1] {
                 let mut r = Round {
                     tokens: vec![42; n as usize],
@@ -1067,12 +1067,13 @@ mod tests {
 
     #[test]
     fn wide_fixture_preserves_token_and_state_boundaries() {
-        let full = fixture_round(0, 275, 7);
-        for n in [16u32, 64, 128, 256] {
+        let total = 512 + 19;
+        let full = fixture_round(0, total, 7);
+        for n in [16u32, 64, 128, 256, 512] {
             let mut pos = 0;
-            while pos < 275 {
-                let end = 275.min(pos + n);
-                let r = fixture_round(pos, end, if end == 275 { 7 } else { 0 });
+            while pos < total {
+                let end = total.min(pos + n);
+                let r = fixture_round(pos, end, if end == total { 7 } else { 0 });
                 assert_eq!(r.tokens, full.tokens[pos as usize..end as usize]);
                 assert_eq!(
                     r.states,

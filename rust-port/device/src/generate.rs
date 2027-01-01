@@ -129,8 +129,19 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         );
     }
     let setting = option("MOENET_COORDINATOR_ROWS")?;
+    let local = target_prefill::Local::policy(
+        family,
+        remote.is_empty() && pipeline.is_none() && setting.is_none(),
+        &p.stages,
+        draft.as_ref().map(|d| d.backend()),
+    );
+    if p.tile == 512 && draft.is_some() && local != target_prefill::Local::Cuda {
+        return Err("512-row draft commits require local CUDA Nano without a pipeline".into());
+    }
     let start = Instant::now();
     let mut files = open_shards(&p.shards)?;
+    let tok = Tokenizer::open(&p.shards[0].file)?;
+    p.tokens = tok.prompt(&prompt)?;
     let cfg = family.config();
     let limits = |rows| Limits {
         capacity: p.capacity,
@@ -140,17 +151,18 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     };
     let head_bytes = load::global_bytes(&files, "output.weight", [cfg.width, VOCAB, 1])?;
     let automatic = p.tile == 0;
+    let shared = match &draft {
+        Some(d) if (automatic && local != target_prefill::Local::Frame) || p.tile == 512 => {
+            d.room(&p.stages)?
+        }
+        _ => None,
+    };
     if automatic {
-        let local = family == Family::Nano
-            && remote.is_empty()
-            && pipeline.is_none()
-            && setting.is_none()
-            && p.stages.iter().all(Stage::is_hip)
-            && draft.as_ref().is_none_or(|d| d.backend() == "hip");
-        let shared = match &draft {
-            Some(d) if local => d.room(&p.stages)?,
-            _ => None,
-        };
+        if local == target_prefill::Local::Cuda {
+            for stage in &mut p.stages {
+                stage.limit_cuda_prefill()?;
+            }
+        }
         let mut admit = |rows| -> Result<()> {
             let target = price(&p.stages, family, &files, limits(rows), head_bytes)?;
             if let Some(d) = &mut draft {
@@ -161,19 +173,17 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
             }
             Ok(())
         };
-        p.tile = target_prefill::choose(local, |rows| {
+        p.tile = target_prefill::choose(local.ceiling(p.tokens.len()), |rows| {
             admit(rows)
                 .inspect_err(|e| eprintln!("prompt_rows_refused,{rows},{e}"))
                 .is_ok()
         });
-        if local && p.tile == 16 {
+        if local != target_prefill::Local::Frame && p.tile == 16 {
             admit(16)?;
         }
         eprintln!("prompt_rows,{},automatic", p.tile);
     }
     let policy = target_prefill::Prompt::new(family, p.tile, pipeline, setting.as_deref())?;
-    let tok = Tokenizer::open(&p.shards[0].file)?;
-    p.tokens = tok.prompt(&prompt)?;
     topology(&p, family)?;
     remote::place(&mut p, family, &remote)?;
     let audit = prefix_check(option("MOENET_PREFIX_CHECK")?.as_deref(), p.tokens.len())?;
@@ -196,11 +206,16 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         load::global_bytes(&files, name, [k, n, 1])?;
     }
     let estimates = price(&p.stages, family, &files, limits, head_bytes)?;
-    let estimates: Vec<_> = estimates.iter().map(|bytes| bytes[0]).collect();
     if let Some(d) = &mut draft {
         // Also for a width from the user: refuse before the target loads.
+        if !automatic {
+            if let Some(room) = shared {
+                d.beside(&p.stages, &estimates, room)?;
+            }
+        }
         d.fits(family, &files, p.capacity, policy.width)?;
     }
+    let estimates: Vec<_> = estimates.iter().map(|bytes| bytes[0]).collect();
     eprintln!("generation_allocations,{estimates:?}");
     let embedding = load::global(&mut files, "token_embd.weight", 4 << 30)?;
     let read = load::global(&mut files, "hc_head_read.weight", 1 << 20)?.floats()?;
@@ -283,7 +298,13 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     };
     let mut logits = vec![];
     let mut prefixes = Vec::new();
+    // Keep the per-tile wall clock opt-in. Record into memory and serialize
+    // only after decode, so a slow stderr reader cannot stall the GPU.
+    let mut tiles = std::env::var_os("MOENET_GPU_TIMING")
+        .filter(|s| !s.is_empty())
+        .map(|_| Vec::with_capacity(p.tokens.len().div_ceil(limits.max_rows)));
     for chunk in p.tokens.chunks(limits.max_rows) {
+        let began = tiles.as_ref().map(|_| start.elapsed());
         let batch = policy.batch(pos, chunk.len())?;
         residual = evaluate(chunk, &mut stages, pos, batch.as_ref())?;
         if audit {
@@ -300,6 +321,14 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
                 let last = readout(&residual, &read, &norm, cfg.rms_eps)?;
                 c.commit(&mut stages, chunk, last, 0, 0)?;
             }
+        }
+        if let (Some(times), Some(at)) = (&mut tiles, began) {
+            times.push((
+                pos,
+                chunk.len(),
+                at.as_nanos(),
+                (start.elapsed() - at).as_nanos(),
+            ));
         }
         pos += chunk.len();
     }
@@ -404,6 +433,9 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         "setup_ms":opened,"prefill_ms":prefilled.as_millis()-opened,"decode_ns":(decoded-prefilled).as_nanos(),"ttft_ns":prefilled.as_nanos(),"wall_ms":start.elapsed().as_millis()});
     if !exchanges.is_empty() {
         report["remote"] = json!(exchanges);
+    }
+    if let Some(times) = tiles {
+        report["prefill_tiles_ns"] = json!(times);
     }
     if let Some(c) = draft {
         report["speculation"] = c.report();
