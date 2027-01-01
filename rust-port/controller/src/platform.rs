@@ -2,7 +2,6 @@
 //! and whether another process still runs.
 use crate::Result;
 use std::path::Path;
-use tokio::process::Child;
 
 #[cfg(unix)]
 mod system {
@@ -88,13 +87,6 @@ mod system {
             },
             Err(_) => drop(tokio::signal::ctrl_c().await),
         }
-    }
-
-    /// Asks an engine to end in order.
-    pub fn stop(child: &Child) -> Result<()> {
-        let pid = child.id().and_then(|n| rustix::process::Pid::from_raw(n as i32));
-        // Without an ID it has already ended.
-        pid.map_or(Ok(()), |pid| Ok(rustix::process::kill_process(pid, rustix::process::Signal::TERM)?))
     }
 }
 
@@ -230,11 +222,6 @@ mod system {
             Err(_) => drop(tokio::signal::ctrl_c().await),
         }
     }
-
-    /// Windows has nothing for this. The engine ends once it has loaded.
-    pub fn stop(_: &Child) -> Result<()> {
-        Ok(())
-    }
 }
 
 /// Windows describes rights in this text form. Only this user, administrators
@@ -259,6 +246,7 @@ fn private_sddl(text: &str, user: &str, folder: bool) -> bool {
         })
 }
 
+pub use moenet_transport::stop::{engine, Stop};
 pub use system::*;
 
 #[cfg(test)]
