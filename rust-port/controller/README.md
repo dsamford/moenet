@@ -91,7 +91,16 @@ Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is th
 
 Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because a card may be working.
 
-**Not yet run with the real engine.** This needs a `moenet-gpu` whose `serve` accepts `remote`. Everything here was tested with [a stand-in](tests/engine.cjs) without model and card.
+**What has run with the real engine.** This needs a `moenet-gpu` whose `serve` accepts `remote`. On 1 January 2027 it ran the whole Nano model on two R9700 cards in one computer, one of them as the worker:
+
+- Over loopback with 32-bit links, a first answer and a continued chat had the same tokens as a local run.
+- The worker stopped between two answers and came back. The engine on the coordinator kept its layers, and the next answer had the same tokens again.
+- With a simulated delay of 42 ms, the tokens were the same with 32-bit links. 8-bit links worked too, where small differences are normal.
+- The first runs ended the engine with a signal and got an error at the end of each session. Since then the engine ends through its input. Two more sessions ended in order, one of them during an answer.
+
+Two limits showed up. Answers over loopback took 22-24 ms per token instead of 16 ms. And with a worker, each request reads its whole prompt again: a continued chat of 6,000 tokens took 28 s to its first new token instead of 4 s.
+
+Not tried yet: a real internet connection, a limited bandwidth, more than one real worker, other cards than the R9700, and a card that fails in the middle of an answer. Two workers, lost connections and refusals are tested with [a stand-in](tests/engine.cjs) without model and card.
 
 ## What protects a connection
 
@@ -103,7 +112,7 @@ Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because
 | Cipher | AES-256-GCM with SHA-384 |
 | Codes, fingerprints, second proof | SHA-256 and HMAC-SHA-256 |
 
-There is no fallback. All of this is in [`src/crypto.rs`](src/crypto.rs). The enrolment record names the algorithms, and the protocol name and the folder `enrolment-2` carry the version. So other algorithms later mean a new enrolment, not a new program.
+There is no fallback. All of this is in [`src/crypto.rs`](src/crypto.rs). The enrolment record names the algorithms, and the protocol name and the folder `enrolment-2` carry the version. So other algorithms later mean a new enrolment, not a new program. Members of moenet's Node build have P-256 keys. Today this program can't take their enrolment over. That comes as the next change, without a new approval.
 
 ### Enrolment and login, exactly
 
