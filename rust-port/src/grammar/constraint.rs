@@ -471,9 +471,7 @@ impl Constraint {
         m.left = POSITION_WORK;
         self.read += 1;
         if self.counts.work > ANSWER_WORK + self.read * TOKEN_WORK {
-            return Err(Error::Limit(
-                "the grammar needs too much work for this answer",
-            ));
+            return Err(Error::Limit(super::ANSWER_WORK));
         }
         Ok(())
     }

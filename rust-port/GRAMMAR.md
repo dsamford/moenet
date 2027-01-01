@@ -69,8 +69,8 @@ space ::= [ \t\r\n]{1,4}
 ```
 
 * This means 650 to 950 words. Give `word` and `space` an end as well. Otherwise a model that may not begin another word can go on with the last one, and nothing stops it but the context.
-* It must be clear where one word ends. With `(word space?){650,950}` every letter could begin a new word. Such an answer ends with an error after a few hundred characters.
-* In a schema use `minLength`, `maxLength` (characters), `minItems` and `maxItems`, or count words with `"pattern":"^\\S{1,40}(\\s\\S{1,40}){649,949}$"`. Together with several patterns, lengths of a few thousand characters are refused before the answer begins.
+* It must be clear where one word ends. With `(word space?){650,950}` every letter could begin a new word. Such an answer ends after a few hundred characters with an error that says so.
+* In a schema use `minLength`, `maxLength` (characters), `minItems` and `maxItems`, or count words with `"pattern":"^\\S{1,40}(\\s\\S{1,40}){649,949}$"`. Several patterns for one string, together with `minLength` or `maxLength`, are refused before the answer begins when they get too large. Two short patterns worked with a `maxLength` of 2,000 and not with 3,000. One pattern has no such limit in practice.
 * Tell the model the limit too. At the upper limit the answer ends in the middle of its thought, and below the lower one it has to go on when it wanted to stop.
 
 ## Tools

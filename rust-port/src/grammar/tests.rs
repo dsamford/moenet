@@ -1931,6 +1931,22 @@ fn lengths_are_counted() {
     }
 }
 
+/// Any letter could begin the next word, so the error says how to write it.
+#[test]
+fn a_word_needs_a_clear_end() {
+    let end = |rule: &str| {
+        let text = format!("root ::= {rule}\nword ::= [a-z]+\nspace ::= \" \"");
+        let spec = serde_json::json!({ "grammar": text }).to_string();
+        let mut c = rules(&spec).unwrap().answer(&[]);
+        (0..3000).find_map(|i| c.accept(if i % 6 == 5 { b' ' as u32 } else { A }).err())
+    };
+    assert_eq!(
+        end("(word space?){650,950}"),
+        Some(Error::Limit(super::ENDED[0]))
+    );
+    assert_eq!(end("word (space word){649,949}"), None);
+}
+
 /// The limit is for the answer. Thinking of any length comes before it.
 #[test]
 fn lengths_do_not_count_the_thinking() {
