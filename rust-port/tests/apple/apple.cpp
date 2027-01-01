@@ -13,6 +13,7 @@
 //   APPLE_EMULATED_MACOS    26.4.0
 //   APPLE_EMULATED_MEMORY   GiB of memory, default 64. Three quarters are the working set
 //   APPLE_EMULATED_TILE16   refuse tensor operations of 8 rows
+//   APPLE_EMULATED_NO_TENSORS  refuse every program with tensor operations
 //   APPLE_EMULATED_SIDE     start: the unreadable page is in front
 //   APPLE_EMULATED_FAIL     the number of the command buffer that fails, from 1
 //   APPLE_EMULATED_THREADS  CPU threads, default 4
@@ -553,7 +554,8 @@ static void *compile(const std::string &source, const Options &o) {
     mkdir(folder.c_str(), 0700);
     std::stringstream key;
     key << std::hex << std::hash<std::string>()(language + "\1" APPLE_BUILD "\1" + source) << "-" << source.size();
-    const std::string stem = folder + "/" + key.str(), so = stem + ".so", own = stem + "." + std::to_string(getpid());
+    static std::atomic<int> turn{0};  // two threads may compile the same program
+    const std::string stem = folder + "/" + key.str(), so = stem + ".so", own = stem + "." + std::to_string(getpid()) + "-" + std::to_string(turn++);
     if (access(so.c_str(), R_OK)) {
         save(own + ".in.c", std::regex_replace(source, std::regex("#include[ \t]*<[^\n]*"), ""));
         const std::string cxx = setting("APPLE_EMULATED_CXX", "clang++");
@@ -662,27 +664,52 @@ ON(Device, "newBufferWithLength:options:", Id, size_t n, size_t options) {
     if (options) stop("only shared, tracked buffers are emulated");
     return n && n <= memory() / 2 ? new Buffer(n) : nullptr;
 }
-ON(Device, "newLibraryWithSource:options:error:", Id, String *source, Options *options, Id *error) {
+API void *_NSConcreteStackBlock[32] = {};
+// Runs the handler later and on another thread, as Metal does.
+struct Block {
+    void *isa;
+    int flags, reserved;
+    void (*call)(Block *, Id library, Id error);
+    size_t *size;
+};
+ON(Device, "newLibraryWithSource:options:completionHandler:", void, String *source, Options *options, Block *block) {
     HELD;
-    const auto has = [&](const char *s) { return source->text.find(s) != std::string::npos; };
-    try {
-        if (options->fast) throw std::runtime_error("fast math isn't emulated");
-        if (std::getenv("APPLE_EMULATED_TILE16") && has("#define MOENET_MPP_ROWS 8\n") && has("#define MOENET_APPLE_MATRIX 10\n"))
-            throw std::runtime_error("8 rows refused by the test");
-        std::string text = source->text;
-        const std::string edit = setting("APPLE_EMULATED_EDIT", "");
-        if (const size_t arrow = edit.find("=>"); arrow != edit.npos && !has("moenet_count")) {
-            const size_t at = text.find(edit.substr(0, arrow));
-            if (at == text.npos) stop("APPLE_EMULATED_EDIT isn't in the kernels");
-            text.replace(at, arrow, edit.substr(arrow + 2));
+    if (block->isa != (void *) _NSConcreteStackBlock || block->flags || block->size[1] < sizeof(Block)) stop("not a plain stack block");
+    auto *copy = (Block *) std::malloc(block->size[1]);
+    std::memcpy(copy, block, block->size[1]);
+    std::memset((void *) block, 0x7f, block->size[1]);  // it dies with its function
+    std::thread([text = source->text, o = *options, copy]() mutable {
+        void *so = nullptr;
+        std::string why;
+        const auto has = [&](const char *s) { return text.find(s) != std::string::npos; };
+        try {
+            if (o.fast) throw std::runtime_error("fast math isn't emulated");
+            if (has("#define MOENET_APPLE_MATRIX 10\n")) {
+                if (o.language < 4u << 16) throw std::runtime_error("tensors need Metal 4");
+                if (std::getenv("APPLE_EMULATED_NO_TENSORS")) throw std::runtime_error("tensors refused by the test");
+                if (std::getenv("APPLE_EMULATED_TILE16") && has("#define MOENET_MPP_ROWS 8\n")) throw std::runtime_error("8 rows refused by the test");
+            }
+            const std::string edit = setting("APPLE_EMULATED_EDIT", "");
+            if (const size_t arrow = edit.find("=>"); arrow != edit.npos && !has("moenet_count")) {
+                const size_t at = text.find(edit.substr(0, arrow));
+                if (at == text.npos) stop("APPLE_EMULATED_EDIT isn't in the kernels");
+                text.replace(at, arrow, edit.substr(arrow + 2));
+            }
+            so = compile(text, o);
+        } catch (const std::exception &e) { why = e.what(); }
+        Library *l = nullptr;
+        Error *e = nullptr;
+        {
+            HELD;
+            if (so) { l = new Library; l->so = so; }
+            else e = new Error(why);
         }
-        auto *l = new Library;
-        l->so = compile(text, *options);
-        return l;
-    } catch (const std::exception &e) {
-        *error = autorelease(new Error(e.what()));
-        return nullptr;
-    }
+        copy->call(copy, l, e);
+        HELD;
+        release(l);
+        release(e);
+        std::free(copy);
+    }).detach();
 }
 ON(Library, "newFunctionWithName:", Id, String *name) {
     HELD;

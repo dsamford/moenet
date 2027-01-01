@@ -8,10 +8,13 @@ use super::apple_queue::{Command, Line};
 use super::{Driver, Launch, BYTES, WORDS};
 use std::{
     collections::BTreeMap,
-    ffi::{c_char, c_void, CStr, CString},
+    ffi::{c_char, c_int, c_void, CStr, CString},
     ops::Range,
     ptr::null_mut,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{
+        mpsc::{channel, Receiver, Sender},
+        Arc, Mutex, MutexGuard, Weak,
+    },
 };
 
 type Id = *mut c_void;
@@ -43,6 +46,8 @@ extern "C" {}
 extern "C" {
     fn objc_getClass(s: *const c_char) -> Id;
     fn sel_registerName(s: *const c_char) -> Id;
+    /// Its address is the class of a block on the stack.
+    static _NSConcreteStackBlock: [*mut c_void; 32];
     fn objc_msgSend();
 }
 
@@ -249,7 +254,7 @@ impl Pulse {
         // SAFETY: the device is alive. Storage mode 0 is shared, and the
         // buffer has room for the 32 words.
         unsafe {
-            let library = Device::compile(device.raw, COUNT, false)?;
+            let library = Device::compile(device.raw, COUNT, false)?.wait()?;
             let pipeline = device.pipeline(&library, "moenet_count")?.0;
             let queue = Owned::take(msg!(device.raw,"newCommandQueue";Id), "second queue")?;
             let word = Owned::take(
@@ -372,6 +377,62 @@ impl Keeper {
     }
 }
 
+/// An Objective-C block on the stack, as the runtime lays it out
+/// (clang.llvm.org/docs/Block-ABI-Apple.html). Metal gives its compilers to
+/// several requests at once only through a completion handler.
+#[repr(C)]
+struct Block {
+    class: Id,
+    flags: c_int,
+    reserved: c_int,
+    call: unsafe extern "C" fn(*const Block, Id, Id),
+    size: *const [usize; 2],
+    done: *mut Sender<Built>,
+}
+/// Reserved, and the bytes of a block. Without the flag for more entries.
+static BLOCK: [usize; 2] = [0, size_of::<Block>()];
+struct Built(Result<Owned>);
+// SAFETY: a library may be used and released by any thread, and it has one
+// owner at a time.
+unsafe impl Send for Built {}
+
+/// Metal calls this once, on a thread of its own.
+unsafe extern "C" fn compiled(block: *const Block, library: Id, error: Id) {
+    let _pool = Pool::new();
+    // SAFETY: the block is alive during the call and holds the only pointer
+    // to the sender. Metal passes a library, and an NSError if there is none.
+    unsafe {
+        let done = Box::from_raw((*block).done);
+        let result = if library.is_null() {
+            Err(failure(error, "MSL compilation"))
+        } else {
+            Ok(Owned(msg!(library,"retain";Id)))
+        };
+        // Nobody waits any more if opening the device has failed.
+        let _ = done.send(Built(result));
+    }
+}
+/// Keeps the options, which the request may still use.
+struct Compiling {
+    library: Receiver<Built>,
+    _options: Owned,
+}
+impl Compiling {
+    fn wait(self) -> Result<Owned> {
+        let built = self.library.recv();
+        built.map_err(|_| "Metal dropped a compilation")?.0
+    }
+}
+
+/// The native matrix path: its pipeline and the library that it is from.
+type Native = (Matrix, (Owned, usize), Owned);
+/// Variants of the program that may not compile on this Mac.
+struct Variants {
+    matrix: Result<Owned>,
+    /// Only before Apple10. There the matrix path itself uses tensors.
+    tensors: Option<Result<Owned>>,
+}
+
 struct Device {
     _devices: Owned,
     raw: Id,
@@ -384,7 +445,7 @@ struct Device {
 }
 
 impl Device {
-    fn open(index: usize, source: &str) -> Result<Self> {
+    fn open(index: usize, source: &str) -> Result<(Self, Variants)> {
         // SAFETY: Metal returns a retained NSArray. It keeps the device alive
         // for the lifetime of this object. Device index 0 is the first unified
         // Apple9+ device in enumeration order, following the native fork.
@@ -410,8 +471,23 @@ impl Device {
             let apple10 = msg!(raw,"supportsFamily:",1010=>usize;ObjcBool) != ObjcBool::default();
             eprintln!("GPU {name}, Apple10+={apple10}, SIMD-group width 32 required");
             let queue = Owned::take(msg!(raw,"newCommandQueue";Id), "command queue")?;
-            let library = Self::compile(raw, source, false)?;
-            Ok(Self {
+            // At the same time. Every variant is optional, to keep the direct
+            // kernels if a host lacks MPP headers or rejects a tile.
+            let library = Self::compile(raw, source, false);
+            let matrix = Self::variant(raw, source, if apple10 { 10 } else { 9 }, 8);
+            // Apple documents tensors for Metal 4 from Apple7 on (Metal Feature
+            // Set Tables), and tensor operations inside a kernel for Metal 4
+            // on these families (Metal Shading Language Specification, 7).
+            // Only Apple10 has units for them (developer.apple.com/documentation/
+            // metal/running-inline-ml-operations-in-a-shader-with-metal-4).
+            let tensors = (!apple10).then(|| Self::variant(raw, source, 10, 8));
+            // All of them end before the device can be released.
+            let variants = Variants {
+                matrix: matrix.and_then(Compiling::wait),
+                tensors: tensors.map(|t| t.and_then(Compiling::wait)),
+            };
+            let library = library.and_then(Compiling::wait)?;
+            let device = Self {
                 _devices: devices,
                 raw,
                 index,
@@ -420,15 +496,22 @@ impl Device {
                 apple10,
                 name,
                 limit: msg!(raw,"maxBufferLength";usize).saturating_sub(2 * FENCE),
-            })
+            };
+            Ok((device, variants))
         }
     }
 
-    unsafe fn compile(raw: Id, source: &str, metal4: bool) -> Result<Owned> {
-        // SAFETY: caller provides the retained Metal device in a live pool.
+    /// # Safety
+    /// The caller holds the device in a live pool until the library is there.
+    unsafe fn compile(raw: Id, source: &str, metal4: bool) -> Result<Compiling> {
+        // SAFETY: as above. Metal copies the block before the method returns
+        // and calls it once, so the sender is freed exactly once.
         // macOS 26 introduced MTLLanguageVersion4_0. INT8 TensorOps support
         // arrived in 26.4 (developer.apple.com/videos/play/tech-talks/111432).
         unsafe {
+            if metal4 && !at_least(26, 4) {
+                return Err("INT8 tensor operations require macOS 26.4".into());
+            }
             let options = Owned::take(
                 msg!(objc_getClass(c"MTLCompileOptions".as_ptr()),"new";Id),
                 "compile options",
@@ -437,19 +520,37 @@ impl Device {
             // functions on systems with the newer mathMode properties.
             msg!(options.0,"setFastMathEnabled:",ObjcBool::default()=>ObjcBool;());
             if metal4 {
-                if !at_least(26, 4) {
-                    return Err("Apple10 INT8 tensor operations require macOS 26.4".into());
-                }
                 msg!(options.0,"setLanguageVersion:",4usize<<16=>usize;());
             }
             let src = string(source)?;
-            let mut error = null_mut();
-            let lib = msg!(raw,"newLibraryWithSource:options:error:",src=>Id,options.0=>Id,&mut error=>*mut Id;Id);
-            if lib.is_null() {
-                return Err(failure(error, "MSL compilation"));
-            }
-            Ok(Owned(lib))
+            let (sender, library) = channel();
+            let block = Block {
+                class: (&raw const _NSConcreteStackBlock).cast_mut().cast(),
+                flags: 0,
+                reserved: 0,
+                call: compiled,
+                size: &BLOCK,
+                done: Box::into_raw(Box::new(sender)),
+            };
+            msg!(raw,"newLibraryWithSource:options:completionHandler:",src=>Id,options.0=>Id,&block=>*const Block;());
+            Ok(Compiling {
+                library,
+                _options: options,
+            })
         }
+    }
+
+    /// The program with the optional kernels for tensor operations (10) or
+    /// SIMD-group matrices (9).
+    ///
+    /// # Safety
+    /// As for `compile`.
+    unsafe fn variant(raw: Id, source: &str, family: u32, rows: u32) -> Result<Compiling> {
+        let source = format!(
+            "#define MOENET_APPLE_MATRIX {family}\n#define MOENET_MPP_ROWS {rows}\n{source}"
+        );
+        // SAFETY: the same conditions.
+        unsafe { Self::compile(raw, &source, family == 10) }
     }
 
     fn pipeline(&self, library: &Owned, name: &str) -> Result<(Owned, usize)> {
@@ -474,40 +575,36 @@ impl Device {
         }
     }
 
-    fn matrix_pipeline(&self, source: &str) -> Result<(Matrix, (Owned, usize))> {
-        // Preserve the fork's second native tile when MPP rejects height 8.
-        // A failed tensor request never silently runs the direct kernels.
-        match self.matrix_tile(source, 8) {
-            Err(reason) if self.apple10 => {
-                eprintln!("Metal MPP 8-row pipeline unavailable: {reason}");
-                self.matrix_tile(source, 16)
-            }
-            result => result,
+    fn matrix_pipeline(&self, source: &str, first: Result<Owned>) -> Result<Native> {
+        if !self.apple10 {
+            return self.native(first?, ("simdgroup-f32", 64, 128));
         }
+        self.tensor_pipeline(source, first)
     }
 
-    fn matrix_tile(&self, source: &str, rows: u32) -> Result<(Matrix, (Owned, usize))> {
-        let (family, info) = if self.apple10 {
-            (10, ("tensor-int8", 64, 32))
-        } else {
-            (9, ("simdgroup-f32", 64, 128))
+    /// Preserve the fork's second native tile when MPP rejects height 8. A
+    /// failed tensor request never silently runs the direct kernels.
+    fn tensor_pipeline(&self, source: &str, first: Result<Owned>) -> Result<Native> {
+        let info = ("tensor-int8", 64, 32);
+        let (rows, native) = match first.and_then(|library| self.native(library, info)) {
+            Err(reason) if at_least(26, 4) => {
+                eprintln!("Metal MPP 8-row pipeline unavailable: {reason}");
+                // SAFETY: the retained raw device is valid in Host::open's pool.
+                let library = unsafe { Self::variant(self.raw, source, 10, 16)? }.wait()?;
+                (16, self.native(library, info)?)
+            }
+            result => (8, result?),
         };
-        // Compile the optional path separately to keep the direct kernels
-        // available if a host lacks MPP headers or rejects a tile geometry.
-        // The returned pipeline owns its executable after compilation.
-        let source = format!(
-            "#define MOENET_APPLE_MATRIX {family}\n#define MOENET_MPP_ROWS {rows}\n{source}"
-        );
-        // SAFETY: the retained raw device is valid in Host::open's pool.
-        let library = unsafe { Self::compile(self.raw, &source, self.apple10)? };
+        eprintln!("Metal MPP tile={rows}x64x32 active_rows=8");
+        Ok(native)
+    }
+
+    fn native(&self, library: Owned, info: Matrix) -> Result<Native> {
         let pipeline = self.pipeline(&library, MATRIX_PROJECT)?;
         if pipeline.1 < info.2 as usize {
             return Err(format!("Metal {} needs {} threads", info.0, info.2));
         }
-        if self.apple10 {
-            eprintln!("Metal MPP tile={rows}x64x32 active_rows=8");
-        }
-        Ok((info, pipeline))
+        Ok((info, pipeline, library))
     }
 
     /// Bytes that this process has allocated on the GPU, and Metal's limit.
@@ -650,6 +747,8 @@ pub(super) struct Host {
     busy: bool,
     device: Device,
     matrix: Option<Matrix>,
+    /// The library with the kernels that use tensor operations.
+    tensors: Option<Owned>,
     index: BTreeMap<String, usize>,
     entries: Vec<(Owned, usize)>,
     buffers: Vec<Buffer>,
@@ -673,7 +772,7 @@ impl Host {
         let _pool = Pool::new()?;
         let source = std::str::from_utf8(source).map_err(|_| "invalid MSL text")?;
         let mode = mode(std::env::var_os("MOENET_GPU_KEEP_AWAKE").as_deref())?;
-        let device = Device::open(index, source)?;
+        let (device, variants) = Device::open(index, source)?;
         let mut host = Self {
             residency: Residency::new(device.raw, &device.queue).map(|r| Arc::new(Mutex::new(r))),
             keeper: None,
@@ -681,15 +780,17 @@ impl Host {
             busy: false,
             device,
             matrix: None,
+            tensors: None,
             index: BTreeMap::new(),
             entries: vec![],
             buffers: vec![],
             pending: Vec::new(),
             line: Line::new(),
         };
-        match host.device.matrix_pipeline(source) {
-            Ok((info, pipeline)) => {
+        match host.device.matrix_pipeline(source, variants.matrix) {
+            Ok((info, pipeline, library)) => {
                 host.matrix = Some(info);
+                host.tensors = host.device.apple10.then_some(library);
                 host.index.insert(MATRIX_PROJECT.into(), 0);
                 host.entries.push(pipeline);
                 eprintln!(
@@ -699,6 +800,13 @@ impl Host {
             }
             Err(reason) => eprintln!("Metal matrix unavailable: {reason}"),
         }
+        if let Some(first) = variants.tensors {
+            // The matrix path stays as it is.
+            match host.device.tensor_pipeline(source, first) {
+                Ok((_, _, library)) => host.tensors = Some(library),
+                Err(reason) => eprintln!("Metal tensors unavailable: {reason}"),
+            }
+        }
         Ok(host)
     }
 
@@ -707,9 +815,14 @@ impl Host {
             return Ok(i);
         }
         let _pool = Pool::new()?;
+        // Kernels with tensor operations are in the library of the matrix path.
+        let library = if name.ends_with("_tensor") {
+            self.tensors.as_ref().ok_or("Metal tensors unavailable")?
+        } else {
+            &self.device.library
+        };
         let i = self.entries.len();
-        self.entries
-            .push(self.device.pipeline(&self.device.library, name)?);
+        self.entries.push(self.device.pipeline(library, name)?);
         self.index.insert(name.to_string(), i);
         Ok(i)
     }
@@ -856,6 +969,9 @@ impl Driver for Host {
     }
     fn matrix_info(&self) -> Option<Matrix> {
         self.matrix
+    }
+    fn tensors(&self) -> bool {
+        self.tensors.is_some()
     }
     /// Apple GPUs have no PCI address. A Mac with Apple Silicon has one GPU,
     /// so a fixed name binds a plan to it, also after a restart. registryID
