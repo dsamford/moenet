@@ -2183,6 +2183,9 @@ mod tests {
 #[cfg(test)]
 #[path = "grouped_tests.rs"]
 mod grouped_tests;
+#[cfg(test)]
+#[path = "sequence_tests.rs"]
+mod sequence_tests;
 
 impl Stage {
     /// Whether the stage runs whole blocks on one card.
