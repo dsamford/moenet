@@ -244,6 +244,23 @@ pub(crate) fn family(plan: &Plan) -> Result<Family> {
     }
 }
 
+/// Refuse what the half-width layout can't do yet, before any file is read.
+pub(crate) fn check_halves(
+    stages: &[Stage],
+    remote: &[remote::Peer],
+    draft: Option<&draft::speculate::Options>,
+) -> Result<()> {
+    let mut halved = stages.iter().filter(|s| s.halved()).peekable();
+    if halved.peek().is_some() && draft.is_some_and(|d| d.taps_target()) {
+        return Err("half_width does not support DFlash2 yet, use the mtp drafter".into());
+    }
+    let meets = |s: &Stage, p: &remote::Peer| p.blocks().start < s.end && s.first < p.blocks().end;
+    if halved.any(|s| remote.iter().any(|p| meets(s, p))) {
+        return Err("half_width does not support remote blocks in its stage yet".into());
+    }
+    Ok(())
+}
+
 /// Tokens that end a message, and the fewest rows between two cuts.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Cuts<'a> {
@@ -987,6 +1004,59 @@ mod tests {
         for pair in full.windows(2).take(full.len() - 2) {
             assert!((5..=16).contains(&(pair[1] - pair[0])));
         }
+    }
+
+    #[test]
+    fn halves_refuse_dflash2_and_their_own_remote_blocks_before_loading() -> Result<()> {
+        use serde_json::{from_value, json};
+        let read = |e: serde_json::Error| e.to_string();
+        let card = |i| json!({"backend":"hip","path":"matrix","index":i,"product":"card","budget_mib":1,"pci":format!("0000:0{i}:00.0")});
+        let stage = |first: usize, end: usize, half: bool| {
+            let helpers = if half {
+                json!([{"half_width":true,"blocks":{},"device":card(2)}])
+            } else {
+                json!([])
+            };
+            json!({"first":first,"end":end,"device":card(1),"helpers":helpers})
+        };
+        let options = |strategy: Option<&str>, dflash2: bool| {
+            let mut v = json!({"device":card(1),"depth":3,"checkpoint":"mtp.gguf"});
+            if let Some(s) = strategy {
+                v["strategy"] = s.into();
+            }
+            if dflash2 {
+                v["dflash2"] = "dflash2".into();
+            }
+            v
+        };
+        let peer = |first: usize, end: usize| json!({"first":first,"end":end,"endpoint":{"transport":{"file":"t","sha256":""},"link":{"file":"l","sha256":""},"timeout_ms":1}});
+        let check = |halved: bool, draft, remote: Vec<serde_json::Value>| -> Result<bool> {
+            let stages: Vec<Stage> =
+                from_value(json!([stage(0, 20, halved), stage(20, 40, false)])).map_err(read)?;
+            let draft: Option<draft::speculate::Options> = from_value(draft).map_err(read)?;
+            let remote: Vec<remote::Peer> = from_value(remote.into()).map_err(read)?;
+            Ok(check_halves(&stages, &remote, draft.as_ref()).is_ok())
+        };
+        let none = serde_json::Value::Null;
+        for (strategy, dflash2, fits) in [
+            (Some("mtp"), false, true),
+            (Some("mtp"), true, true),
+            (None, false, true),
+            (None, true, false),
+            (Some("dflash2"), true, false),
+            // From a container that holds its own drafters.
+            (Some("dflash2"), false, false),
+        ] {
+            let draft = options(strategy, dflash2);
+            assert_eq!(check(true, draft.clone(), vec![])?, fits, "{draft}");
+            assert!(check(false, draft, vec![])?);
+        }
+        assert!(check(true, none.clone(), vec![])?);
+        assert!(check(true, none.clone(), vec![peer(20, 30)])?);
+        assert!(!check(true, none.clone(), vec![peer(19, 20)])?);
+        assert!(!check(true, none.clone(), vec![peer(20, 30), peer(0, 5)])?);
+        assert!(check(false, none, vec![peer(0, 5)])?);
+        Ok(())
     }
 
     struct Only(u32);

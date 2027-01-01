@@ -64,6 +64,15 @@ impl Saved {
 const WINDOW: usize = 2048;
 
 impl Options {
+    /// Whether this is a DFlash2 drafter, which reads hidden rows of the
+    /// target. Known from the request alone, as `Plan::select` decides it.
+    pub(crate) fn taps_target(&self) -> bool {
+        match self.strategy {
+            Strategy::Auto => self.dflash2.is_some(),
+            strategy => strategy == Strategy::Dflash2,
+        }
+    }
+
     /// Prompt rows the draft takes at once for a target tile. A wider tile
     /// reaches it in strips, so its buffers stay at 256 rows.
     fn strip(&self, family: Family, tile: u32) -> Option<u32> {

@@ -2164,6 +2164,13 @@ mod tests {
 #[path = "grouped_tests.rs"]
 mod grouped_tests;
 
+impl Stage {
+    /// Whether two cards share every block of this stage.
+    pub(crate) fn halved(&self) -> bool {
+        self.helpers.iter().any(|h| h.half_width)
+    }
+}
+
 #[test]
 fn transfer_boxes_never_cost_a_stage_its_place() -> Result<()> {
     let limits = Limits {
