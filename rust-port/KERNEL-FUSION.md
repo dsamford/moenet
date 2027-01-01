@@ -8,7 +8,7 @@ The one-row RTX 5090 target schedule removes **180 launches on Nano** and **228 
 
 | Value | Selection |
 |---|---|
-| unset or `auto` | `Decode` only for the NVIDIA GeForce RTX 5090 on the SM120 matrix path. Apply all eligible fusions to a one-row invocation and leave wider calls unchanged. All other devices keep separate launches. |
+| unset or `auto` | `Decode` only for the NVIDIA GeForce RTX 5090 on the SM120 matrix path. Apply all eligible fusions to a one-row invocation and leave wider calls unchanged. An R9700 with gfx1201 kernels uses `all`. All other devices keep separate launches. |
 | `off` | Separate kernels for the control. |
 | `residual` | Pair the two routed residual reads. Combine the mixer update and FFN normalization when a feed-forward block exists. |
 | `all` | Also produce INT8 codes and scales in eligible normalization kernels, and group short expert rows while packing their inputs. |

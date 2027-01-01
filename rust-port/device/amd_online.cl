@@ -34,6 +34,17 @@ static inline __attribute__((always_inline)) bool online_any(bool x, uint lane) 
 #endif
 }
 
+// The local memory holds four pairs of 16 heads or positions side by side, then
+// the next four pairs. With the pairs of one head or position side by side, all
+// lanes that read a matrix operand would wait for the same memory bank. The
+// values are also read across, so each of four lines swaps its places with
+// another constant.
+static inline __attribute__((always_inline)) uint online_swap(uint line, uint item) { return item ^ ((line & 3u) * 2u); }
+
+// The low halves of x and y, or the high ones.
+#define ONLINE_LOW(x, y) __builtin_amdgcn_perm((y), (x), 0x05040100u)
+#define ONLINE_HIGH(x, y) __builtin_amdgcn_perm((y), (x), 0x07060302u)
+
 static inline uint online_pair(float x, float y) {
     return (uint)as_ushort(convert_half_rte(x)) | ((uint)as_ushort(convert_half_rte(y)) << 16);
 }
@@ -44,11 +55,11 @@ MN_ENTRY void amd_attn_online(__global uint *a, __global const uint *w, mn_param
     uint unit = (uint)get_group_id(0) * 16u, row = unit / p[14];
     if (row >= p[17]) return; // the launch may have idle groups
     uint held = p[16] + row + 1u, top = p[19], count = min(held, top);
-    __local uint query[4096];  // [rest][head][128], pairs of binary16
+    __local uint query[4096] __attribute__((aligned(16))); // [rest][32][head][4], pairs of binary16
     __local float back[16];    // undoes the query's scale
     __local ushort share[4096]; // [rest][wave][head][position]
     uint parts = p[21] != 0u ? 2u : 1u;
-    __local uint area[4096];   // values [wave][position][32] pairs, later sums [wave][head][32]
+    __local uint area[4096] __attribute__((aligned(16)));  // values [wave][8][position][4] pairs, later sums [wave][head][32]
     __local float peaks[128];  // [wave][head]
     __local float sums[128];
 
@@ -71,10 +82,11 @@ MN_ENTRY void amd_attn_online(__global uint *a, __global const uint *w, mn_param
         for (uint i = 0u; i < 4u; ++i) {
             float4 y = x[i] * scale;
             uint2 near = (uint2)(online_pair(y.s0, y.s1), online_pair(y.s2, y.s3));
-            vstore2(near, i, query + (tid >> 4) * 128u + c * 8u);
+            uint to = ((c * 2u + (i >> 1)) * 16u + (tid >> 4)) * 4u + (i & 1u) * 2u;
+            vstore2(near, 0, query + to);
             if (parts == 2u) {
                 y -= (float4)(mn_widen(near.x & 65535u), mn_widen(near.x >> 16), mn_widen(near.y & 65535u), mn_widen(near.y >> 16));
-                vstore2((uint2)(online_pair(y.s0, y.s1), online_pair(y.s2, y.s3)), i, query + 2048u + (tid >> 4) * 128u + c * 8u);
+                vstore2((uint2)(online_pair(y.s0, y.s1), online_pair(y.s2, y.s3)), 0, query + 2048u + to);
             }
         }
         if (c == 0u) back[tid >> 4] = as_float((e - 14u) << 23) * 0.0625f;
@@ -98,6 +110,7 @@ MN_ENTRY void amd_attn_online(__global uint *a, __global const uint *w, mn_param
         uint at = first + c, near = min(at, count - 1u);
         uint position = held <= top ? near : a[p[10] + row * top + near];
         uint word = position * 128u + half_ * 4u;
+        __local const uint4 *ask = (__local const uint4 *)query + half_ * 16u + c;
         uint4 k[16], v[16];
 #pragma unroll
         for (uint j = 0u; j < 16u; ++j) k[j] = vload4(0, a + p[6] + word + j * 8u);
@@ -108,8 +121,7 @@ MN_ENTRY void amd_attn_online(__global uint *a, __global const uint *w, mn_param
             float8 sum = (float8)(0.0f);
 #pragma unroll
             for (uint j = g; j < g + 4u; ++j) {
-                uint4 q = vload4(0, query + c * 128u + half_ * 4u + j * 8u);
-                sum = ONLINE_WMMA(as_half8(q), as_half8(k[j]), sum);
+                sum = ONLINE_WMMA(as_half8(ask[j * 32u]), as_half8(k[j]), sum);
             }
             score += sum;
         }
@@ -117,13 +129,10 @@ MN_ENTRY void amd_attn_online(__global uint *a, __global const uint *w, mn_param
             float8 sum = (float8)(0.0f);
 #pragma unroll
             for (uint j = 0u; j < 16u; ++j) {
-                uint4 q = vload4(0, query + 2048u + c * 128u + half_ * 4u + j * 8u);
-                sum = ONLINE_WMMA(as_half8(q), as_half8(k[j]), sum);
+                sum = ONLINE_WMMA(as_half8(ask[512u + j * 32u]), as_half8(k[j]), sum);
             }
             score += sum;
         }
-#pragma unroll
-        for (uint j = 0u; j < 16u; ++j) v[j] = vload4(0, a + p[7] + word + j * 8u);
 
         float most[8];
         bool grew = false;
@@ -155,6 +164,8 @@ MN_ENTRY void amd_attn_online(__global uint *a, __global const uint *w, mn_param
             share[to] = near;
             if (parts == 2u) share[2048u + to] = as_ushort(convert_half_rte((x - mn_widen(near)) * 1024.0f));
         }
+#pragma unroll
+        for (uint j = 0u; j < 16u; ++j) v[j] = vload4(0, a + p[7] + word + j * 8u);
         ONLINE_ORDER();
         half8 part = as_half8(vload8(0, share + wave * 256u + c * 16u + half_ * 8u));
         half8 rest = part;
@@ -162,18 +173,18 @@ MN_ENTRY void amd_attn_online(__global uint *a, __global const uint *w, mn_param
 #pragma unroll
         for (uint b = 0u; b < 4u; ++b) {
             __local uint *mine = area + wave * 512u;
+            __local uint4 *to = (__local uint4 *)mine + half_ * 16u;
+            __local const uint *from = mine + (c >> 2) * 64u + half_ * 32u + (c & 3u);
 #pragma unroll
-            for (uint j = 0u; j < 4u; ++j) vstore4(v[b * 4u + j], 0, mine + c * 32u + j * 8u + half_ * 4u);
+            for (uint j = 0u; j < 4u; ++j) to[j * 32u + online_swap(j * 2u + half_, c)] = v[b * 4u + j];
             ONLINE_ORDER();
 #pragma unroll
             for (uint g = 0u; g < 2u; ++g) {
                 uint u[8];
 #pragma unroll
-                for (uint j = 0u; j < 8u; ++j) u[j] = mine[(half_ * 8u + j) * 32u + g * 16u + c];
-                uint4 even = (uint4)((u[0] & 65535u) | (u[1] << 16), (u[2] & 65535u) | (u[3] << 16),
-                                     (u[4] & 65535u) | (u[5] << 16), (u[6] & 65535u) | (u[7] << 16));
-                uint4 odd = (uint4)((u[0] >> 16) | (u[1] & 0xffff0000u), (u[2] >> 16) | (u[3] & 0xffff0000u),
-                                    (u[4] >> 16) | (u[5] & 0xffff0000u), (u[6] >> 16) | (u[7] & 0xffff0000u));
+                for (uint j = 0u; j < 8u; ++j) u[j] = from[g * 256u + online_swap(c >> 2, j & 6u) * 4u + (j & 1u) * 4u];
+                uint4 even = (uint4)(ONLINE_LOW(u[0], u[1]), ONLINE_LOW(u[2], u[3]), ONLINE_LOW(u[4], u[5]), ONLINE_LOW(u[6], u[7]));
+                uint4 odd = (uint4)(ONLINE_HIGH(u[0], u[1]), ONLINE_HIGH(u[2], u[3]), ONLINE_HIGH(u[4], u[5]), ONLINE_HIGH(u[6], u[7]));
                 acc[b * 4u + g * 2u] = ONLINE_WMMA(part, as_half8(even), acc[b * 4u + g * 2u]);
                 acc[b * 4u + g * 2u + 1u] = ONLINE_WMMA(part, as_half8(odd), acc[b * 4u + g * 2u + 1u]);
                 if (parts == 2u) {
