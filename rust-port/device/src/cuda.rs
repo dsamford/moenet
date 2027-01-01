@@ -18,6 +18,8 @@ mod pinned;
 pub(crate) mod step;
 #[path = "../../recurrence_bounds.rs"]
 pub(crate) mod recurrence_bounds;
+#[path = "cuda/store.rs"]
+mod store;
 #[path = "../../cuda-driver/src/sys.rs"]
 mod sys;
 #[cfg(feature = "bounds")]
@@ -272,6 +274,7 @@ pub struct Device {
     clear: Clear,
     library: Library,
     uploads: pinned::Uploads,
+    store: store::Store,
     multiprocessors: i32,
     tuning: Option<Box<Occupancy>>,
     mixer16: bool,
@@ -393,6 +396,7 @@ impl Device {
             clear,
             library,
             uploads: pinned::Uploads::New,
+            store: store::Store::default(),
             multiprocessors: sms,
             tuning: None,
             mixer16: mixer16 && major >= 8,
@@ -832,6 +836,7 @@ impl Drop for Device {
             // SAFETY: nothing on the card may use what goes away below. That
             // includes other cards, whose copies this default stream awaits.
             api.check("finish device", unsafe { (api.sync)() })?;
+            self.store.shutdown(api)?;
             self.uploads.shutdown(api)?;
             self.peer.close();
             if let Some(steps) = &mut self.steps {

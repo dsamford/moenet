@@ -3,7 +3,7 @@
 //! cross the host link. Helper-sharded layers retain static placement.
 use super::*;
 use moenet_reference::gguf::DeviceBank;
-use std::cell::RefCell;
+use std::{cell::RefCell, time::Instant};
 
 const UP: &str = "ffn_up_exps.weight";
 const DOWN: &str = "ffn_down_exps.weight";
@@ -225,6 +225,8 @@ struct Source {
     size: usize,
     matrix: Matrix,
     upload: Upload,
+    /// Host block with the first experts in the card's layout, and how many.
+    kept: Option<(u32, usize)>,
 }
 
 impl Source {
@@ -235,14 +237,51 @@ impl Source {
             .iter()
             .find(|b| b.first <= slot && slot < b.end)
             .ok_or("missing physical expert slot")?;
+        let offset = (slot - bank.first) as usize * self.size;
+        #[cfg(feature = "cuda")]
+        if let (Some((block, kept)), Some(gpu)) = (self.kept, engine.gpu.cuda_mut()) {
+            if id < kept {
+                return gpu.store_load((bank.buffer, offset), (block, id * self.size), self.size);
+            }
+        }
         let data = self.file.encoded(id, scratch)?;
         if data.len() != self.size {
             return Err("wrong encoded expert extent".into());
         }
         let bytes = (bank.end - bank.first) as usize * self.size;
-        let offset = (slot - bank.first) as usize * self.size;
         self.upload
             .write(engine, bank.buffer, bytes, offset, data)?;
+        Ok(())
+    }
+
+    /// Pass the experts through the slots once and keep what the card made
+    /// of them. The slots stay untagged.
+    #[cfg(feature = "cuda")]
+    fn keep(&mut self, engine: &mut Engine) -> Result<()> {
+        let Some(gpu) = engine.gpu.cuda_mut() else {
+            return Ok(());
+        };
+        let Some((block, count)) = gpu.store(512, self.size)? else {
+            return Ok(());
+        };
+        let slots = self.matrix.banks.last().ok_or("missing expert slots")?.end as usize;
+        let mut scratch = Vec::new();
+        for first in (0..count).step_by(slots) {
+            lifetime::boundary()?;
+            let n = slots.min(count - first);
+            for slot in 0..n {
+                self.fill(engine, first + slot, slot as u32, &mut scratch)?;
+            }
+            let gpu = engine.gpu.cuda_mut().ok_or("missing CUDA device")?;
+            for bank in &self.matrix.banks {
+                let (a, b) = (bank.first as usize, (bank.end as usize).min(n));
+                if a < b {
+                    let at = (first + a) * self.size;
+                    gpu.store_save((bank.buffer, 0), (block, at), (b - a) * self.size)?;
+                }
+            }
+        }
+        self.kept = Some((block, count));
         Ok(())
     }
 }
@@ -254,6 +293,8 @@ struct Cache {
     waves: u64,
     hits: u64,
     misses: u64,
+    /// Nanoseconds until the routes arrived, for uploads and for launches.
+    spent: [u64; 3],
 }
 
 impl Cache {
@@ -268,6 +309,7 @@ impl Cache {
             waves: 0,
             hits: 0,
             misses: 0,
+            spent: [0; 3],
         })
     }
 
@@ -418,22 +460,26 @@ impl Resident {
             matrix.banks.push(Bank { buffer, first, end });
             first = end;
         }
-        self.sources.insert(
-            t.name,
-            Source {
-                file: file.device_bank(name)?,
-                size,
-                matrix,
-                upload,
-            },
-        );
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+        let mut source = Source {
+            file: file.device_bank(name)?,
+            size,
+            matrix,
+            upload,
+            kept: None,
+        };
+        #[cfg(feature = "cuda")]
+        source.keep(engine)?;
+        self.sources.insert(t.name, source);
         Ok(())
     }
 
     pub(super) fn run(&self, engine: &mut Engine, rows: u32) -> Result<()> {
         let offset = engine.s.ids as usize * 4;
         let mut input = vec![0; rows as usize * 10 * 4];
+        let began = Instant::now();
         engine.gpu.read_output(engine.arena, offset, &mut input)?;
+        self.cache.borrow_mut().spent[0] += began.elapsed().as_nanos() as u64;
         let ids: Vec<_> = input
             .chunks_exact(4)
             .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
@@ -484,12 +530,16 @@ impl Resident {
         let offset = mapped_ids as usize * 4;
         let mut scratch = Vec::new();
         let mut masked = Vec::new();
+        let (mut filling, mut launching) = (0, 0);
         self.cache.borrow_mut().submit(ids, |fills, mapped| {
+            let began = Instant::now();
             for source in [up, down] {
                 for &(id, slot) in fills {
                     source.fill(engine, id, slot, &mut scratch)?;
                 }
             }
+            filling += began.elapsed().as_nanos() as u64;
+            let began = Instant::now();
             // Keep the original job ordinal. Every wave writes only its
             // selected products, followed by a single ordered combine.
             let route = if let Some(indices) = jobs {
@@ -502,8 +552,14 @@ impl Resident {
                 mapped
             };
             engine.gpu.write(engine.arena, offset, route)?;
-            engine.experts_with_ids(&up.matrix, &down.matrix, rows, mapped_ids)
-        })
+            let result = engine.experts_with_ids(&up.matrix, &down.matrix, rows, mapped_ids);
+            launching += began.elapsed().as_nanos() as u64;
+            result
+        })?;
+        let spent = &mut self.cache.borrow_mut().spent;
+        spent[1] += filling;
+        spent[2] += launching;
+        Ok(())
     }
 
     pub(super) fn audit(&self, block: usize) {
@@ -516,6 +572,18 @@ impl Resident {
             x.hits,
             x.misses,
             x.misses.saturating_mul(bytes)
+        );
+        let [routes, uploads, launches] = x.spent;
+        let kept: Vec<_> = self
+            .sources
+            .values()
+            .map(|s| s.kept.map_or(0, |k| k.1))
+            .collect();
+        eprintln!(
+            "expert_paging_us,block,{block},kept,{kept:?},routes,{},uploads,{},launches,{}",
+            routes / 1000,
+            uploads / 1000,
+            launches / 1000
         );
     }
 }

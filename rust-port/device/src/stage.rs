@@ -158,6 +158,10 @@ pub struct Stage {
     /// GPU slots per unsplit layer or border owner's share. Helpers are static.
     #[serde(default)]
     expert_slots: Option<usize>,
+    /// Page-locked system memory for paged experts, already in the card's
+    /// layout. Experts beyond it are read from the checkpoint. CUDA only.
+    #[serde(default)]
+    expert_store_mib: Option<u64>,
 }
 /// A live prefill probe is single use. Only the same backend and ordinal
 /// can consume it. Product, PCI uniqueness and free memory are checked again.
@@ -541,6 +545,11 @@ fn plan_segment(
 ) -> Result<(Layout, Vec<u64>)> {
     if stage.expert_slots.is_some_and(|n| !(1..=512).contains(&n)) {
         return Err("expert_slots must be between 1 and 512".into());
+    }
+    if stage.expert_store_mib.is_some()
+        && (stage.expert_slots.is_none() || stage.device.backend != "cuda")
+    {
+        return Err("expert_store_mib needs expert_slots on a CUDA card".into());
     }
     edges.check(stage, f)?;
     if edges.active() && limits.max_rows > 16 {
@@ -1111,6 +1120,10 @@ impl Segment {
         } else {
             None
         };
+        #[cfg(feature = "cuda")]
+        if let (Some(mib), Some(gpu)) = (stage.expert_store_mib, engines[0].gpu.cuda_mut()) {
+            gpu.store_limit(mib.checked_mul(1 << 20).ok_or("expert store overflow")?);
+        }
         for layer in plan.layers.iter_mut().filter(|_| !half) {
             if layer.block.ffn == Ffn::Routed && layer.split.is_none() {
                 if let Some(slots) = stage.expert_slots {
