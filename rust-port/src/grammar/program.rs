@@ -369,12 +369,39 @@ fn first(e: &Expr, source: &Source, empty: &[bool], out: &mut Vec<usize>) {
     }
 }
 
+/// Everything that an expression refers to.
+fn refers(e: &Expr, source: &Source, out: &mut Vec<usize>) {
+    match e {
+        Expr::Seq(all) | Expr::Alt(all) => all.iter().for_each(|e| refers(e, source, out)),
+        Expr::Repeat(e, ..) => refers(e, source, out),
+        Expr::Rule(r) => out.push(*r),
+        Expr::Members(o) => {
+            let o = &source.objects[*o];
+            let all = o.members.iter().map(|m| &m.0).chain(&o.other).chain(&o.space);
+            all.for_each(|e| refers(e, source, out));
+        }
+        _ => {}
+    }
+}
+/// Whether some rule has no complete text.
+#[cfg(test)]
+pub(super) fn hopeless(source: &Source) -> bool {
+    settle(source, |e, marks| finite(e, source, marks)).contains(&false)
+}
+
 pub(super) fn compile(source: &Source, root: usize) -> Result<Program, Error> {
     let n = source.rules.len();
     let empty = settle(source, |e, marks| nullable(e, source, marks));
     let ends = settle(source, |e, marks| finite(e, source, marks));
     if !ends[root] {
         return Err(Error::Grammar("nothing can satisfy the grammar".into()));
+    }
+    let mut used = vec![false; n];
+    let mut open = vec![root];
+    while let Some(i) = open.pop() {
+        if !std::mem::replace(&mut used[i], true) {
+            refers(&source.rules[i], source, &mut open);
+        }
     }
     // A rule that reaches itself without reading would never end.
     let edges: Vec<Vec<usize>> = source
@@ -390,7 +417,7 @@ pub(super) fn compile(source: &Source, root: usize) -> Result<Program, Error> {
         .collect();
     let mut state = vec![0u8; n];
     for i in 0..n {
-        if state[i] != 0 {
+        if state[i] != 0 || !used[i] {
             continue;
         }
         state[i] = 1;

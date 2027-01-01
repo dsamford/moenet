@@ -515,3 +515,96 @@ fn random_grammars_match_a_slow_reader() {
     eprintln!("{yes} fit, {no} do not");
     assert!(yes > 1000 && no > 10_000);
 }
+
+/// Decisions of the original llama.cpp engine, from a file. `G Y|N|R|L GRAMMAR`:
+/// accepted, refused, refused for left recursion, or left recursion that it
+/// did not notice. `S N E TEXT`: the characters that fit, whether the text may
+/// end, and the text. All in hex. Two differences are intended: a repeated part
+/// that may be empty is no left recursion for us, and what can't be finished is
+/// never started, so a text without a possible end may stop fitting earlier.
+#[test]
+#[ignore = "needs GRAMMAR_CASES"]
+fn decisions_match_the_original() {
+    let unhex = |s: &str| -> Vec<u8> {
+        let s = if s == "-" { "" } else { s };
+        (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
+    };
+    let text = std::fs::read_to_string(std::env::var("GRAMMAR_CASES").unwrap()).unwrap();
+    let v = Small::new();
+    let mut now: Option<(Grammar, String, bool)> = None;
+    let (mut grammars, mut refused, mut strings, mut limits) = (0, 0, 0, 0);
+    let (mut wider, mut stricter, mut hopeless, mut earlier, mut never) = (0, 0, 0, 0, false);
+    for line in text.lines() {
+        match line.split(' ').collect::<Vec<_>>()[..] {
+            ["G", kind, g] => {
+                let g = String::from_utf8(unhex(g)).unwrap();
+                let ours = Grammar::gbnf(&g, &v);
+                never = false;
+                match (kind, ours) {
+                    ("Y", Ok(o)) => {
+                        grammars += 1;
+                        let dead = program::hopeless(&gbnf::parse(&g, &|_| None).unwrap().0);
+                        now = Some((o, g, dead));
+                    }
+                    (_, Err(Error::Limit(_))) => {
+                        limits += 1;
+                        now = None;
+                    }
+                    ("N" | "L" | "R", Err(_)) => refused += 1,
+                    ("R" | "L", Ok(_)) => {
+                        wider += 1;
+                        now = None;
+                    }
+                    ("Y", Err(Error::Grammar(e))) if e.contains("nothing can satisfy") || e.contains("no first token") => {
+                        hopeless += 1;
+                        never = true;
+                        now = None;
+                    }
+                    // Hidden behind a part that may be empty.
+                    ("Y", Err(Error::Grammar(e))) if e.contains("left recursion") => {
+                        stricter += 1;
+                        now = None;
+                    }
+                    (_, ours) => panic!("{kind} {:?}\n{g}", ours.err()),
+                }
+            }
+            ["S", good, end, s] => {
+                assert!(!never || end == "0" || s == "-", "a text fits a grammar we call impossible");
+                let Some((g, source, dead)) = &mut now else { continue };
+                let s = String::from_utf8(unhex(s)).unwrap();
+                let (mut at, mut fit) = (g.start, 0);
+                let mut limit = false;
+                for c in s.chars() {
+                    g.matcher.left = POSITION_WORK;
+                    match c.to_string().bytes().try_fold(at, |at, b| g.matcher.step(at, b)) {
+                        Ok(DEAD) => {
+                            at = DEAD;
+                            break;
+                        }
+                        Ok(to) => at = to,
+                        Err(_) => {
+                            limit = true;
+                            break;
+                        }
+                    }
+                    fit += 1;
+                }
+                if limit {
+                    limits += 1;
+                    continue;
+                }
+                let (good, end) = (good.parse::<usize>().unwrap(), end == "1");
+                assert_eq!(g.matcher.ends(at), end, "{s:?}\n{source}");
+                if *dead && fit < good {
+                    earlier += 1;
+                } else {
+                    assert_eq!(fit, good, "{s:?}\n{source}");
+                }
+                strings += 1;
+            }
+            _ => {}
+        }
+    }
+    eprintln!("{grammars} grammars, {refused} refused by both, {strings} texts, {limits} at a limit, {wider} only ours, {stricter} only the original, {hopeless} impossible, {earlier} texts ended earlier");
+    assert!(grammars > 500 && strings > 30_000);
+}
