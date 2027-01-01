@@ -270,7 +270,7 @@ pub(super) fn close(stages: &mut [Segment]) -> Result<Vec<Value>> {
     Ok(output)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "qualification"))]
 #[path = "remote_fixture.rs"]
 pub(crate) mod fixture;
 
