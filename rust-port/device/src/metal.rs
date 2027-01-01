@@ -19,7 +19,14 @@ pub(crate) const FLOAT: u16 = 32;
 pub(crate) const HEAD: u16 = 64;
 /// The choice of experts.
 pub(crate) const ROUTE: u16 = 128;
-const ALL: u16 = DENSE | THIN | EXPERTS | TENSOR | WIDE | FLOAT | HEAD | ROUTE;
+/// Attention for 16 or 32 heads, which share every cached key and value.
+pub(crate) const ATTENTION: u16 = 256;
+/// The search for the best 2,048 earlier positions.
+pub(crate) const INDEX: u16 = 512;
+/// The recurrence of a prompt in one launch.
+pub(crate) const RECURRENCE: u16 = 1024;
+const ALL: u16 =
+    DENSE | THIN | EXPERTS | TENSOR | WIDE | FLOAT | HEAD | ROUTE | ATTENTION | INDEX | RECURRENCE;
 
 /// Outputs of one tile and one group.
 pub(crate) const COLUMNS: u32 = 64;
@@ -49,6 +56,9 @@ pub(crate) fn parse(value: &str) -> Option<u16> {
             "float" => FLOAT,
             "head" => HEAD,
             "route" => ROUTE,
+            "attention" => ATTENTION,
+            "index" => INDEX,
+            "recurrence" => RECURRENCE,
             _ => return None,
         };
         (bits & bit == 0).then_some(bits | bit)
@@ -67,7 +77,7 @@ pub(super) fn initialize() -> std::result::Result<(), String> {
                 None => "auto".into(),
             };
             let bits = parse(&value).ok_or(
-                "MOENET_APPLE must be auto, off, simd, all or a list of dense, thin, experts, tensor, wide, float, head and route",
+                "MOENET_APPLE must be auto, off, simd, all or a list of dense, thin, experts, tensor, wide, float, head, route, attention, index and recurrence",
             )?;
             eprintln!("rust_apple,{value}");
             Ok(bits)
@@ -434,6 +444,23 @@ pub(super) fn tune(
     Ok(())
 }
 
+/// From how many rows `apple_rnn` replaces three launches. Not measured: one
+/// group per head leaves part of a large GPU idle, as with few rows.
+#[cfg_attr(not(feature = "metal"), allow(dead_code))]
+pub(crate) const SCAN_ROWS: u32 = 64;
+
+/// Chunks of 64 positions for one group of `apple_value`: all of them, or one
+/// while few rows would leave most of the GPU idle. `attn_gather` adds single
+/// chunks up.
+#[cfg_attr(not(feature = "metal"), allow(dead_code))]
+pub(crate) fn value_span(rows: u32, chunks: u32) -> u32 {
+    if rows >= 16 {
+        chunks
+    } else {
+        1
+    }
+}
+
 /// For the log: microseconds of both forms, SIMD first.
 #[cfg_attr(not(feature = "metal"), allow(dead_code))]
 fn describe(policy: &Policy) -> String {
@@ -588,6 +615,10 @@ mod tests {
         assert_eq!(parse("auto"), Some(ALL));
         assert_eq!(parse("simd"), Some(ALL & !TENSOR));
         assert_eq!(parse("off"), Some(0));
+        assert_eq!(
+            parse("index,attention,recurrence"),
+            Some(ATTENTION | INDEX | RECURRENCE)
+        );
         assert_eq!(parse("experts,dense"), Some(DENSE | EXPERTS));
         for bad in ["", "dense,", "on", "all,dense", "dense,dense"] {
             assert_eq!(parse(bad), None, "{bad}");
@@ -853,6 +884,20 @@ mod tests {
                 }
                 p[5] = 2080;
                 assert_eq!(expert(&p, ALL, true, Form::Simd), None);
+            }
+        }
+    }
+
+    #[test]
+    fn value_groups_cover_every_chunk() {
+        for rows in 1..=256u32 {
+            for chunks in 1..=32u32 {
+                let span = value_span(rows, chunks);
+                // Group `part` starts at `part * span`.
+                let parts = chunks.div_ceil(span);
+                assert!((parts - 1) * span < chunks && parts * span >= chunks);
+                // Groups that don't hold every chunk hold one, for attn_gather.
+                assert!(span == chunks || span == 1);
             }
         }
     }
