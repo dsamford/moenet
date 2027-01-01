@@ -20,6 +20,8 @@
 //   APPLE_EMULATED_BATTERY  not on mains power
 //   APPLE_EMULATED_EDIT     OLD=>NEW, changes the first OLD in the kernels: for
 //                           planted errors, to see that the tests find them
+//   APPLE_EMULATED_POWER    a file with the word battery, low or hot, which may change
+//   APPLE_EMULATED_NO_RESIDENCY  refuse residency sets
 //   APPLE_EMULATED_TRACE    print every launch
 #define MN_RUNTIME
 #include "msl.hpp"
@@ -301,8 +303,8 @@ struct Pipeline : Object { std::string name; emulated::Kernel f = nullptr; Pipel
 static size_t allocated = 0;
 struct Buffer : Object {
     // `own` is the CPU's view of all of it. `view` is the kernels' view of
-    // what lies between the driver's guard bytes, with unreadable pages. Only
-    // the small buffer of the keep-awake thread has no guard bytes.
+    // what lies between the driver's guard bytes, with unreadable pages.
+    // Only the small buffer of the keep-awake thread has no guard bytes.
     size_t length, fence, whole = 0, start = 0;
     unsigned char *own = nullptr, *view = nullptr;
     explicit Buffer(size_t n) : Object("Buffer"), length(n), fence(n > 512 ? 256 : 0) {
@@ -340,10 +342,31 @@ struct Launch {
     Size groups, threads;
 };
 struct Command;
+// Calls into one residency set must not overlap.
+struct Residency : Object {
+    std::map<Id, bool> all;  // value: committed
+    std::atomic<int> inside{0};
+    bool asked = false, ended = false;
+    Residency() : Object("Residency") {}
+    void gone() override { for (auto &[o, _] : all) release(o); }
+};
+struct Alone {
+    Residency *r;
+    explicit Alone(Residency *s) : r(s) {
+        if (r->inside++) stop("two threads in one residency set");
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+    ~Alone() { --r->inside; }
+};
 struct Queue : Object {
     size_t limit;
+    std::vector<Residency *> sets;
     std::deque<Command *> open;
     explicit Queue(size_t n) : Object("Queue"), limit(n) {}
+    void gone() override {
+        if (!open.empty()) stop("a queue was closed with work in flight");
+        if (!sets.empty()) stop("a queue was closed with a residency set");
+    }
 };
 struct Command : Object {
     Queue *queue;
@@ -446,8 +469,7 @@ static std::string argument(const std::string &plain, const std::string &attribu
     static const std::map<std::string, std::string> numbers = {
         {"thread_index_in_threadgroup", "c.lane.x"}, {"thread_index_in_simdgroup", "(c.lane.x % 32u)"},
         {"simdgroup_index_in_threadgroup", "(c.lane.x / 32u)"}, {"simdgroups_per_threadgroup", "(c.threads.x / 32u)"},
-        {"thread_position_in_grid", "(c.group.x * c.threads.x + c.lane.x)"},
-        {"threads_per_simdgroup", "32u"}, {"thread_execution_width", "32u"}};
+        {"thread_position_in_grid", "(c.group.x * c.threads.x + c.lane.x)"}, {"threads_per_simdgroup", "32u"}, {"thread_execution_width", "32u"}};
     static const std::map<std::string, std::string> places = {
         {"thread_position_in_threadgroup", "c.lane"}, {"threadgroup_position_in_grid", "c.group"},
         {"threads_per_threadgroup", "c.threads"}, {"threadgroups_per_grid", "c.groups"}};
@@ -582,21 +604,9 @@ struct Array : Object {
     Array() : Object("Array") {}
     void gone() override { for (Id o : all) release(o); }
 };
-struct ResidencySet : Object {
-    std::vector<Id> added, resident;
-    Queue *queue = nullptr;
-    ResidencySet() : Object("ResidencySet") {}
-    void gone() override {
-        if (queue) stop("a residency set was freed while a queue has it");
-        for (Id o : added) release(o);
-    }
-};
 struct Process : Object { Process() : Object("Process") {} };
 struct Class : Object { std::string name; explicit Class(std::string n) : Object("Class"), name(std::move(n)) {} };
 
-#define PLAIN(kind) struct kind : Object { kind() : Object(#kind) {} };
-PLAIN(SetDescriptor)
-PLAIN(PowerInfo)
 ON(Object, "release", void) { HELD; release(self); }
 ON(Object, "retain", Id) { HELD; return retain(self); }
 ON(Object, "autorelease", Id) { HELD; return autorelease(self); }
@@ -604,7 +614,7 @@ ON(Class, "new", Id) {
     HELD;
     if (self->name == "NSAutoreleasePool") return new Pool;
     if (self->name == "MTLCompileOptions") return new Options;
-    if (self->name == "MTLResidencySetDescriptor") return new SetDescriptor;
+    if (self->name == "MTLResidencySetDescriptor") return new Object("ResidencyDescriptor");
     std::fprintf(stderr, "emulated Metal: no [%s new]\n", self->name.c_str());
     std::abort();
 }
@@ -619,6 +629,7 @@ ON(Pool, "drain", void) {
     release(self);
 }
 ON(String, "UTF8String", const char *) { return self->text.c_str(); }
+ON(Error, "code", long) { return 1; }
 ON(Error, "localizedDescription", Id) { HELD; return autorelease(new String(self->text)); }
 ON(Array, "count", size_t) { return self->all.size(); }
 ON(Array, "objectAtIndex:", Id, size_t i) { return self->all.at(i); }
@@ -627,9 +638,14 @@ ON(Process, "isOperatingSystemAtLeastVersion:", bool, Version v) {
     std::sscanf(setting("APPLE_EMULATED_MACOS", "26.4.0"), "%ld.%ld.%ld", &h.major, &h.minor, &h.patch);
     return std::tie(h.major, h.minor, h.patch) >= std::tie(v.major, v.minor, v.patch);
 }
-ON(Process, "isLowPowerModeEnabled", bool) { return false; }
-ON(Process, "thermalState", size_t) { return 0; }
-ON(Error, "code", long) { return 1; }
+// Changes while running: the file APPLE_EMULATED_POWER holds battery, low or hot.
+static bool power(const char *what) {
+    std::ifstream f(setting("APPLE_EMULATED_POWER", "/nonexistent"));
+    std::string s;
+    return f >> s && s == what;
+}
+ON(Process, "isLowPowerModeEnabled", bool) { return power("low"); }
+ON(Process, "thermalState", long) { return power("hot") ? 2 : 0; }
 ON(Options, "setFastMathEnabled:", void, bool on) { self->fast = on; }
 ON(Options, "setLanguageVersion:", void, size_t v) { self->language = v; }
 
@@ -668,16 +684,6 @@ ON(Device, "newLibraryWithSource:options:error:", Id, String *source, Options *o
         return nullptr;
     }
 }
-ON(Device, "newResidencySetWithDescriptor:error:", Id, SetDescriptor *, Id *) { HELD; return new ResidencySet; }
-ON(ResidencySet, "addAllocation:", void, Buffer *b) { HELD; self->added.push_back(retain(b)); }
-ON(ResidencySet, "commit", void) { HELD; self->resident = self->added; }
-ON(ResidencySet, "requestResidency", void) {
-    HELD;
-    if (self->resident.size() != self->added.size()) stop("requestResidency before the set's commit");
-}
-ON(ResidencySet, "endResidency", void) {}
-ON(Queue, "addResidencySet:", void, ResidencySet *set) { HELD; set->queue = self; }
-ON(Queue, "removeResidencySet:", void, ResidencySet *set) { HELD; set->queue = nullptr; }
 ON(Library, "newFunctionWithName:", Id, String *name) {
     HELD;
     void *f = dlsym(self->so, ("run_" + name->text).c_str());
@@ -699,6 +705,30 @@ ON(Pipeline, "maxTotalThreadsPerThreadgroup", size_t) { return 1024; }
 ON(Buffer, "contents", void *) { return self->contents(); }
 ON(Buffer, "length", size_t) { return self->length; }
 
+ON(Device, "newResidencySetWithDescriptor:error:", Id, Id, Id *error) {
+    HELD;
+    if (std::getenv("APPLE_EMULATED_NO_RESIDENCY")) { *error = autorelease(new Error("refused by the test")); return nullptr; }
+    return new Residency;
+}
+ON(Residency, "addAllocation:", void, Id b) { Alone one(self); HELD; if (self->all.emplace(b, false).second) retain(b); }
+ON(Residency, "commit", void) { Alone one(self); HELD; for (auto &e : self->all) e.second = true; }
+ON(Residency, "requestResidency", void) {
+    Alone one(self);
+    HELD;
+    if (self->ended) stop("residency asked for after its end");
+    for (auto &e : self->all)
+        if (!e.second) stop("residency asked for before the set's commit");
+    self->asked = true;
+}
+ON(Residency, "endResidency", void) { Alone one(self); HELD; self->ended = true; }
+ON(Queue, "addResidencySet:", void, Residency *s) { HELD; self->sets.push_back(s); retain(s); }
+ON(Queue, "removeResidencySet:", void, Residency *s) {
+    HELD;
+    auto i = std::find(self->sets.begin(), self->sets.end(), s);
+    if (i == self->sets.end()) stop("a residency set that the queue doesn't have");
+    self->sets.erase(i);
+    release(s);
+}
 ON(Queue, "commandBuffer", Id) {
     HELD;
     while (self->open.size() >= self->limit) reach(self->open.front());  // a real queue blocks here
@@ -718,6 +748,8 @@ ON(Command, "computeCommandEncoderWithDispatchType:", Id, size_t type) { HELD; r
 ON(Command, "commit", void) {
     HELD;
     if (self->state || self->encoding) stop("a command buffer committed twice, or with an open encoder");
+    for (auto *set : self->queue->sets) for (auto &list : self->encoders) for (auto &l : list) for (auto *b : l.buffer)
+        if (b && (!set->all.count(b) || !set->all[b] || !set->asked)) stop("a buffer was not made resident before its command buffer");
     self->state = 2;
     retain(self);  // by the queue, until it has run
 }
@@ -788,14 +820,14 @@ API Id MTLCopyAllDevices() {
     a->all.push_back(retain(d));
     return a;
 }
-// ---- the power supply: mains, or a battery with APPLE_EMULATED_BATTERY
-API Id IOPSCopyPowerSourcesInfo() { return new PowerInfo; }
+// ---- power source
+API Id IOPSCopyPowerSourcesInfo() { HELD; return new Object("PowerInfo"); }
 API Id IOPSGetProvidingPowerSourceType(Id) {
+    HELD;
     static String mains("AC Power"), battery("Battery Power");
-    return std::getenv("APPLE_EMULATED_BATTERY") ? &battery : &mains;
+    return std::getenv("APPLE_EMULATED_BATTERY") || power("battery") ? &battery : &mains;
 }
 API void CFRelease(Id o) { HELD; release(o); }
-
 // ---- memory figures of macOS: a quarter is in use
 API uint32_t mach_host_self() { return 1; }
 API int host_page_size(uint32_t, size_t *size) { *size = 16384; return 0; }
