@@ -1,0 +1,12 @@
+[package]
+name = "moenet-pilot"
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+publish = false
+
+[dependencies]
+base64ct = { version = "=1.8.3", features = ["alloc"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.158", features = ["float_roundtrip"] }
+sha2 = "=0.10.9"
