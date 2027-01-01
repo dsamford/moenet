@@ -122,7 +122,7 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
     let symbols = if !arch.has_matrix() {
         "--disassemble-symbols=quant_project"
     } else if target == "gfx1201" {
-        "--disassemble-symbols=quant_project,matrix_project,amd_dense,amd_dense_joined,amd_dense_wide,amd_joined_wide,amd_vocab_short,amd_dense_ahead,amd_joined_ahead,amd_expert_ahead,amd_expert_pack,amd_expert_many"
+        "--disassemble-symbols=quant_project,matrix_project,amd_dense,amd_dense_joined,amd_dense_wide,amd_joined_wide,amd_vocab_short,amd_dense_ahead,amd_joined_ahead,amd_expert_ahead,amd_expert_pack,amd_expert_many,amd_dense_fold,amd_expert_fold"
     } else {
         "--disassemble-symbols=quant_project,matrix_project"
     };
@@ -179,6 +179,8 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
             "amd_dense_ahead",
             "amd_joined_ahead",
             "amd_expert_ahead",
+            "amd_dense_fold",
+            "amd_expert_fold",
         ] {
             let mut dense = body(name)
                 .lines()

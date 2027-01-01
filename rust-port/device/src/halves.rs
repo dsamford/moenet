@@ -484,7 +484,7 @@ impl Engine {
     ) -> Result<()> {
         let s = self.s;
         let e = d.width as u32;
-        let paired = self.read_mixer(l, e, rows)?;
+        let paired = self.read_mixer(l, e, rows, true)?;
         let routed = l.block.ffn == Ffn::Routed;
         if routed && !paired {
             self.moe_read(l, e, rows)?;
@@ -569,7 +569,37 @@ impl Engine {
             return Ok(false);
         }
         let routed = l.block.ffn == Ffn::Routed;
+        let fused = self.folds(rows);
         let dense = |x: &mut Self| {
+            let (up, down) = if routed {
+                ("ffn_up_shexp.weight", "ffn_down_shexp.weight")
+            } else {
+                ("ffn_up.weight", "ffn_down.weight")
+            };
+            let m = &l.matrices[up];
+            if fused && m.kind == 8 && m.k == e {
+                let p = [
+                    s.residual,
+                    v[names[0]],
+                    v[names[1]],
+                    from[0],
+                    from[1],
+                    e,
+                    0,
+                    v["hc_ffn_read.weight"],
+                    v["ffn_norm.weight"],
+                    s.f,
+                    x.s.codes,
+                    x.s.scales,
+                ];
+                x.launch("half_write_read", rows, 256, shared, &p)?;
+                if x.fold_dense(m, &l.matrices[down], rows)? {
+                    return Ok(());
+                }
+                let hidden = x.s.hidden;
+                x.project_packed(m, rows, hidden, 0, true)?;
+                return x.linear(l, down, hidden, s.y, rows);
+            }
             x.half_residual(l, names, rows, e, shared, from)?;
             let read = [
                 s.residual,
@@ -579,20 +609,17 @@ impl Engine {
                 e,
             ];
             x.op("resid_read", rows, &read)?;
-            let (up, down) = if routed {
-                ("ffn_up_shexp.weight", "ffn_down_shexp.weight")
-            } else {
-                ("ffn_up.weight", "ffn_down.weight")
-            };
-            let up = &l.matrices[up];
+            let up = m;
             // Scratch differs between the chains, so take it here.
             let hidden = x.s.hidden;
             x.project(up, s.f, hidden, up.n, rows, 0, true)?;
             x.linear(l, down, hidden, s.y, rows)
         };
         let latent = |x: &mut Self| {
+            let m = &l.matrices["ffn_latent_up.weight"];
+            let pack = fused && m.kind == 8 && m.k == d.latent as u32;
             x.launch(
-                "half_norm",
+                if pack { "half_norm_pack" } else { "half_norm" },
                 rows,
                 256,
                 shared,
@@ -602,8 +629,13 @@ impl Engine {
                     v["ffn_routed_norm.weight"],
                     s.combined,
                     d.latent as u32,
+                    x.s.codes,
+                    x.s.scales,
                 ],
             )?;
+            if pack {
+                return x.project_packed(m, rows, s.more, 0, false);
+            }
             x.linear(l, "ffn_latent_up.weight", s.combined, s.more, rows)
         };
         match self.beside() {

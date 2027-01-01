@@ -310,6 +310,7 @@ fn main() {
                     "amd_gate.cl",
                     "amd_verify.cl",
                     "amd_halves.cl",
+                    "amd_fold.cl",
                 ] {
                     println!("cargo:rerun-if-changed={kernel}");
                     source.push('\n');

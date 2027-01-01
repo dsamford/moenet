@@ -29,6 +29,8 @@ pub(crate) mod draft;
 mod draft_weights;
 #[path = "../../exchange_bounds.rs"]
 mod exchange_bounds;
+#[path = "fold.rs"]
+mod fold;
 #[path = "gate.rs"]
 mod gate;
 #[cfg(feature = "qualification")]

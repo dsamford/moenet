@@ -40,10 +40,9 @@ MN_ENTRY void half_forward(__global uint *a, __global const uint *w, mn_paramete
 
 // [first half, second half, norm, output, latent]. Exactly 256 threads, one
 // group per row. The normalization of combine(), after the last addition.
-MN_ENTRY void half_norm(__global uint *a, __global const uint *w, mn_parameters params) {
-    __private const uint *p = params.words;
+static inline __attribute__((always_inline)) void half_normalize(
+    __global uint *a, __global const uint *w, __private const uint *p, __local float *s) {
     uint tid = MN_LANE, gid = (uint)get_group_id(0), dim = MN_WIDTH, latent = p[4];
-    __local float s[MN_LOCAL_WORDS];
     uint at = gid * latent;
     float sq = 0.0f;
     for (uint e = tid; e < latent; e += dim) {
@@ -57,10 +56,15 @@ MN_ENTRY void half_norm(__global uint *a, __global const uint *w, mn_parameters 
     }
 }
 
+MN_ENTRY void half_norm(__global uint *a, __global const uint *w, mn_parameters params) {
+    __local float s[MN_LOCAL_WORDS];
+    half_normalize(a, w, params.words, s);
+}
+
 // [residual, mix, write, first half, second half, width]. One group per
 // row. resid_write() with its input added from both cards.
-MN_ENTRY void half_write(__global uint *a, __global const uint *w, mn_parameters params) {
-    __private const uint *p = params.words;
+static inline __attribute__((always_inline)) void half_commit(
+    __global uint *a, __global const uint *w, __private const uint *p) {
     uint tid = MN_LANE, gid = (uint)get_group_id(0), dim = MN_WIDTH, width = p[5];
     for (uint e = tid; e < width; e += dim) {
         uint i = gid * width + e, src = p[0] + i * 3u;
@@ -70,4 +74,8 @@ MN_ENTRY void half_write(__global uint *a, __global const uint *w, mn_parameters
         a[src + 1u] = as_uint(resid_mix(a, w, p, 0, tid, gid, dim, 1u, y, x0, x1, x2));
         a[src + 2u] = as_uint(resid_mix(a, w, p, 0, tid, gid, dim, 2u, y, x0, x1, x2));
     }
+}
+
+MN_ENTRY void half_write(__global uint *a, __global const uint *w, mn_parameters params) {
+    half_commit(a, w, params.words);
 }
