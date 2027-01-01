@@ -31,6 +31,14 @@ Greedy decoding is the default. To use temperature, top-k and nucleus sampling, 
 
 Use a positive normal `f32` temperature up to 100, top-k 1 through 32, top-p in (0,1] and a u64 seed. Use an integer seed below 2^53 for JSON tools. Sampling normalizes within the top-k shortlist before top-p truncation. A draw is keyed to the absolute target position. The target samples as it would with no drafter, retains a matching prefix, then supplies its own correction or bonus. A rejected guess never consumes a future draw. No proposal distribution is used as the target distribution.
 
+Mistral recommends temperature 1 with min-p 0.005 for this model. `min_p` keeps every token that is at least this share as likely as the best one, and replaces `top_k` and `top_p`:
+
+```json
+"sampling":{"temperature":1,"min_p":0.005,"seed":1234}
+```
+
+The number of kept tokens has no limit, so the worker reads the complete scores of each verified row (1 MiB) and draws on the CPU.
+
 To grade answers, add `"return_completion":true` to the top-level generation request. The private result file then includes `completion.ids` (all emitted target IDs, including EOG if emitted), `completion.text` (decoded without control tokens), and `completion.valid_utf8`. A cap can cut a UTF-8 sequence. In that case the displayed string has replacement characters and the IDs retain the original bytes. The default report and stdout omit completions. Store answer files privately. The audit checks the ID stream against the reported SHA-256. Grade with a separate fixed rubric, including correctness and truncation.
 
 For a strict audit, remove the entire `draft` object for the control, run unmodified input and set `MOENET_PREFIX_CHECK` to the exact tokenized prompt length including BOS. Run first with a short prompt and then 16,384 + 1,024, including a nonrepetitive prompt that forces rejections. Use distinct new files and a private directory.

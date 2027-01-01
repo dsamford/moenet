@@ -6,21 +6,62 @@ use super::*;
 #[serde(deny_unknown_fields)]
 pub(super) struct Options {
     temperature: f32,
+    #[serde(default)]
     top_k: u32,
+    #[serde(default = "whole")]
     top_p: f32,
+    /// Keep every token with at least this share of the most likely one.
+    /// Replaces top_k and top_p, which stop at 32 candidates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_p: Option<f32>,
     seed: u64,
+}
+fn whole() -> f32 {
+    1.0
 }
 impl Options {
     pub(super) fn validate(self) -> Result<()> {
-        if !(1..=32).contains(&self.top_k)
-            || !(self.temperature.is_normal() && self.temperature > 0.0 && self.temperature <= 100.)
+        if let Some(p) = self.min_p {
+            if self.top_k != 0 || self.top_p != 1. || !(p > 0.0 && p < 1.) {
+                return Err("min_p must be in (0,1) and replaces top_k and top_p".into());
+            }
+        } else if !(1..=32).contains(&self.top_k) {
+            return Err("sampling requires min_p or top_k 1..32".into());
+        }
+        if !(self.temperature.is_normal() && self.temperature > 0.0 && self.temperature <= 100.)
             || !(self.top_p > 0.0 && self.top_p <= 1.)
         {
-            return Err(
-                "sampling requires temperature in (0,100], top_k 1..32 and top_p in (0,1]".into(),
-            );
+            return Err("sampling requires temperature in (0,100] and top_p in (0,1]".into());
         }
         Ok(())
+    }
+    /// One draw from a complete row of scores, over the kept tokens in ID
+    /// order. The number of kept tokens has no limit, so this runs on the CPU.
+    fn pick(self, min_p: f32, scores: &[u8], position: usize) -> Result<u32> {
+        let values = || {
+            scores
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        };
+        if scores.len() != VOCAB * 4 || !values().all(f32::is_finite) {
+            return Err("incomplete or nonfinite target logits".into());
+        }
+        let best = values().fold(f32::NEG_INFINITY, f32::max);
+        let weight = |z: f32| ((z as f64 - best as f64) / self.temperature as f64).exp();
+        let kept: Vec<(u32, f64)> = (0u32..)
+            .zip(values().map(weight))
+            .filter(|&(_, w)| w >= min_p as f64)
+            .collect();
+        let sum: f64 = kept.iter().map(|k| k.1).sum();
+        let mut left = self.draw(position) as f64 * sum;
+        for &(id, w) in &kept {
+            if left < w {
+                return Ok(id);
+            }
+            left -= w;
+        }
+        // Rounding may leave a remainder after the last token.
+        Ok(kept.last().ok_or("empty distribution")?.0)
     }
     fn draw(self, position: usize) -> f32 {
         // The SplitMix64 output permutation indexed directly by position.
@@ -71,6 +112,18 @@ pub(super) fn project(
         let rows = (x.len() / width) as u32;
         ctx.gpu.write(ctx.arena, s.x as usize * 4, raw(x))?;
         ctx.project(matrix, s.x, dst, VOCAB as u32, rows, 0, false)?;
+        if let Some((o, min_p)) = options.and_then(|o| Some((o, o.min_p?))) {
+            let mut scores = vec![0u8; rows as usize * VOCAB * 4];
+            ctx.gpu
+                .read_output(ctx.arena, dst as usize * 4, &mut scores)?;
+            for row in scores.chunks_exact(VOCAB * 4) {
+                ids.push(o.pick(min_p, row, position + ids.len())?);
+            }
+            if audit {
+                logits.extend_from_slice(&scores);
+            }
+            continue;
+        }
         if let Some(o) = options {
             ctx.op("df_top32", rows * 256, &[dst, s.mid])?;
             ctx.op("df_candidates", rows, &[s.mid, s.f])?;
@@ -131,8 +184,88 @@ mod tests {
             temperature: 0.7,
             top_k: 32,
             top_p: 0.9,
+            min_p: None,
             seed: 0,
         }
+    }
+    fn min_p(temperature: f32, min_p: f32) -> Options {
+        Options {
+            temperature,
+            top_k: 0,
+            top_p: 1.,
+            min_p: Some(min_p),
+            seed: 77,
+        }
+    }
+    /// Scores of `set`, every other token far below them.
+    fn scores(set: &[(usize, f32)]) -> Vec<u8> {
+        let mut row = vec![-50f32; VOCAB];
+        for &(id, p) in set {
+            row[id] = p.ln() + 7.;
+        }
+        row.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+    #[test]
+    fn min_p_draws_by_probability() {
+        // 0.002 lies below 0.005 of the best, 0.003 above it.
+        let all = [
+            (0, 0.3f32),
+            (9, 0.002),
+            (70, 0.5),
+            (71, 0.003),
+            (VOCAB - 1, 0.195),
+        ];
+        let row = scores(&all);
+        let o = min_p(1., 0.005);
+        let mut n = BTreeMap::new();
+        for at in 0..2000 {
+            *n.entry(o.pick(0.005, &row, at).unwrap() as usize)
+                .or_insert(0) += 1;
+        }
+        assert!(n.keys().all(|id| all.iter().any(|a| a.0 == *id)) && !n.contains_key(&9));
+        for (id, p) in all.into_iter().filter(|a| a.0 != 9) {
+            let (got, want) = (n[&id] as f32, 2000. * p / 0.998);
+            assert!((got - want).abs() < 4. * want.sqrt(), "{id}: {got} {want}");
+        }
+        // A low temperature leaves only the best token.
+        assert!((0..50).all(|at| min_p(0.05, 0.005).pick(0.005, &row, at).unwrap() == 70));
+    }
+    #[test]
+    fn min_p_keeps_more_than_32_tokens() {
+        let even: Vec<_> = (0..1000).map(|i| (i * 200, 0.001)).collect();
+        let row = scores(&even);
+        let o = min_p(1., 0.005);
+        let ids: BTreeSet<_> = (0..300)
+            .map(|at| o.pick(0.005, &row, at).unwrap())
+            .collect();
+        assert!(ids.len() > 200 && ids.iter().all(|id| id % 200 == 0));
+        assert_eq!(o.pick(0.005, &row, 5), o.pick(0.005, &row, 5));
+    }
+    #[test]
+    fn min_p_refuses_bad_scores() {
+        let o = min_p(1., 0.005);
+        let mut row = scores(&[(3, 1.)]);
+        assert_eq!(o.pick(0.005, &row, 0), Ok(3));
+        row[400..404].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(o.pick(0.005, &row, 0).is_err());
+        assert!(o.pick(0.005, &row[4..], 0).is_err());
+    }
+    #[test]
+    fn min_p_replaces_the_other_limits() {
+        let read = |s: &str| serde_json::from_str::<Options>(s).unwrap();
+        let o = read(r#"{"temperature":1,"min_p":0.005,"seed":1}"#);
+        assert!(o.validate().is_ok());
+        assert!(Options { top_k: 8, ..o }.validate().is_err());
+        assert!(Options { top_p: 0.9, ..o }.validate().is_err());
+        for p in [0., 1., -1., f32::NAN] {
+            assert!(min_p(1., p).validate().is_err());
+        }
+        // Without min_p the candidates must still be limited.
+        assert!(read(r#"{"temperature":1,"seed":1}"#).validate().is_err());
+        // Older requests and their reports stay as they were.
+        let old = r#"{"temperature":0.5,"top_k":32,"top_p":0.5,"seed":1}"#;
+        assert!(read(old).validate().is_ok());
+        assert_eq!(serde_json::to_string(&read(old)).unwrap(), old);
     }
     #[test]
     fn target_projection_reuses_complete_rows_only() {

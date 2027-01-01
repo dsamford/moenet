@@ -40,7 +40,8 @@ export function audit(plan, result, log) {
   });
   assert.equal(Boolean(plan.sampling),Boolean(result.sampling));
   if (plan.sampling) {
-    for(const key of ['temperature','top_p','top_k']) assert.equal(Math.fround(plan.sampling[key]),Math.fround(result.sampling[key]));
+    const asked={top_p:1,top_k:0,min_p:0,...plan.sampling},used={min_p:0,...result.sampling};
+    for(const key of ['temperature','top_p','top_k','min_p']) assert.equal(Math.fround(asked[key]),Math.fround(used[key]));
     assert(Number.isSafeInteger(plan.sampling.seed) && plan.sampling.seed >= 0, 'use a JSON-safe integer seed for this audit');
     assert.equal(plan.sampling.seed,result.sampling.seed);
   }
