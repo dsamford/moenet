@@ -5,7 +5,7 @@ use crate::{verify, Artifact};
 use std::{
     io::{Read, Write},
     process::{Child, Command, Stdio},
-    sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
+    sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
@@ -176,6 +176,11 @@ impl Pipe {
     }
     pub fn read(&self) -> Result<Vec<u8>> {
         self.receive()?.ok_or("premature remote EOF".into())
+    }
+    /// Whether the link still stands and owes nothing. Only between answers.
+    pub fn idle(&mut self) -> bool {
+        matches!(self.replies.try_recv(), Err(TryRecvError::Empty))
+            && matches!(self.child.try_wait(), Ok(None))
     }
     fn wait(&mut self, timeout: Duration) -> Result<()> {
         let start = Instant::now();

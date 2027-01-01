@@ -142,6 +142,8 @@ pub(crate) struct Setup {
     pub(crate) longest: usize,
     /// Host bytes for saved states.
     pub(crate) state_bytes: usize,
+    /// More than one answer, of any length.
+    pub(crate) many: bool,
 }
 
 struct Head {
@@ -171,8 +173,7 @@ pub(crate) struct Loaded {
     overlapped: bool,
     x: Vec<f32>,
     line: Line,
-    /// Answers started. Remote stages can serve only one.
-    turns: u64,
+    links: remote::Links,
 }
 
 pub(super) fn option(name: &str) -> Result<Option<String>> {
@@ -265,6 +266,7 @@ impl Loaded {
             pipeline,
             longest,
             state_bytes,
+            many,
         } = setup;
         let family = family(&p)?;
         if p.input.is_some() || (p.tile != 0 && p.tile < 8) || !p.logits {
@@ -408,7 +410,8 @@ impl Loaded {
                 )
             })
             .transpose()?;
-        remote::connect(&p, &mut stages, remote, policy.depth)?;
+        let known = (!many).then_some(p.tokens.len());
+        let links = remote::Links::open(&p, &mut stages, remote, policy.depth, known)?;
         let stride = cfg.width * cfg.streams;
         Ok(Self {
             capacity,
@@ -430,7 +433,7 @@ impl Loaded {
             overlapped,
             x: vec![0f32; stride * limits.max_rows],
             line: Line::new(state_bytes),
-            turns: 0,
+            links,
         })
     }
 
@@ -458,19 +461,31 @@ impl Loaded {
         if turn.prompt.iter().any(|&id| id as usize >= VOCAB) {
             return Err("prompt ID outside the vocabulary".into());
         }
-        if self.turns > 0 && self.stages.iter().any(|s| !s.remote.is_empty()) {
-            return Err("remote stages serve one answer per connection".into());
-        }
-        self.turns += 1;
         // Nothing counts as known while tiles run. An early return or an
         // unwinding panic leaves the empty line.
         let line = self.line.take();
+        if !self.links.ready(&mut self.stages, || sink.cancelled())? {
+            return Ok(Answer {
+                tokens: vec![],
+                stop: Stop::Cancelled,
+                reused: 0,
+                end: 0,
+                prefilled: Duration::ZERO,
+                decoded: turn.clock.elapsed(),
+                tiles: None,
+                prefixes: vec![],
+                decode_logits: String::new(),
+            });
+        }
         match self.attempt(turn, line, sink) {
             Ok((answer, line)) => {
                 self.line = line;
                 Ok(answer)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                remote::Links::drop_all(&mut self.stages);
+                Err(e)
+            }
         }
     }
 
@@ -500,6 +515,7 @@ impl Loaded {
             tile,
             overlapped,
             x,
+            links,
             ..
         } = self;
         let (stride, tile, total) = (*stride, *tile, prompt.len());
@@ -528,6 +544,9 @@ impl Loaded {
         if let Some(c) = draft {
             c.listen(stages);
         }
+        // The state of a remote interval stays with its worker, which cannot
+        // save it yet. Its prompts are read in full.
+        let newest = newest.filter(|_| links.is_empty());
         let marks: Vec<_> = marks(total, tile, newest)
             .into_iter()
             .filter(|&n| n > from)

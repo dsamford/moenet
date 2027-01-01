@@ -90,6 +90,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
             pipeline,
             longest: tokens.len(),
             state_bytes: 0,
+            many: false,
         },
         files,
         &tok,

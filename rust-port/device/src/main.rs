@@ -33,6 +33,11 @@ fn main() -> Result<()> {
         [cmd, plan] if cmd=="prefill" => prefill::serve(Path::new(plan)),
         #[cfg(feature = "qualification")]
         [cmd,eager,paged,dir] if cmd=="resident-check"=>resident_check::run(Path::new(eager),Path::new(paged),Path::new(dir)),
+        // Grows with every change of the messages between two engines.
+        [cmd] if cmd == "version" => {
+            println!("{}", serde_json::json!({"session":1}));
+            Ok(())
+        }
         [cmd, config] if cmd == "serve" => stage::serve::run(Path::new(config)),
         [cmd,plan,out] if cmd=="generate"=>stage::generate::run(Path::new(plan),Path::new(out)),
         #[cfg(feature="qualification")]
@@ -62,7 +67,7 @@ fn main() -> Result<()> {
             stream(p, Path::new(path))
         }
         _ => Err(
-            "expected serve CONFIG.json, generate REQUEST.json NEW_OUTPUT.json, prefill PLAN.json, probe BACKEND ORDINAL, check BACKEND ..., draft PLAN.json NEW_OUTPUT.json or run PLAN.json NEW_OUTPUT.f32"
+            "expected version, serve CONFIG.json, generate REQUEST.json NEW_OUTPUT.json, prefill PLAN.json, probe BACKEND ORDINAL, check BACKEND ..., draft PLAN.json NEW_OUTPUT.json or run PLAN.json NEW_OUTPUT.f32"
                 .into(),
         ),
     }

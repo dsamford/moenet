@@ -25,18 +25,13 @@ mod wire;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Admission {
-    #[cfg(feature = "qualification")]
     dflash2_target_sha256: Option<String>,
-    #[cfg(feature = "qualification")]
     #[serde(default)]
     residual_only: bool,
-    #[cfg(feature = "qualification")]
     #[serde(default)]
     network: stage::remote_wire::Network,
-    #[cfg(feature = "qualification")]
     #[serde(default)]
     feature_format: stage::remote_wire::FeatureFormat,
-    #[cfg(feature = "qualification")]
     #[serde(default)]
     link_format: stage::remote_wire::FeatureFormat,
     family: String,
@@ -81,7 +76,6 @@ struct Settings {
     cap: u32,
     timing: bool,
     flags: u32,
-    #[cfg(feature = "qualification")]
     remote: Option<stage::remote_wire::Contract>,
 }
 
@@ -128,12 +122,8 @@ impl Admission {
         {
             return Err("invalid host card count or layer file count".into());
         }
-        #[cfg(feature = "qualification")]
         let remote = self.readout_contract(f)?;
-        #[cfg(feature = "qualification")]
         let taps = remote.map_or(0, |c| c.mask.count_ones());
-        #[cfg(not(feature = "qualification"))]
-        let taps = 0;
         let local = prefill::offer_with_readouts(
             f,
             cards,
@@ -165,7 +155,6 @@ impl Admission {
             cap: self.rows,
             timing: false,
             flags: 0,
-            #[cfg(feature = "qualification")]
             remote,
         };
         Ok((f, window, settings, count))
@@ -254,7 +243,6 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         .map_err(|e| format!("invalid prefill plan: {e}"))?;
     let (family, window, mut settings, layers) =
         plan.negotiate(setting("MOENET_PREFILL_QUEUE_MIB")?.unwrap_or(2048))?;
-    #[cfg(feature = "qualification")]
     let remote = plan.readout_contract(family)?;
     let cap = setting::<u32>("MOENET_GPU_JOIN_ROWS")?;
     let spare = setting::<u64>("MOENET_PREFILL_SPARE_BYTES")?;
@@ -376,7 +364,6 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     } else {
         None
     };
-    #[cfg(feature = "qualification")]
     if let Some(c) = remote {
         settings.flags |= stage::remote_wire::FLAG;
         if c.mask != 0 {
@@ -388,7 +375,6 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         .write_all(&settings.ready(family, layers, gpu.state_bytes()))
         .and_then(|_| stdout.flush())
         .map_err(|_| "cannot write worker readiness")?;
-    #[cfg(feature = "qualification")]
     if let Some(contract) = remote {
         stdout
             .write_all(&contract.hello(settings.prompt, window.depth))
@@ -435,7 +421,6 @@ pub(super) fn serve(path: &Path) -> Result<()> {
                 (None, None) => None,
                 _ => return Err("missing or unexpected border products".into()),
             };
-            #[cfg(feature = "qualification")]
             if let Some(c) = remote {
                 let batch = stage::remote_wire::Batch::capture(
                     c,
@@ -455,7 +440,6 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     gpu.audit()
 }
 
-#[cfg(feature = "qualification")]
 impl Admission {
     fn readout_contract(&self, family: Family) -> Result<Option<stage::remote_wire::Contract>> {
         let Some(sha) = &self.dflash2_target_sha256 else {
