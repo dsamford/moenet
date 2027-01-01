@@ -183,7 +183,7 @@ unsafe extern "C" fn host_free(_: Ptr) -> i32 {
     0
 }
 
-fn device(ordinal: i32) -> Device {
+fn host(ordinal: i32) -> (Host, usize) {
     let mut api = Api::stub();
     api.wait_event = wait;
     api.copy_peer = copy_peer;
@@ -227,7 +227,13 @@ fn device(ordinal: i32) -> Device {
         peer_access: BTreeMap::from([(1 - ordinal, true)]),
         image: vec![],
         shared: vec![],
+        bounce: bounce::Bounce::set(false),
     };
+    (host, size)
+}
+
+fn device(ordinal: i32) -> Device {
+    let (host, size) = host(ordinal);
     Device {
         driver: Box::new(host),
         sizes: vec![size],
@@ -579,5 +585,60 @@ fn shared_host_survives_a_quarantined_user() {
             assert!(dst.finish().is_err());
         });
         assert!(!seen.contains(&"release shared"));
+    }
+}
+
+// Every copy the stub made: direction, host address and size.
+thread_local! {
+    static COPIES: std::cell::RefCell<Vec<(i32, usize, usize)>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+unsafe extern "C" fn moving(dst: Ptr, src: *const c_void, n: usize, kind: i32) -> i32 {
+    let host = if kind == 1 { src.addr() } else { dst.addr() };
+    COPIES.with_borrow_mut(|c| c.push((kind, host, n)));
+    // SAFETY: the test passes real memory on both sides.
+    unsafe { dst.cast::<u8>().copy_from_nonoverlapping(src.cast(), n) };
+    0
+}
+
+#[test]
+fn small_copies_use_the_locked_buffer_and_large_ones_do_not() {
+    for on in [false, true] {
+        COPIES.take();
+        let mut card = vec![0u8; bounce::ROOM + 64];
+        let (mut host, _) = host(0);
+        host.api.copy = moving;
+        host.bounce = bounce::Bounce::set(on);
+        let at: Ptr = card.as_mut_ptr().cast();
+        for n in [1, 4097, bounce::ROOM, bounce::ROOM + 1] {
+            let sent: Vec<u8> = (0..n).map(|i| (i * 7 + n) as u8).collect();
+            let mut back = vec![0u8; n];
+            host.upload(at.wrapping_byte_add(3), &sent).unwrap();
+            host.readback(at.wrapping_byte_add(3), &mut back).unwrap();
+            assert!(sent == back);
+            let locked = host.bounce.memory.addr();
+            let made = COPIES.take();
+            assert_eq!(made.len(), 2);
+            for (kind, side, bytes) in made {
+                assert_eq!(bytes, n);
+                let direct = if kind == 1 {
+                    sent.as_ptr().addr()
+                } else {
+                    back.as_ptr().addr()
+                };
+                let expected = if on && n <= bounce::ROOM {
+                    locked
+                } else {
+                    direct
+                };
+                assert_eq!(side, expected);
+            }
+        }
+        assert_eq!(!host.bounce.memory.is_null(), on);
+        TRACE.with_borrow_mut(|t| t.seen.clear());
+        drop(host);
+        let freed =
+            TRACE.with_borrow(|t| t.seen.iter().filter(|s| **s == "release shared").count());
+        assert_eq!(freed, usize::from(on));
     }
 }

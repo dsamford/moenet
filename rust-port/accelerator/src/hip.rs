@@ -1,5 +1,6 @@
 //! AMDGPU code-object loader with a private stream and by-value arguments.
 //! The HIP library outlives every submitted kernel and allocation.
+mod bounce;
 #[cfg(test)]
 mod faults;
 mod fence;
@@ -233,6 +234,7 @@ pub(super) struct Host {
     peer_access: BTreeMap<i32, bool>,
     verifier: verify::Verifier,
     shared: Vec<Shared>,
+    bounce: bounce::Bounce,
     // Keep an aligned backing image alive for lazy module initialization.
     image: Vec<u64>,
 }
@@ -352,6 +354,7 @@ impl Host {
             peer_access: BTreeMap::new(),
             verifier: verify::Verifier::default(),
             shared: Vec::new(),
+            bounce: bounce::Bounce::new()?,
             kernels: BTreeMap::new(),
             image: vec![0u64; source.len().div_ceil(8)],
         };
@@ -460,6 +463,12 @@ impl Host {
                     self.api
                         .check("free shared host memory", (self.api.host_free)(ptr))?;
                 }
+            }
+            if !self.bounce.memory.is_null() {
+                self.api.check(
+                    "free locked host memory",
+                    (self.api.host_free)(self.bounce.memory),
+                )?;
             }
             if !self.verifier.status.is_null() {
                 self.api
@@ -761,15 +770,7 @@ impl Driver for Host {
             return Ok(());
         }
         self.finish()?;
-        // SAFETY: checked device region, blocking copy from a live slice.
-        self.api.check("upload", unsafe {
-            (self.api.copy)(
-                self.allocations[id].wrapping_byte_add(region.start),
-                data.as_ptr().cast(),
-                data.len(),
-                1,
-            )
-        })
+        self.upload(self.allocations[id].wrapping_byte_add(region.start), data)
     }
     fn read(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()> {
         let _guard = self.watch.arm();
@@ -782,15 +783,7 @@ impl Driver for Host {
             return Ok(());
         }
         self.finish()?;
-        // SAFETY: checked device region, blocking copy into a live slice.
-        self.api.check("readback", unsafe {
-            (self.api.copy)(
-                dst.as_mut_ptr().cast(),
-                self.allocations[id].wrapping_byte_add(region.start),
-                dst.len(),
-                2,
-            )
-        })
+        self.readback(self.allocations[id].wrapping_byte_add(region.start), dst)
     }
     fn enqueue(&mut self, call: Launch<'_>) -> Result<()> {
         self.start(call, false)
