@@ -21,7 +21,8 @@ pub fn texts(ptx: &str) -> Vec<(String, String)> {
         // Statements with braces of their own are always indented.
         let body = &part[..part.find("\n}").map_or(part.len(), |i| i + 2)];
         let name = body.split('(').next().unwrap().trim();
-        let hash = Sha256::digest(body)
+        // Like tests/bounds.mjs, with the word before the entry.
+        let hash = Sha256::digest(format!(".visible .entry {body}"))
             .iter()
             .take(8)
             .map(|b| format!("{b:02x}"))

@@ -1253,6 +1253,14 @@ impl Segment {
     pub(crate) fn card(&self) -> String {
         self.ctx.gpu.name().to_string()
     }
+    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    pub(crate) fn kernels(&self) -> &'static str {
+        if self.ctx.matrix {
+            "matrix"
+        } else {
+            "direct"
+        }
+    }
     pub fn reset(&mut self) -> Result<()> {
         self.ctx.gpu.finish()?;
         for &(offset, n) in &self.state {

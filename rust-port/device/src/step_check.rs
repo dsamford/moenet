@@ -54,7 +54,7 @@ fn plan_for(model: &Path) -> Result<Plan> {
         "family": "nano",
         "shards": [{"file": model, "sha256": ""}],
         "stages": [{"first": 0, "end": 7, "device": {
-            "backend": "cuda", "index": 0, "product": gpu.name(), "budget_mib": budget}}],
+            "backend": "cuda", "path": "matrix", "index": 0, "product": gpu.name(), "budget_mib": budget}}],
         "tile": 16,
         "tokens": (0..4096u32).map(|i| 1000 + i * 7919 % 120_000).collect::<Vec<_>>(),
     }))
@@ -122,6 +122,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
         &mut BTreeSet::new(),
     )?;
     println!("card: {}", segment.card());
+    println!("kernels: {}", segment.kernels());
     println!("system: {}", std::env::consts::OS);
     println!("hardware-accelerated GPU scheduling: {}", scheduling());
     println!("blocks: {} to {}", p.stages[0].first, p.stages[0].end - 1);
