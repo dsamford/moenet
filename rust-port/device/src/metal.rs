@@ -82,6 +82,20 @@ pub(crate) fn parse(value: &str) -> Option<u16> {
     })
 }
 
+/// From how many rows `apple_rnn` replaces three launches. 64 is a guess, not a
+/// measurement: one group per head leaves part of a large GPU idle, as with few
+/// rows. The first session on a Mac compares it with other values.
+static SCAN_ROWS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// `MOENET_APPLE_RECURRENCE_ROWS`, for measurements. 0 is never.
+fn scan_rows(value: &str) -> Option<u32> {
+    match value.parse() {
+        Ok(0) => Some(u32::MAX),
+        Ok(rows) => (rows <= 4096).then_some(rows),
+        Err(_) => None,
+    }
+}
+
 static PROFILE: std::sync::OnceLock<std::result::Result<u16, String>> = std::sync::OnceLock::new();
 
 /// Read once per process, before any Apple device is used.
@@ -96,6 +110,13 @@ pub(super) fn initialize() -> std::result::Result<(), String> {
             let bits = parse(&value).ok_or(
                 "MOENET_APPLE must be auto, off, simd, all or a list of dense, thin, experts, tensor, wide, float, head, route, attention, index, recurrence and joined",
             )?;
+            if let Some(rows) =
+                crate::driver::selection::explicit("MOENET_APPLE_RECURRENCE_ROWS")?
+            {
+                let rows = scan_rows(&rows)
+                    .ok_or("MOENET_APPLE_RECURRENCE_ROWS must be a row count, or 0 for never")?;
+                let _ = SCAN_ROWS.set(rows);
+            }
             eprintln!("rust_apple,{value}");
             Ok(bits)
         })
@@ -113,6 +134,10 @@ impl super::Gpu {
             }
             _ => 0,
         }
+    }
+    /// Whether a recurrent block with `rows` rows takes one launch.
+    pub(crate) fn apple_scan(&self, rows: u32) -> bool {
+        rows >= *SCAN_ROWS.get().unwrap_or(&64) && self.apple() & RECURRENCE != 0
     }
     /// Whether the kernels with tensor operations can run.
     pub(crate) fn tensors(&self) -> bool {
@@ -461,12 +486,6 @@ pub(super) fn tune(
     Ok(())
 }
 
-/// From how many rows `apple_rnn` replaces three launches. This is a guess, not
-/// a measurement: one group per head leaves part of a large GPU idle, as with
-/// few rows. The first session on a Mac has to check it.
-#[cfg_attr(not(feature = "metal"), allow(dead_code))]
-pub(crate) const SCAN_ROWS: u32 = 64;
-
 /// Chunks of 64 positions for one group of `apple_value`: all of them, or one
 /// while few rows would leave most of the GPU idle. `attn_gather` adds single
 /// chunks up.
@@ -681,6 +700,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn recurrence_rows_are_explicit() {
+        assert_eq!(scan_rows("1"), Some(1));
+        assert_eq!(scan_rows("0"), Some(u32::MAX));
+        for bad in ["", "-1", "4097", "64 ", "auto"] {
+            assert_eq!(scan_rows(bad), None, "{bad}");
+        }
+    }
     #[test]
     fn limits_are_explicit() {
         assert_eq!(limits("measure"), Some(None));

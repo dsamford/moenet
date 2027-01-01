@@ -9,7 +9,7 @@
 #
 #   sh ~/moenet-test/moenet/rust-port/package/first-session-macos.sh
 #
-# It takes about an hour and needs 16 GB of free memory and 15 GB of disk.
+# It takes a bit more than an hour and needs 16 GB of free memory and 15 GB of disk.
 # Connect mains power, leave the lid open and close large programs. Ctrl-C
 # stops it in order. The log is ~/moenet-test/first-session.log, without
 # names, addresses or serial numbers.
@@ -165,7 +165,47 @@ for block in 3 4; do
         done
     done
 done
-rm -f "$work/x" "$work/y" "$work/z"
+rm -f "$work/y" "$work/z"
+
+say '== which kernels are faster'
+# Middle times of whole batches. "one by one" has the general kernels, "joined"
+# one launch for a mixer's products. The recurrence takes one launch from 64
+# rows on, which is a guess: the last two columns have it always and never.
+say 'block, rows: one by one, default, joined, recurrence in one launch, in three (ms)'
+# speed FILE KERNELS ROWS: appends the times of the whole batches to $work/FILE.
+speed() {
+    attempt env "MOENET_APPLE=$2" "MOENET_APPLE_RECURRENCE_ROWS=$3" "$bin/moenet-gpu" run "$work/plan.json" "$work/z" ||
+        { tail -n 20 "$work/out" | clean | tee -a "$log"; fail 'kernels compared'; }
+    rm -f "$work/z"
+    sed -n 's/^segment_ns,[01],[0-9]*,\([0-9]*\)$/\1/p' "$work/out" >> "$work/$1"
+    sed -n 's/^pass_sha256,0,//p' "$work/out" >> "$work/sums"
+}
+for block in 3 4; do
+    file=layer-0$((block - 2)).gguf
+    if [ "$block" = 3 ]; then pin=$layer1; else pin=$layer2; fi
+    for tile in 1 4 16 64 128; do
+        rows=$((tile * 8))
+        [ "$rows" -le 128 ] || rows=128
+        # A row of activations has 36,864 bytes. Fewer rows are a prefix.
+        head -c $((rows * 36864)) "$work/x" > "$work/part"
+        plan "$base/models/$file" "$pin" "$block" $((block + 1)) "$rows" "$tile" matrix "$work/part" > "$work/plan.json"
+        rm -f "$work"/t? "$work/sums"
+        for round in 1 2 3; do
+            speed t1 off 64
+            speed t2 auto 64
+            speed t3 all 64
+            speed t4 auto 1
+            speed t5 auto 0
+        done
+        [ "$(sort -u "$work/sums" | wc -l | tr -d ' ')" = 1 ] || say "block $block, $tile rows: the kernels give different bytes"
+        line=''
+        for t in 1 2 3 4 5; do
+            line="$line $(sort -n "$work/t$t" | awk '{ t[NR] = $1 } END { printf "%.2f", t[int((NR + 1) / 2)] / 1e6 }')"
+        done
+        say "$block, $tile:$line"
+    done
+done
+rm -f "$work/x" "$work/part"
 
 # The controller's own test, as before a Mac joins a coordinator.
 cat > "$work/offer.json" << OFFER

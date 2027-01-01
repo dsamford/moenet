@@ -962,8 +962,7 @@ impl Engine {
         ];
         let paired = self.gpu.gfx1201(r9700::RECURRENT);
         let scan = paired && rows >= r9700::SCAN_ROWS && self.gpu.gfx1201(r9700::SCAN);
-        let apple =
-            rows >= metal::SCAN_ROWS && !self.ggml && self.gpu.apple() & metal::RECURRENCE != 0;
+        let apple = !self.ggml && self.gpu.apple_scan(rows);
         #[cfg(feature = "cuda")]
         let cuda_scan = self.matrix
             && !self.ggml
