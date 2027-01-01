@@ -262,8 +262,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
                 let window = c
                     .window()
                     .ok_or("overlapped prefill supports only DFlash2")?;
-                let early = p.tokens.len().saturating_sub(window);
-                early - early % limits.max_rows
+                target_prefill::overlap_end(p.tokens.len(), limits.max_rows, window)
             }
             None => p.tokens.len(),
         };
