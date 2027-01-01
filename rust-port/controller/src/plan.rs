@@ -57,9 +57,12 @@ pub struct Plan {
     pub batch_ms: f64,
 }
 
-/// The same input gives the same plan. The engine has one tile of `rows`
-/// prompt rows on the way at once, and the next one starts when it is back.
-pub fn choose(local: &[Card], remotes: &[Remote], rows: u32) -> Result<Plan> {
+/// Prompt rows in one message between the engines.
+pub const FRAME: u32 = 16;
+
+/// The same input gives the same plan. The engine sends tiles of `rows` prompt
+/// rows and has at most `frames` messages on the way to a worker.
+pub fn choose(local: &[Card], remotes: &[Remote], rows: u32, frames: u32) -> Result<Plan> {
     let cards = |id: u32| if id == 0 { local } else { &remotes[id as usize - 1].cards };
     let most = |c: &Card, first: usize| c.ends.get(first).copied().unwrap_or(0);
     let mut links = vec![];
@@ -78,6 +81,8 @@ pub fn choose(local: &[Card], remotes: &[Remote], rows: u32) -> Result<Plan> {
             required.push(id);
         }
     }
+    // Whole tiles, and the planner counts up to 16.
+    let depth = (frames.saturating_mul(FRAME) / rows.max(1)).clamp(1, 16) as usize;
     let request = NanoRequest {
         coordinator: Machine { id: 0, cards: local.len(), tail: false },
         machines: &machines,
@@ -85,10 +90,10 @@ pub fn choose(local: &[Card], remotes: &[Remote], rows: u32) -> Result<Plan> {
         fixed: None,
         incumbent: None,
         most: MOST,
-        pipeline: Pipeline { rows: rows as usize, tile: 4, depth: 1, head: false },
+        pipeline: Pipeline { rows: rows as usize, tile: 4, depth, head: false },
     };
     // `speed` is per 16 rows.
-    let batches = f64::from(rows) / 16.;
+    let batches = f64::from(rows) / f64::from(FRAME);
     let quote = |id: u32, at: usize, r: std::ops::Range<usize>| {
         let (c, n) = (&cards(id)[at], r.len() as f64);
         let prefill_ms = n * c.speed.prompt * batches;
