@@ -60,6 +60,8 @@ struct State {
     modules: BTreeMap<usize, Module>,
     functions: BTreeMap<usize, (usize, String)>,
     launches: u64,
+    /// Kernel to launches, most groups, most threads.
+    seen: BTreeMap<String, (u64, u32, u32)>,
     violation: Option<String>,
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -184,6 +186,9 @@ unsafe fn check(s: &mut State) -> Status {
 unsafe extern "system" fn destroy(c: Handle) -> Status {
     let mut s = state();
     eprintln!("cuda_bounds,launches,{}", s.launches);
+    for (name, (launches, groups, threads)) in std::mem::take(&mut s.seen) {
+        eprintln!("cuda_bounds,kernel,{name},{launches},{groups},{threads}");
+    }
     s.modules.retain(|_, m| m.context != c as usize);
     // SAFETY: as above.
     unsafe { (real().destroy)(c) }
@@ -342,6 +347,8 @@ unsafe extern "system" fn launch(
         m.holds = Some((version, whole));
     }
     s.launches += 1;
+    let seen = s.seen.entry(name).or_default();
+    *seen = (seen.0 + 1, seen.1.max(x * y * z), seen.2.max(a * b * c));
     // SAFETY: as above.
     unsafe { (real().launch)(f, x, y, z, a, b, c, shared, stream, args, extra) }
 }

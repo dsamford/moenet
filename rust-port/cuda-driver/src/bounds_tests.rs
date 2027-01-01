@@ -265,6 +265,7 @@ fn planted(space: &str, kind: &str, bytes: u32, guard: &str) -> (String, Vec<Sit
     let regs = match kind {
         k if k.starts_with("v2") => "{%r1, %r2}",
         k if k.starts_with("v4") => "{%r1, %r2, %r3, %r4}",
+        "b64" => "%rd3",
         _ => "%r1",
     };
     let _ = bytes;
