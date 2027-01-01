@@ -24,6 +24,9 @@ mod cuda;
 mod device_bounds;
 #[path = "src/driver.rs"]
 mod driver;
+#[path = "src/private.rs"]
+#[allow(dead_code)]
+mod private;
 #[path = "src/stage.rs"]
 #[allow(dead_code)]
 mod stage;

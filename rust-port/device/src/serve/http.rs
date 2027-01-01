@@ -4,6 +4,7 @@
 //! a login nor encryption. A web page in the user's browser can also reach
 //! loopback, so foreign host names and origins are refused.
 use moenet_reference::Result;
+use sha2::{Digest, Sha256};
 use std::{
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -226,6 +227,8 @@ pub(super) struct Request {
     pub(super) path: String,
     /// An allowed origin, to repeat in the answer.
     pub(super) origin: Option<String>,
+    /// Hash of the Authorization header. Nothing checks it here.
+    pub(super) key: Option<[u8; 32]>,
     pub(super) body: Vec<u8>,
 }
 
@@ -363,7 +366,9 @@ pub(super) fn read(c: &mut Connection, gate: &Gate) -> std::result::Result<Reque
         let n = fill(c, &mut buf[..most])?;
         body.extend_from_slice(&buf[..n]);
     }
+    let key = parsed.one("authorization")?;
     Ok(Request {
+        key: key.map(|k| Sha256::digest(k.as_bytes()).into()),
         method: parsed.method,
         path: parsed.path,
         origin,

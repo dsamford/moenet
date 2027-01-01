@@ -3,7 +3,7 @@
 //! connections. The thread that loaded the model is the only one that uses the
 //! cards. Logs hold counts and times, never text or tokens.
 use super::generate::answer::{
-    self, limited::Limited, Answer, Checked, Loaded, Setup, Sink, Stop, Turn,
+    self, chats, limited::Limited, Answer, Checked, Loaded, Setup, Sink, Stop, Turn,
 };
 use super::{draft, lifetime};
 use crate::{open_shards, Plan};
@@ -68,6 +68,13 @@ struct Config {
     /// Host memory for conversation states. 0 reads every prompt in full.
     #[serde(default = "state_mib")]
     state_mib: usize,
+    /// Host memory for chats that wait while another one is on the cards. 0
+    /// keeps only one. None: a quarter of the free memory, at most 16 GiB.
+    chats_mib: Option<usize>,
+    /// Chats with the same beginning share its states. False: only requests
+    /// with the same Authorization header do.
+    #[serde(default = "yes")]
+    share_beginnings: bool,
     /// Stop at the end of standard input, where no signal exists.
     #[serde(default)]
     stop_with_stdin: bool,
@@ -84,6 +91,9 @@ fn body_mib() -> usize {
 }
 fn timeout_ms() -> u64 {
     30_000
+}
+fn yes() -> bool {
+    true
 }
 fn state_mib() -> usize {
     1024
@@ -122,6 +132,7 @@ struct Shared {
     model: String,
     jobs: SyncSender<Job>,
     ready: AtomicBool,
+    share: bool,
     open: AtomicUsize,
     /// Requests so far, for their IDs.
     count: AtomicU64,
@@ -200,6 +211,7 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
             ends: &ends,
             least: cut_rows()?,
         },
+        key: ask.key,
         clock,
     };
     let a: Answer = loaded.answer(turn, &mut live)?;
@@ -295,6 +307,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
         tok,
         jobs,
         ready: AtomicBool::new(false),
+        share: config.share_beginnings,
         open: AtomicUsize::new(0),
         count: AtomicU64::new(0),
         started: now(),
@@ -302,6 +315,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
     let address = listener.address();
     let accepting = shared.clone();
     std::thread::spawn(move || accept(&listener, &accepting));
+    let chat_bytes = chats::budget(config.chats_mib, 16)?;
     let mut loaded = Loaded::open(
         Setup {
             longest: plan.capacity,
@@ -310,6 +324,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
             draft: config.draft,
             pipeline: None,
             state_bytes,
+            chat_bytes,
             many: true,
         },
         files,
@@ -341,11 +356,28 @@ pub(crate) fn run(path: &Path) -> Result<()> {
 /// next one starts from an empty history. A second failure in a row ends the
 /// service: the cards are then no longer trusted.
 fn serve(loaded: &mut Loaded, tok: &Tokenizer, jobs: &Receiver<Job>) -> Result<()> {
-    let mut failed = false;
+    let (mut failed, mut parking) = (false, false);
     while !stopping() {
-        let job = match jobs.recv_timeout(POLL) {
+        let wait = if parking { Duration::ZERO } else { POLL };
+        let job = match jobs.recv_timeout(wait) {
             Ok(job) => job,
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                parking = match loaded.park() {
+                    Ok(more) => more,
+                    Err(_) if stopping() => false,
+                    Err(e) => {
+                        eprintln!("chat_not_kept,{e}");
+                        if !e.starts_with(answer::remote::LOST) {
+                            if failed {
+                                return Err(e);
+                            }
+                            failed = true;
+                        }
+                        false
+                    }
+                };
+                continue;
+            }
             Err(RecvTimeoutError::Disconnected) => return Err("nobody accepts requests".into()),
         };
         if job.cancel.load(Relaxed) {
@@ -475,7 +507,10 @@ fn converse(c: &mut Connection, shared: &Shared) {
                 random(),
             );
             match ask {
-                Ok(ask) => submit(c, shared, origin, chat, ask),
+                Ok(mut ask) => {
+                    ask.key = r.key.filter(|_| !shared.share);
+                    submit(c, shared, origin, chat, ask)
+                }
                 Err(Refusal(status, message)) => error(c, origin, status, &message),
             }
         }

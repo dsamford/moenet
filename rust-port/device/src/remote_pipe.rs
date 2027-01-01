@@ -84,7 +84,7 @@ fn replies(
     c: Contract,
     send: &SyncSender<Result<Option<Vec<u8>>>>,
 ) -> Result<()> {
-    let ready = wire::exact(&mut r, 88)?;
+    let ready = wire::exact(&mut r, super::READY)?;
     send.send(Ok(Some(ready)))
         .map_err(|_| "controller closed")?;
     loop {
@@ -103,10 +103,13 @@ fn replies(
         if first != c.first || c.header(seq, pos, rows)? != h {
             return Err("wrong remote stream".into());
         }
-        let mut b = vec![0; c.reply_size(rows)?];
+        let mut b = vec![0; c.plain().reply_size(rows)?];
         b[..16].copy_from_slice(&h);
-        r.read_exact(&mut b[16..])
-            .map_err(|_| "truncated residual or readout")?;
+        let short = |_| "truncated residual or readout";
+        r.read_exact(&mut b[16..]).map_err(short)?;
+        let end = b.len();
+        b.resize(c.announced(&b[end - 32..], rows)?, 0);
+        r.read_exact(&mut b[end..]).map_err(short)?;
         send.send(Ok(Some(b))).map_err(|_| "controller closed")?;
     }
 }
@@ -115,10 +118,9 @@ pub(super) fn fields<const N: usize>(b: &[u8]) -> [u32; N] {
 }
 impl Pipe {
     pub(super) fn start(child: Child, c: Contract, timeout: Duration) -> Result<Self> {
-        // One coordinator call can emit at most 16 frames. Permit a
-        // replacement after each reply even while the first write drains.
-        // Session limits outstanding frames to the negotiated depth.
-        let (tx, rx) = sync_channel::<Vec<u8>>(16);
+        // One coordinator call emits at most one tile, its frames and a few
+        // control messages. Session limits them to what the worker offered.
+        let (tx, rx) = sync_channel::<Vec<u8>>(256);
         let (send, replies_rx) = sync_channel(2);
         let mut pipe = Self {
             child,

@@ -5,12 +5,17 @@
 //! both cases it runs the same tiles as a new process, so an answer never
 //! depends on earlier requests.
 use super::*;
+use crate::private::Private;
+use crate::stage::remote_wire::control::Control;
 use crate::{topology, Plan, VOCAB};
+use chats::{Cards, Chats};
 use line::{Line, Point};
 use moenet_reference::prefill::CoordinatorBatch;
 use moenet_reference::{readout, tokenizer::Tokenizer};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
+#[path = "chats.rs"]
+pub(crate) mod chats;
 #[path = "limited.rs"]
 pub(crate) mod limited;
 #[path = "line.rs"]
@@ -105,6 +110,8 @@ pub(crate) struct Turn<'a> {
     /// the end of the prompt. None saves nothing.
     pub(crate) newest: Option<usize>,
     pub(crate) cuts: Cuts<'a>,
+    /// Only requests with the same key use each other's states.
+    pub(crate) key: Option<[u8; 32]>,
     /// Start of all reported times.
     pub(crate) clock: Instant,
 }
@@ -132,6 +139,22 @@ pub(crate) struct Answer {
     pub(crate) prefixes: Vec<(usize, u32, String)>,
     pub(crate) decode_logits: String,
 }
+impl Answer {
+    /// The client left before any row was computed.
+    fn cancelled(since: Instant) -> Self {
+        Self {
+            tokens: vec![],
+            stop: Stop::Cancelled,
+            reused: 0,
+            end: 0,
+            prefilled: Duration::ZERO,
+            decoded: since.elapsed(),
+            tiles: None,
+            prefixes: vec![],
+            decode_logits: String::new(),
+        }
+    }
+}
 
 /// What the plan decides before anything is loaded.
 pub(crate) struct Setup {
@@ -143,6 +166,8 @@ pub(crate) struct Setup {
     pub(crate) longest: usize,
     /// Host bytes for saved states.
     pub(crate) state_bytes: usize,
+    /// Host bytes for chats that wait.
+    pub(crate) chat_bytes: usize,
     /// More than one answer, of any length.
     pub(crate) many: bool,
 }
@@ -174,6 +199,7 @@ pub(crate) struct Loaded {
     overlapped: bool,
     x: Vec<f32>,
     line: Line,
+    chats: Chats,
     links: remote::Links,
 }
 
@@ -363,6 +389,7 @@ impl Loaded {
             pipeline,
             longest,
             state_bytes,
+            chat_bytes,
             many,
         } = setup;
         let family = family(&p)?;
@@ -372,7 +399,7 @@ impl Loaded {
         let setting = option("MOENET_COORDINATOR_ROWS")?;
         let local = target_prefill::Local::policy(
             family,
-            remote.is_empty() && pipeline.is_none() && setting.is_none(),
+            pipeline.is_none() && setting.is_none(),
             &p.stages,
             draft.as_ref().map(|d| d.backend()),
         );
@@ -535,6 +562,7 @@ impl Loaded {
             overlapped,
             x: vec![0f32; stride * limits.max_rows],
             line: Line::new(state_bytes),
+            chats: Chats::new(chat_bytes),
             links,
         })
     }
@@ -563,22 +591,40 @@ impl Loaded {
         if turn.prompt.iter().any(|&id| id as usize >= VOCAB) {
             return Err("prompt ID outside the vocabulary".into());
         }
+        // From here on a cancelled answer finishes at least one tile. So a worker
+        // never copies chats back and forth without rows to compute.
+        if sink.cancelled() {
+            return Ok(Answer::cancelled(turn.clock));
+        }
         // Nothing counts as known while tiles run. An early return or an
         // unwinding panic leaves the empty line.
-        let line = self.line.take();
-        if !self.links.ready(&mut self.stages, || sink.cancelled())? {
-            return Ok(Answer {
-                tokens: vec![],
-                stop: Stop::Cancelled,
-                reused: 0,
-                end: 0,
-                prefilled: Duration::ZERO,
-                decoded: turn.clock.elapsed(),
-                tiles: None,
-                prefixes: vec![],
-                decode_logits: String::new(),
-            });
+        let mut line = self.line.take();
+        let waiting = self.chats.waiting();
+        let links = self
+            .links
+            .ready(&mut self.stages, &waiting, || sink.cancelled());
+        let Some(new) = links? else {
+            return Ok(Answer::cancelled(turn.clock));
+        };
+        // A new worker knows nothing of the rows before.
+        if new {
+            line = self.line.take();
+            self.chats.clear();
         }
+        if !turn.audit {
+            let mut cards = Parts {
+                stages: &mut self.stages,
+                draft: &mut self.draft,
+            };
+            let next = self.chats.turn(line, turn.prompt, turn.key, &mut cards);
+            line = next.inspect_err(|_| remote::Links::drop_all(&mut self.stages))?;
+        }
+        let mut cards = Parts {
+            stages: &mut self.stages,
+            draft: &mut self.draft,
+        };
+        let most = self.chats.states(&mut line, &mut cards);
+        line.limit(most.inspect_err(|_| remote::Links::drop_all(&mut self.stages))?);
         match self.attempt(turn, line, sink) {
             Ok((answer, line)) => {
                 self.line = line;
@@ -589,6 +635,27 @@ impl Loaded {
                 Err(e)
             }
         }
+    }
+
+    /// Between answers: copy a part of the chat on the cards to host memory, so
+    /// that another one can start at once. False: nothing is left to do.
+    pub(crate) fn park(&mut self) -> Result<bool> {
+        let mut line = self.line.take();
+        let mut cards = Parts {
+            stages: &mut self.stages,
+            draft: &mut self.draft,
+        };
+        let before = line.stored;
+        let more = self
+            .chats
+            .store(&mut line, &mut cards)
+            .inspect_err(|_| remote::Links::drop_all(&mut self.stages))?;
+        if !more && line.stored != before {
+            let (chats, bytes) = self.chats.held(&line);
+            eprintln!("chats_held,{chats},{}", bytes >> 20);
+        }
+        self.line = line;
+        Ok(more)
     }
 
     fn attempt(
@@ -606,6 +673,7 @@ impl Loaded {
             newest,
             cuts,
             clock: start,
+            ..
         } = turn;
         let Self {
             policy,
@@ -618,10 +686,11 @@ impl Loaded {
             tile,
             overlapped,
             x,
-            links,
             ..
         } = self;
-        let (stride, tile, total) = (*stride, *tile, prompt.len());
+        // A worker may allow smaller tiles than the cards here.
+        let tile = (*tile).min(remote::Links::tile(stages));
+        let (stride, total) = (*stride, prompt.len());
         // An audit covers every prompt row.
         let from = match if audit { None } else { line.find(prompt) } {
             Some(point) => {
@@ -647,11 +716,13 @@ impl Loaded {
         if let Some(c) = draft {
             c.listen(stages);
         }
-        // The state of a remote interval stays with its worker, which cannot
-        // save it yet. Its prompts are read in full.
-        let newest = newest.filter(|_| links.is_empty());
-        let plain = links.is_empty() && !policy.framed();
-        let cuts = if plain { cuts } else { Cuts::default() };
+        // A worker without room for states reads every prompt in full.
+        let newest = newest.filter(|_| remote::Links::states(stages) > 0);
+        let cuts = if policy.framed() {
+            Cuts::default()
+        } else {
+            cuts
+        };
         let bounds = bounds(prompt, from, tile, cuts);
         let marks = newest.map_or(vec![], |n| marks(&bounds, total, n));
         let last = bounds.iter().rev().nth(1).copied().unwrap_or(from);
@@ -748,7 +819,7 @@ impl Loaded {
                 let still = audit || draft.is_some();
                 let next = |mut input: Vec<f32>| {
                     // No new tile after a cancel. The cards then run dry.
-                    if sink.cancelled() {
+                    if fed > from && sink.cancelled() {
                         return Ok(None);
                     }
                     let Some(to) = ends.next() else {
@@ -813,7 +884,7 @@ impl Loaded {
         let begin = pos;
         for &to in bounds.iter().filter(|&&n| n > begin) {
             let chunk = &prompt[pos..to];
-            if sink.cancelled() {
+            if pos > from && sink.cancelled() {
                 finish!(vec![], Stop::Cancelled, start.elapsed(), String::new());
             }
             if marks.contains(&pos) && !line.holds(pos) {
@@ -863,6 +934,14 @@ impl Loaded {
                 rule.as_mut().map(|r| (r, &[][..])),
             )?[0],
         };
+        // Shows whether saved rows give the same bits as a full read.
+        #[cfg(feature = "qualification")]
+        if std::env::var_os("MOENET_TEST_ROW").is_some() {
+            let row = &residual[residual.len() - stride..];
+            let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let sum = Sha256::digest(bytes);
+            eprintln!("prompt_row,{pos},{sum:x}");
+        }
         let prefilled = start.elapsed();
         let mut decode_logits = Sha256::new();
         if audit {
@@ -985,6 +1064,61 @@ impl Loaded {
         }
         let sha = format!("{:x}", decode_logits.finalize());
         finish!(tokens, stop.unwrap_or(Stop::Cap), prefilled, sha)
+    }
+}
+
+/// The attention rows of every stage and of an MTP drafter.
+pub(crate) struct Parts<'a> {
+    pub(crate) stages: &'a mut [Segment],
+    pub(crate) draft: &'a mut Option<draft::speculate::Coordinator>,
+}
+impl Parts<'_> {
+    fn tell(&mut self, c: Control) -> Result<()> {
+        let mut all = self.stages.iter_mut().flat_map(|s| &mut s.remote);
+        all.try_for_each(|r| r.chat(c))
+    }
+}
+impl Cards for Parts<'_> {
+    fn row_bytes(&self) -> usize {
+        let draft = self.draft.as_ref().map_or(0, |d| d.row_bytes());
+        draft + self.stages.iter().map(Segment::row_bytes).sum::<usize>()
+    }
+    fn read(&mut self, at: usize, rows: usize) -> Result<Vec<Private<u8>>> {
+        let stages = self.stages.iter_mut().map(|s| s.read_rows(at, rows));
+        let draft = self.draft.iter_mut().map(|d| d.read_rows(at, rows));
+        stages.chain(draft).collect()
+    }
+    fn write(&mut self, at: usize, rows: usize, parts: &[Private<u8>]) -> Result<()> {
+        let (stages, draft) = parts
+            .split_at_checked(self.stages.len())
+            .ok_or("incomplete copy of a chat")?;
+        for (s, data) in self.stages.iter_mut().zip(stages) {
+            s.write_rows(at, rows, data)?;
+        }
+        for (d, data) in self.draft.iter_mut().zip(draft) {
+            d.write_rows(at, rows, data)?;
+        }
+        Ok(())
+    }
+    fn chunks(&self) -> usize {
+        if self.stages.iter().any(|s| s.borders.active()) {
+            return 0;
+        }
+        remote::Links::chunks(self.stages)
+    }
+    fn states(&self) -> usize {
+        remote::Links::states(self.stages)
+    }
+    fn keep(&mut self, chat: usize, rows: usize) -> Result<()> {
+        let (chat, rows) = (chat as u32, rows as u32);
+        self.tell(Control::Keep { chat, rows })
+    }
+    fn load(&mut self, chat: usize, rows: usize) -> Result<()> {
+        let (chat, rows) = (chat as u32, rows as u32);
+        self.tell(Control::Load { chat, rows })
+    }
+    fn forget(&mut self, chat: usize) -> Result<()> {
+        self.tell(Control::Forget { chat: chat as u32 })
     }
 }
 

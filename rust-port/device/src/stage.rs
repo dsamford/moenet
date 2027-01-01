@@ -1302,8 +1302,8 @@ impl Segment {
         }
         Ok(())
     }
-    pub(crate) fn enable_readouts(&mut self) {
-        self.ctx.taps = Some(Vec::new());
+    pub(crate) fn collect_readouts(&mut self, on: bool) {
+        self.ctx.taps = on.then(Vec::new);
     }
     pub(crate) fn take_readouts(&mut self) -> Result<Vec<draft::speculate::Tap>> {
         Ok(std::mem::take(
