@@ -99,7 +99,7 @@ Take `product` and `pci` from `moenet-gpu probe BACKEND INDEX`. `capacity` is th
  "required":["CODE"]}
 ```
 
-`serve` is the engine's own configuration, with one stage for all 40 blocks and without `remote`. The `budget_mib` of its device limits everything on this card except a drafter, which has its own. Older session files also have `layers_mib`, the memory for the routed layers alone. Remove it, and check that `budget_mib` covers everything. Without `tile` in the plan, prompts are read 512 rows at a time. Each link uses the number format for its kind of network, see [below](#local-network-or-internet). `"network":"wan"` (8-bit values) or `"lan"` (32-bit values) sets one for all links. Workers in `required` have to take part. Others are used if that helps. If `serve.draft` names no `strategy`, a DFlash2 file is used before an MTP checkpoint, on both sides of each link. Each owner also decides which kernels may calculate: the `path` of the stage's device (`auto`, if it isn't set) has to be one of the worker's `paths`.
+`serve` is the engine's own configuration, with one stage for all 40 blocks and without `remote`. The `budget_mib` of its device limits everything on this card except a drafter, which has its own. Older session files also have `layers_mib`, the memory for the routed layers alone. Remove it, and check that `budget_mib` covers everything. Without `tile` in the plan, prompts are read 512 rows at a time. Each link uses the number format for its kind of network, see [below](#local-network-or-internet). `"network":"wan"` (internet) or `"lan"` sets the kind for all links, and `"link_format":"float32"` or `"int8"` the format, in both directions. Workers in `required` have to take part. Others are used if that helps. If `serve.draft` names no `strategy`, a DFlash2 file is used before an MTP checkpoint, on both sides of each link. Each owner also decides which kernels may calculate: the `path` of the stage's device (`auto`, if it isn't set) has to be one of the worker's `paths`.
 
 1. The program asks each waiting worker for its offer, and measures round trip and speed with about 4 MB in each direction.
 2. It looks for the chain with the best mix of prompt and answer speed. Which layers fit is calculated, not estimated: each engine says so for its own card, for every context and every first layer. The coordinator's engine counts the blocks around the routed layers and the output matrix too. `moenet-gpu reach` reads only the header of the model file for that. If not all layers fit, the message says how many each machine can hold. For the calibrated Nano file with tiles of 512 rows, two cards with 29,700 MiB each have room for three layers more than needed. One with 25,200 MiB beside a drafter and one with 29,700 MiB fit exactly. A 24 GB and a 32 GB card need 23,300 and 31,400 MiB, or 23,300 and 30,700 MiB with the smaller card as the worker.
@@ -112,16 +112,20 @@ If several people use one session, set `"share_beginnings":false` in `serve` and
 
 Ctrl-C or SIGTERM ends the session in order. The engine is never killed, because a card may be working.
 
-**What has run with the real engine.** This needs a `moenet-gpu` whose `serve` accepts `remote`. On 1 January 2027 it ran the whole Nano model on two R9700 cards in one computer, one of them as the worker:
+**What has run with the real engine.** On 1 January 2027 it ran the whole Nano model on two R9700 cards in one computer, over encrypted loopback with 32-bit links and a context of 16,384:
 
-- Over loopback with 32-bit links, a first answer and a continued chat had the same tokens as a local run.
-- The worker stopped between two answers and came back. The engine on the coordinator kept its layers, and the next answer had the same tokens again.
-- With a simulated delay of 42 ms, the tokens were the same with 32-bit links. 8-bit links worked too, where small differences are normal.
-- The first runs ended the engine with a signal and got an error at the end of each session. Since then the engine ends through its input. Two more sessions ended in order, one of them during an answer.
+- The program's own split, once with one worker and once with two. Every answer had the same tokens as one machine with the same kernels.
+- Without a drafter, with MTP and with DFlash2.
+- Chats went on without reading everything again. They did so after other chats in between, too.
+- A worker stopped between two answers and came back. The coordinator and the other worker kept their layers. The next answer took 72-86 s to its first token, because the returned worker checks its files and loads them again.
+- A member of the older program moved over without a new approval.
+- An earlier version also ran with a simulated delay of 42 ms. The tokens were the same with 32-bit links. 8-bit links worked too, where small differences are normal.
 
-Two limits showed up. Answers over loopback took 22-24 ms per token instead of 16 ms. And with a worker, each request reads its whole prompt again: a continued chat of 6,000 tokens took 28 s to its first new token instead of 4 s.
+One machine with only AMD cards uses a faster kind of attention for Nano with Q8_0 weights. A session with a worker doesn't use it yet, on either side. Its sums are rounded in another order, so a close choice can fall the other way: the same question can get another wording over a link than on one machine. To compare the two, give both the same list of kernels in `MOENET_GFX1201`.
 
-Not tried yet: a real internet connection, a limited bandwidth, more than one real worker, other cards than the R9700, and a card that fails in the middle of an answer. Two workers, lost connections and refusals are tested with [a stand-in](tests/engine.cjs) without model and card.
+Answers over loopback took 17-24 ms per token, against 16 ms on one machine without a link.
+
+Not tried yet: a real internet connection, a limited bandwidth, other cards than the R9700, and a card that fails in the middle of an answer. Refusals and such failures are tested with [a stand-in](tests/engine.cjs) without model and card.
 
 ## Local network or internet
 
@@ -143,7 +147,7 @@ They tell each other only the result and one of five reasons, never an address. 
 
 **Limits.** `--internet-mbps` and `--local-mbps` are for everything that the program sends over its session connections, headers included. All connections share them. In the test, 50 Mbit/s came out as 50.0. Signs of life, short messages and the end of a session don't wait. If only the other owner calls a link local, your limit for the internet still applies.
 
-**Formats.** `--local-format` and `--internet-format` are for the coordinator's owner: `float32` or `int8`, or two of them for prompt and answer. The default is `float32` on a local network and `int8` over the internet. The engine can't use two different ones on a link yet.
+**Formats.** `--local-format` and `--internet-format` are for the coordinator's owner: `float32` or `int8`, or two of them for prompt and answer. The default is `float32` for both. `int8` needs about 28% of the bytes, but nobody has proven yet that answers stay as good with it: the paired test with 840 questions hasn't run in this engine. The log names the format (`moenet_format`), and the estimate counts with it. The engine can't use two different ones on a link yet.
 
 None of this changes encryption, approval or what a worker's owner allows.
 

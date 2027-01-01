@@ -2,7 +2,7 @@
 //! the layers, and keeps one engine running with that plan. The interface
 //! between this program and the engine is described in README.md.
 use crate::{
-    class::{self, Format, Way},
+    class::{self, Class, Format, Way},
     crypto,
     link::{self, call},
     offer::{self, Assignment, File, Offer, Speed},
@@ -17,7 +17,7 @@ use moenet_transport::verify;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -41,8 +41,11 @@ struct Session {
     serve: Value,
     layer_ms: Speed,
     /// Without it, each link uses what its two sides agreed on, see class.rs.
-    /// "wan" sends 8-bit values on all links, "lan" sends 32-bit values.
+    /// "wan" makes all of them internet links, "lan" local ones.
     network: Option<String>,
+    /// What all links send in both directions, whatever the owner has set for
+    /// their kind.
+    link_format: Option<Format>,
     timeout_ms: u64,
     /// Codes of workers that have to take part. Others may.
     #[serde(default)]
@@ -205,6 +208,13 @@ impl Chosen {
         for (id, first, end) in self.chain() {
             eprintln!("moenet_range,{id},{first},{end}");
         }
+        let uses = |f| self.plan.ranges.iter().any(|r| self.all[r.worker].way.format == f);
+        if uses(Format::Float32) {
+            eprintln!("moenet_format,float32");
+        }
+        if uses(Format::Int8) {
+            eprintln!("moenet_format,int8,not yet proven by the 840 questions in this engine");
+        }
         eprintln!("moenet_estimate,{:.0} ms per round,{:.1} ms per 16 prompt rows", self.plan.round_ms, self.plan.batch_ms);
     }
 
@@ -323,16 +333,20 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
 /// The two sides agree within a few round trips after they connect. If the
 /// connection for notes is lost again and again, the last result counts.
 async fn way(folder: &Path, s: &Session, id: &str, old: &[Candidate]) -> Result<Way> {
+    let fixed = |class| {
+        let w = Way::of(class, class::Rules::open(folder)?.formats(class))?;
+        Ok(Way { format: s.link_format.unwrap_or(w.format), ..w })
+    };
     match s.network.as_deref() {
-        Some("lan") => return Ok(Way { local: true, format: Format::Float32 }),
-        Some(_) => return Ok(Way { local: false, format: Format::Int8 }),
+        Some("lan") => return fixed(Class::Local),
+        Some(_) => return fixed(Class::Internet),
         None => (),
     }
     let asked = json!({"command": "module", "module": class::NAME, "body": {"id": id}});
     for _ in 0..20 {
         if let Ok((_, v)) = call(folder, asked.clone()).await {
             if let Some(w) = Way::read(&v)? {
-                return Ok(w);
+                return Ok(Way { format: s.link_format.unwrap_or(w.format), ..w });
             }
         }
         sleep(Duration::from_millis(250)).await;
@@ -341,7 +355,7 @@ async fn way(folder: &Path, s: &Session, id: &str, old: &[Candidate]) -> Result<
         return Ok(c.way);
     }
     eprintln!("moenet_warning,{id} hasn't agreed on its kind of link. It counts as internet");
-    Ok(Way { local: false, format: Format::Int8 })
+    fixed(Class::Internet)
 }
 
 fn skipped(quiet: bool, id: &str, why: &str) {
@@ -607,6 +621,9 @@ async fn engine(
         c = replacement(folder, s, chosen, &broken, doubts) => Some(c),
     };
     let serving = serving.get().is_some();
+    if serving {
+        starts.loads.clear();
+    }
     if !finish(&mut child, stdin, &ask, serving).await? {
         // After a lost worker, and while it loads, an engine often can't end
         // without an error. It has ended, and that is enough here.
@@ -662,11 +679,14 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
         let failing: Vec<&str> = chosen.failing(broken).collect();
         if failing.is_empty() && broken.lock().unwrap().down.is_empty() {
             since = None;
+            (pause, looks) = (LOOK, 0);
+            said.clear();
             continue;
         }
         let blamed: Vec<&str> = chosen.refusing(broken).chain(failing.iter().copied()).collect();
         match all_here(folder, chosen).await {
-            Ok(true) if !blamed.is_empty() => {
+            // One that fails again and again may be away at each look.
+            Ok(here) if here && !blamed.is_empty() || !failing.is_empty() => {
                 since = None;
                 blamed.iter().filter(|id| !doubts.about(id)).for_each(|id| doubts.add(id, 2));
             }
@@ -677,6 +697,7 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             Ok(false) if since.get_or_insert_with(Instant::now).elapsed() > AWAY => (),
             _ => continue,
         }
+        settled(folder, chosen, &failing).await;
         match prepare(folder, s, &chosen.all, doubts).await {
             // With fewer layers, a worker that refuses its part may take it.
             // One that fails again and again wouldn't get better. Another
@@ -691,15 +712,17 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             // Loading everything again for the same chain helps nobody.
             Ok(c) if c.chain() != chosen.chain() => return c,
             Ok(_) => eprintln!("moenet_waiting,there is no better chain than the present one"),
-            // Others may be connecting again right now. Each look measures
-            // their links, so the pauses grow.
+            // Each look measures the links, so later the pauses grow.
             Err(e) => {
                 let e = e.to_string();
                 if e != said {
                     eprintln!("moenet_waiting,{e}");
                     said = e;
                 }
-                pause = (pause * 2).min(AWAY);
+                looks += 1;
+                if looks > 6 {
+                    pause = (pause * 2).min(AWAY);
+                }
                 continue;
             }
         }
@@ -710,12 +733,35 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
     }
 }
 
-/// Whether every worker of the chain is connected.
-async fn all_here(folder: &Path, chosen: &Chosen) -> Result<bool> {
+/// The workers of the chain that are connected.
+async fn here(folder: &Path, chosen: &Chosen) -> Result<Vec<String>> {
     let (_, list) = call(folder, json!({"command": "list"})).await?;
     let workers = list["workers"].as_array().ok_or("no workers")?;
     let here = |id: &str| workers.iter().any(|w| w["id"] == id && ["ready", "running"].iter().any(|s| w["status"] == *s));
-    Ok(chosen.plan.ranges.iter().all(|r| here(&chosen.all[r.worker].id)))
+    let chain = chosen.plan.ranges.iter().map(|r| &chosen.all[r.worker].id);
+    Ok(chain.filter(|id| here(id)).cloned().collect())
+}
+
+async fn all_here(folder: &Path, chosen: &Chosen) -> Result<bool> {
+    Ok(here(folder, chosen).await?.len() == chosen.plan.ranges.len())
+}
+
+/// A lost link ends all links of a session, so for a moment healthy workers
+/// are away too. This waits until all that were seen meanwhile are here at
+/// the same time, for 10 s at most.
+async fn settled(folder: &Path, chosen: &Chosen, failing: &[&str]) {
+    let began = Instant::now();
+    let others = chosen.plan.ranges.len().saturating_sub(failing.len());
+    let mut seen = HashSet::new();
+    while began.elapsed() < LOOK * 2 {
+        let mut now: HashSet<String> = here(folder, chosen).await.unwrap_or_default().into_iter().collect();
+        now.retain(|id| !failing.contains(&id.as_str()));
+        seen.extend(now.iter().cloned());
+        if now.len() == others || began.elapsed() > LOOK && now == seen {
+            return;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
 }
 
 async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts) -> Result<Chosen> {
