@@ -9,7 +9,7 @@ use crate::{
     door::{self, network, source, Arrival, Go, Noise, Sock},
     link, modules::{self, Desk},
     offer::Offer,
-    peers,
+    peers, share,
     plan::Link,
     platform,
     rules::{same, Digest, Gate, Registry},
@@ -258,6 +258,11 @@ impl Hub {
         state::save(&state::record_path(&self.state, code), r)
     }
 
+    /// Whether any worker runs a session.
+    fn runs(&self) -> bool {
+        self.records.keys().any(|c| matches!(self.registry.state(*c), Some((_, true, _))))
+    }
+
     /// For the owner's eyes and for programs. Without secrets.
     fn list(&self) -> Value {
         let millis = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
@@ -409,8 +414,7 @@ async fn receive(hub: &Shared, arrivals: &mut mpsc::Receiver<(Arrival, SocketAdd
                     Arrival::Enrol { request, spki, go } => enrol(&hub, go, request, spki, ip).await,
                     Arrival::Login { code, identity, hello, tls } => match hello.purpose {
                         Purpose::Work => worker(&hub, tls, code, identity, &hello.proof, ip).await,
-                        Purpose::Notes => notes(&hub, tls, code, identity, &hello.proof, None).await,
-                        Purpose::Observe => notes(&hub, tls, code, identity, &hello.proof, Some(from)).await,
+                        other => notes(&hub, tls, code, identity, &hello.proof, other, from).await,
                     },
                 }
             };
@@ -603,9 +607,9 @@ async fn worker(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proo
 
 /// The same checks as for work, apart from the registry: it counts sessions.
 /// A new connection replaces an old one, which may be dead already.
-async fn notes(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proof: &str, observe: Option<SocketAddr>) -> Result<()> {
+async fn notes(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proof: &str, purpose: Purpose, from: SocketAddr) -> Result<()> {
     tls.get_mut().0.move_here()?;
-    let (desk, proof) = {
+    let (desk, proof, left) = {
         let h = hub.borrow();
         let m = h.records.get(&code).and_then(|r| r.member.as_ref());
         let c = tls.get_ref().1;
@@ -614,14 +618,26 @@ async fn notes(hub: &Shared, mut tls: TlsStream, code: u128, cert: Digest, proof
             Some(m) if same(m.identity()?, cert) && crypto::in_force(shown).is_ok() => prove_back(c, m, h.pin, cert, proof).ok(),
             _ => None,
         };
-        (h.desk.clone(), proof)
+        (h.desk.clone(), proof, left(shown)?)
     };
     let Some(proof) = proof else {
         put(&mut tls, &Welcome { accepted: false, proof: None, reason: Some(Refusal::Unknown) }).await?;
         let _ = timeout(STEP, tls.shutdown()).await;
         return Ok(());
     };
-    if let Some(from) = observe {
+    if purpose == Purpose::Fetch || purpose == Purpose::Serve {
+        put(&mut tls, &Welcome { accepted: true, proof: Some(proof), reason: None }).await?;
+        tls.get_mut().0.unlimited();
+        // `revoke` may have come between.
+        if !hub.borrow().records.get(&code).is_some_and(|r| r.member.is_some()) {
+            return Ok(());
+        }
+        return match purpose {
+            Purpose::Fetch => share::asked(desk, tls, code, left, || hub.borrow().runs()).await,
+            _ => share::brought(desk, tls, code, left).await,
+        };
+    }
+    if purpose == Purpose::Observe {
         put(&mut tls, &Welcome { accepted: true, proof: Some(proof), reason: None }).await?;
         timeout(STEP, peers::tell(&desk, &mut tls, code, from)).await.map_err(|_| "silent")??;
         let _ = timeout(STEP, tls.shutdown()).await;
@@ -828,7 +844,7 @@ async fn bridge(job: Job, r: ReadHalf<TlsStream>, w: WriteHalf<TlsStream>) -> Re
     Ok(())
 }
 
-async fn carry(mut r: impl AsyncRead + Unpin, mut w: impl AsyncWrite + Unpin, idle: Duration) -> Result<()> {
+pub async fn carry(mut r: impl AsyncRead + Unpin, mut w: impl AsyncWrite + Unpin, idle: Duration) -> Result<()> {
     let mut b = vec![0; 64 << 10];
     let silent = |_| "the session is silent";
     loop {
@@ -890,6 +906,14 @@ async fn control(hub: Shared, mut s: platform::Stream) {
                 s = back;
                 Err(e)
             }
+        }
+    } else if c.command == share::NAME {
+        match crypto::parse_code(c.id.as_deref().unwrap_or_default()) {
+            Ok(code) if hub.borrow().records.get(&code).is_some_and(|r| r.member.is_some()) => {
+                return share::bring(hub.borrow().desk.clone(), code, s)
+            }
+            Ok(_) => Err("unknown worker, or a revoked one".into()),
+            Err(e) => Err(e),
         }
     } else if c.command == "approve" {
         approve(&hub, c).await

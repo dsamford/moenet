@@ -7,7 +7,7 @@
 //! member can be broken or hostile.
 use crate::{
     client::{login, refused},
-    crypto, farewell, peers,
+    crypto, farewell, peers, share,
     rules::{pause, Digest},
     server::ticker,
     state::Credentials,
@@ -43,6 +43,7 @@ pub struct Desk {
     next: Cell<u64>,
     pub ends: RefCell<HashMap<u128, farewell::Last>>,
     pub peers: peers::Broker,
+    pub files: share::Shelf,
 }
 
 /// A note for the coordinator from the worker `code`. It must not wait.
@@ -50,6 +51,7 @@ fn receive(desk: &Desk, code: u128, note: Note) -> Result<()> {
     match note.module.as_str() {
         farewell::NAME => farewell::receive(desk, code, note.body),
         peers::NAME => peers::receive(desk, code, note.body),
+        share::NAME => share::receive(desk, code, note.body),
         _ => Err("a note for an unknown module".into()),
     }
 }
@@ -59,6 +61,7 @@ pub fn command(desk: &Rc<Desk>, module: &str, body: Value) -> Result<Value> {
     match module {
         farewell::NAME => farewell::command(desk, body),
         peers::NAME => peers::command(desk, body),
+        share::NAME => share::command(desk, body),
         _ => Err("unknown module".into()),
     }
 }
@@ -68,6 +71,7 @@ pub struct Here {
     /// Weak, because the connection ends with its last sender.
     send: mpsc::WeakSender<Note>,
     pub peers: Arc<peers::Peers>,
+    pub files: share::Files,
 }
 
 impl Here {
@@ -83,6 +87,7 @@ impl Here {
 fn answer(here: &Arc<Here>, note: Note) -> Result<()> {
     match note.module.as_str() {
         peers::NAME => peers::answer(here, note.body),
+        share::NAME => share::answer(here, note.body),
         _ => Err("a note for an unknown module".into()),
     }
 }
@@ -97,11 +102,13 @@ impl Desk {
     /// Ends this worker's connection for notes.
     pub fn end(&self, code: u128) {
         peers::gone(self, code);
+        share::gone(self, code);
         self.places.borrow_mut().remove(&code);
     }
 
     pub fn end_all(&self) {
         peers::stop(self);
+        share::stop(self);
         self.places.borrow_mut().clear();
     }
 
@@ -205,11 +212,15 @@ impl Notes {
 }
 
 /// Keeps the connection for notes until `close`.
-pub fn worker(state: PathBuf, server: Address, pin: Digest, direct: peers::Options) -> Notes {
+pub fn worker(state: PathBuf, server: Address, pin: Digest, direct: peers::Options, shared: Option<Arc<share::Shared>>) -> Notes {
     let (send, mut out) = mpsc::channel(QUEUE);
     direct.notice(&state);
     let peers = Arc::new(peers::Peers::new(direct, state.clone(), server.clone(), pin));
-    let here = Arc::new(Here { send: send.downgrade(), peers });
+    let here = Arc::new(Here {
+        send: send.downgrade(),
+        peers,
+        files: share::Files::new(shared, state.clone(), server.clone(), pin),
+    });
     let mine = here.clone();
     let task = tokio::spawn(async move {
         let mut failures = 0;

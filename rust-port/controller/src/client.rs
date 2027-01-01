@@ -8,6 +8,7 @@ use crate::{
     offer::Allowed,
     rules::{pause, Digest},
     server::{collect, message, ticker},
+    share,
     state::{self, Credentials, Enrolment, Lock},
     tls,
     wire::{self, *},
@@ -185,6 +186,8 @@ pub struct Work {
     pub plan: Plan,
     pub once: bool,
     pub direct: crate::peers::Options,
+    /// Model files that the coordinator's owner may fetch.
+    pub share: Option<std::sync::Arc<share::Shared>>,
 }
 
 /// What the worker's owner allows.
@@ -204,7 +207,7 @@ pub async fn work(w: Work, stop: watch::Receiver<bool>) -> Result<()> {
         .map_err(|_| "enrol this worker first with `join`")?;
     let code = crypto::code_text(crypto::code(&e.request.check()?));
     let pin = crypto::digest(&e.pin)?;
-    let notes = modules::worker(w.state.clone(), e.server.clone(), pin, w.direct.clone());
+    let notes = modules::worker(w.state.clone(), e.server.clone(), pin, w.direct.clone(), w.share.clone());
     let result = sessions(&w, &e.server, pin, &code, &notes, stop).await;
     notes.close().await;
     result
@@ -295,7 +298,7 @@ async fn prepare(w: &Work, digest: &str, assignment: Option<&str>) -> std::resul
 }
 
 /// Signs of life while this worker is busy with something else.
-async fn meanwhile<T>(out: &mut (impl AsyncWrite + Unpin), work: impl Future<Output = T>) -> Result<T> {
+pub async fn meanwhile<T>(out: &mut (impl AsyncWrite + Unpin), work: impl Future<Output = T>) -> Result<T> {
     let mut beat = ticker();
     tokio::pin!(work);
     loop {
@@ -361,6 +364,7 @@ async fn session(
                     stop: Box::pin(async move { drop(stop.wait_for(|s| *s).await) }),
                 };
                 let grace = Duration::from_secs(30);
+                let _running = share::running(&w.state);
                 return Ok(End::Session(worker::run(&engine, io::join(r, out), timing, grace).await));
             }
         }

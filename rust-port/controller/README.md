@@ -167,7 +167,7 @@ The program also turns off crash files, and keeps secrets in memory that is wipe
 
 ## Notes between the sides
 
-Each worker keeps a second connection for small messages, also during a session. It needs the same certificate and the same proof. A note names its module and has at most 64 KiB. A new feature is a file of its own and one line in `src/modules.rs`. One module tells whether a worker's session ended in order, was stopped by its owner, or failed. The other one prepares direct links.
+Each worker keeps a second connection for small messages, also during a session. It needs the same certificate and the same proof. A note names its module and has at most 64 KiB. A new feature is a file of its own and one line in `src/modules.rs`. One module tells whether a worker's session ended in order, was stopped by its owner, or failed. Another one prepares direct links, and one asks a worker for model files.
 
 ## Direct links
 
@@ -200,9 +200,35 @@ Each worker prints its own lasting fingerprint, and that of each neighbour. A di
 
 Links are not used by sessions yet. [`src/peers.rs`](src/peers.rs) offers them to the engine's pipeline: `introduce_chain` and `release` beside the coordinator, `take` on a worker.
 
+## Model files
+
+Two owners can pass model files to each other, in both directions. Nobody shares anything by default, and nobody receives anything that its own owner didn't ask for.
+
+**From the coordinator to a worker.** The coordinator's owner allows it, until its program stops or `unshare`:
+
+```
+moenet-net share --state DIR --dir MODELS --model mxfp4-q8 --workers all
+```
+
+The worker's owner gets the files. This needs no running `work`:
+
+```
+moenet-net fetch --state DIR --model mxfp4-q8 --parts 15-28,tail --to MODELS
+```
+
+**From a worker to the coordinator.** The worker's owner allows it with `work ... --share MODELS --share-model mxfp4-q8`. The coordinator's owner runs the same `fetch` with `--worker CODE`.
+
+- A model is a list of files with their lengths and SHA-256. `mxfp4`, `mxfp4-q8` and `flash` are the published splits. For other files, `moenet-net layout` writes such a list and prints its SHA-256, which then is the model's name on both sides. **Get that value from the other owner over a channel that you trust.**
+- The side that asks names a file's SHA-256 and the number of a block of 4 MiB, never a path. The side that gives reads only files in its list, and hashes each one completely before its first block leaves. Symbolic links are not followed.
+- A file arrives as `NAME.partial`. It gets its name only if its whole content has the right SHA-256, and never replaces another file. `fetch` connects again by itself. If it was stopped or killed, the same command goes on after the last good block.
+- Files wait while a session runs: on the coordinator during any session, on a worker during its own. `--during-sessions yes` turns that off for one side, so **both sides need it**. A block that is on its way still arrives.
+- One transfer per worker at a time. `revoke`, and the end of the worker's certificate, end it.
+- `fetch` checks that there is enough space, with 1 GB to spare. It trusts files that already have their name and size. `--verify yes` reads all of them again.
+
 ## Limits
 
 - The coordinator names the addresses that a worker dials for a direct link, and a member names its own IPv6 address. So a dishonest one can make a worker with `--direct` try connections to other public addresses, and learns whether they answer. With `--direct home` this includes **every address in the worker's own network**. Only addresses of the computer itself are always refused. A worker takes part in 20 sessions per hour, 4 of them at once, with at most 7 attempts of a few seconds per neighbour.
+- Model files: a dishonest member that may fetch can ask for the same blocks over and over. Your upload limit holds, and `revoke` ends it. A dishonest one that gives can waste the time of one file, which is then deleted.
 - Direct links were tested with simulated routers only, never between real homes. Two workers behind one router need `--direct home` on both sides. If the coordinator's program is killed, unused links close after 30 minutes at most.
 
 - 16 requests may wait, 2 per address or IPv6 /48, and 256 workers may be members, revoked ones included. While enrolment is open, 8 strange addresses can take all places for requests. Close it, or open it for a short time only.
@@ -217,7 +243,7 @@ Links are not used by sessions yet. [`src/peers.rs`](src/peers.rs) offers them t
 
 ## Checks
 
-The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. So are those in [`peer_bounds.rs`](../peer_bounds.rs): at most two neighbours and a few attempts each, a refusal is final, a link can be used once and only after both sides confirmed the same values, and which addresses a worker may dial. Memory estimates, TLS, files, JSON and timing are outside the proofs.
+The rules in [`enrolment_bounds.rs`](../enrolment_bounds.rs) are proven with Verus: who may be approved, connect and start a session, and all limits on numbers and rates. The rules in [`session_bounds.rs`](../session_bounds.rs) are proven too: a plan gives every layer to exactly one card, in order and within the card's limit, and a worker accepts only what its owner allows. So are those in [`peer_bounds.rs`](../peer_bounds.rs): at most two neighbours and a few attempts each, a refusal is final, a link can be used once and only after both sides confirmed the same values, and which addresses a worker may dial. Those in [`share_bounds.rs`](../share_bounds.rs) too: which bytes a block is, at most 4 blocks on their way, and a file is complete only with all its blocks and the right digest. Memory estimates, TLS, files, JSON and timing are outside the proofs.
 
 ```
 cargo +1.97.1 test --locked --manifest-path rust-port/controller/Cargo.toml

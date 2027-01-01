@@ -90,6 +90,12 @@ mod system {
         }
     }
 
+    /// Bytes that this user may still write there.
+    pub fn free(dir: &Path) -> Result<u64> {
+        let s = rustix::fs::statvfs(dir)?;
+        Ok(s.f_bavail.saturating_mul(s.f_frsize))
+    }
+
     /// Asks an engine to end in order.
     pub fn stop(child: &Child) -> Result<()> {
         let pid = child.id().and_then(|n| rustix::process::Pid::from_raw(n as i32));
@@ -235,6 +241,18 @@ mod system {
 
     pub async fn stopped() {
         let _ = tokio::signal::ctrl_c().await;
+    }
+
+    pub fn free(dir: &Path) -> Result<u64> {
+        let script = "$ErrorActionPreference='Stop'; \
+            [Console]::WriteLine([IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:MOENET_DIR)).AvailableFreeSpace)";
+        let root = std::env::var_os("SystemRoot").ok_or("SystemRoot isn't set")?;
+        let out = Command::new(Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("MOENET_DIR", dir)
+            .output()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(text.trim().parse().map_err(|_| "cannot read the free space of this disk")?)
     }
 
     /// Windows has nothing for this. The engine ends once it has loaded.
