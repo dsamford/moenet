@@ -64,9 +64,10 @@ The state of remote layers can't be saved yet. With `remote`, every prompt is re
 
 ## Continued conversations
 
-The worker keeps the state of the newest conversation. A prompt that begins with the same tokens continues from the last saved tile boundary instead of row 0. `usage.prompt_tokens_details.cached_tokens` shows how many rows were not read again.
+The worker keeps the state of the newest conversation. A prompt that begins with the same tokens continues from the last saved boundary instead of row 0. `usage.prompt_tokens_details.cached_tokens` shows how many rows were not read again.
 
-* Attention rows stay on the cards. Recurrent states and the drafter's state are copied to host memory at two tile boundaries of each prompt: before its newest user message, and at its end. This is about 30 MiB per state for Nano (calculated), and 20 MiB more with DFlash2. Above `state_mib`, the least recently used state is dropped.
+* Attention rows stay on the cards. Recurrent states and the drafter's state are copied to host memory at up to three tile boundaries of each prompt: before its newest message, before its last rows, and at its end. This is about 30 MiB per state for Nano (calculated), and 20 MiB more with DFlash2. Above `state_mib`, the least recently used state is dropped.
+* With more than 256 prompt rows per tile, a tile also ends with a message of the user or of a tool, if it then has at least 256 rows. The next turn of a chat can continue there. The cut follows from the earlier tokens alone, so a full read makes the same cuts.
 * The model's previous answer is read again as part of the new prompt, in the same tiles as in a new process. An answer therefore does not depend on earlier requests.
 * **Only one conversation is kept.** Switching to another one overwrites its attention rows, and the first one is then read in full: 7.0 s for 32,400 tokens on two Radeon AI PRO R9700s with 1,024 prompt rows, against 0.35 s for 656 new tokens on top of a kept state (medians of 3). A client that alternates between two conversations pays this each time.
 * After an error, the worker keeps nothing and reads the next prompt in full. After a cancel it keeps only finished tiles. Two failed answers in a row end the process.

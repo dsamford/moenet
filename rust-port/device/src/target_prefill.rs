@@ -92,8 +92,12 @@ impl Prompt {
         })
     }
 
+    /// Tiles go out in frames, which need their own alignment.
+    pub(super) fn framed(&self) -> bool {
+        self.width != self.frame
+    }
     pub(super) fn batch(&self, pos: usize, rows: usize) -> Result<Option<CoordinatorBatch>> {
-        if self.width == self.frame {
+        if !self.framed() {
             return Ok(None);
         }
         let pos = u32::try_from(pos).map_err(|_| "position overflow")?;
@@ -123,11 +127,11 @@ pub(super) fn checkpoints(
     }
 }
 
-/// Last position of an overlapped prefill that leaves at least `window`
-/// rows, in the tiles of a serial prompt, for a drafter.
-pub(super) fn overlap_end(total: usize, tile: usize, window: usize) -> usize {
-    let early = total.saturating_sub(window);
-    early - early % tile
+/// Last tile end of an overlapped prefill that leaves at least `window` rows
+/// for a drafter.
+pub(super) fn overlap_end(bounds: &[usize], total: usize, window: usize) -> Option<usize> {
+    let most = total.saturating_sub(window);
+    bounds.iter().copied().rfind(|&n| n <= most)
 }
 
 // Return local layer indices, absolute positions and row counts. A stage
@@ -471,7 +475,11 @@ mod tests {
     fn overlap_leaves_the_complete_drafter_window_in_serial_tiles() {
         for tile in [8, 16, 64, 128, 256, 4096] {
             for total in [1, 2047, 2048, 2049, 2303, 2304, 2305, 32768, 131071] {
-                let end = overlap_end(total, tile, 2048);
+                let bounds: Vec<_> = (0..total)
+                    .step_by(tile)
+                    .map(|at| (at + tile).min(total))
+                    .collect();
+                let end = overlap_end(&bounds, total, 2048).unwrap_or(0);
                 assert!(end.is_multiple_of(tile) && end < total);
                 assert!(end == 0 || total - end >= 2048);
                 assert!(total - end < 2048 + tile || end == 0);

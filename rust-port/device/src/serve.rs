@@ -166,6 +166,15 @@ impl Sink for Live<'_> {
     }
 }
 
+/// Fewest prompt rows between two cuts at message ends.
+fn cut_rows() -> Result<usize> {
+    #[cfg(feature = "qualification")]
+    if let Some(n) = answer::option("MOENET_CUT_ROWS")? {
+        return n.parse().map_err(|_| "invalid MOENET_CUT_ROWS".into());
+    }
+    Ok(256)
+}
+
 /// Answer one job. An error means that the cards or the program failed.
 fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
     let ask = &job.ask;
@@ -178,6 +187,8 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
     let clock = Instant::now();
     let rules = ask.rules.as_ref();
     let mut limited = rules.map(|r| Limited::new(r, &ask.prompt, ask.sampling));
+    let ends = ["[/INST]", "[/TOOL_RESULTS]"].map(|name| tok.control(name));
+    let ends: Vec<u32> = ends.into_iter().flatten().collect();
     let turn = Turn {
         prompt: &ask.prompt,
         cap: ask.cap,
@@ -185,6 +196,10 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         rule: limited.as_mut().map(|l| Checked::new(l)),
         audit: false,
         newest: Some(ask.newest),
+        cuts: answer::Cuts {
+            ends: &ends,
+            least: cut_rows()?,
+        },
         clock,
     };
     let a: Answer = loaded.answer(turn, &mut live)?;
@@ -214,6 +229,9 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         a.prefilled.as_millis(),
         (a.decoded - a.prefilled).as_millis()
     );
+    if let Some(d) = loaded.draft_report() {
+        eprintln!("draft,{},{},{}", d["rounds"], d["guesses"], d["accepted"]);
+    }
     if let Some(l) = &limited {
         let c = l.constraint().counts();
         eprintln!("constraint,{},{},{}", c.checked, c.replaced, c.cut);

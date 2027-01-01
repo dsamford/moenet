@@ -114,6 +114,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
             rule: limited.as_mut().map(|l| Checked::new(l)),
             audit,
             newest: None,
+            cuts: Default::default(),
             clock: start,
         },
         &mut Quiet,
