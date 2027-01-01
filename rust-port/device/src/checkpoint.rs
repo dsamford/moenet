@@ -5,6 +5,7 @@
 //! return to an earlier position only with a copy of both.
 use super::*;
 use crate::private::Private;
+use std::ops::Range;
 
 /// Inputs before the position that the four-tap convolution still reads.
 const TAPS: u32 = 3;
@@ -20,6 +21,28 @@ pub(crate) struct Saved {
 impl Saved {
     pub(crate) fn pos(&self) -> u32 {
         self.pos
+    }
+    /// From the parts of one stage in the order of its layers.
+    pub(super) fn join(
+        pos: u32,
+        mut parts: Vec<Vec<Private<u8>>>,
+        remote: Vec<std::sync::Arc<generate::remote::Slot>>,
+    ) -> Self {
+        // Only a stage without remote ranges has a second half, and that stage
+        // is a single part.
+        let cards = if parts.len() == 1 {
+            parts.remove(0)
+        } else {
+            let mut all = Private::zeros(parts.iter().flatten().map(|c| c.len()).sum());
+            let mut rest = &mut all[..];
+            for c in parts.iter().flatten() {
+                let (to, next) = rest.split_at_mut(c.len());
+                to.copy_from_slice(c);
+                rest = next;
+            }
+            vec![all]
+        };
+        Self { pos, cards, remote }
     }
     pub(crate) fn bytes(&self) -> usize {
         self.cards.iter().map(|c| c.len()).sum()
@@ -42,13 +65,16 @@ fn ranges(ring: u32, slot: u32, heads: u32, pos: u32, s: (u32, u32)) -> Vec<(u32
 
 impl Segment {
     fn recurrent(&self, pos: u32) -> Vec<(u32, u32)> {
+        self.recurrent_in(0..self.layers.len(), pos)
+    }
+    fn recurrent_in(&self, layers: Range<usize>, pos: u32) -> Vec<(u32, u32)> {
         let d = if self.twin.is_some() {
             halves::config(self.family)
         } else {
             self.family.config()
         };
         let s = (self.ctx.s.slots, self.ctx.s.columns);
-        self.layers
+        self.layers[layers]
             .iter()
             .filter(|l| l.block.mixer == MixerKind::Recurrent)
             .flat_map(|l| {
@@ -84,7 +110,14 @@ impl Segment {
     pub(crate) fn save(&mut self) -> Result<Saved> {
         self.whole()?;
         let pos = self.window.end;
-        let ranges = self.recurrent(pos);
+        let cards = self.copy(0..self.layers.len(), pos)?;
+        let remote = self.remote.iter_mut().map(|r| r.save(pos as usize));
+        let remote = remote.collect::<Result<_>>()?;
+        Ok(Saved { pos, cards, remote })
+    }
+    /// The state of some layers at `pos`, the end of their last finished row.
+    pub(super) fn copy(&mut self, layers: Range<usize>, pos: u32) -> Result<Vec<Private<u8>>> {
+        let ranges = self.recurrent_in(layers, pos);
         let size = ranges.iter().map(|r| r.1 as usize * 4).sum();
         let mut cards = vec![];
         for e in self.owners() {
@@ -98,9 +131,7 @@ impl Segment {
             }
             cards.push(data);
         }
-        let remote = self.remote.iter_mut().map(|r| r.save(pos as usize));
-        let remote = remote.collect::<Result<_>>()?;
-        Ok(Saved { pos, cards, remote })
+        Ok(cards)
     }
 
     /// Go back to a saved position. The caller makes sure that the attention

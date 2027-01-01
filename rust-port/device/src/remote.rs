@@ -5,9 +5,12 @@ use super::super::remote_wire::{self as wire, Contract, STRIDE};
 use super::*;
 use crate::driver::r9700::Attention;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use wire::control::{Control, Offer, MAX_TILE};
+#[path = "remote_line.rs"]
+pub(crate) mod line;
 #[path = "remote_pipe.rs"]
 mod pipe;
 
@@ -50,6 +53,7 @@ pub(crate) struct Session {
     offer: Offer,
     sequence: u32,
     frames: u64,
+    /// End of the rows sent.
     end: usize,
     capacity: usize,
     rows: u64,
@@ -65,6 +69,55 @@ pub(crate) struct Session {
     /// Sent with the next frame, so that an answer that ends before it costs
     /// nothing.
     resume: Option<Arc<Slot>>,
+    /// Frames whose replies are still to come, oldest first.
+    open: VecDeque<Ask>,
+    /// Rows of the named tile that haven't been sent yet.
+    left: usize,
+    plain: bool,
+    /// Since when a due reply has been missing.
+    quiet: Option<Instant>,
+    flight: Flight,
+}
+/// Rows that were sent and haven't come back.
+struct Flight {
+    rows: u32,
+    most: u32,
+    /// Rows times seconds since `start`, up to `at`.
+    sum: f64,
+    at: Instant,
+    start: Instant,
+}
+impl Flight {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            rows: 0,
+            most: 0,
+            sum: 0.,
+            at: now,
+            start: now,
+        }
+    }
+    fn change(&mut self, rows: u32) {
+        self.sum += f64::from(self.rows) * self.at.elapsed().as_secs_f64();
+        (self.at, self.rows, self.most) = (Instant::now(), rows, self.most.max(rows));
+    }
+    /// The most rows at once, and the average since the last call.
+    fn take(&mut self) -> (u32, f64) {
+        self.change(self.rows);
+        let time = self.at.duration_since(self.start).as_secs_f64();
+        let got = (self.most, self.sum / time.max(1e-9));
+        let rows = self.rows;
+        *self = Self::new();
+        (self.rows, self.most) = (rows, rows);
+        got
+    }
+}
+struct Ask {
+    seq: u32,
+    pos: u32,
+    rows: u32,
+    plain: bool,
 }
 
 /// `prompt` is None for a service, whose answers all have another length. The
@@ -287,12 +340,18 @@ impl Links {
             .min()
             .unwrap_or(usize::MAX)
     }
-    /// Most saved states at a time. A worker needs a free slot for the next one.
+    /// Most saved states at a time. A worker needs free slots for the next ones.
     pub(super) fn states(stages: &[Segment]) -> usize {
         let all = stages.iter().flat_map(|s| &s.remote);
-        all.map(|r| r.offer.slots.saturating_sub(1) as usize)
+        all.map(|r| r.offer.slots as usize)
             .min()
-            .unwrap_or(usize::MAX)
+            .map_or(usize::MAX, |n| n.saturating_sub(if n > 2 { 2 } else { 1 }))
+    }
+    /// Whether both states of a prompt can be on their way at once. Otherwise
+    /// the line runs empty at each of them.
+    pub(super) fn keeps_ahead(stages: &[Segment]) -> bool {
+        let mut all = stages.iter().flat_map(|s| &s.remote);
+        all.all(|r| r.offer.slots > 2)
     }
     /// After an error a reply may still be on its way, so no link is used again.
     pub(super) fn drop_all(stages: &mut [Segment]) {
@@ -344,6 +403,11 @@ impl Session {
             received: READY as u64,
             slots: vec![None; offer.slots as usize],
             resume: None,
+            open: VecDeque::new(),
+            left: 0,
+            plain: false,
+            quiet: None,
+            flight: Flight::new(),
         }
     }
     /// Frames, rows, and the bytes of this stream in each direction.
@@ -376,9 +440,9 @@ impl Session {
         }
         Ok(())
     }
-    /// Have the worker keep its state after the last finished row.
+    /// Have the worker keep its state after the last row sent.
     pub(crate) fn save(&mut self, pos: usize) -> Result<Arc<Slot>> {
-        if pos != self.end || self.resume.is_some() {
+        if pos != self.end || self.left != 0 || self.resume.is_some() {
             return Err("remote state is not at the end of a tile".into());
         }
         self.sweep()?;
@@ -434,6 +498,111 @@ impl Session {
         }
         self.sweep()
     }
+    /// Name the next tile. Its frames follow with `push`. Only with no reply
+    /// outstanding can it lie before the end of the rows sent so far.
+    pub(crate) fn announce(&mut self, pos: usize, rows: usize, plain: bool) -> Result<()> {
+        if !(1..=self.offer.tile as usize).contains(&rows) {
+            return Err("bad rows of a remote tile".into());
+        }
+        self.seek(pos, rows)?;
+        self.control(Control::Tile {
+            rows: rows as u32,
+            plain,
+        })?;
+        self.left = rows;
+        self.plain = plain;
+        Ok(())
+    }
+    fn seek(&mut self, pos: usize, rows: usize) -> Result<()> {
+        if self.left != 0
+            || pos > self.end
+            || (pos != 0 && self.end - pos > 7)
+            || (pos != self.end && !self.open.is_empty())
+            || pos + rows > self.capacity
+        {
+            return Err("bad remote target cursor or rows".into());
+        }
+        self.begin(pos)?;
+        self.rewinds += (self.end - pos) as i64;
+        self.end = pos;
+        Ok(())
+    }
+    /// Send the next frame. The pipe takes its own copy and never waits.
+    pub(crate) fn push(&mut self, data: &[f32]) -> Result<()> {
+        let n = data.len() / STRIDE;
+        if !data.len().is_multiple_of(STRIDE)
+            || !(1..=16).contains(&n)
+            || self.left != 0 && n != self.left.min(16)
+            || !all_finite(data)
+        {
+            return Err("bad remote target frame".into());
+        }
+        let sequence = self.sequence.checked_add(1);
+        self.sequence = sequence.ok_or("remote sequence exhausted")?;
+        let mut encoded = Vec::with_capacity(self.contract.request_size(n as u32)?);
+        let (seq, pos) = (self.sequence, self.end as u32);
+        encoded.extend(self.contract.header(seq, pos, n as u32)?);
+        self.contract.write_residual(&mut encoded, data)?;
+        self.send(encoded)?;
+        self.open.push_back(Ask {
+            seq,
+            pos,
+            rows: n as u32,
+            plain: self.plain && self.left != 0,
+        });
+        self.flight.change(self.flight.rows + n as u32);
+        self.end += n;
+        self.left = self.left.saturating_sub(n);
+        self.quiet = None;
+        Ok(())
+    }
+    /// The oldest outstanding reply. False: `wait` is off and it isn't here yet.
+    pub(crate) fn pull(
+        &mut self,
+        out: &mut [f32],
+        taps: Option<&mut Vec<Tap>>,
+        wait: bool,
+    ) -> Result<bool> {
+        let ask = self.open.front().ok_or("no remote reply is due")?;
+        if out.len() != ask.rows as usize * STRIDE {
+            return Err("bad room for a remote reply".into());
+        }
+        let c = if ask.plain {
+            self.contract.plain()
+        } else {
+            self.contract
+        };
+        let reply = if wait {
+            self.io.read().map(Some)
+        } else {
+            self.io.poll()
+        };
+        let Some(b) = reply.map_err(|e| lost(self.contract, &e))? else {
+            let since = self.quiet.get_or_insert_with(Instant::now);
+            if since.elapsed() > self.io.timeout() {
+                return Err(lost(self.contract, "remote worker response timeout"));
+            }
+            return Ok(false);
+        };
+        self.quiet = None;
+        self.received += b.len() as u64;
+        let (next, features) = c
+            .parse(&b, ask.seq, ask.pos, ask.rows)
+            .map_err(|e| lost(self.contract, &e))?;
+        if let Some(taps) = taps {
+            taps.extend(features);
+        }
+        out.copy_from_slice(&next);
+        self.flight.change(self.flight.rows - ask.rows);
+        self.frames += 1;
+        self.rows += u64::from(ask.rows);
+        if c.mask != 0 {
+            self.featured += u64::from(ask.rows);
+        }
+        self.open.pop_front();
+        Ok(true)
+    }
+    /// Send rows and wait for all of them.
     fn exchange(
         &mut self,
         pos: usize,
@@ -445,49 +614,24 @@ impl Session {
         // One computation there, like a tile on a local card. Otherwise each
         // frame is one.
         let plain = whole && taps.is_none() && self.contract.mask != 0;
-        let replies = if plain {
-            self.contract.plain()
-        } else {
-            self.contract
-        };
         let whole = plain || whole && rows > 16;
-        let most = if whole { self.offer.tile } else { 256 };
         if !data.len().is_multiple_of(STRIDE)
             || (taps.is_some() && self.contract.residual_only)
-            || !(1..=most as usize).contains(&rows)
-            || pos > self.end
-            || (pos != 0 && self.end - pos > 7)
-            || pos + rows > self.capacity
-            || !all_finite(data)
+            || !(1..=if whole { MAX_TILE } else { 256 } as usize).contains(&rows)
+            || !self.open.is_empty()
         {
-            return Err("bad remote target cursor, rows or input".into());
+            return Err("bad remote target rows or input".into());
         }
-        self.begin(pos)?;
         if whole {
-            self.control(Control::Tile {
-                rows: rows as u32,
-                plain,
-            })?;
+            self.announce(pos, rows, plain)?;
+        } else {
+            self.seek(pos, rows)?;
         }
         // Only validated replies release a credit. The independent pipe
         // writer takes an owned frame before its input can be overwritten.
         let count = rows.div_ceil(16) as u32;
-        let final_sequence = self
-            .sequence
-            .checked_add(count)
-            .ok_or("remote sequence exhausted")?;
         let mut sent = 0;
-        let before = self.sequence;
-        let span = |i: u32| {
-            let first = i as usize * 16;
-            let n = 16.min(rows - first);
-            (
-                before + i + 1,
-                (pos + first) as u32,
-                n as u32,
-                first * STRIDE..(first + n) * STRIDE,
-            )
-        };
+        let span = |i: u32| i as usize * 16 * STRIDE..rows.min((i as usize + 1) * 16) * STRIDE;
         for retired in 0..count {
             let limit = if whole {
                 count
@@ -496,33 +640,10 @@ impl Session {
                     .ok_or("invalid remote window")?
             };
             while sent < limit {
-                let (seq, at, n, range) = span(sent);
-                let mut encoded = Vec::with_capacity(self.contract.request_size(n)?);
-                encoded.extend(self.contract.header(seq, at, n)?);
-                self.contract.write_residual(&mut encoded, &data[range])?;
-                self.send(encoded)?;
+                self.push(&data[span(sent)])?;
                 sent += 1;
             }
-            let (seq, at, n, range) = span(retired);
-            let reply = self.io.read();
-            let (next, features) = reply
-                .and_then(|b| {
-                    self.received += b.len() as u64;
-                    replies.parse(&b, seq, at, n)
-                })
-                .map_err(|e| lost(self.contract, &e))?;
-            if let Some(out) = taps.as_mut() {
-                out.extend(features);
-            }
-            data[range].copy_from_slice(&next);
-        }
-        self.sequence = final_sequence;
-        self.frames += u64::from(count);
-        self.rewinds += (self.end - pos) as i64;
-        self.end = pos + rows;
-        self.rows += rows as u64;
-        if replies.mask != 0 {
-            self.featured += rows as u64;
+            self.pull(&mut data[span(retired)], taps.as_deref_mut(), true)?;
         }
         Ok(())
     }
@@ -540,6 +661,8 @@ pub(crate) fn run(
     let base = s.ctx.s.residual;
     let d = s.family.config();
     let mut cursor = 0;
+    // Rows that a machine returned and the card doesn't have yet.
+    let mut away: Option<Vec<f32>> = None;
     // Each gap in the local arena corresponds to one admitted remote
     // interval. No remote weights or rollback state are allocated locally.
     for i in 0..=s.remote.len() {
@@ -556,11 +679,17 @@ pub(crate) fn run(
             if span.len() != cursor - start {
                 return Err("uncovered remote gap".into());
             }
+            if let Some(x) = away.take() {
+                let (buffer, offset) = s.residual();
+                s.ctx.gpu.write(buffer, offset, raw(&x))?;
+            }
             let mut run = |range: std::ops::Range<usize>, at: u32, n: u32| {
                 s.ctx.s.residual = base + (at - pos as u32) * STRIDE as u32;
-                for layer in &s.layers[start + range.start..start + range.end] {
+                let layers = &s.layers[start + range.start..start + range.end];
+                for (i, layer) in layers.iter().enumerate() {
                     lifetime::boundary()?;
-                    s.ctx.block(layer, None, &d, at, n, &mut s.helpers, None)?;
+                    let next = layers.get(i + 1);
+                    s.ctx.block(layer, next, &d, at, n, &mut s.helpers, None)?;
                 }
                 Ok(())
             };
@@ -572,11 +701,17 @@ pub(crate) fn run(
             result?;
         }
         if i < s.remote.len() {
-            let mut x = s.download(rows * STRIDE)?;
+            let mut x = match away.take() {
+                Some(x) => x,
+                None => s.download(rows * STRIDE)?,
+            };
             s.remote[i].exchange(pos, &mut x, s.ctx.taps.as_mut(), batch.is_none())?;
-            let (buffer, offset) = s.residual();
-            s.ctx.gpu.write(buffer, offset, raw(&x))?;
+            away = Some(x);
         }
+    }
+    if let Some(x) = away {
+        let (buffer, offset) = s.residual();
+        s.ctx.gpu.write(buffer, offset, raw(&x))?;
     }
     Ok(())
 }

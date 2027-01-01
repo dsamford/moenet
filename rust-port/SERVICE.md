@@ -26,6 +26,7 @@
 | `chats_mib` | a quarter of the free memory, at most 16384 | Host memory for waiting conversations. 0 turns them off |
 | `share_beginnings` | true | Whether requests may reuse the beginning of any conversation. false: only of those with the same `Authorization` header |
 | `remote` | none | Layers on other machines |
+| `pipeline` | 128, or what the worker allows | Most frames of 16 rows on their way to a worker while a prompt is read. 1: one tile at a time |
 | `stop_with_stdin` | false | Stop at the end of standard input, for systems without SIGTERM |
 
 ## Stopping
@@ -68,9 +69,13 @@ One connection serves any number of answers. If it is lost:
 * The local layers stay loaded. The next request opens the links again and tries for 30 seconds, plus the time the worker needs to load.
 * A link that was lost between two requests is opened again without an error for the client.
 
-Standard error shows `remote_lost,FIRST,END,REASON` and `remote_back,FIRST,END`. When a link ends, it also shows `remote_total,FIRST,END,FRAMES,ROWS,REWOUND_ROWS,SENT_BYTES,RECEIVED_BYTES`. The bytes don't include TLS. A worker ends with `segment_total,FRAMES,ROWS,GPU_US,PEAK_DEVICE_BYTES`. The time includes copies to and from the card, and the peak is 0 because it isn't measured.
+Standard error shows `remote_lost,FIRST,END,REASON` and `remote_back,FIRST,END`. When a link ends, it also shows `remote_total,FIRST,END,FRAMES,ROWS,REWOUND_ROWS,SENT_BYTES,RECEIVED_BYTES`. The bytes don't include TLS. A worker ends with `segment_total,FRAMES,ROWS,GPU_US,PEAK_DEVICE_BYTES`. The time includes copies to and from the card, and the peak is 0 because it isn't measured. `segment_batches,ROWS:COUNT,...` shows how many rows it joined into one computation, and how often.
 
-A worker computes the same tiles as the cards here. The coordinator names each one before its rows, so the result doesn't depend on when they arrive. States and attention rows of remote layers stay on their worker, and a few bytes tell it to keep or restore them. They never travel. The worker's owner sets three limits in its admission file:
+A worker computes the same tiles as the cards here. The coordinator names each one before its rows, so the result doesn't depend on when they arrive. States and attention rows of remote layers stay on their worker, and a few bytes tell it to keep or restore them. They never travel.
+
+Long prompts run as a pipeline: tiles go out while the replies to earlier ones are still on their way, and cards and workers compute at the same time. A prompt then depends on the slowest link or card, not on the delay. The results equal those of one tile at a time. Standard error shows `remote_pipeline_ms,MS,tiles,N,most_frames_on_the_way,[...]`, with 0 for local cards, and `remote_rows_on_the_way,FIRST,END,most,ROWS,average,ROWS` for each worker. Each new token still makes one round trip per worker.
+
+The worker's owner sets three limits in its admission file:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
