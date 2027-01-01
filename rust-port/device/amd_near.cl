@@ -140,15 +140,17 @@ MN_ENTRY void amd_idx_take(__global uint *a, __global const uint *w, mn_paramete
     uint span = ((held + 255u) / 256u) * 32u;
     uint start = wave * span, end = min(start + span, held);
     uint src = p[9] + row * p[18], dst = p[10] + row * top;
-    __local uint bins[16][256]; // or the keys and positions of the candidates
-    __local uint few[256];
+    // One array serves two steps, which never overlap. More local memory would
+    // let fewer groups run at the same time.
+    __local uint bins[8][256];  // also the positions of the candidates
     __local uint totals[16];
     __local uint chosen[2];
     __local float panel[1024]; // [head][128]
     __local float weight[8];
     __local float parts[64];   // [wave][head] twice, squares of error and value
     __local uint unsure[1024]; // positions near the cutoff
-    __local uint exact[1024];  // and their exact scores as ordered keys
+    __local uint exact[1024];  // and their exact scores as ordered keys,
+                               // before that the counts of one digit
     __local uint count[1];
 
     // How far a score of amd_idx_near can be from the exact one: the rounding
@@ -200,33 +202,36 @@ MN_ENTRY void amd_idx_take(__global uint *a, __global const uint *w, mn_paramete
     // pick: if the cutoff or its slack could lie outside, the full search runs.
     // Measured on an R9700: pays from 32,768 keys. Past 262,144 the sample is
     // too thin for the room in local memory. For tests p[23] forces the full
-    // search (1) or this way at any length (2).
+    // search (1) or this way from 8,192 keys (2).
     bool fast = false;
     uint kept = 0u, limit_ = 0u;
-    if (p[23] == 2u || (p[23] == 0u && held >= 32768u && held <= 262144u)) {
-        uint drawn = min(held, 8192u), step = held / drawn, rest = held % drawn;
-        float middle_ = convert_float(top) * convert_float(drawn) / convert_float(held);
+    if (held >= 8192u && (p[23] == 2u || (p[23] == 0u && held >= 32768u && held <= 262144u))) {
+        float middle_ = convert_float(top) * 8192.0f / convert_float(held);
         uint margin = (uint)(3.5f * sqrt(middle_)) + 2u, at_ = (uint)middle_;
         uint bound[2] = {0xffffffffu, 0u};
-        uint some[32];
+        uint some[32], own = tid * (held / 8192u) + tid * (held % 8192u) / 8192u;
 #pragma unroll
         for (uint i = 0u; i < 32u; ++i) {
-            uint n = i * 256u + tid;
-            some[i] = n < drawn ? amd_idx_key(a[src + min(n, drawn - 1u) * step + min(n, drawn - 1u) * rest / drawn]) : 0u;
+            __global const uint *from = a + (src + i * 256u * (held / 8192u) + i * (held % 8192u) / 32u);
+            some[i] = amd_idx_key(from[own]);
         }
+        // Unrolled, these two loops would keep every shifted copy of the sample:
+        // 196 registers instead of 97, and only half as many groups at once.
+#pragma nounroll
         for (uint side = 0u; side < 2u; ++side) {
             uint rank = side == 0u ? (at_ > margin ? at_ - margin : 0u) : at_ + margin;
-            if (rank == 0u || rank > drawn) continue;
+            if (rank == 0u || rank > 8192u) continue;
             uint value = 0u, mask = 0u;
+#pragma nounroll
             for (uint pass = 0u; pass < 3u; ++pass) {
                 uint shift = 24u - pass * 8u;
-                few[tid] = 0u;
+                exact[tid] = 0u;
                 barrier(CLK_LOCAL_MEM_FENCE);
 #pragma unroll
                 for (uint i = 0u; i < 32u; ++i)
-                    if (i * 256u + tid < drawn && (some[i] & mask) == value) atomic_add(&few[(some[i] >> shift) & 255u], 1u);
+                    if ((some[i] & mask) == value) atomic_add(&exact[(some[i] >> shift) & 255u], 1u);
                 barrier(CLK_LOCAL_MEM_FENCE);
-                value |= amd_idx_digit(few, totals, chosen, rank, tid) << shift;
+                value |= amd_idx_digit(exact, totals, chosen, rank, tid) << shift;
                 rank = chosen[1];
                 mask |= 255u << shift;
                 barrier(CLK_LOCAL_MEM_FENCE);
@@ -238,9 +243,8 @@ MN_ENTRY void amd_idx_take(__global uint *a, __global const uint *w, mn_paramete
         float most = amd_idx_value(bound[0]) + 2.0f * slack, least = amd_idx_value(bound[1]) - 2.0f * slack;
         uint over = 0u;
         for (uint base = start; base < end; base += 32u) {
-            uint col = base + lane, key = a[src + min(col, end - 1u)];
-            float s = as_float(key);
-            key = amd_idx_key(key);
+            uint col = base + lane;
+            float s = as_float(a[src + min(col, end - 1u)]);
             // Scores that are not numbers are kept, as in the full search.
             over += popcount(amd_idx_vote(col < end && s > most, lane));
             uint keep = amd_idx_vote(col < end && !(s > most) && !(s < least), lane);
@@ -248,10 +252,7 @@ MN_ENTRY void amd_idx_take(__global uint *a, __global const uint *w, mn_paramete
                 uint n = 0u;
                 if (lane == 0u) n = atomic_add(&count[0], (uint)popcount(keep));
                 n = (uint)__builtin_amdgcn_readfirstlane((int)n) + popcount(keep & ((1u << lane) - 1u));
-                if ((keep >> lane & 1u) != 0u && n < 2048u) {
-                    bins[n >> 8][n & 255u] = key;
-                    bins[8u + (n >> 8)][n & 255u] = col;
-                }
+                if ((keep >> lane & 1u) != 0u && n < 2048u) bins[n >> 8][n & 255u] = col;
             }
         }
         if (lane == 0u) totals[8u + wave] = over;
@@ -266,14 +267,14 @@ MN_ENTRY void amd_idx_take(__global uint *a, __global const uint *w, mn_paramete
             uint rank = top - past, mask = 0u;
             for (uint pass = 0u; pass < 4u; ++pass) {
                 uint shift = 24u - pass * 8u;
-                few[tid] = 0u;
+                exact[tid] = 0u;
                 barrier(CLK_LOCAL_MEM_FENCE);
                 for (uint i = tid; i < kept; i += 256u) {
-                    uint key = bins[i >> 8][tid];
-                    if ((key & mask) == limit_) atomic_add(&few[(key >> shift) & 255u], 1u);
+                    uint key = amd_idx_key(a[src + bins[i >> 8][tid]]);
+                    if ((key & mask) == limit_) atomic_add(&exact[(key >> shift) & 255u], 1u);
                 }
                 barrier(CLK_LOCAL_MEM_FENCE);
-                limit_ |= amd_idx_digit(few, totals, chosen, rank, tid) << shift;
+                limit_ |= amd_idx_digit(exact, totals, chosen, rank, tid) << shift;
                 rank = chosen[1];
                 mask |= 255u << shift;
                 barrier(CLK_LOCAL_MEM_FENCE);
@@ -378,8 +379,8 @@ MN_ENTRY void amd_idx_take(__global uint *a, __global const uint *w, mn_paramete
             if (lane == 0u) totals[wave] = totals[8u + wave];
             barrier(CLK_LOCAL_MEM_FENCE);
             for (uint i = tid; i < kept; i += 256u) {
-                uint col = bins[8u + (i >> 8)][tid];
-                float s = amd_idx_value(bins[i >> 8][tid]);
+                uint col = bins[i >> 8][tid];
+                float s = as_float(a[src + col]);
                 if (s > high) atomic_add(&totals[col / span], 1u);
                 else if (!(s < low)) {
                     uint n = atomic_add(&count[0], 1u);

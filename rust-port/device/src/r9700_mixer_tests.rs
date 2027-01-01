@@ -596,9 +596,12 @@ fn gfx1201_planted_selection() -> Result<()> {
             let mut scores = Vec::with_capacity((rows * end) as usize);
             for row in 0..rows {
                 let held = pos + row + 1;
-                let drawn = held.min(8192);
-                let mut drawn_at =
-                    (0..drawn).map(|n| n * (held / drawn) + n * (held % drawn) / drawn);
+                // Where amd_idx_take draws its sample, in rising order.
+                let (step, rest) = (held / 8192, held % 8192);
+                let mut drawn_at = (0..if step == 0 { 0 } else { 8192 }).map(|n| {
+                    let (i, own) = (n / 256, n % 256);
+                    n * step + i * rest / 32 + own * rest / 8192
+                });
                 let mut coming = drawn_at.next();
                 // The sample puts both bounds at one value. The cutoff then
                 // lies outside, but by less than the slack the bounds allow.
