@@ -20,6 +20,8 @@ pub(crate) const JOINED: u16 = 1024;
 pub(crate) const AHEAD: u16 = 2048;
 // Read the recurrent vectors eight rows ahead into shared memory. Same bits, opt-in until qualified.
 pub(crate) const SCAN: u16 = 4096;
+// Pack activated MXFP4 expert outputs directly into down-projection inputs.
+pub(crate) const PACK: u16 = 8192;
 const ALL: u16 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
 #[cfg(any(feature = "hip", test))]
@@ -39,6 +41,7 @@ fn items(value: &str) -> Option<u16> {
             "joined" => JOINED,
             "ahead" => AHEAD,
             "scan" => SCAN,
+            "pack" => PACK,
             _ => return None,
         };
         (flags & bit == 0).then_some(flags | bit)
@@ -53,19 +56,32 @@ fn parse(value: &str) -> Option<u16> {
         // Everything qualified plus any of the opt-in items.
         _ if value.starts_with("all,") => {
             let extra = items(&value[4..])?;
-            (extra & !(SHORT | JOINED | AHEAD | SCAN) == 0).then_some(ALL | extra)
+            (extra & !(SHORT | JOINED | AHEAD | SCAN | PACK) == 0).then_some(ALL | extra)
         }
         _ => items(value)
             .filter(|bits| bits & REUSE == 0 || bits & (DENSE | VOCAB) != 0)
             .filter(|bits| bits & SHORT == 0 || bits & VOCAB != 0)
             .filter(|bits| bits & JOINED == 0 || bits & DENSE != 0)
             .filter(|bits| bits & AHEAD == 0 || bits & (DENSE | EXPERTS) != 0)
+            .filter(|bits| bits & PACK == 0 || bits & EXPERTS != 0)
             .filter(|bits| bits & SCAN == 0 || bits & RECURRENT != 0),
     }
 }
 
 #[cfg(feature = "hip")]
 static PROFILE: std::sync::OnceLock<Result<u16, String>> = std::sync::OnceLock::new();
+
+// Price the same optional buffers during admission and allocation, even
+// when a dry-run layout is constructed before the first device opens.
+pub(crate) fn pack_requested() -> Result<bool, String> {
+    #[cfg(feature = "hip")]
+    {
+        initialize()?;
+        Ok(matches!(PROFILE.get(),Some(Ok(flags)) if flags & PACK != 0))
+    }
+    #[cfg(not(feature = "hip"))]
+    Ok(false)
+}
 
 #[cfg(feature = "hip")]
 pub(super) fn initialize() -> Result<(), String> {
@@ -125,7 +141,12 @@ mod tests {
         for invalid in ["scan", "dense,scan", "all,", "all,all", "all,ahead,ahead"] {
             assert_eq!(parse(invalid), None);
         }
-        assert_eq!(ALL & (SHORT | JOINED | AHEAD | SCAN), 0);
+        assert_eq!(parse("all,pack"), Some(ALL | PACK));
+        assert_eq!(parse("experts,pack"), Some(EXPERTS | PACK));
+        assert_eq!(parse("all,pack,pack"), None);
+        assert_eq!(parse("pack"), None);
+        assert_eq!(parse("dense,pack"), None);
+        assert_eq!(ALL & (SHORT | JOINED | AHEAD | SCAN | PACK), 0);
         for invalid in [
             "",
             "all,index",

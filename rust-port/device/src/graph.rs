@@ -3,7 +3,7 @@ use super::*;
 use crate::driver::r9700;
 
 #[path = "../../fusion_bounds.rs"]
-mod bounds;
+pub(super) mod bounds;
 
 // Keep the ordinary launches available for A/B testing and for paths
 // whose ISA, reduction profile or scratch ownership differs.
@@ -54,6 +54,8 @@ struct ProjectionInput {
     base: u32,
     rows: u32,
     packed: Option<(u32, u32)>,
+    // Private expert input and output packs never alias mixer scratch.
+    expert_pack: Option<(u32, u32, u32)>,
 }
 
 impl ProjectionInput {
@@ -62,6 +64,7 @@ impl ProjectionInput {
             base,
             rows,
             packed: None,
+            expert_pack: None,
         }
     }
 
@@ -139,9 +142,12 @@ impl Engine {
         self.launch(name, g, 256, self.dummy, p)
     }
     pub(super) fn group(&mut self, rows: u32) -> Result<()> {
+        self.group_ids(rows, self.s.ids)
+    }
+    fn group_ids(&mut self, rows: u32, ids: u32) -> Result<()> {
         if self.matrix {
             let mut p = [0; 19];
-            p[9] = self.s.ids;
+            p[9] = ids;
             p[13] = rows * 10;
             p[14] = self.s.groups;
             if rows <= 16 {
@@ -152,7 +158,12 @@ impl Engine {
                 p[16] = p[14] + records;
                 p[17] = p[16] + hist;
                 p[18] = records / 10;
-                self.op("group_histogram", hist / 256, &p)?;
+                let groups = if self.gpu.gfx1201(r9700::PACK) {
+                    bounds::expert_grid(hist / 256, 256)
+                } else {
+                    hist / 256
+                };
+                self.op("group_histogram", groups, &p)?;
                 self.op("group_prefix", 1, &p)?;
                 self.op("group_scatter", p[13].div_ceil(256), &p)?;
             }
@@ -201,6 +212,7 @@ impl Engine {
             base: 0,
             rows,
             packed: Some((rows, m.k)),
+            expert_pack: None,
         };
         self.project_input(m, &mut src, output, m.n, mode, act)
     }
@@ -234,6 +246,25 @@ impl Engine {
         let coded = matches!(m.kind, 8 | 39);
         let jobs = if mode == 0 { rows } else { rows * 10 };
         let input_rows = if mode == 2 { jobs } else { rows };
+        let (codes, scales) = match src.expert_pack {
+            Some((codes, scales, _))
+                if mode == 1
+                    && activate
+                    && ld == m.n
+                    && m.amd_packed
+                    && m.kind == 39
+                    && self.matrix
+                    && !self.ggml =>
+            {
+                (codes, scales)
+            }
+            Some(_) if mode == 2 && !activate && src.packed == Some((jobs, m.k)) => {
+                let arena = s.expert.ok_or("missing expert arena")?;
+                (arena.codes, arena.scales)
+            }
+            Some(_) => return Err("invalid fused expert projection".into()),
+            None => (s.codes, s.scales),
+        };
         let wide_expert = self.ggml && m.kind == 39 && jobs > 80;
         let mx120 = wide_expert && mode == 1 && m.k == 768;
         if mx120 && self.gpu.architecture().as_deref() != Some("sm_120") {
@@ -254,8 +285,12 @@ impl Engine {
                 } else {
                     "pack_codes"
                 },
-                blocks.div_ceil(8),
-                &[input, s.codes, s.scales, blocks, u32::from(mmq)],
+                if src.expert_pack.is_some() {
+                    bounds::expert_grid(blocks.div_ceil(8), 256)
+                } else {
+                    blocks.div_ceil(8)
+                },
+                &[input, codes, scales, blocks, u32::from(mmq)],
             )?;
         }
         let (name, g) = if self.ggml && (coded || m.kind == 0) {
@@ -269,8 +304,8 @@ impl Engine {
             let mut p = [
                 input,
                 output,
-                s.codes,
-                s.scales,
+                codes,
+                scales,
                 m.k,
                 m.n,
                 ld,
@@ -411,6 +446,19 @@ impl Engine {
                         crate::matrix_bounds::matrix_grid(m.n, jobs, mode, columns, threads)
                     }
                     .ok_or("invalid WMMA dispatch")?;
+                    if let Some((_, _, output_blocks)) = src.expert_pack.filter(|_| mode == 1) {
+                        if (columns, threads) != (64, 128) {
+                            return Err("expert packing needs four wave32 groups".into());
+                        }
+                        let mut params = [0; 23];
+                        params[..20].copy_from_slice(&wide);
+                        let arena = s.expert.ok_or("missing expert output pack")?;
+                        params[20..].copy_from_slice(&[arena.codes, arena.scales, output_blocks]);
+                        self.launch("amd_expert_pack", grid, threads, bank.buffer, &params)?;
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| eprintln!("rust_gfx1201_kernel,amd_expert_pack"));
+                        continue;
+                    }
                     let ahead = m.kind == 39
                         && m.amd_packed
                         && mode != 0
@@ -827,27 +875,109 @@ impl Engine {
         }
         Ok(())
     }
-    pub(super) fn experts(&mut self, up: &Matrix, down: &Matrix, rows: u32) -> Result<()> {
-        let s = self.s;
-        if let Some(blocks) = bounds::packed_blocks(rows, up.k).filter(|_| {
+    pub(super) fn group_pack_blocks(&self, up: &Matrix, rows: u32) -> Option<u32> {
+        bounds::packed_blocks(rows, up.k).filter(|_| {
             self.fusion.for_rows(rows) == Fusion::All
                 && !self.ggml
                 && self.matrix
                 && rows <= 16
                 && matches!(up.kind, 8 | 39)
-        }) {
+        })
+    }
+
+    pub(super) fn expert_pack_layout(
+        &self,
+        up: &Matrix,
+        down: &Matrix,
+        rows: u32,
+    ) -> Option<(u32, u32, u32)> {
+        if !self.gpu.gfx1201(r9700::PACK)
+            || !self.matrix
+            || self.ggml
+            || !up.amd_packed
+            || !down.amd_packed
+            || up.kind != 39
+            || down.kind != 39
+            || up.n != down.k
+            || up.k != down.n
+            || up.banks.is_empty()
+            || down.banks.is_empty()
+        {
+            return None;
+        }
+        let (scale_offset, output_blocks) = bounds::expert_pack(rows, up.k, up.n)?;
+        let a = self.s.expert?;
+        if rows > a.rows || up.k != a.latent {
+            return None;
+        }
+        let base = a.input;
+        Some((base, base.checked_add(scale_offset)?, output_blocks))
+    }
+
+    pub(super) fn experts(&mut self, up: &Matrix, down: &Matrix, rows: u32) -> Result<()> {
+        self.experts_with_ids(up, down, rows, self.s.ids)
+    }
+    pub(super) fn experts_with_ids(
+        &mut self,
+        up: &Matrix,
+        down: &Matrix,
+        rows: u32,
+        ids: u32,
+    ) -> Result<()> {
+        let s = self.s;
+        let mut input = ProjectionInput::new(s.latent, rows);
+        input.expert_pack = self.expert_pack_layout(up, down, rows);
+        if let Some(blocks) = self.group_pack_blocks(up, rows) {
+            let (codes, scales, _) = input.expert_pack.unwrap_or((s.codes, s.scales, 0));
             let mut p = [0; 15];
-            p[..4].copy_from_slice(&[s.latent, s.codes, s.scales, blocks]);
-            p[9] = s.ids;
+            p[..4].copy_from_slice(&[s.latent, codes, scales, blocks]);
+            p[9] = ids;
             p[13] = rows * 10;
             p[14] = s.groups;
             self.op("group_pack", blocks / 8 + 1, &p)?;
-            self.project_packed(up, rows, s.hidden, 1, true)?;
+            input.packed = Some((rows, up.k));
         } else {
-            self.group(rows)?;
-            self.project(up, s.latent, s.hidden, up.n, rows, 1, true)?;
+            self.group_ids(rows, ids)?;
         }
-        self.project(down, s.hidden, s.products, down.n, rows, 2, false)
+        self.project_input(up, &mut input, s.hidden, up.n, 1, true)?;
+        let mut hidden = ProjectionInput::new(s.hidden, rows);
+        if input.expert_pack.is_some() {
+            // All up banks have issued on this queue. Each selected job
+            // owns a complete row of down codes and scales.
+            hidden.packed = Some((rows * 10, down.k));
+            hidden.expert_pack = input.expert_pack;
+        }
+        self.project_input(down, &mut hidden, s.products, down.n, 2, false)
+    }
+    // Channel-sharded layout only. Both cards own every expert and see
+    // the unmodified global IDs. Whole-expert subsets must finish their
+    // exchange before reduction. Do not normalize before adding the halves.
+    #[allow(dead_code)]
+    pub(super) fn experts_sum(&mut self, up: &Matrix, down: &Matrix, rows: u32) -> Result<u32> {
+        if self.expert_pack_layout(up, down, rows).is_none()
+            || [up, down].iter().any(|m| {
+                let mut next = 0;
+                for b in &m.banks {
+                    if b.first != next || b.end <= b.first {
+                        return true;
+                    }
+                    next = b.end;
+                }
+                next != 512
+            })
+        {
+            return Err("ordered expert sum needs complete packed expert banks".into());
+        }
+        self.experts(up, down, rows)?;
+        let s = self.s;
+        self.launch(
+            "expert_sum",
+            bounds::expert_grid(rows, 128),
+            128,
+            self.dummy,
+            &[s.products, s.probs, s.combined, up.k, rows],
+        )?;
+        Ok(s.combined)
     }
     pub(super) fn route_experts(&mut self, l: &Layer, d: &Config, rows: u32) -> Result<()> {
         let s = self.s;
@@ -1138,6 +1268,7 @@ mod tests {
                     base: 0,
                     rows,
                     packed: Some((rows, k)),
+                    expert_pack: None,
                 };
                 assert!(!x.needs_pack(rows, k));
                 assert!(x.needs_pack(rows, k | (1 << 31)));

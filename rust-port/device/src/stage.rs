@@ -154,7 +154,18 @@ pub struct Helper {
 }
 
 #[derive(Clone, Copy)]
+struct ExpertArena {
+    rows: u32,
+    latent: u32,
+    input: u32,
+    codes: u32,
+    scales: u32,
+    mapped_ids: u32,
+}
+
+#[derive(Clone, Copy)]
 struct Scratch {
+    expert: Option<ExpertArena>,
     residual: u32,
     x: u32,
     f: u32,
@@ -316,6 +327,21 @@ fn layout_except(
         // Preserve zero-initialized inactive expert slots. The CUDA repacker
         // borrows the prefix ending before partials during initialization.
         products: alloc(j * l)?,
+        // Only the opt-in packed path reserves private input/output codes.
+        // These follow the products, outside both the mixer's scratch and
+        // the prefix borrowed for one-time weight transformation.
+        expert: if crate::driver::r9700::pack_requested()? {
+            Some(ExpertArena {
+                rows: r,
+                latent: l,
+                input: alloc(r * (l / 32) * 9)?,
+                codes: alloc(j * a / 4)?,
+                scales: alloc(j * a / 32)?,
+                mapped_ids: alloc(j)?,
+            })
+        } else {
+            None
+        },
         capacity,
         slots,
         columns,
@@ -1375,6 +1401,48 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn packed_expert_workspace_is_isolated() -> moenet_reference::Result<()> {
+        for family in [Family::Nano, Family::Flash] {
+            let d = family.config();
+            for r in [1u32, 4, 16, 17, 128, 256, 512, 1024, 4096] {
+                let plan = layout(
+                    0..0,
+                    family,
+                    Limits {
+                        capacity: 4096,
+                        max_rows: r as usize,
+                        max_rollback: 7,
+                        max_bytes: u64::MAX,
+                    },
+                )?;
+                let s = plan.s;
+                assert_eq!(s.expert.is_some(), crate::driver::r9700::pack_requested()?);
+                if let Some(a) = s.expert {
+                    let latent = d.latent as u32;
+                    let hidden = d.expert_width as u32;
+                    assert_eq!((a.rows, a.latent), (r, latent));
+                    assert!(s.partials + s.partial_words <= s.products);
+                    assert!(s.products + r * 10 * latent <= a.input);
+                    assert!(a.input + r * (latent / 32) * 9 <= a.codes);
+                    assert!(a.codes + r * 10 * hidden / 4 <= a.scales);
+                    assert!(a.scales + r * 10 * hidden / 32 <= a.mapped_ids);
+                    assert!(a.mapped_ids + r * 10 <= plan.words);
+                    for h in [hidden, hidden / 2] {
+                        let (offset, blocks) =
+                            super::graph::bounds::expert_pack(r, latent, h).unwrap();
+                        assert!(a.input + offset + r * (latent / 32) <= a.codes);
+                        assert!(
+                            a.codes + 8 * blocks <= a.scales && a.scales + blocks <= a.mapped_ids
+                        );
+                        // At least one full MXFP4 panel fits even for one token.
+                        assert!((a.mapped_ids - a.codes) * 4 >= (h / 32) * 272);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn upload_prefix_never_covers_inactive_products_or_state() {
         for family in [Family::Nano, Family::Flash] {

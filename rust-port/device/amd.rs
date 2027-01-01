@@ -119,7 +119,7 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
     let symbols = if !arch.has_matrix() {
         "--disassemble-symbols=quant_project"
     } else if target == "gfx1201" {
-        "--disassemble-symbols=quant_project,matrix_project,amd_dense,amd_dense_joined,amd_vocab_short,amd_dense_ahead,amd_joined_ahead,amd_expert_ahead"
+        "--disassemble-symbols=quant_project,matrix_project,amd_dense,amd_dense_joined,amd_vocab_short,amd_dense_ahead,amd_joined_ahead,amd_expert_ahead,amd_expert_pack"
     } else {
         "--disassemble-symbols=quant_project,matrix_project"
     };
@@ -157,6 +157,14 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
         Isa::Wmma3 | Isa::Wmma4 => ("v_wmma_i32_16x16x16_iu8", 2),
     };
     if target == "gfx1201" {
+        let mut pack = body("amd_expert_pack")
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| l.starts_with(opcode));
+        assert!(
+            pack.clone().count() >= minimum && pack.all(signed),
+            "missing signed WMMA pair in amd_expert_pack"
+        );
         for name in [
             "amd_dense",
             "amd_dense_joined",
