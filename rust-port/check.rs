@@ -632,6 +632,9 @@ fn check_cuda_bundle() {
     use cuda_matrix_bounds::{bundle, router_writer};
     let gpu = include_str!("device/bundle.rs").split_whitespace().collect::<String>();
     assert!(gpu.contains("piece!(8);piece!(12);piece!(16);piece!(20);piece!(24);piece!(28);"));
+    assert!(gpu.contains("letrow=batch*16+part*2;"));
+    assert!(gpu.contains("write(out,lower);write(out+8*stride,upper);"));
+    assert!(gpu.contains("letc=c+8*blocks*8;lets=s+8*blocks;"));
     let mut cells = 0;
     for (h,a) in [(24,4096),(40,8192)] {
         let recurrent = [h*128,h*384,h*192,h*64,h,h*3];
@@ -648,11 +651,18 @@ fn check_cuda_bundle() {
             }
             assert_eq!(bundle(ns,rank),None);
             assert_eq!(bundle(ns,u32::MAX),None);
-            for rows in (1..=16u32).chain([17,127,128,129,2048,4095,4096]) {
+            for rows in (1..=16u32).chain([17,32,127,128,129,256,512,1024,2048,4095,4096]) {
                 let grid = ns.iter().map(|&n|matrix_bounds::matrix_grid(n,rows,0,64,128).unwrap())
                     .sum::<u32>();
                 assert_eq!(grid,rank*rows.div_ceil(8));
-                if rows>16 {
+                let k=if h==24 {3072} else {5632};
+                let paired=vocab_bounds::mixer16(rows,k,grid);
+                assert_eq!(paired,(rows%16==0).then_some(rank*(rows/16)));
+                if let Some(groups)=paired {
+                    assert_eq!((groups-1)/rank,(rows-1)/16);
+                    assert_eq!((groups-1)%rank,(grid-1)%rank);
+                }
+                if rows>32 {
                     // Check first and last groups at prompt scale without
                     // allocating an entire output matrix for each case.
                     assert_eq!(bundle(ns,(grid-1)%rank),Some((ns.len()-1,(ns[ns.len()-1]-1)/64)));
@@ -672,6 +682,17 @@ fn check_cuda_bundle() {
                         let col=start+tid%32/4;
                         assert!(col<n);
                         let row=block/rank*8+tid%4*2;
+                        if let Some(groups)=paired {
+                            // Invert the paired grid for each original CTA.
+                            // Verify the descriptor, tile and writer row before
+                            // the ordinary output stride and uniqueness checks.
+                            let half=block/rank%2;
+                            let group=block/rank/2*rank+block%rank;
+                            assert!(group<groups);
+                            assert_eq!(bundle(ns,group%rank),Some((i,tile)));
+                            assert_eq!(row,group/rank*16+tid%4*2+half*8);
+                            assert!(row+1<rows);
+                        }
                         for r in [row,row+1].into_iter().filter(|&r|r<rows) {
                             for c in [col,col+8].into_iter().filter(|&c|c<n) {
                                 let index=(base+r*stride+c) as usize;

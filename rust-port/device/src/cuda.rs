@@ -183,6 +183,7 @@ pub struct Device {
     uploads: pinned::Uploads,
     multiprocessors: i32,
     tuning: Option<Box<Occupancy>>,
+    mixer16: bool,
     peer: Box<peer::Endpoint>,
 }
 
@@ -252,6 +253,12 @@ fn load_image(api: &Driver, arch: (i32, i32), direct: &[u8], grouped: &[u8]) -> 
 impl Device {
     pub fn open(ordinal: usize, direct: &[u8], grouped: &[u8]) -> Result<Self> {
         let ordinal = i32::try_from(ordinal).map_err(|_| "invalid CUDA ordinal")?;
+        let mixer16 = match std::env::var_os("MOENET_CUDA_MIXER16") {
+            None => false,
+            Some(v) if v == "0" => false,
+            Some(v) if v == "1" => true,
+            _ => return Err("MOENET_CUDA_MIXER16 must be 0 or 1".into()),
+        };
 
         let api = Driver::get()?;
         let (library, clear) = zero_api()?;
@@ -302,6 +309,7 @@ impl Device {
             uploads: pinned::Uploads::New,
             multiprocessors: sms,
             tuning: None,
+            mixer16: mixer16 && major >= 8,
             peer: Box::new(peer::Endpoint::new(gpu)),
         })
     }
@@ -465,13 +473,17 @@ impl Device {
             p[base + 2] = buffer.ptr as u32;
             p[base + 3] = (buffer.ptr >> 32) as u32;
         }
-        self.launch(
-            "matrix_bundle",
-            [groups, 1, 1],
-            128,
-            &[arena, buffers[0]],
-            &p,
-        )
+        // The graph has already checked every Q8_0 descriptor and computed
+        // an independent eight-row grid per piece. Odd tails keep that grid.
+        let paired = self
+            .mixer16
+            .then(|| vocab_bounds::mixer16(p[5], p[4], groups))
+            .flatten();
+        let (name, grid) = match paired {
+            Some(n) => ("matrix_bundle16", n),
+            None => ("matrix_bundle", groups),
+        };
+        self.launch(name, [grid, 1, 1], 128, &[arena, buffers[0]], &p)
     }
 
     pub fn launch(
@@ -518,6 +530,13 @@ impl Device {
                         packed[4] / 32,
                         groups[0]
                     );
+                } else if name == "matrix_bundle16" {
+                    eprintln!(
+                        "cuda_mixer16,rows,{},blocks,{},groups,{},threads,{threads}",
+                        packed[5],
+                        packed[4] / 32,
+                        groups[0]
+                    );
                 }
                 k
             };
@@ -541,7 +560,11 @@ impl Device {
                     1,
                     if matches!(
                         name,
-                        "matrix_project" | "matrix_pack" | "matrix_bundle" | "matrix_vocab16"
+                        "matrix_project"
+                            | "matrix_pack"
+                            | "matrix_bundle"
+                            | "matrix_bundle16"
+                            | "matrix_vocab16"
                     ) {
                         0
                     } else {
