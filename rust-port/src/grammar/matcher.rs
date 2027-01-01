@@ -137,10 +137,7 @@ impl Matcher {
         self.set(fresh.into())
     }
     fn spend(&mut self, n: u64) -> Result<(), Error> {
-        self.left = self
-            .left
-            .checked_sub(n)
-            .ok_or(Error::Limit("the grammar needs too much work"))?;
+        self.left = self.left.checked_sub(n).ok_or(Error::Limit(super::WORK))?;
         Ok(())
     }
 
@@ -157,7 +154,7 @@ impl Matcher {
                 continue;
             }
             if done.len() > 64 * MAX_LIVE {
-                return Err(Error::Limit("the grammar has too many parallel states"));
+                return Err(Error::Limit(super::AMBIGUOUS));
             }
             match &program.nodes[node as usize] {
                 Node::Accept | Node::Bytes(_) | Node::Token { .. } => live.push((node, frame)),
@@ -281,7 +278,7 @@ impl Matcher {
         live.sort_unstable();
         live.dedup();
         if live.len() > MAX_LIVE {
-            return Err(Error::Limit("the grammar has too many parallel states"));
+            return Err(Error::Limit(super::AMBIGUOUS));
         }
         Ok(self.set(live.into()))
     }

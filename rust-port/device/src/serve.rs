@@ -265,12 +265,12 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         rows: loaded.rows(),
         limited_by: matches!(a.stop, Stop::Cap).then_some(ask.limit),
     };
-    let (finish, event) = match a.stop {
+    let (finish, event) = match &a.stop {
         Stop::Eog if live.reply.calls() > 0 => ("tool_calls", None),
         Stop::Eog | Stop::Sink => ("stop", None),
         Stop::Cap => ("length", None),
         Stop::Cancelled => ("cancelled", Some("the answer was cancelled")),
-        Stop::Rule(_) => ("rule", Some("the answer could not follow its rule")),
+        Stop::Rule(e) => ("rule", Some(broken(e))),
     };
     eprintln!(
         "answer,{},{},{},{},{},{finish},{},{}",
@@ -294,6 +294,14 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         None => Event::Done { finish, usage },
     });
     Ok(())
+}
+
+/// Why an answer could not follow its rule. Only texts that are known to quote
+/// nothing go to the client.
+fn broken(error: &str) -> &'static str {
+    let known = moenet_reference::grammar::ENDED;
+    let known = known.into_iter().find(|&e| error.contains(e));
+    known.unwrap_or("the answer could not follow its rule")
 }
 
 /// Counts an open connection until its thread ends.
@@ -812,6 +820,14 @@ mod tests {
 
     // Exercise the real non-streaming writer with synthetic events. Neither
     // elapsed time nor the number of events says how fast a card would run.
+    #[test]
+    fn a_broken_rule_names_its_reason_and_quotes_nothing() {
+        for reason in moenet_reference::grammar::ENDED {
+            assert_eq!(broken(&format!("grammar: {reason}")), reason);
+        }
+        let other = broken("no token fits after secret");
+        assert_eq!(other, "the answer could not follow its rule");
+    }
     #[test]
     fn a_long_reply_keeps_the_last_byte_and_its_usage() {
         let listener = Listener::open("127.0.0.1:0").unwrap();
