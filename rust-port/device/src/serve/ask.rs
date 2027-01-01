@@ -49,6 +49,7 @@ struct StreamOptions {
 struct Body {
     #[serde(default)]
     model: Option<String>,
+    moenet_session: Option<String>,
     messages: Option<Vec<Message>>,
     prompt: Option<Prompt>,
     reasoning_effort: Option<String>,
@@ -201,10 +202,11 @@ pub(super) fn parse(
     chat: bool,
     tok: &Arc<Tokenizer>,
     model: &str,
+    session: &str,
     limits: &Limits,
     random: u64,
 ) -> Checked<Ask> {
-    let mut b = fields(body, model)?;
+    let mut b = fields(body, model, session)?;
     let tools = tools(&b, tok)?;
     if tools.is_some() && !chat {
         return refuse(400, "tools need messages");
@@ -306,7 +308,7 @@ fn too_deep(body: &[u8]) -> bool {
     false
 }
 
-fn fields(body: &[u8], model: &str) -> Checked<Body> {
+fn fields(body: &[u8], model: &str, session: &str) -> Checked<Body> {
     if too_deep(body) {
         return refuse(400, "too many lists or objects inside each other");
     }
@@ -326,6 +328,9 @@ fn fields(body: &[u8], model: &str) -> Checked<Body> {
     }
     if b.model.as_deref().is_some_and(|m| m != model) {
         return refuse(404, "this service has another model, see /v1/models");
+    }
+    if b.moenet_session.as_deref().is_some_and(|s| s != session) {
+        return refuse(400, "the service session changed, see /v1/models");
     }
     Ok(b)
 }
@@ -351,7 +356,7 @@ mod tests {
     use serde_json::json;
 
     fn body(v: Value) -> Checked<Body> {
-        fields(v.to_string().as_bytes(), "nano")
+        fields(v.to_string().as_bytes(), "nano", "current")
     }
     fn sampled(v: Value) -> Checked<Value> {
         Ok(json!(sample(&body(v)?, 7)?))
@@ -432,7 +437,7 @@ mod tests {
             assert!(!e.1.contains("secret"), "{}", e.1);
         }
         assert_eq!(body(json!({"model":"other"})).err().unwrap().0, 404);
-        assert_eq!(fields(b"[1", "nano").err().unwrap().0, 400);
+        assert_eq!(fields(b"[1", "nano", "current").err().unwrap().0, 400);
     }
 
     #[test]
@@ -456,8 +461,44 @@ mod tests {
     }
 
     #[test]
+    fn the_session_pin_catches_a_restart_before_admission() {
+        assert!(body(json!({"moenet_session":"current"})).is_ok());
+        let stale = body(json!({"moenet_session":"old-session"})).err().unwrap();
+        assert_eq!(stale.0, 400);
+        assert!(!stale.1.contains("old-session"));
+    }
+
+    #[test]
+    fn long_prompts_and_long_answers_reserve_the_whole_window() {
+        let mut l = Limits {
+            capacity: 1_048_576,
+            output: 256_000,
+        };
+        let admit = |l: &Limits, prompt, cap| {
+            let b = body(json!({"max_tokens":cap})).unwrap();
+            room(&b, prompt, l).ok()
+        };
+        for (prompt, cap) in [
+            (990_932, 2_048),
+            (247_904, 256_000),
+            (792_576, 256_000),
+            (1_048_575, 1),
+        ] {
+            assert_eq!(admit(&l, prompt, cap), Some(cap));
+        }
+        assert_eq!(admit(&l, 792_577, 256_000), None);
+        assert_eq!(admit(&l, 1, 256_001), None);
+        l.output = 4_096;
+        assert_eq!(admit(&l, 100, 4097), None);
+    }
+
+    #[test]
     fn deep_nesting_is_refused_before_it_is_parsed() {
-        let refused = |text: String| fields(text.as_bytes(), "nano").err().map(|e| e.0);
+        let refused = |text: String| {
+            fields(text.as_bytes(), "nano", "current")
+                .err()
+                .map(|e| e.0)
+        };
         let nested = |n: usize, open: &str, close: &str| {
             // `user` is a field that the service ignores, whatever it holds.
             let (open, close) = (open.repeat(n), close.repeat(n));

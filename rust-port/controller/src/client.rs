@@ -460,6 +460,7 @@ async fn session(
                         continue;
                     }
                 };
+                let _awake = platform::awake();
                 let engine = meanwhile(&mut out, prepare(w, &digest, assignment.as_deref())).await?;
                 put(&mut out, &Opened { open: engine.is_ok(), reason: engine.as_ref().err().copied() }).await?;
                 let (engine, asked) = match engine {

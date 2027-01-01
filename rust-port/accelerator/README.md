@@ -40,7 +40,25 @@ A device owns its buffers and queue. Only trusted worker programs, valid offsets
 
 The AMD compiler can introduce hidden OpenCL parameters if an entry uses `get_local_size`. The host supplies the width in the snapshot so the [build helper](../device/amd.rs) can require a 144-byte argument segment and the correct wave size on every entry. The current AMD workgroup limit is 256 threads.
 
-HIP and Intel OpenCL pass the 128-byte record by value at launch. Both skip the clear of a newly reserved weight bank. Its handle becomes readable only after a successful contiguous upload. Metal uses [setBytes](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setbytes(_:length:index:)) and serial dispatches. Reads and writes complete earlier work. Call `finish` before consuming results or closing a queue. A native error invalidates the queue.
+HIP and Intel OpenCL pass the 128-byte record by value at launch. Both skip the clear of a newly reserved weight bank. Its handle becomes readable only after a successful contiguous upload. Metal uses [setBytes](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setbytes(_:length:index:)) and sends a command buffer after 64 launches, at `flush` and at a mark. Launches run in order, except a pair from `launch_beside`. Reads and writes complete earlier work. Call `finish` before consuming results or closing a queue. A native error invalidates the queue.
+
+## Apple GPUs
+
+The GPU shares its memory with macOS. `free_bytes` is the smaller of Metal's recommended limit less what the process has allocated, and what macOS can free at once less a reserve of 1/16 of the memory, at least 4 GiB. 2 GiB of that reserve are the ones that every caller leaves free. The device name for plans is `metal:0`.
+
+macOS lowers the GPU's clock in every short pause. Between batches the driver keeps one small kernel running for up to 0.9 seconds, except on battery, in Low Power Mode and when the Mac is hot. `MOENET_GPU_KEEP_AWAKE=0` turns this off, `1` allows it on battery too. It uses a few more watts.
+
+A failed command buffer ends the session with Metal's reason. The driver first waits for the buffers that it already sent, also when it is closed. macOS itself ends commands that run too long.
+
+The rules for batches, marks, memory and pauses are in `src/apple_*.rs`, and their tests run on every system. The kernels have not run on a Mac yet. With `--features driver-tests`, the driver's own tests also accept older and virtual Apple GPUs, such as GitHub's.
+
+`tests/apple_driver.rs` compares random mixes of launches, pairs, marks and transfers with a model of memory. On Linux it runs with the emulated Metal in [tests/apple](../tests/apple), and `tests/apple/driver.sh` repeats it with every setting. On a Mac, run in this folder:
+
+- `cargo test --release --test apple_driver`: the same comparison on the real GPU. It includes two queues that share a buffer, and transfers next to memory that the GPU writes.
+- `cargo test --release --test apple_driver -- --ignored --nocapture measure_pairs`: whether `launch_beside` saves time.
+- `cargo test --release --test apple_driver -- --ignored --nocapture measure_calls`: the cost of `free_bytes`, and of small and large command buffers.
+- `cargo test --release --test apple_driver -- --ignored --nocapture measure_pauses`, once as it is and once with `MOENET_GPU_KEEP_AWAKE=0`: what the small kernel saves after a pause. Run `sudo powermetrics --samplers gpu_power` beside it for the power.
+- `cargo test --release --test apple_driver -- --ignored --nocapture runs_too_long`: whether macOS ends a launch that runs for minutes. The screen may stand still.
 
 ## Direct peer copies
 

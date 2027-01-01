@@ -158,17 +158,54 @@ fn free() -> Option<u64> {
     };
     Some(group().map_or(free, |g| g.min(free)))
 }
-/// The limit for waiting chats: as set, or a quarter of the free memory, at
-/// most `gib`.
-pub(crate) fn budget(mib: Option<usize>, gib: usize) -> Result<usize> {
-    let (mib, how) = match (mib, free()) {
-        (Some(mib), _) => (mib, "set"),
+/// On a Mac, the GPU's buffers, the chats and the system share one memory. What
+/// is left of it now, without the system's reserve. None: the cards have their
+/// own memory.
+#[cfg(all(any(target_os = "macos", apple_emulated), feature = "metal"))]
+fn shared() -> Option<u64> {
+    let room = || {
+        let free = moenet_accelerator::system_available()?;
+        Some(free.saturating_sub(moenet_accelerator::system_reserve()?))
+    };
+    // Without a reading nothing may be promised.
+    Some(room().unwrap_or(0))
+}
+#[cfg(not(all(any(target_os = "macos", apple_emulated), feature = "metal")))]
+fn shared() -> Option<u64> {
+    None
+}
+
+/// The limit for waiting chats in MiB: as set, or a quarter of the free
+/// memory, at most `gib`. Neither may take more than is left of a shared one.
+fn mib(
+    set: Option<usize>,
+    gib: usize,
+    shared: Option<u64>,
+    free: impl FnOnce() -> Option<u64>,
+) -> (usize, &'static str) {
+    let most = shared.map_or(usize::MAX, |n| (n >> 20) as usize);
+    match (set, shared.or_else(free)) {
+        (Some(set), _) if set > most => (most, "set higher, but no more memory is left"),
+        (Some(set), _) => (set, "set"),
         (None, Some(free)) => (((free >> 22) as usize).min(gib << 10), "automatic"),
         (None, None) => (0, "off, set chats_mib to use them"),
-    };
+    }
+}
+pub(crate) fn budget(set: Option<usize>, gib: usize) -> Result<usize> {
+    let (mib, how) = mib(set, gib, shared(), free);
     eprintln!("chats_mib,{mib},{how}");
     mib.checked_mul(1 << 20)
         .ok_or("memory limit overflow".into())
+}
+/// A limit from before the layers were loaded, which took their part since.
+fn after_loading(limit: usize, shared: Option<u64>) -> usize {
+    match shared {
+        Some(left) if left < limit as u64 => {
+            eprintln!("chats_mib,{},less than before loading", left >> 20);
+            left as usize
+        }
+        _ => limit,
+    }
 }
 
 /// The waiting chats, each in a fixed place, and their limit.
@@ -181,7 +218,7 @@ impl Chats {
     pub(super) fn new(limit: usize) -> Self {
         Self {
             places: std::iter::repeat_with(|| None).take(CHATS).collect(),
-            limit,
+            limit: after_loading(limit, shared()),
             clock: 0,
         }
     }
@@ -328,6 +365,32 @@ mod tests {
     use super::super::line::Point;
     use super::*;
     use crate::stage::remote_wire::control::{Control, Guard, Offer};
+
+    #[test]
+    fn chats_take_only_what_a_shared_memory_has_left() {
+        let gib = |n: u64| n << 30;
+        let mac = |set, left| mib(set, 16, Some(left), || panic!("asked for another reading")).0;
+        // A quarter, and never more than the usual limit.
+        assert_eq!(mac(None, gib(8)), 2048);
+        assert_eq!(mac(None, gib(100)), 16 << 10);
+        assert_eq!(mac(None, 0), 0);
+        // A larger wish than what is left.
+        assert_eq!(mac(Some(4096), gib(8)), 4096);
+        assert_eq!(mac(Some(4096), gib(1)), 1024);
+        assert_eq!(mac(Some(4096), 0), 0);
+        // The layers came after the first reading.
+        assert_eq!(after_loading(4 << 30, Some(gib(1))), 1 << 30);
+        assert_eq!(after_loading(4 << 30, Some(gib(9))), 4 << 30);
+        assert_eq!(after_loading(4 << 30, Some(0)), 0);
+    }
+    #[test]
+    fn cards_with_their_own_memory_keep_the_old_limits() {
+        let other = |set, free: Option<u64>| mib(set, 16, None, || free);
+        assert_eq!(other(None, Some(40 << 30)), (10 << 10, "automatic"));
+        assert_eq!(other(Some(90_000), Some(1 << 30)), (90_000, "set"));
+        assert_eq!(other(None, None).0, 0);
+        assert_eq!(after_loading(usize::MAX, None), usize::MAX);
+    }
 
     /// Cards whose rows are numbers, so that every copy can be checked.
     struct Fake {

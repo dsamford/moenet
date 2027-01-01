@@ -1,0 +1,180 @@
+// Products for Apple GPUs from weights rearranged once at loading. A tile
+// holds one K32 block of 64 outputs: the eight code words of output 0, those
+// of output 1 and so on, then the 64 scales. MXFP4 has four words per output
+// and one exponent byte. Codes and scales are those of the file, only their
+// places change. Integer sums and the order of the rounded sums are those of
+// quant_project, so the outputs have the same bits.
+#define AP_Q8 544u
+#define AP_MX 272u
+
+// Every thread computes one output. The 32 threads of a SIMD group load the
+// input codes of a block together and pass them on by broadcast, so nothing
+// is loaded twice and nothing goes through threadgroup memory.
+struct ap_rows {
+    uint codes[8]; // first word of the row's codes
+    uint steps[8]; // first scale
+    uint out[8];   // first output word
+};
+
+static inline float4 ap_float(uint x) { return float4(as_type<char4>(x)); }
+
+static inline float ap_exponent(uint e) {
+    return as_type<float>(e < 2u ? 2097152u << e : (e - 1u) << 23u);
+}
+
+static inline uint ap_at(device const uint *w, uint offset) {
+    uint i = offset >> 2u, bit = (offset & 3u) * 8u;
+    uint x = w[i];
+    return bit == 0u ? x : (x >> bit) | (w[i + 1u] << (32u - bit));
+}
+
+static inline uint ap_expand(uint x) {
+    uint low = x & 0x03030303u, big = (x >> 2u) & 0x01010101u, sign = (x >> 3u) & 0x01010101u;
+    uint both = low & (low >> 1u) & 0x01010101u;
+    uint size = low + ((big * 255u) & (0x04040404u + low + (both << 1u)));
+    uint mask = sign * 255u;
+    return (size & ~mask) | (((0x80808080u - size) ^ 0x80808080u) & mask);
+}
+
+// FORM 0 is a Q8_0 tile, 1 an MXFP4 tile, 2 a row of the file in either kind.
+// `base` is the tile's first word, or the row's first byte.
+template <int FORM>
+static inline float ap_block(device const uint *w, uint base, uint at, uint kind, uint b, thread float4 *c) {
+    if (FORM == 0) {
+        uint i = base + b * AP_Q8;
+        for (uint j = 0; j < 8u; ++j) c[j] = ap_float(w[i + at * 8u + j]);
+        uint bits = w[i + 512u + at / 2u] >> (at % 2u * 16u);
+        return mn_scale(kind, bits & 65535u);
+    }
+    if (FORM == 1 || kind == 39u) {
+        uint i = FORM == 1 ? base + b * AP_MX : base + b * 17u;
+        for (uint j = 0; j < 4u; ++j) {
+            uint x = FORM == 1 ? w[i + at * 4u + j] : ap_at(w, i + 1u + j * 4u);
+            c[j] = ap_float(ap_expand(x & 0x0f0f0f0fu));
+            c[j + 4u] = ap_float(ap_expand((x >> 4u) & 0x0f0f0f0fu));
+        }
+        uint e = FORM == 1 ? w[i + 256u + at / 4u] >> (at % 4u * 8u) : ap_at(w, i);
+        return ap_exponent(e & 255u);
+    }
+    uint i = base + b * 34u;
+    for (uint j = 0; j < 8u; ++j) c[j] = ap_float(ap_at(w, i + 2u + j * 4u));
+    return mn_scale(kind, ap_at(w, i) & 65535u);
+}
+
+template <int FORM, int R>
+static inline void ap_product(device uint *a, device const uint *w, constant const uint *p,
+                              thread const ap_rows &rows, uint live, uint base, uint at, uint col, uint lane) {
+    uint blocks = p[4] / 32u, word = lane % 8u;
+    float sum[R];
+    for (int r = 0; r < R; ++r) sum[r] = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        float4 c[8];
+        float scale = ap_block<FORM>(w, base, at, p[7], b, c);
+        for (uint first = 0; first < uint(R); first += 4u) {
+            uint most = min(uint(R) - first, 4u);
+            float4 mine = ap_float(a[rows.codes[first + lane / 8u % most] + b * 8u + word]);
+            for (uint r = 0; r < most; ++r) {
+                float s = 0.0f;
+                for (uint j = 0; j < 8u; ++j) s += dot(c[j], simd_broadcast(mine, ushort(r * 8u + j)));
+                float step = as_type<float>(a[rows.steps[first + r] + b]);
+                sum[first + r] = fma(s, scale * step, sum[first + r]);
+            }
+        }
+    }
+    if (col < p[5]) {
+        for (uint r = 0; r < live; ++r)
+            a[rows.out[r] + col] = as_type<uint>(p[12] != 0u ? mn_act(sum[r]) : sum[r]);
+    }
+}
+
+// Absent rows repeat the first one and are not stored.
+template <int FORM>
+static inline void ap_products(device uint *a, device const uint *w, constant const uint *p,
+                               thread const ap_rows &rows, uint live, uint base, uint at, uint col, uint lane) {
+    if (live == 1u) ap_product<FORM, 1>(a, w, p, rows, live, base, at, col, lane);
+    else if (live == 2u) ap_product<FORM, 2>(a, w, p, rows, live, base, at, col, lane);
+    else if (live <= 4u) ap_product<FORM, 4>(a, w, p, rows, live, base, at, col, lane);
+    else if (live == 5u) ap_product<FORM, 5>(a, w, p, rows, live, base, at, col, lane);
+    else ap_product<FORM, 8>(a, w, p, rows, live, base, at, col, lane);
+}
+
+// Up to eight rows by 64 outputs.
+template <bool PACKED>
+static inline void ap_dense(device uint *a, device const uint *w, constant const uint *p, uint gid, uint tid, uint lane) {
+    uint n = p[5], blocks = p[4] / 32u, tiles = (n + 63u) / 64u;
+    uint first = gid / tiles * 8u, tile = gid % tiles, col = tile * 64u + tid;
+    if (first >= p[13]) return;
+    uint live = min(p[13] - first, 8u);
+    ap_rows rows;
+    for (uint r = 0; r < 8u; ++r) {
+        uint row = first + (r < live ? r : 0u);
+        rows.codes[r] = p[2] + row * blocks * 8u;
+        rows.steps[r] = p[3] + row * blocks;
+        rows.out[r] = p[1] + row * p[6];
+    }
+    if (PACKED) ap_products<0>(a, w, p, rows, live, tile * blocks * AP_Q8, tid, col, lane);
+    else ap_products<2>(a, w, p, rows, live, min(col, n - 1u) * blocks * (p[7] == 39u ? 17u : 34u), 0u, col, lane);
+}
+
+#define AP_KERNEL(name)                                                      \
+    kernel void name(device uint *a [[buffer(0)]],                           \
+                     device const uint *w [[buffer(1)]],                     \
+                     constant const uint *p [[buffer(2)]],                   \
+                     uint3 grid [[threadgroup_position_in_grid]],            \
+                     uint tid [[thread_index_in_threadgroup]],               \
+                     uint lane [[thread_index_in_simdgroup]])
+
+// Two SIMD groups of 32 outputs each.
+AP_KERNEL(apple_dense) { ap_dense<true>(a, w, p, grid.x, tid, lane); }
+
+// The same from the file's layout, for widths that fill no whole tile.
+AP_KERNEL(apple_thin) { ap_dense<false>(a, w, p, grid.x, tid, lane); }
+
+// 64 outputs of one expert for the jobs of one record. Records of wide
+// batches have the same form. Places without a job hold a count of zero.
+AP_KERNEL(apple_expert) {
+    uint blocks = p[4] / 32u, tiles = p[5] / 64u;
+    uint record = p[14] + grid.x / tiles * 10u, tile = grid.x % tiles;
+    uint live = a[record + 1u];
+    if (live == 0u) return;
+    uint expert = a[record];
+    if (expert < p[10] || expert >= p[11]) return;
+    ap_rows rows;
+    for (uint r = 0; r < 8u; ++r) {
+        uint job = a[record + 2u + (r < live ? r : 0u)];
+        uint row = (p[8] == 1u ? job / 10u : job) * blocks;
+        rows.codes[r] = p[2] + row * 8u;
+        rows.steps[r] = p[3] + row;
+        rows.out[r] = p[1] + job * p[6];
+    }
+    uint base = ((expert - p[10]) * tiles + tile) * blocks * AP_MX;
+    ap_products<1>(a, w, p, rows, live, base, tid, tile * 64u + tid, lane);
+}
+
+// Loading. p[0] tiles from p[2] on, p[1] blocks per row, the file's rows at
+// word p[5] of the source. One group of 64 threads per tile, one output each.
+AP_KERNEL(apple_pack_q8) {
+    uint blocks = p[1], tile = grid.x;
+    if (tile >= p[0]) return;
+    uint from = ((tile / blocks * 64u + tid) * blocks + tile % blocks) * 34u + p[5] * 4u;
+    uint to = (p[2] + tile) * AP_Q8;
+    for (uint j = 0; j < 8u; ++j) a[to + tid * 8u + j] = ap_at(w, from + 2u + j * 4u);
+    // Pairs of threads share a word: the even one writes both scales.
+    if (lane % 2u == 0u) {
+        uint low = ap_at(w, from) & 65535u, high = ap_at(w, from + blocks * 34u) & 65535u;
+        a[to + 512u + tid / 2u] = low | (high << 16u);
+    }
+}
+
+AP_KERNEL(apple_pack_mx) {
+    uint blocks = p[1], tile = grid.x;
+    if (tile >= p[0]) return;
+    uint from = ((tile / blocks * 64u + tid) * blocks + tile % blocks) * 17u + p[5] * 4u;
+    uint to = (p[2] + tile) * AP_MX;
+    for (uint j = 0; j < 4u; ++j) a[to + tid * 4u + j] = ap_at(w, from + 1u + j * 4u);
+    if (lane % 4u == 0u) {
+        uint word = 0u;
+        for (uint j = 0; j < 4u; ++j) word |= (ap_at(w, from + j * blocks * 17u) & 255u) << (j * 8u);
+        a[to + 256u + tid / 4u] = word;
+    }
+}
