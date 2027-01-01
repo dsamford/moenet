@@ -604,7 +604,12 @@ impl Engine {
             self.op("rnn_prepare", rows * h / 2, &p)?;
         }
         if paired {
-            self.op("amd_rnn_update", h * 4, &p)?;
+            let name = if self.gpu.gfx1201(r9700::SCAN) {
+                "amd_rnn_ahead"
+            } else {
+                "amd_rnn_update"
+            };
+            self.op(name, h * 4, &p)?;
         } else {
             self.op("rnn_update", h * 8, &p)?;
         }

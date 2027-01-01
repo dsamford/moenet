@@ -18,43 +18,49 @@ pub(crate) const SHORT: u16 = 512;
 pub(crate) const JOINED: u16 = 1024;
 // Load eight K32 blocks at a time in batches of up to 16 rows. Same bits, opt-in until qualified.
 pub(crate) const AHEAD: u16 = 2048;
+// Read the recurrent vectors eight rows ahead into shared memory. Same bits, opt-in until qualified.
+pub(crate) const SCAN: u16 = 4096;
 const ALL: u16 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
+
+#[cfg(any(feature = "hip", test))]
+fn items(value: &str) -> Option<u16> {
+    value.split(',').try_fold(0, |flags, item| {
+        let bit = match item {
+            "experts" => EXPERTS,
+            "matrix" => MATRIX,
+            "attention" => ATTENTION,
+            "index" => INDEX,
+            "recurrent" => RECURRENT,
+            "router" => ROUTER,
+            "dense" => DENSE,
+            "vocab" => VOCAB,
+            "reuse" => REUSE,
+            "short" => SHORT,
+            "joined" => JOINED,
+            "ahead" => AHEAD,
+            "scan" => SCAN,
+            _ => return None,
+        };
+        (flags & bit == 0).then_some(flags | bit)
+    })
+}
 
 #[cfg(any(feature = "hip", test))]
 fn parse(value: &str) -> Option<u16> {
     match value {
         "off" => Some(0),
         "all" => Some(ALL),
-        "all,short" => Some(ALL | SHORT),
-        "all,joined" => Some(ALL | JOINED),
-        "all,short,joined" => Some(ALL | SHORT | JOINED),
-        "all,ahead" => Some(ALL | AHEAD),
-        "all,joined,ahead" => Some(ALL | JOINED | AHEAD),
-        "all,short,joined,ahead" => Some(ALL | SHORT | JOINED | AHEAD),
-        _ => value
-            .split(',')
-            .try_fold(0, |flags, item| {
-                let bit = match item {
-                    "experts" => EXPERTS,
-                    "matrix" => MATRIX,
-                    "attention" => ATTENTION,
-                    "index" => INDEX,
-                    "recurrent" => RECURRENT,
-                    "router" => ROUTER,
-                    "dense" => DENSE,
-                    "vocab" => VOCAB,
-                    "reuse" => REUSE,
-                    "short" => SHORT,
-                    "joined" => JOINED,
-                    "ahead" => AHEAD,
-                    _ => return None,
-                };
-                (flags & bit == 0).then_some(flags | bit)
-            })
+        // Everything qualified plus any of the opt-in items.
+        _ if value.starts_with("all,") => {
+            let extra = items(&value[4..])?;
+            (extra & !(SHORT | JOINED | AHEAD | SCAN) == 0).then_some(ALL | extra)
+        }
+        _ => items(value)
             .filter(|bits| bits & REUSE == 0 || bits & (DENSE | VOCAB) != 0)
             .filter(|bits| bits & SHORT == 0 || bits & VOCAB != 0)
             .filter(|bits| bits & JOINED == 0 || bits & DENSE != 0)
-            .filter(|bits| bits & AHEAD == 0 || bits & (DENSE | EXPERTS) != 0),
+            .filter(|bits| bits & AHEAD == 0 || bits & (DENSE | EXPERTS) != 0)
+            .filter(|bits| bits & SCAN == 0 || bits & RECURRENT != 0),
     }
 }
 
@@ -114,7 +120,12 @@ mod tests {
         assert_eq!(parse("all,joined,ahead"), Some(ALL | JOINED | AHEAD));
         assert_eq!(parse("experts,ahead"), Some(EXPERTS | AHEAD));
         assert_eq!(parse("router,ahead"), None);
-        assert_eq!(ALL & (SHORT | JOINED | AHEAD), 0);
+        assert_eq!(parse("all,scan,joined"), Some(ALL | JOINED | SCAN));
+        assert_eq!(parse("recurrent,scan"), Some(RECURRENT | SCAN));
+        for invalid in ["scan", "dense,scan", "all,", "all,all", "all,ahead,ahead"] {
+            assert_eq!(parse(invalid), None);
+        }
+        assert_eq!(ALL & (SHORT | JOINED | AHEAD | SCAN), 0);
         for invalid in [
             "",
             "all,index",
