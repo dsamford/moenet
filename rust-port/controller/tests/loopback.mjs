@@ -1089,7 +1089,8 @@ try {
     if (!name.includes(process.env.ONLY ?? '')) continue;
     const t = performance.now();
     const end = new AbortController();
-    const late = delay(200_000, null, {signal: end.signal}).then(() => assert.fail(name + ' takes too long'));
+    // The longest case takes 55 s on a quiet machine and 170 s on a full one.
+    const late = delay(400_000, null, {signal: end.signal}).then(() => assert.fail(name + ' takes too long'));
     late.catch(() => {});
     await Promise.race([test(), late]);
     end.abort();
