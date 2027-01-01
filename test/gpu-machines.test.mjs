@@ -575,6 +575,9 @@ async function peerLab(t,options,server={'peer-links':true},free={},broker=false
     jobs.push(l.start(name,{...resident,...options[i]}));
   }
   for(const id of ids) await l.until(id,'ready');
+  // The speed test is real, but on a busy machine one direction can look slow. A direct
+  // link counts with the slowest of four, the relay with two, so it would win by chance.
+  for(const id of ids) Object.assign(l.status(id).speed,{upMbps:100,downMbps:100});
   return {...l,ids,jobs};
 }
 
@@ -598,7 +601,7 @@ test('only a connected worker learns from which address it is seen',async t=>{
 
 // These cases need the direct connection. On loopback both ways take less than a
 // millisecond, so jitter can pick the relay. Keep the real handshake and data
-// path, but make the authenticated direct hop preferable.
+// path, but make the authenticated direct hop preferable. peerLab() fixes the speeds.
 function preferDirect(t) {
   const original=PeerSite.prototype.note;
   t.mock.method(PeerSite.prototype,'note',function(...args) {
