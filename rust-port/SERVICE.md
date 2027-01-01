@@ -72,7 +72,7 @@ A worker computes the same tiles as the cards here. The coordinator names each o
 
 The worker checks every message against these limits before it computes or allocates anything. A wrong one ends the session. After a lost connection all states are gone, and the next prompt is read in full.
 
-Both programs need the same session version, which `moenet-gpu version` prints. Update the coordinator and all workers together: version 2 and older programs refuse each other before a model loads, or at the first message without the network program. `native-worker` still speaks version 1, so this service can't use it.
+Both programs need the same session version, which `moenet-gpu version` prints. Update the coordinator and all workers together: version 2 and older programs refuse each other before a model loads, or at the first message without the network program.
 
 ## Continued conversations
 
