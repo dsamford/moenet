@@ -14,8 +14,11 @@ use tokio::{
 
 /// Silence is counted in so many steps.
 const STEPS: u32 = 20;
-/// Missing signs of life in a row that mean a loss.
-const MISSED: u32 = 4;
+/// Missing signs of life in a row that mean a loss. TCP doubles the pause
+/// between its retries: after the one at 7.75 s the next comes at 15.75 s, and
+/// the last sign of life may be 5 s older. So an interruption of 10 s is often
+/// 21 s of silence. With signs every 5 s, this allows 25 s.
+const MISSED: u32 = 5;
 
 /// How long a peer may be silent that gives a sign of life every `beat`.
 pub fn limit(beat: Duration) -> Duration {
