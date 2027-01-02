@@ -8,6 +8,7 @@
 #   SYSTEMS    default: "windows-x64 linux-x64"
 #   FEATURES_WINDOWS, FEATURES_LINUX   of the engine
 #   TARGETS    AMD chips, default: gfx1201
+#   TESTS=1    adds first-session-amd.sh and what it needs
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 source=$(cd -- "$here/../.." && pwd)
@@ -32,7 +33,7 @@ inside() {
     docker run --rm --network "$1" ${CPUS:+--cpus "$CPUS"} -u "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
         -e HOME=/tmp -e COMMIT="$commit" ${CPUS:+-e CARGO_BUILD_JOBS="$CPUS"} \
         -e SYSTEMS="${SYSTEMS:-windows-x64 linux-x64}" -e FEATURES_WINDOWS="${FEATURES_WINDOWS:-cuda,qualification}" \
-        -e FEATURES_LINUX="${FEATURES_LINUX:-hip,cuda,qualification}" -e MOENET_HIP_TARGET="${TARGETS:-gfx1201}" \
+        -e FEATURES_LINUX="${FEATURES_LINUX:-hip,cuda,qualification}" -e MOENET_HIP_TARGET="${TARGETS:-gfx1201}" -e TESTS="${TESTS:-0}" \
         -v "$source:/src:ro" -e CARGO_HOME=/cargo -v "$cache/cargo:/cargo" -v "$cache/target:/target" -v "$out:/out" \
         moenet-rust-package bash "/src/rust-port/package/$2"
 }

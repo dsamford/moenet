@@ -25,11 +25,16 @@ for system in $SYSTEMS; do
     mkdir "$to"
     cp "/target/$target/release/moenet-net$suffix" "/target/$target/release/moenet-gpu$suffix" "$to/"
     cp "$check" "$to/moenet-check$suffix"
+    if [[ $system = linux-x64 && ${TESTS:-0} = 1 ]]; then
+        build build --example block_check
+        cp "/target/$target/release/examples/block_check" package/first-session-amd.sh "$to/"
+    fi
     cp "package/$system.md" "$to/START.md"
     cp /src/LICENSE "$to/LICENSE"
     python3 package/licences.py "$target" "$features" > "$to/LICENCES-OTHERS.txt"
     printf 'moenet %s\nsystem %s\nengine features %s\n' "$COMMIT" "$system" "$features" > "$to/VERSION.txt"
     chmod 644 "$to"/*
     chmod 755 "$to"/moenet-*
+    [[ ! -e $to/block_check ]] || chmod 755 "$to/block_check" "$to/first-session-amd.sh"
     (cd "$to" && sha256sum -- * > /tmp/sums && mv /tmp/sums SHA256SUMS && chmod 644 SHA256SUMS && cat SHA256SUMS)
 done
