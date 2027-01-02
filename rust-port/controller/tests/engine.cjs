@@ -154,6 +154,10 @@ async function one(a, n, write, {read, over}) {
     write(Buffer.concat([h, answer(state, Buffer.from(body))]));
   }
   console.error('segment_total,' + [batches, all, 1000 * batches, 0]);
+  // Two requests, as fast as the numbers in the tests' session files.
+  // One kind of attention is faster, as on real cards.
+  const time = us => us * count(first, end) * (a.attention === 'precise' ? 0.75 : 1);
+  for (let i = 0; i < 2; i++) console.error(`segment_request,4:40:${time(600)},512:9:${time(25600)}`);
   appendFileSync('events', JSON.stringify(over() ? {lost: {first, n, batches}} : {end: {first, batches, resets, tiles, controls}}) + '\n');
   return over();
 }

@@ -113,32 +113,40 @@ fn draft_norm() {
 // Reduce 1024 logits per group then 256 partial pairs per row. The best
 // token is the smallest index on ties. A second winner yields gap zero.
 // Propagate a nonfinite flag across both passes before accepting any row.
+// A card that holds only a part of the vocabulary passes its groups per row in
+// param(4) and the first one in param(5). Zero groups mean the complete one.
 fn draft_pick() {
     let lane: u32 = id();
+    let mut parts: u32 = param(4);
+    if parts == 0 {
+        parts = 256;
+    }
     let mut top: f32 = -as_f(2139095040);
     let mut second: f32 = top;
     let mut token: u32 = 262144;
     let mut invalid: f32 = 0.0;
     if param(2) == 0 {
-        let mut k: u32 = (group() % 256) * 1024 + lane;
+        let shift: u32 = param(5) * 1024;
+        let first: u32 = param(0) + (group() / parts) * (parts * 1024);
+        let mut k: u32 = (group() % parts) * 1024 + lane;
         let mut j: u32 = 0;
         while j < 4 {
-            let x: f32 = get(param(0) + (group() / 256) * 262144 + k);
+            let x: f32 = get(first + k);
             if (as_u(x) & 2139095040) == 2139095040 {
                 invalid = 1.0;
             }
             if x > top {
                 second = top;
                 top = x;
-                token = k;
+                token = shift + k;
             } else {
                 second = maxf(second, x);
             }
             j += 1;
             k += 256;
         }
-    } else {
-        let src: u32 = param(0) + (group() * 256 + lane) * 3;
+    } else if lane < parts {
+        let src: u32 = param(0) + (group() * parts + lane) * 3;
         token = bits(src);
         top = get(src + 1);
         second = get(src + 2);
@@ -189,16 +197,22 @@ fn draft_pick() {
 // Every score that a draw with min_p may accept, per 1024 scores: their
 // number, then up to 15 pairs of token and score. The bound lies below the
 // host's, which decides with the exact weights. More than 15, or a row that
-// draft_pick found invalid, makes the host read the complete row.
+// draft_pick found invalid, makes the host read the complete row. param(4) and
+// param(5) select a part of the vocabulary as in draft_pick.
 fn draft_keep() {
     let lane: u32 = id();
-    let row: u32 = group() / 256;
+    let mut parts: u32 = param(4);
+    if parts == 0 {
+        parts = 256;
+    }
+    let row: u32 = group() / parts;
     let best: u32 = param(1) + row * 3;
     let top: f32 = get(best + 1);
     let reach: f32 = as_f(param(2));
     let low: f32 = (top + reach) - 4.0e-6 * (2.0 * maxf(top, -top) - reach + 1.0);
-    let first: u32 = param(0) + row * 262144;
-    let base: u32 = (group() % 256) * 1024 + lane;
+    let shift: u32 = param(5) * 1024;
+    let first: u32 = param(0) + row * (parts * 1024);
+    let base: u32 = (group() % parts) * 1024 + lane;
     let mut n: u32 = 0;
     let mut j: u32 = 0;
     while j < 1024 {
@@ -227,7 +241,7 @@ fn draft_keep() {
     while j < 1024 {
         let x: f32 = get(first + base + j);
         if x >= low && at < 15 {
-            store(dst + 1 + 2 * at, base + j);
+            store(dst + 1 + 2 * at, shift + base + j);
             store(dst + 2 + 2 * at, as_u(x));
             at += 1;
         }

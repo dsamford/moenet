@@ -4,7 +4,7 @@ use crate::{
     crypto::{self, Role},
     rules::Digest,
     state::{Credentials, Identity},
-    wire::{Address, ENROL, PEER, STEP, TUNNEL},
+    wire::{Address, ENROL, PEER, STEP, TUNNEL, TUNNEL_3},
     Final, Result,
 };
 use rustls::{
@@ -46,10 +46,10 @@ pub struct Configs {
 }
 
 pub fn server(id: &Identity) -> Result<Configs> {
-    let config = |protocol: &[u8]| {
+    let config = |protocols: &[&[u8]]| {
         let provider = crypto::provider();
         let cfg = ServerConfig::builder_with_provider(provider.clone()).with_protocol_versions(&[&TLS13])?;
-        let cfg = if protocol == ENROL {
+        let cfg = if protocols == [ENROL] {
             cfg.with_no_client_auth()
         } else {
             let ca = roots(crypto::cert_der(&id.authority.ca)?)?;
@@ -57,12 +57,12 @@ pub fn server(id: &Identity) -> Result<Configs> {
             cfg.with_client_cert_verifier(Arc::new(Late(strict)))
         };
         let mut cfg = cfg.with_cert_resolver(identity(&id.cert_der, &id.key));
-        cfg.alpn_protocols = vec![protocol.to_vec()];
+        cfg.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
         cfg.send_tls13_tickets = 0;
         cfg.session_storage = Arc::new(NoServerSessionStorage {});
         Result::Ok(Arc::new(cfg))
     };
-    Ok(Configs { enrol: config(ENROL)?, member: config(TUNNEL)?, pin: id.pin() })
+    Ok(Configs { enrol: config(&[ENROL])?, member: config(&[TUNNEL, TUNNEL_3])?, pin: id.pin() })
 }
 
 /// Days after its end for which a worker's certificate still gets it a new
@@ -195,8 +195,8 @@ pub fn client(pin: Digest, member: Option<&Credentials>) -> Result<Arc<ClientCon
         Some(m) => cfg.with_client_cert_resolver(identity(&m.cert_der, &m.key)),
         None => cfg.with_no_client_auth(),
     };
-    let protocol = if member.is_some() { TUNNEL } else { ENROL };
-    cfg.alpn_protocols = vec![protocol.to_vec()];
+    let protocols = if member.is_some() { vec![TUNNEL, TUNNEL_3] } else { vec![ENROL] };
+    cfg.alpn_protocols = protocols.into_iter().map(Into::into).collect();
     cfg.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(cfg))
 }
@@ -313,7 +313,7 @@ pub async fn dial(server: &Address, cfg: Arc<ClientConfig>) -> Result<TlsStream<
 }
 
 pub async fn over(tcp: impl Future<Output = io::Result<TcpStream>>, cfg: Arc<ClientConfig>) -> Result<TlsStream<TcpStream>> {
-    let protocol = cfg.alpn_protocols[0].clone();
+    let protocols = cfg.alpn_protocols.clone();
     let connect = async {
         let tcp = tcp.await?;
         tcp.set_nodelay(true)?;
@@ -333,7 +333,7 @@ pub async fn over(tcp: impl Future<Output = io::Result<TcpStream>>, cfg: Arc<Cli
             return Err(Final(text.into()).into());
         }
     };
-    if tls.get_ref().1.alpn_protocol() != Some(&protocol) {
+    if !tls.get_ref().1.alpn_protocol().is_some_and(|p| protocols.iter().any(|q| q == p)) {
         return Err("the other side isn't a moenet coordinator of this kind".into());
     }
     Ok(tls)
