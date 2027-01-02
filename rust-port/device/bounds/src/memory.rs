@@ -54,6 +54,9 @@ impl<T> P<T> {
                 .wrapping_add((n as u64).wrapping_mul(size_of::<T>() as u64)),
         )
     }
+    pub fn cast_const(self) -> Self {
+        self
+    }
     pub fn cast<U>(self) -> P<U> {
         P::at(self.0)
     }

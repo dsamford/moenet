@@ -4,6 +4,9 @@
 mod log_line;
 #[cfg(feature = "bounds")]
 mod bounds_check;
+#[cfg(test)]
+#[path = "../convergence.rs"]
+mod convergence;
 #[cfg(feature = "cuda")]
 mod cuda;
 #[cfg(all(feature = "cuda", feature = "qualification"))]
@@ -262,8 +265,8 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        #[cfg(all(feature = "hip", feature = "qualification"))]
-        [cmd, ordinal, rest @ ..] if cmd == "dots" => driver::dot_check::run(ordinal, rest),
+        #[cfg(all(any(feature = "cuda", feature = "hip"), feature = "qualification"))]
+        [cmd, rest @ ..] if cmd == "dots" => driver::dot_check::run(rest),
         [cmd, backend, rest @ ..] if cmd == "check" => stage::operators::run(backend, rest),
         #[cfg(feature = "qualification")]
         [cmd, plan, dir, rest @ ..] if cmd == "layers" && rest.len() < 2 => {

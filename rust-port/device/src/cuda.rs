@@ -359,6 +359,25 @@ fn arguments(groups: [u32; 3], threads: u32, params: &[u32]) -> Result<[u32; 32]
 }
 
 type Cubin = ((i32, i32), &'static [u8]);
+/// Kernels whose warps stay together at every shuffle and barrier, if these
+/// bits of their parameter words are zero.
+type Together = (&'static str, &'static [(usize, u32)]);
+const SM61: &[Together] = include!(concat!(env!("OUT_DIR"), "/sm61.rs"));
+
+/// GPUs before Volta (sm_7x) need that, newer ones don't.
+fn together(major: i32, name: &str, threads: u32, p: &[u32; 32]) -> Result<()> {
+    if major >= 7 {
+        return Ok(());
+    }
+    let entry = SM61.iter().find(|(proven, _)| *proven == name);
+    let proven =
+        entry.is_some_and(|(_, facts)| facts.iter().all(|&(word, bits)| p[word] & bits == 0));
+    if proven && threads.is_multiple_of(32) {
+        return Ok(());
+    }
+    Err(format!("{name} isn't proven for NVIDIA GPUs before Volta"))
+}
+
 const IMAGES: &[Cubin] = include!(concat!(env!("OUT_DIR"), "/cuda_images.rs"));
 
 fn cubin(arch: (i32, i32)) -> Option<&'static [u8]> {
@@ -441,6 +460,11 @@ impl Device {
             api.check("SM count", (api.attribute)(&mut sms, 16, gpu))?;
             if sms <= 0 {
                 return Err("invalid CUDA multiprocessor count".into());
+            }
+            // A newer card can run the sm_61 image, for tests without an old one.
+            #[cfg(feature = "qualification")]
+            if std::env::var("MOENET_CUDA_AS").as_deref() == Ok("61") {
+                (major, minor) = (6, 1);
             }
             if (major, minor) < (6, 1) {
                 return Err("CUDA segment kernels need SM61 or newer".into());
@@ -798,6 +822,7 @@ impl Device {
             "matrix_vocab16" if packed[7] >= 40 => "matrix_vocab16_bf16",
             _ => name,
         };
+        together(self.capability.0, name, threads, &packed)?;
         let kernels = &mut self.kernels;
         let module = self.module;
         let kernel = if let Some(&k) = kernels.get(name) {
@@ -1109,12 +1134,15 @@ mod tests {
 
     #[test]
     fn cubins_are_exact_target_only() {
-        for arch in [(6, 1), (7, 0), (8, 7), (12, 1), (13, 0)] {
+        for arch in [(6, 0), (7, 0), (8, 7), (12, 1), (13, 0)] {
             assert!(cubin(arch).is_none());
         }
         let enabled = cubin((12, 0)).is_some();
-        assert_eq!(IMAGES.len(), if enabled { 6 } else { 0 });
-        for arch in [(7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (12, 0)] {
+        // Only with an older ptxas, see build.rs.
+        let pascal = usize::from(cubin((6, 1)).is_some());
+        assert_eq!(IMAGES.len(), pascal + if enabled { 6 } else { 0 });
+        let old = [(6, 1)].into_iter().filter(|_| pascal == 1);
+        for arch in old.chain([(7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (12, 0)]) {
             if !enabled {
                 assert!(cubin(arch).is_none());
             } else {
@@ -1169,6 +1197,30 @@ mod tests {
         assert!(invalid.at(2, 1).is_err());
         assert!(invalid.at(0, 2).is_err());
         assert_eq!(invalid.at(0, 1).unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn pascal_runs_only_proven_kernels() {
+        let (usual, mut ggml) = ([0; 32], [0; 32]);
+        ggml[31] = 1;
+        for name in [
+            "quant_project",
+            "route",
+            "attn_pick",
+            "rnn_update",
+            "combine",
+        ] {
+            assert!(together(6, name, 256, &usual).is_ok(), "{name}");
+            assert!(together(6, name, 16, &usual).is_err());
+            assert!(together(6, name, 256, &ggml).is_err());
+        }
+        let mut latent = usual;
+        latent[4] = 768;
+        assert!(together(6, "combine_pack", 256, &latent).is_ok());
+        latent[4] = 776;
+        assert!(together(6, "combine_pack", 256, &latent).is_err());
+        assert!(together(6, "ggml_project", 256, &usual).is_err());
+        assert!(together(7, "ggml_project", 256, &ggml).is_ok());
     }
 
     #[test]

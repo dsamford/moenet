@@ -52,6 +52,9 @@ pub fn from_half(h: u16) -> f32 {
     };
     f32::from_bits(magnitude.to_bits() | sign)
 }
+/// A vector load, which needs its whole size as alignment.
+#[repr(align(16))]
+pub struct Four(pub [u32; 4]);
 pub fn dot4(x: u32, y: u32) -> i32 {
     let (x, y) = (x.to_le_bytes(), y.to_le_bytes());
     (0..4).map(|i| x[i] as i8 as i32 * y[i] as i8 as i32).sum()
@@ -167,6 +170,11 @@ macro_rules! asm {
     ("lg2.approx.ftz.f32 {}, {};", out($r:ident) $z:ident, in($p:ident) $x:expr, $($o:tt)*) => { $z = f32::log2($x) };
     ("cvt.rni.s32.f32 {}, {};", out($r:ident) $z:ident, in($p:ident) $x:expr, $($o:tt)*) => { $z = f32::round_ties_even($x) as i32 as _ };
     ("dp4a.s32.s32 {}, {}, {}, 0;", out($r:ident) $z:ident, in($p:ident) $x:expr, in($q:ident) $y:expr, $($o:tt)*) => { $z = crate::asm::dot4($x, $y) };
+    ("dp4a.s32.s32 {}, {}, {}, {};", out($r:ident) $z:ident, in($p:ident) $x:expr, in($q:ident) $y:expr, in($s:ident) $w:expr, $($o:tt)*) => {
+        $z = crate::asm::dot4($x, $y) + $w };
+    ("ld.global.v4.u32 {{{}, {}, {}, {}}}, [{}];", out($r0:ident) $a:ident, out($r1:ident) $b:ident, out($r2:ident) $c:ident, out($r3:ident) $d:ident, in($r4:ident) $p:expr, $($o:tt)*) => {
+        let crate::asm::Four([x0, x1, x2, x3]) = $p.cast::<crate::asm::Four>().read();
+        ($a, $b, $c, $d) = (x0, x1, x2, x3) };
     ("{{ .reg .b8 f; cvt.rn.satfinite.e2m1x2.f32 f, {1}, {2};", "mov.b32 {0}, {{f,f,f,f}}; }}", out($r:ident) $z:ident, in($p:ident) $x:expr, in($q:ident) $y:expr, $($o:tt)*) => {
         $z = crate::asm::to_e2m1($x) << 4 | crate::asm::to_e2m1($y) };
     ("prmt.b32 {0}, {2}, {3}, {4};", "prmt.b32 {1}, {2}, {3}, {5};", out($r0:ident) $p:ident, out($r1:ident) $n:ident,

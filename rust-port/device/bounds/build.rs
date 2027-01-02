@@ -37,7 +37,10 @@ fn main() {
         .map(|name| fs::read_to_string(format!("../src/{name}.rs")).unwrap())
         .map(|source| syn::parse_file(&source).unwrap())
         .collect::<Vec<_>>();
-    let mut file = syn::parse_file(&cuda_source::assemble(&files, true, true)).unwrap();
+    // The image for GPUs before sm_80, with MOENET_BOUNDS_SM=61 at run time.
+    println!("cargo:rerun-if-env-changed=MOENET_BOUNDS_DIRECT");
+    let matrix = env::var("MOENET_BOUNDS_DIRECT").as_deref() != Ok("1");
+    let mut file = syn::parse_file(&cuda_source::assemble(&files, matrix, matrix)).unwrap();
     file.attrs.clear();
     file.items
         .retain(|i| !matches!(i, Item::Use(u) if u.to_token_stream().to_string().contains("asm")));

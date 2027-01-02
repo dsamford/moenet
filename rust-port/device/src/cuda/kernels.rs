@@ -1,7 +1,8 @@
 //! Choice between the CUDA kernels that take several heads, state rows or
 //! positions per warp and the one-vector kernels they replace. Both write the
 //! same bits. Unset, SM89 takes each of them from the row count on at which it
-//! was faster. `MOENET_CUDA_KERNELS` is `all`, `off` or a
+//! was faster. GPUs before SM80 do the same without a measurement: they have
+//! less memory bandwidth, and these kernels read less. `MOENET_CUDA_KERNELS` is `all`, `off` or a
 //! comma-separated subset for every card, read once per process.
 use std::sync::OnceLock;
 
@@ -57,8 +58,8 @@ pub(super) fn initialize() -> Result<(), String> {
         .map(|_| ())
 }
 
-/// The measured choice. The RTX 4090 is the only card timed so far.
-fn measured(bit: u8, rows: u32, capability: (i32, i32)) -> bool {
+/// The automatic choice. The RTX 4090 is the only card timed so far.
+fn automatic(bit: u8, rows: u32, capability: (i32, i32)) -> bool {
     // First row count at which the kernel was faster in the traces.
     let from = match bit {
         PACK | INDEX => 1,
@@ -67,7 +68,7 @@ fn measured(bit: u8, rows: u32, capability: (i32, i32)) -> bool {
         ROUTER => 32,
         _ => return false,
     };
-    capability == (8, 9) && rows >= from
+    (capability == (8, 9) || capability.0 < 8) && rows >= from
 }
 
 // A replay process owns one resident segment on one thread. Each request
@@ -94,7 +95,7 @@ pub(crate) fn selected(bit: u8, rows: u32, capability: (i32, i32)) -> bool {
     }
     match SELECTED.get() {
         Some(Ok(Some(flags))) => flags & bit != 0,
-        Some(Ok(None)) => measured(bit, rows, capability),
+        Some(Ok(None)) => automatic(bit, rows, capability),
         _ => false,
     }
 }
@@ -300,13 +301,14 @@ mod tests {
     #[test]
     fn automatic_choice_is_the_measured_one() {
         for (_, bit) in NAMES {
-            assert!(measured(bit, 32, (8, 9)));
-            assert!(!measured(bit, 32, (12, 0)));
+            assert!(automatic(bit, 32, (8, 9)));
+            assert!(automatic(bit, 32, (6, 1)));
+            assert!(!automatic(bit, 32, (12, 0)));
         }
         let at = |rows| {
             NAMES
                 .iter()
-                .filter(|(_, bit)| measured(*bit, rows, (8, 9)))
+                .filter(|(_, bit)| automatic(*bit, rows, (8, 9)))
                 .map(|(name, _)| *name)
                 .collect::<Vec<_>>()
         };
