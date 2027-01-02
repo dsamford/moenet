@@ -415,6 +415,8 @@ node rust-port/controller/tests/upgrade.mjs PATH/moenet-net      # also OpenSSL 
 
 The first script contains a second worker, written with OpenSSL, that follows the description above. It also tries wrong secrets, reflected and recorded proofs, older algorithms, and a flood of handshakes during a session. The second one lets the older program make its own state, moves its workers, and then runs the older program again on the same files.
 
+[`tests/faults.mjs`](tests/faults.mjs) shows what a client sees when links and workers fail, with 1 to 5 workers on simulated links: cut, silent, slow or lossy links, lost and late workers, two losses at once, and a coordinator that starts again. It prints the time to the next right answer after each fault. It needs `tests/faults-net.sh` in the same network namespace, and can also run real engines. Its first lines say how.
+
 [`tests/peers.py`](tests/peers.py) runs the program in homes behind simulated routers, in a container without a network. Its first lines say how.
 
 `cargo test` also runs `moenet-check`. It needs no Node, model or card: joining, sessions, a killed coordinator, stops, and rights of files, with real processes. [`package/build.sh`](../package/build.sh) builds one folder per system with the programs, the licences and their SHA-256 values. The same commit gives the same files.
