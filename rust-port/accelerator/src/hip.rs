@@ -7,6 +7,8 @@ mod fence;
 #[path = "../../amd_targets.rs"]
 mod targets;
 mod verify;
+#[cfg(target_os = "linux")]
+mod visible;
 pub(crate) mod watch;
 use super::{Driver, Launch, PeerCopy, Result, RESERVE, WORDS};
 use fence::Queue;
@@ -22,6 +24,10 @@ use targets::{Isa, Target, TARGETS};
 use watch::Watch;
 
 type Ptr = *mut c_void;
+
+/// hipErrorNoDevice
+#[cfg(target_os = "linux")]
+const NO_DEVICE: i32 = 100;
 
 // HSA v5 kernargs. The build validates offsets, sizes, argument kinds and
 // total payload against each kernel in every embedded code object.
@@ -329,7 +335,14 @@ impl Host {
         };
         // SAFETY: R0600 has a fixed-size, aligned, versioned output buffer.
         unsafe {
-            api.check("initialize", (api.init)(0))?;
+            let status = (api.init)(0);
+            #[cfg(target_os = "linux")]
+            if status == NO_DEVICE {
+                let why = visible::explain();
+                api.check("initialize", status)
+                    .map_err(|e| format!("{e}. {why}"))?;
+            }
+            api.check("initialize", status)?;
             api.check("select", (api.set)(ordinal))?;
             api.check("device properties", (api.properties)(&mut props, ordinal))?;
         }

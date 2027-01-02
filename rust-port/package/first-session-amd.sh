@@ -18,7 +18,9 @@
 #
 # The log is BASE/first-session.log, without names, addresses, paths or serial
 # numbers. Ctrl-C stops in order. Never use kill -9 while the card computes.
-#   DEVICE        number of the HIP device, default 0
+#   ROCR_VISIBLE_DEVICES   the card, if there are several: GPU- and its unique_id in
+#                 /sys/class/drm/renderD*/device. AMD's runtime opens all others, too
+#   DEVICE        or the number of the HIP device, default 0
 #   MAX_C         stops between two steps above this junction or memory temperature, default 90
 #   SLOTS         experts per layer on the card when the others wait in system
 #                 memory, default what fits, at most 250
@@ -80,10 +82,31 @@ must() {
 }
 hash() { sha256sum "$1" | cut -c1-64; }
 
+# AMD's runtime has to open every card that the kernel lists for this process,
+# and only then chooses. Docker hides the others, rootless Podman can't.
+listed=0 usable=0 wanted=''
+id=${ROCR_VISIBLE_DEVICES:-}
+for node in /sys/class/kfd/kfd/topology/nodes/*; do
+    gpu=$(cat "$node/gpu_id" 2>/dev/null) || continue
+    [ "${gpu:-0}" != 0 ] || continue
+    listed=$((listed + 1))
+    minor=$(sed -n 's/^drm_render_minor //p' "$node/properties")
+    [ ! -r "/dev/dri/renderD$minor" ] || [ ! -w "/dev/dri/renderD$minor" ] || usable=$((usable + 1))
+    dev=/sys/class/drm/renderD$minor/device
+    [ "$id" != "GPU-$(cat "$dev/unique_id" 2>/dev/null)" ] || wanted=$(basename "$(readlink -f "$dev")")
+done
+[ "$usable" = "$listed" ] || fail "AMD's runtime sees $listed AMD cards but may open only $usable. Pass the render nodes of all AMD cards into the container, with a group that may open them, and choose the card with ROCR_VISIBLE_DEVICES"
+case $id in
+GPU-*) [ -n "$wanted" ] || [ "$listed" = 0 ] || fail 'ROCR_VISIBLE_DEVICES names none of the AMD cards here, or more than one' ;;
+'') [ "$listed" -le 1 ] || [ -n "${DEVICE:-}${HIP_VISIBLE_DEVICES:-}" ] ||
+    fail "$listed AMD cards are visible. Choose one with ROCR_VISIBLE_DEVICES" ;;
+esac
+
 must 'card' 3 "$bin/moenet-gpu" probe hip "$device"
 probe=$(grep '^{' "$work/out")
 field() { printf '%s\n' "$probe" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
 product=$(field product) pci=$(field pci)
+[ -z "$wanted" ] || [ "$wanted" = "$pci" ] || fail 'the opened card is not the one that ROCR_VISIBLE_DEVICES names'
 case $probe in *'"matrix":null'*) ;; *) fail 'this card has matrix units, the script is for cards without' ;; esac
 free=$(printf '%s\n' "$probe" | sed -n 's/.*"free":\([0-9]*\).*/\1/p')
 [ -n "$free" ] || fail 'no figure for the free memory'
@@ -99,7 +122,17 @@ if [ -z "$slots" ]; then
 fi
 [ "$budget" -ge 6000 ] || fail 'less than 8 GiB of the card are free. Close other programs on it'
 card=/sys/bus/pci/devices/$pci
+# The slowest link between the card and the processor. The card itself can
+# report the link to the switch on its own board instead of the slot.
+slowest() {
+    at=$(readlink -f "$card") || return 0
+    while [ -r "$at/current_link_speed" ]; do
+        echo "$(cat "$at/current_link_speed") x$(cat "$at/current_link_width")"
+        at=${at%/*}
+    done | awk '{ w = $NF; sub(/x/, "", w); v = $1 * w } NR == 1 || v < least { least = v; line = $0 } END { if (NR) print "slowest link " line }'
+}
 state() {
+    link=$(slowest)
     line="time $(date -u +%H:%M:%S) UTC"
     for t in "$card"/hwmon/hwmon*/temp[123]_input; do
         [ -r "$t" ] || continue
@@ -107,9 +140,7 @@ state() {
         line="$line, $(cat "${t%_input}_label" 2>/dev/null || echo card) $c C"
         case $t in *temp1_input) ;; *) [ "$c" -le "$most" ] || { say "$line"; fail "hotter than $most C. Check the cooling"; } ;; esac
     done
-    for f in current_link_speed current_link_width; do
-        [ ! -r "$card/$f" ] || line="$line, $(cat "$card/$f")"
-    done
+    [ -z "$link" ] || line="$line, $link"
     f=$card/ras/umc_err_count
     [ ! -r "$f" ] || line="$line, memory errors $(tr '\n' ' ' < "$f")"
     say "$line"

@@ -499,7 +499,7 @@ A native worker never falls back to Vulkan by itself. A missing library, card or
 | Message | What to do |
 |---|---|
 | `hip: library missing, or its GPU runtime is not installed` | Install the ROCm runtime as above |
-| `hip: no supported device` | Check that this account may open `/dev/kfd`, and that the card is in the support table |
+| `hip: no supported device` | Check that this account may open `/dev/kfd` and the render nodes of **all** AMD cards, and that the card is in the support table. In rootless Podman see [the MI50 guide](mi50.md#isolate-the-card-and-check-the-build) |
 | `visible to Vulkan but not to a native backend` | The card is missing from the native list. The message gives the reason per backend |
 | `Blackwell GPU with FP4` | This GPU cannot run NVFP4. Use `--experts int8` |
 | `mismatch` for a native file | Extract the release again |

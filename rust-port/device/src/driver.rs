@@ -233,10 +233,14 @@ impl Gpu {
                 include_bytes!(concat!(env!("OUT_DIR"), "/matrix.ptx")),
             )?)),
             #[cfg(feature = "hip")]
-            "hip" => Ok(Self::Other(moenet_accelerator::Device::open_hip(
-                ordinal,
-                include!(concat!(env!("OUT_DIR"), "/hip_images.rs")),
-            )?)),
+            "hip" => {
+                let card = moenet_accelerator::Device::open_hip(
+                    ordinal,
+                    include!(concat!(env!("OUT_DIR"), "/hip_images.rs")),
+                )?;
+                r9700::announce(card.architecture());
+                Ok(Self::Other(card))
+            }
             #[cfg(feature = "intel")]
             "intel" => Ok(Self::Other(moenet_accelerator::Device::open(
                 backend,
