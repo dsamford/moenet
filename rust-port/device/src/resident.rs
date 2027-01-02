@@ -4,7 +4,10 @@
 use super::*;
 use crate::driver::dot;
 use moenet_reference::gguf::DeviceBank;
-use std::{cell::RefCell, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    time::Instant,
+};
 
 const UP: &str = "ffn_up_exps.weight";
 const DOWN: &str = "ffn_down_exps.weight";
@@ -304,6 +307,17 @@ struct Source {
     upload: Upload,
     /// Host block with the first experts in the card's layout, and how many.
     kept: Option<(u32, usize)>,
+    /// Block and offset of each expert in the store of the other backends.
+    held: Vec<Option<(u32, usize)>>,
+    /// Uploads and nanoseconds, from the store and from the file.
+    came: Cell<[[u64; 2]; 2]>,
+}
+
+/// Wait around every upload, so that the reported times are those of the
+/// copies. Without it they only cover the host's part. Slower.
+fn timed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MOENET_STORE_TIMES").is_some_and(|v| v == "1"))
 }
 
 impl Source {
@@ -327,6 +341,42 @@ impl Source {
             .find(|b| b.first <= slot && slot < b.end)
             .ok_or("missing physical expert slot")?;
         let offset = (slot - bank.first) as usize * self.size;
+        if timed() {
+            engine.gpu.finish()?;
+        }
+        let began = Instant::now();
+        let held = self.held.get(id).copied().flatten();
+        #[cfg(feature = "cuda")]
+        let stored = held.is_some() || self.kept.is_some_and(|(_, n)| id < n);
+        #[cfg(not(feature = "cuda"))]
+        let stored = held.is_some();
+        let result = if let Some(from) = held {
+            engine
+                .gpu
+                .store_load((bank.buffer, offset), from, self.size)
+        } else {
+            self.fill_bank(bank, engine, id, offset, scratch, _staged)
+        };
+        result?;
+        if timed() {
+            engine.gpu.finish()?;
+        }
+        let mut came = self.came.get();
+        let c = &mut came[usize::from(!stored)];
+        *c = [c[0] + 1, c[1] + began.elapsed().as_nanos() as u64];
+        self.came.set(came);
+        Ok(())
+    }
+
+    fn fill_bank(
+        &self,
+        bank: &Bank,
+        engine: &mut Engine,
+        id: usize,
+        offset: usize,
+        scratch: &mut Vec<u8>,
+        _staged: Option<(usize, u32)>,
+    ) -> Result<()> {
         #[cfg(feature = "cuda")]
         if let (Some((block, kept)), Some(gpu)) = (self.kept, engine.gpu.cuda_mut()) {
             if id < kept {
@@ -366,6 +416,35 @@ impl Source {
         }
         self.upload
             .write(engine, bank.buffer, bytes, offset, data)?;
+        Ok(())
+    }
+
+    fn hold(
+        &mut self,
+        engine: &mut Engine,
+        ids: &[usize],
+        (block, base): (u32, usize),
+        scratch: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.held.resize(512, None);
+        let slots = self.matrix.banks.last().ok_or("missing expert slots")?.end as usize;
+        for (turn, ids) in ids.chunks(slots).enumerate() {
+            lifetime::boundary()?;
+            for (slot, &id) in ids.iter().enumerate() {
+                self.fill_into(&self.matrix, engine, id, slot as u32, scratch, None)?;
+            }
+            for bank in &self.matrix.banks {
+                let (a, b) = (bank.first as usize, (bank.end as usize).min(ids.len()));
+                if a < b {
+                    let at = base + (turn * slots + a) * self.size;
+                    let len = (b - a) * self.size;
+                    engine.gpu.store_save((bank.buffer, 0), (block, at), len)?;
+                }
+            }
+            for (slot, &id) in ids.iter().enumerate() {
+                self.held[id] = Some((block, base + (turn * slots + slot) * self.size));
+            }
+        }
         Ok(())
     }
 
@@ -659,6 +738,8 @@ pub(super) struct Resident {
     pub(super) pool_owner: Option<usize>,
     sources: BTreeMap<&'static str, Source>,
     cache: RefCell<Cache>,
+    /// Experts found on the card, in the own slots or the shared pool.
+    found: Cell<u64>,
 }
 
 impl Resident {
@@ -671,6 +752,7 @@ impl Resident {
             sources: BTreeMap::new(),
             pool_owner: None,
             cache: RefCell::new(Cache::new(slots)?),
+            found: Cell::new(0),
         })
     }
 
@@ -719,11 +801,46 @@ impl Resident {
             matrix,
             upload,
             kept: None,
+            held: vec![],
+            came: Cell::default(),
         };
         #[cfg(feature = "cuda")]
         source.keep(engine)?;
         self.sources.insert(t.name, source);
         Ok(())
+    }
+
+    /// Pass experts through the slots once and keep what the card made of
+    /// them in page-locked memory. The slots stay untagged. Returns how many
+    /// experts are kept.
+    pub(super) fn hold(
+        &mut self,
+        engine: &mut Engine,
+        budget: &mut expert_store::Budget,
+        order: Option<&Vec<u16>>,
+    ) -> Result<usize> {
+        let size = self.pair()?.iter().map(|s| s.size).sum::<usize>();
+        let ids = expert_store::choose(order, budget.share(size as u64))?;
+        let mut scratch = Vec::new();
+        let mut done = 0;
+        while done < ids.len() {
+            let Some((block, n)) = budget.block(&mut engine.gpu, ids.len() - done, size as u64)?
+            else {
+                break;
+            };
+            // Each block has the up matrices first, then the down matrices.
+            let mut base = 0;
+            for name in [UP, DOWN] {
+                let source = self.sources.get_mut(name).ok_or("missing paged expert")?;
+                source.hold(engine, &ids[done..done + n], (block, base), &mut scratch)?;
+                base += n * source.size;
+            }
+            done += n;
+        }
+        for s in self.sources.values() {
+            s.came.take();
+        }
+        Ok(done)
     }
 
     pub(super) fn run(&self, engine: &mut Engine, rows: u32) -> Result<()> {
@@ -894,6 +1011,7 @@ impl Resident {
         let mut masked = Vec::new();
         let mut ordered = Vec::new();
         let (mut filling, mut launching) = (0, 0);
+        let hits = cache.borrow().hits;
         cache.borrow_mut().submit(ids, |fills, mapped| {
             let began = Instant::now();
             if let Some(addresses) = staged {
@@ -959,7 +1077,9 @@ impl Resident {
             launching += began.elapsed().as_nanos() as u64;
             result
         })?;
-        let spent = &mut cache.borrow_mut().spent;
+        let mut cache = cache.borrow_mut();
+        self.found.set(self.found.get() + cache.hits - hits);
+        let spent = &mut cache.spent;
         spent[1] += filling;
         spent[2] += launching;
         Ok(())
@@ -983,6 +1103,17 @@ impl Resident {
             x.misses,
             x.misses.saturating_mul(bytes)
         );
+        // A pair of matrices is one expert. The times cover both.
+        let [store, file] = [0, 1].map(|i| {
+            let all = self.sources.values().map(|s| s.came.get()[i]);
+            let pairs = self.sources.get(UP).map_or(0, |s| s.came.get()[i][0]);
+            (pairs, all.map(|c| c[1]).sum::<u64>() / 1000)
+        });
+        let held = self.sources.get(UP).map_or(0, |s| {
+            s.kept.map_or(0, |k| k.1) + s.held.iter().flatten().count()
+        });
+        eprintln!("expert_source,block,{block},on_card,{},store,{},file,{},store_us,{},file_us,{},measured,{},in_store,{held}",
+            self.found.get(), store.0, file.0, store.1, file.1, if timed() { "copies" } else { "host" });
         let [routes, uploads, launches] = x.spent;
         let kept: Vec<_> = self
             .sources

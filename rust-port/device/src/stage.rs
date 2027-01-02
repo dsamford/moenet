@@ -31,6 +31,8 @@ pub(crate) mod draft;
 mod draft_weights;
 #[path = "../../exchange_bounds.rs"]
 mod exchange_bounds;
+#[path = "expert_store.rs"]
+mod expert_store;
 #[path = "fold.rs"]
 mod fold;
 #[path = "gate.rs"]
@@ -189,9 +191,15 @@ pub struct Stage {
     #[serde(default)]
     expert_pool_slots: Option<usize>,
     /// Page-locked system memory for paged experts, already in the card's
-    /// layout. Experts beyond it are read from the checkpoint. CUDA only.
-    #[serde(default)]
+    /// layout: at most this many MiB, or "auto" for what is free. It always
+    /// leaves 8 GiB of system memory. Experts beyond it are read from the
+    /// checkpoint.
+    #[serde(default, deserialize_with = "expert_store::limit")]
     expert_store_mib: Option<u64>,
+    /// Experts of a block by use, the most used first. The store keeps them
+    /// in this order. Blocks without a list keep the lowest numbers.
+    #[serde(default)]
+    expert_order: std::collections::BTreeMap<usize, Vec<u16>>,
     /// Prompt rows that pass through one layer before the next layer begins.
     /// A paged expert then crosses the link once per pass, not once per tile.
     #[serde(default)]
@@ -208,6 +216,18 @@ impl Stage {
     #[cfg(all(feature = "qualification", feature = "cuda"))]
     pub(crate) fn resident_cuda(&self) -> bool {
         self.device.backend == "cuda" && self.helpers.is_empty() && self.expert_slots.is_none()
+    }
+    /// This stage with one of its blocks. Only for one card without cuts.
+    #[cfg(feature = "qualification")]
+    pub(crate) fn only(&self, block: usize) -> Result<Self> {
+        if !self.helpers.is_empty() || self.pass_rows.is_some() || self.expert_pool_slots.is_some()
+        {
+            return Err("single blocks need one card and no passes".into());
+        }
+        let mut one = self.clone();
+        (one.first, one.end) = (block, block + 1);
+        one.expert_order.retain(|&b, _| b == block);
+        Ok(one)
     }
     /// The owner first, then its helpers, as in `footprint`.
     fn cards(&self) -> impl Iterator<Item = &Card> {
@@ -649,9 +669,21 @@ fn plan_segment(
         return Err("expert_slots must be between 1 and 512".into());
     }
     if stage.expert_store_mib.is_some()
-        && (stage.expert_slots.is_none() || stage.device.backend != "cuda")
+        && (stage.expert_slots.is_none()
+            || !matches!(&*stage.device.backend, "cuda" | "hip" | "intel"))
     {
-        return Err("expert_store_mib needs expert_slots on a CUDA card".into());
+        return Err("expert_store_mib needs expert_slots on a CUDA, HIP or Intel card".into());
+    }
+    if !stage.expert_order.is_empty() {
+        if stage.expert_store_mib.is_none() || stage.device.backend == "cuda" {
+            return Err("expert_order needs expert_store_mib on a HIP or Intel card".into());
+        }
+        for (block, order) in &stage.expert_order {
+            if !(stage.first..stage.end).contains(block) {
+                return Err("expert_order names a block outside the stage".into());
+            }
+            expert_store::choose(Some(order), 0)?;
+        }
     }
     edges.check(stage, f)?;
     if edges.active() && limits.max_rows > 16 {
@@ -1268,6 +1300,14 @@ impl Segment {
             gpu.reserve_host(stage.pending_host);
             gpu.store_limit(mib.checked_mul(1 << 20).ok_or("expert store overflow")?);
         }
+        let mut store = match stage.expert_store_mib {
+            Some(mib) if stage.device.backend != "cuda" => {
+                let paged = |l: &&Layer| l.block.ffn == Ffn::Routed && l.split.is_none();
+                let layers = plan.layers.iter().filter(paged).count();
+                Some((expert_store::Budget::new(mib, layers)?, 0))
+            }
+            _ => None,
+        };
         let mut paged_count = 0;
         for layer in plan.layers.iter_mut().filter(|_| !half) {
             if layer.block.ffn == Ffn::Routed && layer.split.is_none() {
@@ -1352,6 +1392,13 @@ impl Segment {
                     .matrices
                     .insert(t.name, engines[0].upload(&t, kind, data, None)?);
             }
+            if let (Some((budget, kept)), Some(pager)) = (&mut store, &mut layer.resident) {
+                let order = stage.expert_order.get(&layer.block.id);
+                *kept += pager.hold(&mut engines[0], budget, order)?;
+            }
+        }
+        if let Some((budget, kept)) = &store {
+            budget.report(*kept, paged_count * 512);
         }
         if stage.pass_rows.is_some() || stage.expert_pool_slots.is_some() {
             let mut paged = plan.layers.iter().filter_map(|l| l.resident.as_ref());
@@ -1518,11 +1565,11 @@ impl Segment {
     pub(crate) fn host_cost(&mut self) -> [u64; 3] {
         self.ctx.gpu.cuda_mut().map_or([0; 3], |g| g.host_cost())
     }
-    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    #[cfg(feature = "qualification")]
     pub(crate) fn card(&self) -> String {
         self.ctx.gpu.name().to_string()
     }
-    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    #[cfg(feature = "qualification")]
     pub(crate) fn kernels(&self) -> &'static str {
         if self.ctx.matrix {
             "matrix"
@@ -1546,6 +1593,24 @@ impl Segment {
         }
         self.window = Window::seek(0, self.window.capacity, self.rollback);
         Ok(())
+    }
+    /// For the next connection. Nothing that the last one left is used again.
+    pub(crate) fn fresh(&mut self) -> Result<()> {
+        for h in &mut self.helpers {
+            h.gpu.finish()?;
+        }
+        self.reset()?;
+        for e in std::iter::once(&mut self.ctx).chain(&mut self.helpers) {
+            if e.chain.is_some() {
+                return Err("a batch is still open".into());
+            }
+            e.carry = Default::default();
+            (e.fed, e.taps) = (None, None);
+        }
+        if self.window.end != 0 {
+            return Err("a stage didn't go back to its start".into());
+        }
+        self.ctx.gpu.finish()
     }
     pub fn rollback(&mut self, pos: usize) -> Result<()> {
         if !self

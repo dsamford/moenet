@@ -17,6 +17,8 @@ mod arena_map;
 #[path = "../../device_bounds.rs"]
 mod device_bounds;
 mod driver;
+#[cfg(feature = "qualification")]
+mod layer_check;
 #[path = "../../native-worker/src/lifetime.rs"]
 mod lifetime;
 #[cfg(feature = "qualification")]
@@ -145,7 +147,9 @@ fn main() -> Result<()> {
         }
         #[cfg(all(feature="cuda",feature="qualification"))]
         [cmd, plan] if cmd=="cuda-replay" => cuda_replay::run(Path::new(plan)),
-        [cmd, plan] if cmd=="prefill" => prefill::serve(Path::new(plan)),
+        [cmd, plan] if cmd=="prefill" => prefill::serve(Path::new(plan), false),
+        // For moenet-net: the engine outlives a lost link. See transport/src/pieces.rs.
+        [cmd, keep, plan] if cmd == "prefill" && keep == "--keep" => prefill::serve(Path::new(plan), true),
         #[cfg(feature = "qualification")]
         [cmd,eager,paged,dir] if cmd=="resident-check"=>resident_check::run(Path::new(eager),Path::new(paged),Path::new(dir)),
         // Grows with every change of the messages between two engines.
@@ -173,13 +177,17 @@ fn main() -> Result<()> {
             };
             println!(
                 "{}",
-                serde_json::json!({"backend":backend,"product":dev.name(),"pci":dev.pci(),"free":dev.free_bytes(),"max_allocation":dev.max_allocation(),"matrix":dev.matrix_info(),"architecture":dev.architecture(),"automatic":if matrix {"matrix"}else{"direct"},"attention":attention})
+                serde_json::json!({"backend":backend,"product":dev.name(),"pci":dev.pci(),"free":dev.free_bytes(),"max_allocation":dev.max_allocation(),"matrix":dev.matrix_info(),"keep":true,"architecture":dev.architecture(),"automatic":if matrix {"matrix"}else{"direct"},"attention":attention})
             );
             Ok(())
         }
         #[cfg(all(any(feature = "cuda", feature = "hip"), feature = "qualification"))]
         [cmd, rest @ ..] if cmd == "dots" => driver::dot_check::run(rest),
         [cmd, backend, rest @ ..] if cmd == "check" => stage::operators::run(backend, rest),
+        #[cfg(feature = "qualification")]
+        [cmd, plan, dir, rest @ ..] if cmd == "layers" && rest.len() < 2 => {
+            layer_check::run(Path::new(plan), Path::new(dir), rest.first().map(Path::new))
+        }
         #[cfg(all(feature = "cuda", feature = "qualification"))]
         [cmd, plan] if cmd == "steps" => step_check::run(Path::new(plan)),
         [cmd, pairs @ ..]
