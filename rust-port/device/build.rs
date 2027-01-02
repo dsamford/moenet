@@ -1,5 +1,6 @@
 #[cfg(feature = "hip")]
 mod amd;
+mod convergence;
 mod cuda_source;
 mod nvvm;
 mod portable;
@@ -25,11 +26,21 @@ fn cuda_images(toolkit: &Path, out: &Path) {
     let mut entries = String::from("&[\n");
     if enabled {
         println!("cargo:rerun-if-changed={}", assembler.display());
-        // CUDA 13 no longer assembles Pascal. SM61 uses the direct PTX.
-        for sm in [75, 80, 86, 89, 90, 120] {
+        // CUDA 13 no longer assembles Pascal, CUDA 12.9 does. Without an older
+        // ptxas the driver compiles the direct PTX when a worker starts.
+        let older = env::var_os("MOENET_PTXAS_SM61").map(PathBuf::from);
+        if let Some(older) = &older {
+            println!("cargo:rerun-if-changed={}", older.display());
+        }
+        for sm in [61, 75, 80, 86, 89, 90, 120] {
+            let assembler = match (sm, &older) {
+                (61, None) => continue,
+                (61, Some(older)) => older,
+                _ => &assembler,
+            };
             let ptx = match sm {
                 120 => "matrix120a.ptx",
-                75 => "segment.ptx",
+                61 | 75 => "segment.ptx",
                 _ => "matrix.ptx",
             };
             let arch = if sm == 120 {
@@ -38,13 +49,13 @@ fn cuda_images(toolkit: &Path, out: &Path) {
                 format!("sm_{sm}")
             };
             let name = format!("sm_{sm}.cubin");
-            let output = Command::new(&assembler)
+            let output = Command::new(assembler)
                 .arg(format!("--gpu-name={arch}"))
                 .arg(out.join(ptx))
                 .arg("-o")
                 .arg(out.join(&name))
                 .output()
-                .expect("CUDA 13.2 ptxas");
+                .expect("ptxas");
             assert!(
                 output.status.success(),
                 "ptxas {arch}: {} {}",
@@ -171,6 +182,19 @@ fn cuda(files: &[syn::File], out: &Path) {
             "unresolved PTX or static shared allocation"
         );
         assert_eq!(image.contains("mma.sync.aligned.m16n8k32"), matrix);
+        if !matrix {
+            // Before Volta the engine runs only these, see convergence.rs.
+            let (mut proven, mut open) = (vec![], vec![]);
+            for (name, verdict) in convergence::entries(&image, convergence::facts) {
+                match verdict {
+                    Ok(()) => proven.push(format!("({name:?}, &{:?})", convergence::facts(&name))),
+                    Err(reason) => open.push(format!("{name}: {reason}")),
+                }
+            }
+            assert!(proven.len() > 70, "no proof for sm_61: {open:#?}");
+            fs::write(out.join("sm61.rs"), format!("&[{}]", proven.join(", "))).unwrap();
+            fs::write(out.join("sm61-open.txt"), open.join("\n")).unwrap();
+        }
         fs::write(out.join(image_name), image).unwrap();
     }
     cuda_images(&toolkit, out);
@@ -184,6 +208,7 @@ fn main() {
     });
     for f in [
         "build.rs",
+        "convergence.rs",
         "cuda_source.rs",
         "nvvm.rs",
         "nvidia.rs",
@@ -191,12 +216,14 @@ fn main() {
         "matrix.rs",
         "attention_near.rs",
         "attention_cuda.rs",
+        "attention_find.rs",
         "recurrent_cuda.rs",
         "ggml_attention.rs",
         "ggml_gate.rs",
         "ggml_mx120.rs",
         "bundle.rs",
         "matrix_wide.rs",
+        "dot_cuda.rs",
         "portable.rs",
     ] {
         println!("cargo:rerun-if-changed={f}");
@@ -204,6 +231,7 @@ fn main() {
     for var in [
         "CUDA_PATH",
         "MOENET_CUDA_AOT",
+        "MOENET_PTXAS_SM61",
         "MOENET_PTX_CACHE",
         "MOENET_FETCH_CORE",
         "ROCM_PATH",

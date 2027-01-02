@@ -123,11 +123,11 @@ impl Gpu {
         }
     }
     /// A page-locked block for finished weights. None without a store or
-    /// when the system locks no more. CUDA has its own.
+    /// when the system locks no more. On CUDA only within its `store_limit`.
     pub(crate) fn store(&mut self, _bytes: usize) -> Result<Option<u32>> {
         match self {
             #[cfg(feature = "cuda")]
-            Self::Cuda(_) => Ok(None),
+            Self::Cuda(g) => Ok(g.store(1, _bytes)?.map(|(block, _)| block)),
             #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
             Self::Other(g) => g.store(_bytes),
         }
@@ -140,7 +140,7 @@ impl Gpu {
     ) -> Result<()> {
         match self {
             #[cfg(feature = "cuda")]
-            Self::Cuda(_) => Err("CUDA keeps its own store".into()),
+            Self::Cuda(g) => g.store_save(_from, _to, _len),
             #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
             Self::Other(g) => g.store_save(_from, _to, _len),
         }
@@ -153,7 +153,7 @@ impl Gpu {
     ) -> Result<()> {
         match self {
             #[cfg(feature = "cuda")]
-            Self::Cuda(_) => Err("CUDA keeps its own store".into()),
+            Self::Cuda(g) => g.store_load(_to, _from, _len),
             #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
             Self::Other(g) => g.store_load(_to, _from, _len),
         }
@@ -215,6 +215,10 @@ impl Gpu {
         #[cfg(feature = "hip")]
         if backend == "hip" {
             r9700::initialize()?;
+            dot::initialize()?;
+        }
+        #[cfg(feature = "cuda")]
+        if backend == "cuda" {
             dot::initialize()?;
         }
         #[cfg(feature = "intel")]
@@ -416,7 +420,7 @@ fn valid_tile(label: &str, columns: u32, threads: u32) -> bool {
     native_tile(kind, columns, threads)
 }
 
-#[cfg(all(feature = "hip", feature = "qualification"))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), feature = "qualification"))]
 // Only moenet-gpu runs these checks, moenet-compare includes this file too.
 #[allow(dead_code)]
 #[path = "dot_check.rs"]

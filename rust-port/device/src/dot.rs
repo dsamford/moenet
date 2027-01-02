@@ -1,12 +1,13 @@
-//! Products for AMD GPUs without matrix units: int8 with packed dot
-//! instructions, and the router's FP32 rows. Weights are rearranged once at loading into tiles of 64 columns, and
+//! Products for AMD and NVIDIA GPUs without matrix units: int8 with packed dot
+//! instructions, and the router's FP32 rows. Int8 weights are rearranged once
+//! at loading into tiles of 64 columns, and
 //! up to eight rows share one read of them. Values, integer sums and the order
 //! of the rounded sums are those of `quant_project`, so the bits are the same.
 //! The router keeps the file's layout and the sums of `float_project`.
 //!
 //! The kernels need packed dot instructions and groups of 64 lanes, not a
-//! certain card. `auto` uses them on gfx906 and only there. An explicit list in
-//! `MOENET_DOT` applies to every AMD GPU without matrix units.
+//! certain card. `auto` uses them on gfx906 and on NVIDIA GPUs before sm_80. An
+//! explicit list in `MOENET_DOT` applies to every AMD GPU without matrix units.
 use moenet_reference::Result;
 
 pub(crate) const DENSE: u8 = 1;
@@ -34,8 +35,10 @@ fn parse(value: &str) -> Option<u8> {
     }
 }
 
-/// The kernels for every AMD GPU without matrix units and those for gfx906.
-static PROFILE: std::sync::OnceLock<std::result::Result<[u8; 2], String>> =
+/// The kernels for every AMD GPU without matrix units, those for gfx906 and
+/// NVIDIA, and whether `MOENET_DOT` named them.
+type Profile = ([u8; 2], bool);
+static PROFILE: std::sync::OnceLock<std::result::Result<Profile, String>> =
     std::sync::OnceLock::new();
 
 /// Read once per process, before any device is used.
@@ -44,6 +47,7 @@ pub(super) fn initialize() -> Result<()> {
     PROFILE
         .get_or_init(|| {
             let value = selection::explicit("MOENET_DOT")?;
+            let named = value.is_some();
             let flags =
                 match &value {
                     Some(v) => [parse(v).ok_or(
@@ -55,7 +59,7 @@ pub(super) fn initialize() -> Result<()> {
             if let Some(v) = value {
                 eprintln!("rust_dot,{v}");
             }
-            Ok(flags)
+            Ok((flags, named))
         })
         .clone()
         .map(|_| ())
@@ -64,8 +68,12 @@ pub(super) fn initialize() -> Result<()> {
 impl super::Gpu {
     /// Whether this device uses the dot kernels in `bit` on the path `direct`.
     pub(crate) fn dots(&self, bit: u8) -> bool {
+        #[cfg(feature = "cuda")]
+        if let (Some(Ok(([_, flags], _))), Self::Cuda(g)) = (PROFILE.get(), self) {
+            return g.capability().0 < 8 && flags & bit != 0;
+        }
         #[cfg(feature = "hip")]
-        if let (Some(Ok([any, gfx906])), Self::Other(d)) = (PROFILE.get(), self) {
+        if let (Some(Ok(([any, gfx906], _))), Self::Other(d)) = (PROFILE.get(), self) {
             let flags = if d.architecture() == Some("gfx906") {
                 gfx906
             } else {
@@ -75,6 +83,62 @@ impl super::Gpu {
         }
         let _ = bit;
         false
+    }
+}
+
+/// Batches that the router's choice is measured with.
+#[cfg(feature = "cuda")]
+const SIZES: [u32; 5] = [2, 4, 8, 16, 32];
+
+#[cfg(feature = "cuda")]
+impl super::Gpu {
+    /// From how many rows the router's shared weight reads are faster than
+    /// `float_project`. Both give the same bits, and the number differs a lot
+    /// between cards: eight rows on a Tesla P40, sixteen on an RTX 4090 with
+    /// the same kernels. So it is measured, in about 50 ms on a P40.
+    ///
+    /// Overwrites `input` (rows of k words) and `output` (rows of n words) in
+    /// the arena. No choice, so zero, where `MOENET_DOT` names the kernels.
+    pub(crate) fn shared_from(
+        &mut self,
+        (arena, weights): (u32, u32),
+        (input, output): (u32, u32),
+        (k, n): (u32, u32),
+        most: u32,
+    ) -> Result<u32> {
+        let named = !matches!(PROFILE.get(), Some(Ok((_, false))));
+        if named || !matches!(self, Self::Cuda(_)) || !self.dots(FLOAT) {
+            return Ok(0);
+        }
+        for rows in SIZES {
+            let Some((groups, batches)) = float_grid(k, n, rows).filter(|_| rows <= most) else {
+                return Ok(rows);
+            };
+            let mut p = [0; 32];
+            p[..8].copy_from_slice(&[input, output, 0, 0, k, n, n, 0]);
+            (p[11], p[13], p[16]) = (1, rows, batches);
+            let kernels = [("float_project", rows * (n / 8)), ("dot_float", groups)];
+            let mut best = [f64::INFINITY; 2];
+            // The first round wakes the card up and doesn't count.
+            for round in 0..4 {
+                for ((name, groups), best) in kernels.iter().zip(&mut best) {
+                    self.finish()?;
+                    let start = std::time::Instant::now();
+                    for _ in 0..4 {
+                        self.launch(name, *groups, 256, arena, weights, &p)?;
+                    }
+                    self.finish()?;
+                    if round > 0 {
+                        *best = best.min(start.elapsed().as_secs_f64() * 250.0);
+                    }
+                }
+            }
+            eprintln!("rust_router,{rows},{:.4},{:.4}", best[0], best[1]);
+            if best[1] < best[0] {
+                return Ok(rows);
+            }
+        }
+        Ok(SIZES[SIZES.len() - 1] + 1)
     }
 }
 
