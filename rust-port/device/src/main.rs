@@ -4,6 +4,9 @@
 mod log_line;
 #[cfg(feature = "bounds")]
 mod bounds_check;
+#[cfg(test)]
+#[path = "../convergence.rs"]
+mod convergence;
 #[cfg(feature = "cuda")]
 mod cuda;
 #[cfg(all(feature = "cuda", feature = "qualification"))]
