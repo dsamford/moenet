@@ -212,6 +212,14 @@ fn runtime_pack_is_disjoint_from_all_live_ffn_buffers() -> Result<()> {
             }
             assert!(room >= d.expert_width / 32 * 544);
             assert!(s.partials as usize * 4 + room <= s.products as usize * 4);
+            // 64 columns of every matrix at once, as the Apple packer takes them.
+            for id in 0..f.blocks() {
+                for t in d.shapes(f.block(id)?)? {
+                    if t.linear && t.k.is_multiple_of(32) && t.n.is_multiple_of(64) {
+                        assert!(t.k / 32 * 64 * 34 <= s.products as usize * 4, "{}", t.name);
+                    }
+                }
+            }
         }
     }
     Ok(())
