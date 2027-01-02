@@ -32,6 +32,7 @@ mod stage;
 mod step_check;
 use driver::r9700::{self, Attention};
 include!("../../file_runner.rs");
+include!("../../checking.rs");
 
 #[cfg(test)]
 mod context_tests;
