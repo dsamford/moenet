@@ -47,23 +47,32 @@ fn block_start<const W: usize, const STREAMS: usize>(k: usize) -> usize {
     (row * W + col) * STREAMS + stream
 }
 
+/// Adding it to a small number leaves that number, rounded to an integer with
+/// ties to even, in the low bits. `round_ties_even` gives the same, but is a
+/// function call for each value on x86 processors without SSE4.1.
+const ROUND: f32 = 12_582_912.0;
+
 fn encode_streams<const W: usize, const STREAMS: usize>(x: &[f32]) -> Result<Vec<u8>> {
     let n = rows(x.len(), W * STREAMS)?;
     let mut body = vec![0; n * row_bytes(W) * STREAMS];
     let (codes, scales) = body.split_at_mut(x.len());
     for (k, (out, scale_bytes)) in codes
-        .chunks_exact_mut(BLOCK)
-        .zip(scales.chunks_exact_mut(4))
+        .as_chunks_mut::<BLOCK>()
+        .0
+        .iter_mut()
+        .zip(scales.as_chunks_mut::<4>().0)
         .enumerate()
     {
         let base = block_start::<W, STREAMS>(k);
-        let mut peak = 0.0f32;
-        for lane in 0..BLOCK {
-            let value = x[base + lane * STREAMS];
-            if !value.is_finite() {
-                return Err("nonfinite INT8 input".into());
-            }
-            peak = peak.max(value.abs());
+        let lanes = &x[base..][..(BLOCK - 1) * STREAMS + 1];
+        let values: [f32; BLOCK] = std::array::from_fn(|lane| lanes[lane * STREAMS]);
+        // Positive floats and their bits have the same order.
+        let peak = values
+            .iter()
+            .fold(0, |m, v| m.max((v.to_bits() & 0x7fff_ffff) as i32));
+        let peak = f32::from_bits(peak as u32);
+        if !peak.is_finite() {
+            return Err("nonfinite INT8 input".into());
         }
         let scale = peak / 127.0;
         if !(scale * 127.0).is_finite() {
@@ -73,12 +82,10 @@ fn encode_streams<const W: usize, const STREAMS: usize>(x: &[f32]) -> Result<Vec
             // Preserve the initialized positive zero scale and zero codes.
             continue;
         }
-        scale_bytes.copy_from_slice(&scale.to_le_bytes());
-        for (lane, byte) in out.iter_mut().enumerate() {
-            // The wire codec rounds the binary32 quotient before rounding
-            // to an integer. Multiplication by a rounded reciprocal differs.
-            *byte = (x[base + lane * STREAMS] / scale).round_ties_even() as i8 as u8;
-        }
+        *scale_bytes = scale.to_le_bytes();
+        // The wire codec rounds the binary32 quotient before rounding
+        // to an integer. Multiplication by a rounded reciprocal differs.
+        *out = values.map(|v| (v / scale + ROUND).to_bits() as u8);
     }
     Ok(body)
 }
@@ -88,21 +95,26 @@ fn decode_streams<const W: usize, const STREAMS: usize>(bytes: &[u8]) -> Result<
     let (codes, scales) = bytes.split_at(count);
     let mut out = vec![0.0; count];
     for (k, (block, scale_bytes)) in codes
-        .chunks_exact(BLOCK)
-        .zip(scales.chunks_exact(4))
+        .as_chunks::<BLOCK>()
+        .0
+        .iter()
+        .zip(scales.as_chunks::<4>().0)
         .enumerate()
     {
         let base = block_start::<W, STREAMS>(k);
-        let scale = f32::from_le_bytes(scale_bytes.try_into().unwrap());
+        let scale = f32::from_le_bytes(*scale_bytes);
         if scale.is_sign_negative() || scale.is_subnormal() || !(scale * 127.0).is_finite() {
             return Err("invalid INT8 scale".into());
         }
-        for (lane, &byte) in block.iter().enumerate() {
-            let code = byte as i8;
-            if code == i8::MIN || (scale == 0.0 && code != 0) {
-                return Err("invalid INT8 code".into());
-            }
-            out[base + lane * STREAMS] = f32::from(code) * scale;
+        let lowest = block.iter().fold(false, |bad, &b| bad | (b == 128));
+        let any = block.iter().fold(0, |all, &b| all | b);
+        if lowest || (scale == 0.0 && any != 0) {
+            return Err("invalid INT8 code".into());
+        }
+        let values = block.map(|b| f32::from(b as i8) * scale);
+        let lanes = &mut out[base..][..(BLOCK - 1) * STREAMS + 1];
+        for (lane, v) in values.into_iter().enumerate() {
+            lanes[lane * STREAMS] = v;
         }
     }
     Ok(out)
@@ -112,6 +124,165 @@ fn decode_streams<const W: usize, const STREAMS: usize>(bytes: &[u8]) -> Result<
 mod tests {
     use super::*;
     const ROW_BYTES: usize = row_bytes(WIDTH);
+
+    /// The plain form of the codec, one value at a time.
+    mod plain {
+        use super::super::*;
+        pub fn encode_streams<const W: usize, const STREAMS: usize>(x: &[f32]) -> Result<Vec<u8>> {
+            let n = rows(x.len(), W * STREAMS)?;
+            let mut body = vec![0; n * row_bytes(W) * STREAMS];
+            let (codes, scales) = body.split_at_mut(x.len());
+            for (k, (out, scale_bytes)) in codes
+                .chunks_exact_mut(BLOCK)
+                .zip(scales.chunks_exact_mut(4))
+                .enumerate()
+            {
+                let base = block_start::<W, STREAMS>(k);
+                let mut peak = 0.0f32;
+                for lane in 0..BLOCK {
+                    let value = x[base + lane * STREAMS];
+                    if !value.is_finite() {
+                        return Err("nonfinite INT8 input".into());
+                    }
+                    peak = peak.max(value.abs());
+                }
+                let scale = peak / 127.0;
+                if !(scale * 127.0).is_finite() {
+                    return Err("INT8 reconstruction overflow".into());
+                }
+                if scale < f32::MIN_POSITIVE {
+                    // Preserve the initialized positive zero scale and zero codes.
+                    continue;
+                }
+                scale_bytes.copy_from_slice(&scale.to_le_bytes());
+                for (lane, byte) in out.iter_mut().enumerate() {
+                    // The wire codec rounds the binary32 quotient before rounding
+                    // to an integer. Multiplication by a rounded reciprocal differs.
+                    *byte = (x[base + lane * STREAMS] / scale).round_ties_even() as i8 as u8;
+                }
+            }
+            Ok(body)
+        }
+
+        pub fn decode_streams<const W: usize, const STREAMS: usize>(
+            bytes: &[u8],
+        ) -> Result<Vec<f32>> {
+            let count = rows(bytes.len(), row_bytes(W) * STREAMS)? * W * STREAMS;
+            let (codes, scales) = bytes.split_at(count);
+            let mut out = vec![0.0; count];
+            for (k, (block, scale_bytes)) in codes
+                .chunks_exact(BLOCK)
+                .zip(scales.chunks_exact(4))
+                .enumerate()
+            {
+                let base = block_start::<W, STREAMS>(k);
+                let scale = f32::from_le_bytes(scale_bytes.try_into().unwrap());
+                if scale.is_sign_negative() || scale.is_subnormal() || !(scale * 127.0).is_finite()
+                {
+                    return Err("invalid INT8 scale".into());
+                }
+                for (lane, &byte) in block.iter().enumerate() {
+                    let code = byte as i8;
+                    if code == i8::MIN || (scale == 0.0 && code != 0) {
+                        return Err("invalid INT8 code".into());
+                    }
+                    out[base + lane * STREAMS] = f32::from(code) * scale;
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    /// Values of all sizes, exact ties, zeros, and now and then a bad one.
+    fn mixed(len: usize, seed: &mut u64) -> Vec<f32> {
+        let mut next = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        let bad = next() % 8 == 0;
+        let mut x = vec![0.0; len];
+        for block in x.chunks_mut(96) {
+            let kind = next() % 6;
+            let size = 2f32.powi((next() % 250) as i32 - 125);
+            for v in block {
+                let r = next();
+                let unit = (r >> 40) as f32 / (1 << 23) as f32 - 1.0;
+                *v = match kind {
+                    0 => 0.0,
+                    1 => ((r >> 40) % 255) as f32 * 0.5 - 63.5,
+                    2 => f32::from_bits((r >> 32) as u32 & 0x80ff_ffff),
+                    _ => unit * size,
+                };
+            }
+        }
+        if bad {
+            x[(next() % len as u64) as usize] = [f32::NAN, f32::INFINITY, f32::MAX][len % 3];
+        }
+        x
+    }
+
+    #[test]
+    fn the_fast_codec_has_the_same_bits_as_the_plain_one() {
+        fn check<const W: usize, const S: usize>(seed: &mut u64) {
+            for n in [1, 2, 16] {
+                let x = mixed(n * W * S, seed);
+                let (a, b) = (
+                    encode_streams::<W, S>(&x),
+                    plain::encode_streams::<W, S>(&x),
+                );
+                assert_eq!(a, b);
+                let Ok(mut wire) = a else { continue };
+                // Damage a byte in every other round.
+                if *seed & 1 == 0 {
+                    let at = (*seed >> 8) as usize % wire.len();
+                    wire[at] = (*seed >> 1) as u8;
+                }
+                let bits = |r: Result<Vec<f32>>| {
+                    r.map(|x| x.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+                };
+                let fast = bits(decode_streams::<W, S>(&wire));
+                assert_eq!(fast, bits(plain::decode_streams::<W, S>(&wire)));
+            }
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..40 {
+            check::<WIDTH, 1>(&mut seed);
+            check::<WIDTH, 3>(&mut seed);
+            check::<FLASH_WIDTH, 3>(&mut seed);
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement, for a release build"]
+    fn time_per_row() {
+        let mut x = vec![0.0; 16 * 3 * FLASH_WIDTH];
+        let mut v = 0.3f32;
+        x.iter_mut().for_each(|x| {
+            v = (v * 3.7 + 0.11).sin();
+            *x = v;
+        });
+        let time = |name: &str, step: &dyn Fn() -> usize| {
+            let (begin, mut n) = (std::time::Instant::now(), 0);
+            (0..200).for_each(|_| n += std::hint::black_box(step()));
+            let us = begin.elapsed().as_secs_f64() * 1e6 / (200. * 16.);
+            println!("{name} {us:.1} us per Flash row, {n}");
+        };
+        let wire = encode_residual(Family::Flash, &x).unwrap();
+        let f = || encode_residual(Family::Flash, &x).unwrap().len();
+        time("encode", &f);
+        let f = || plain::encode_streams::<FLASH_WIDTH, 3>(&x).unwrap().len();
+        time("encode, plain", &f);
+        let f = || decode_residual(Family::Flash, &wire).unwrap().len();
+        time("decode", &f);
+        let f = || {
+            plain::decode_streams::<FLASH_WIDTH, 3>(&wire)
+                .unwrap()
+                .len()
+        };
+        time("decode, plain", &f);
+    }
 
     #[test]
     fn flash_residual_planes_have_independent_scales_through_the_last_block() -> Result<()> {
