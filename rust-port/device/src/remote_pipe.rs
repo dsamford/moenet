@@ -218,6 +218,15 @@ impl Pipe {
             thread::sleep(Duration::from_millis(10));
         }
     }
+    /// End the link at once and not in order. The worker sees a broken
+    /// connection, so its model may stay loaded for the next one.
+    pub fn interrupt(&mut self) {
+        // Only the local TLS dialer, which holds no rows that count.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.writer.take();
+        self.closed = true;
+    }
     pub fn finish(&mut self) -> Result<()> {
         self.writer.take();
         // No batch is open. A stop signal is the usual reason to be here, so

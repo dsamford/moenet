@@ -831,6 +831,17 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             Ok(false) if since.get_or_insert_with(Instant::now).elapsed() > AWAY => (),
             _ => continue,
         }
+        // Asking the others for a new plan frees their cards. Without a
+        // required worker there is none, so they keep their models meanwhile.
+        let missing = missing(folder, chosen).await;
+        if missing.iter().any(|id| s.required.contains(id)) {
+            let why = format!("away: {}", missing.join(" and "));
+            if why != said {
+                eprintln!("moenet_waiting,{why}");
+                said = why;
+            }
+            continue;
+        }
         settled(folder, chosen, &failing).await;
         match prepare(folder, s, &chosen.all, doubts).await {
             // With fewer layers, a worker that refuses its part may take it.
@@ -874,6 +885,13 @@ async fn here(folder: &Path, chosen: &Chosen) -> Result<Vec<String>> {
     let here = |id: &str| workers.iter().any(|w| w["id"] == id && ["ready", "running"].iter().any(|s| w["status"] == *s));
     let chain = chosen.plan.ranges.iter().map(|r| &chosen.all[r.worker].id);
     Ok(chain.filter(|id| here(id)).cloned().collect())
+}
+
+/// The workers of the chain that aren't connected. None if that isn't known.
+async fn missing(folder: &Path, chosen: &Chosen) -> Vec<String> {
+    let Ok(here) = here(folder, chosen).await else { return vec![] };
+    let chain = chosen.plan.ranges.iter().map(|r| &chosen.all[r.worker].id);
+    chain.filter(|id| !here.contains(id)).cloned().collect()
 }
 
 async fn all_here(folder: &Path, chosen: &Chosen) -> Result<bool> {

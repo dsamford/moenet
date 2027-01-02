@@ -278,13 +278,15 @@ async function serve(file) {
     // Like the real one after a loss: its counters don't match any more.
     process.exit(lost || codes.some(Boolean) ? 1 : 0);
   });
-  // After a loss: other ranges are closed too, and the next request starts
-  // all links again.
+  // After a loss: other ranges are ended too, like lost ones, and the next
+  // request starts all links again.
+  const interrupt = () => { for (const l of links) l.p.kill('SIGKILL'); return close(); };
   for (let since, both; ;) {
     await new Promise(r => setTimeout(r, 1000));
-    if (!lost || stopping) continue;
-    await close();
+    // Nobody asks for an answer while there is such a file.
+    if (!lost || stopping || existsSync('no-requests')) continue;
     const was = lost;
+    await interrupt();
     if (stopping) continue;
     // Another link can end at the same time. Its own worker is fine.
     if (!both) {
@@ -295,6 +297,7 @@ async function serve(file) {
     if (!await open()) {
       // The real one tries for 30 s. Then this request fails too.
       if (Date.now() - since > 5000) { gone(lost, 'no link'); since = undefined; }
+      await interrupt();
       continue;
     }
     for (const l of [was, ...both]) console.error(`remote_back,${l.first},${l.end}`);

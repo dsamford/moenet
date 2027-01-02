@@ -203,8 +203,17 @@ struct Link {
 }
 impl Link {
     fn open(&self, capacity: usize, prompt: Option<usize>, depth: u32) -> Result<Session> {
+        self.greet(self.endpoint.open(self.contract)?, capacity, prompt, depth)
+    }
+    /// Wait until the worker has loaded its part.
+    fn greet(
+        &self,
+        io: pipe::Pipe,
+        capacity: usize,
+        prompt: Option<usize>,
+        depth: u32,
+    ) -> Result<Session> {
         let c = self.contract;
-        let io = self.endpoint.open(c)?;
         let (depth, offer) = admit(&io.read()?, c, capacity, prompt, depth)?;
         if offer.precise != self.precise {
             let [there, here] = [offer.precise, self.precise].map(Attention::label);
@@ -275,41 +284,62 @@ impl Links {
         cancelled: impl FnMut() -> bool,
     ) -> Result<Option<bool>> {
         let mut lists: Vec<_> = stages.iter_mut().map(|s| &mut s.remote).collect();
-        let open = |l: &Link| l.open(self.capacity, None, self.depth);
-        self.reopen(&mut lists, waiting, open, cancelled, RETURN)
+        let dial = |l: &Link| l.endpoint.open(l.contract);
+        let greet = |l: &Link, io| l.greet(io, self.capacity, None, self.depth);
+        self.reopen(&mut lists, waiting, dial, greet, cancelled, RETURN)
     }
-    fn reopen(
+    fn reopen<T>(
         &self,
         lists: &mut [&mut Vec<Session>],
         waiting: &[u32],
-        open: impl Fn(&Link) -> Result<Session>,
+        dial: impl Fn(&Link) -> Result<T>,
+        greet: impl Fn(&Link, T) -> Result<Session>,
         mut cancelled: impl FnMut() -> bool,
         patience: Duration,
     ) -> Result<Option<bool>> {
         for list in lists.iter_mut() {
             list.retain_mut(|r| r.io.idle());
         }
-        for l in &self.links {
-            let list = &mut *lists[l.stage];
-            let first = l.contract.first;
-            let at = list.partition_point(|r| r.contract.first < first);
-            if list.get(at).is_some_and(|r| r.contract.first == first) {
-                continue;
-            }
-            // A worker needs a moment to connect again after a session.
-            let until = Instant::now() + patience;
-            let session = loop {
-                match open(l) {
-                    Ok(session) => break session,
-                    Err(e) if Instant::now() >= until || lifetime::cancelled() => {
-                        return Err(lost(l.contract, &e));
+        let place = |list: &[Session], l: &Link| {
+            list.binary_search_by_key(&l.contract.first, |r| r.contract.first)
+        };
+        // A worker needs a moment to connect again after a session.
+        let until = Instant::now() + patience;
+        loop {
+            let away = |l: &&Link| place(&*lists[l.stage], l).is_err();
+            // All at once: one that still loads must not use up the time for
+            // which another one keeps its model without a link.
+            let dialed: Vec<_> = self
+                .links
+                .iter()
+                .filter(away)
+                .map(|l| (l, dial(l)))
+                .collect();
+            let mut missing = vec![];
+            for (l, io) in dialed {
+                match io.and_then(|io| greet(l, io)) {
+                    Ok(session) => {
+                        let list = &mut *lists[l.stage];
+                        let (Ok(at) | Err(at)) = place(list, l);
+                        list.insert(at, session);
+                        eprintln!("remote_back,{},{}", l.contract.first, l.contract.end);
                     }
-                    Err(_) if cancelled() => return Ok(None),
-                    Err(_) => std::thread::sleep(Duration::from_secs(1)),
+                    Err(e) => missing.push((l, e)),
                 }
-            };
-            list.insert(at, session);
-            eprintln!("remote_back,{first},{}", l.contract.end);
+            }
+            if missing.is_empty() {
+                break;
+            }
+            if Instant::now() >= until || lifetime::cancelled() {
+                let all: Vec<_> = missing.iter().map(|(l, e)| lost(l.contract, e)).collect();
+                // The others wait without a link too, and only for a time.
+                lists.iter_mut().for_each(|list| interrupt(list));
+                return Err(all.into_iter().next().unwrap_or_default());
+            }
+            if cancelled() {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_secs(1));
         }
         // A link that came back before another one failed is still new.
         let all = lists.iter_mut().flat_map(|list| list.iter_mut());
@@ -324,7 +354,7 @@ impl Links {
         });
         if let Err(e) = told {
             // Nobody knows now what each worker holds.
-            lists.iter_mut().for_each(|list| list.clear());
+            lists.iter_mut().for_each(|list| interrupt(list));
             return Err(e);
         }
         Ok(Some(true))
@@ -357,12 +387,18 @@ impl Links {
         let mut all = stages.iter().flat_map(|s| &s.remote);
         all.all(|r| r.offer.slots > 2)
     }
-    /// After an error a reply may still be on its way, so no link is used again.
+    /// After an error a reply may still be on its way, so no link is used
+    /// again. The coordinator goes on, so the workers should stay loaded.
     pub(super) fn drop_all(stages: &mut [Segment]) {
         for s in stages {
-            s.remote.clear();
+            interrupt(&mut s.remote);
         }
     }
+}
+/// End links like lost ones. Ended in order, a worker would free its card.
+fn interrupt(list: &mut Vec<Session>) {
+    list.iter_mut().for_each(|r| r.io.interrupt());
+    list.clear();
 }
 /// The kind of attention of all local layers.
 pub(crate) fn one_kind(mut all: impl Iterator<Item = Result<bool>>) -> Result<bool> {
@@ -790,29 +826,30 @@ mod tests {
             depth: 2,
         };
         let mut list = vec![];
-        let away = |l: &Link| match l.contract.first {
+        let dial = |_: &Link| Ok(());
+        let away = |l: &Link, ()| match l.contract.first {
             4 => Ok(idle(4)),
             _ => Err("not connected".into()),
         };
         // The second one fails, then a client leaves while it is away.
         let now = Duration::ZERO;
-        let got = links.reopen(&mut [&mut list], &[], away, || false, now);
-        assert!(got.unwrap_err().starts_with(LOST) && list.len() == 1);
+        let got = links.reopen(&mut [&mut list], &[], dial, away, || false, now);
+        assert!(got.unwrap_err().starts_with(LOST) && list.is_empty());
         let long = Duration::from_secs(9);
-        let got = links.reopen(&mut [&mut list], &[], away, || true, long);
+        let got = links.reopen(&mut [&mut list], &[], dial, away, || true, long);
         assert!(got == Ok(None) && list.len() == 1);
         assert!(list[0].ended_at(700), "unused, so its end doesn't matter");
         // Both are here: the next answer must not reuse anything, later ones may.
-        let back = |l: &Link| Ok(idle(l.contract.first));
+        let back = |l: &Link, ()| Ok(idle(l.contract.first));
         for new in [true, false] {
-            let got = links.reopen(&mut [&mut list], &[5], back, || false, now);
+            let got = links.reopen(&mut [&mut list], &[5], dial, back, || false, now);
             assert!(got == Ok(Some(new)) && list.len() == 2);
         }
         // Only a worker that stayed has chats to forget, and only once.
         assert_eq!((list[0].sequence, list[1].sequence), (0, 0));
         list.remove(1);
         for new in [true, false] {
-            let got = links.reopen(&mut [&mut list], &[2, 9], back, || false, now);
+            let got = links.reopen(&mut [&mut list], &[2, 9], dial, back, || false, now);
             assert!(got == Ok(Some(new)));
             assert_eq!((list[0].sequence, list[1].sequence), (2, 0));
         }
