@@ -1,7 +1,7 @@
 //! One persistent residual worker. The caller owns network negotiation and
 //! supplies the authenticated local plan. Never infer a prompt from its width.
 use crate::driver::r9700::{self, Attention};
-use crate::{open_shards, stage, Artifact, Segment, Stage};
+use crate::{stage, Artifact, Segment, Stage};
 use moenet_reference::{
     load::Limits,
     prefill::{self, Offer, Pipeline, Window},
@@ -343,7 +343,11 @@ pub(super) fn serve(path: &Path, several: bool) -> Result<()> {
     settings.flags = (u32::from(borders.incoming.is_some()) * 64)
         | (u32::from(plan.sends()) * 32)
         | (u32::from(plan.local_slots) * 128);
-    let mut files = open_shards(&plan.shards)?;
+    let mut files = stage::open_target(
+        &plan.shards,
+        &plan.family,
+        std::slice::from_ref(&plan.stage),
+    )?;
     eprintln!("authenticated_files_ns,{}", start.elapsed().as_nanos());
     let stage = &plan.stage;
     if plan.layer_files {

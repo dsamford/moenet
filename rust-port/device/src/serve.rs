@@ -6,7 +6,7 @@ use super::generate::answer::{
     self, chats, limited::Limited, Answer, Checked, Loaded, Setup, Sink, Stop, Turn,
 };
 use super::{draft, lifetime};
-use crate::{open_shards, Plan};
+use crate::Plan;
 use ask::{Ask, Limits};
 use http::{Connection, Gate, Listener, Refusal};
 use moenet_reference::{tokenizer::Tokenizer, Result};
@@ -342,7 +342,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
     // the address is in use.
     let listener = Listener::open(&config.listen)?;
     let _name = listener.cleanup();
-    let files = open_shards(&plan.shards)?;
+    let files = crate::stage::open_target(&plan.shards, &plan.family, &plan.stages)?;
     let tok = Arc::new(Tokenizer::open(&plan.shards[0].file)?);
     let (jobs, work_list) = mpsc::sync_channel(config.queue);
     let shared = Arc::new(Shared {

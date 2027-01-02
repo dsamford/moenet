@@ -19,8 +19,11 @@ pub fn prefetch(_: &[&[u8]]) -> bool {
 #[cfg(all(windows, target_pointer_width = "64"))]
 #[derive(Debug)]
 pub struct Mapping {
+    // Rust drops fields in declaration order. Unmap before releasing
+    // the last read lease, even when a window outlives the main view.
     view: memmap2::Mmap,
-    _guard: File,
+    guard: std::sync::Arc<File>,
+    extent: Option<(u64, usize)>,
 }
 
 #[cfg(all(windows, target_pointer_width = "64"))]
@@ -41,24 +44,57 @@ impl Mapping {
                 "invalid checkpoint extent",
             ));
         }
-        let view = Self::map_guarded(&file)?;
-        Ok((file.try_clone()?, Self { view, _guard: file }))
+        let view = Self::map_guarded(&file, None)?;
+        Ok((
+            file.try_clone()?,
+            Self {
+                view,
+                guard: std::sync::Arc::new(file),
+                extent: None,
+            },
+        ))
     }
 
-    fn map_guarded(file: &File) -> io::Result<memmap2::Mmap> {
+    fn map_guarded(file: &File, window: Option<(u64, usize)>) -> io::Result<memmap2::Mmap> {
+        let mut options = memmap2::MmapOptions::new();
+        if let Some((offset, length)) = window {
+            // memmap2 aligns the OS view and exposes just the requested bytes.
+            options.offset(offset).len(length);
+        }
         // SAFETY: open denies concurrent write and delete sharing before
         // inspecting the file. Keep that same read handle alive until after
         // unmapping. No write-capable handle or mutable view is exposed.
         // As with the fork, storage must honor Windows sharing semantics
         // and have no external writable views for the mapping's lifetime.
-        unsafe { memmap2::MmapOptions::new().map(file) }
+        unsafe { options.map(file) }
+    }
+
+    /// Independently droppable view, relative to this mapping. No read of
+    /// the parent payload and no new path lookup or change to its address.
+    pub fn window(&self, range: std::ops::Range<usize>) -> io::Result<Self> {
+        if range.is_empty() || range.end > self.view.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid checkpoint window",
+            ));
+        }
+        // The root length is at most isize::MAX and every exposed
+        // descendant range is contained in its parent.
+        let base = self.extent.map_or(0, |(start, _)| start);
+        let extent = Some((base + range.start as u64, range.len()));
+        let view = Self::map_guarded(&self.guard, extent)?;
+        Ok(Self {
+            view,
+            guard: self.guard.clone(),
+            extent,
+        })
     }
 
     /// Return touched pages to Windows between independent streamed blocks.
     /// The original immutable handle remains open. A failed replacement
     /// preserves the old mapping, and exclusive access rules out live slices.
     pub fn renew(&mut self) -> io::Result<()> {
-        let fresh = Self::map_guarded(&self._guard)?;
+        let fresh = Self::map_guarded(&self.guard, self.extent)?;
         if fresh.len() != self.view.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
