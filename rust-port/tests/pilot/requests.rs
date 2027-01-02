@@ -28,24 +28,21 @@ fn all_pilot_requests_fit() {
     let tok = vocabulary();
     let limits = ask::Limits {
         capacity: 1_000_000,
-        output: 256_000,
+        output: 1_000_000,
     };
     let service = json!({"model":"pilot", "session":"a".repeat(32)});
     let all = items().unwrap();
     let mut measured = BTreeMap::new();
     let mut controls = BTreeMap::new();
     let (mut calls, mut keys) = (0, 0);
-    let (mut max_body, mut max_window, mut max_output) = (0, 0, 0);
+    let (mut max_body, mut least_room) = (0, usize::MAX);
     for item in &all {
         let id = item["id"].as_str().unwrap();
         let turns = item["turns"].as_array().unwrap();
-        let caps = item["caps"].as_array().unwrap();
-        assert_eq!(turns.len(), caps.len());
         let mut messages = vec![];
         for (i, content) in turns.iter().enumerate() {
-            let cap = caps[i].as_u64().unwrap();
             messages.push(json!({"role":"user","content":content}));
-            let body = client::body(&service, &messages, cap);
+            let body = client::body(&service, &messages);
             assert!(body.len() <= body_mib() << 20);
             let ask = ask::parse(
                 body.as_bytes(),
@@ -57,9 +54,10 @@ fn all_pilot_requests_fit() {
                 0,
             )
             .unwrap_or_else(|e| panic!("{id} turn {}: {e:?}", i + 1));
-            assert_eq!(ask.cap as u64, cap);
             assert!(ask.sampling.is_none());
             let input = ask.prompt.len();
+            // Without a limit an answer may use all that the prompt leaves.
+            assert_eq!(ask.cap, limits.capacity - input);
             if i == 0 {
                 assert_eq!(item["nanoInput"], input, "{id}");
                 assert!(measured.insert(id, input).is_none());
@@ -67,8 +65,7 @@ fn all_pilot_requests_fit() {
                 assert!(ask.newest > measured[id]);
             }
             max_body = max_body.max(body.len());
-            max_window = max_window.max(input + ask.cap);
-            max_output = max_output.max(ask.cap);
+            least_room = least_room.min(ask.cap);
             calls += 1;
             // Later prompt lengths depend on actual replies during inference.
             messages.push(json!({"role":"assistant","content":
@@ -77,7 +74,6 @@ fn all_pilot_requests_fit() {
         if let Some(n) = item["answerWithBos"].as_u64() {
             let key = item["expected"].as_str().unwrap();
             assert_eq!(tok.encode(key, true, false).unwrap().len() as u64, n);
-            assert!(n <= item["cap"].as_u64().unwrap());
             keys += 1;
         }
     }
@@ -92,8 +88,8 @@ fn all_pilot_requests_fit() {
         (222, 142, 6, 18)
     );
     assert!(controls.values().all(|&n| n == 2));
-    assert_eq!((max_window, max_output), (992_980, 256_000));
-    println!("Admitted {calls} requests. Largest body {max_body} bytes, largest reservation {max_window} tokens, highest generation cap {max_output}.");
+    assert!(least_room as u64 >= moenet_pilot::RESERVE);
+    println!("Admitted {calls} requests. Largest body {max_body} bytes, least room for an answer {least_room} tokens.");
 }
 
 fn loopback(slots: usize) -> (Listener, Shared, mpsc::Receiver<Job>) {
@@ -109,7 +105,7 @@ fn loopback(slots: usize) -> (Listener, Shared, mpsc::Receiver<Job>) {
         },
         limits: ask::Limits {
             capacity: 1_048_576,
-            output: 256_000,
+            output: 1_048_576,
         },
         model: "pilot".into(),
         family: "nano".into(),
@@ -178,11 +174,11 @@ fn counting_uses_the_advertised_session_without_starting_an_answer() {
         let all = items().unwrap();
         let longest = all.iter().max_by_key(|i| i["nanoInput"].as_u64()).unwrap();
         let count = client::check(origin, condition, service, longest).unwrap();
-        assert_eq!(count["input"], 990_932);
-        assert_eq!(count["cap"], 2_048);
-        let mut too_large = longest.clone();
-        too_large["caps"][0] = json!(10_000);
-        assert!(client::check(origin, condition, service, &too_large).is_err());
+        assert_eq!(count["input"], 991_014);
+        assert_eq!(count["room"], 1_048_576 - 991_014);
+        assert!(client::lacks(service, longest).unwrap().is_none());
+        let small = json!({"window":991_014 + 8_191});
+        assert!(client::lacks(&small, longest).unwrap().is_some());
         let mut stale = service.clone();
         stale["session"] = json!("b".repeat(32));
         assert!(client::check(origin, condition, &stale, &all[0]).is_err());
@@ -193,17 +189,17 @@ fn counting_uses_the_advertised_session_without_starting_an_answer() {
 
 #[test]
 #[ignore = "requires the local Nano vocabulary and loopback sockets"]
-fn dispatcher_receives_256000_ids_from_the_native_answer_sink() {
+fn an_answer_that_fills_the_context_arrives_whole() {
     use super::{Delta, Event, Live, Reply, Sink, Usage};
 
     // Only the device loop is a stand-in. The real tokenizer, answer sink,
-    // HTTP service and client all process the complete 256,000-token answer.
+    // HTTP service and client all process the complete 800,672-token answer.
     let (listener, shared, queue) = loopback(1);
     let tok = shared.tok.clone();
     let worker = thread::spawn(move || {
         let job = queue.recv_timeout(Duration::from_secs(60)).unwrap();
         let ask = &job.ask;
-        assert_eq!((ask.prompt.len(), ask.cap), (247_904, 256_000));
+        assert_eq!((ask.prompt.len(), ask.cap), (247_904, 800_672));
         let id = tok.encode("X", false, false).unwrap();
         assert_eq!(id.len(), 1);
         let mut live = Live {
@@ -242,7 +238,7 @@ fn dispatcher_receives_256000_ids_from_the_native_answer_sink() {
         let all = items().unwrap();
         let item = all
             .iter()
-            .find(|r| r["cap"] == 256_000 && r.get("parent").is_none())
+            .find(|r| r["nanoInput"] == 247_904 && r["parent"].is_null())
             .unwrap();
         let mut saved = vec![];
         let row = client::run(origin, condition, service, item, |turn| {
@@ -250,17 +246,17 @@ fn dispatcher_receives_256000_ids_from_the_native_answer_sink() {
             Ok(())
         })
         .unwrap();
-        assert_eq!(row["status"], "truncated");
+        assert_eq!(row["status"], "context-full");
         assert_eq!(row["usage"][0]["input"], 247_904);
-        assert_eq!(row["usage"][0]["visible"], 256_000);
-        assert!(row["responses"][0] == "X".repeat(256_000));
+        assert_eq!(row["usage"][0]["visible"], 800_672);
+        assert!(row["responses"][0] == "X".repeat(800_672));
         assert_eq!(saved.len(), 1);
         assert!(saved[0]["visible"] == row["responses"][0]);
         let call = &row["diagnostics"]["telemetry"]["calls"][0];
         assert_eq!(saved[0]["call"], *call);
         assert_eq!(call["id"], "chatcmpl-1-0");
         assert_eq!(call["finish"], "length");
-        assert_eq!(call["generated"], 256_000);
+        assert_eq!(call["generated"], 800_672);
         assert_eq!(call["prefillMs"], 1_000.);
         assert_eq!(call["decodeMs"], 2_000.);
         assert!(row["serviceUsd"].as_f64().unwrap() > 0.);
