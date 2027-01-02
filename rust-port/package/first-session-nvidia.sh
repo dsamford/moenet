@@ -101,7 +101,7 @@ if [ -z "$slots" ]; then
 fi
 [ "$budget" -ge 6000 ] || fail 'less than 8 GiB of the card are free. Close other programs on it'
 if [ -z "$store" ]; then
-    store=$(awk '$1 == "MemAvailable:" { m = int($2 / 1024) - 8192; print m < 0 ? 0 : m > 49000 ? 49000 : m }' /proc/meminfo)
+    store=$(awk '$1 == "MemAvailable:" { m = int($2 / 1024) - 8192; if (m < 0) m = 0; if (m > 49000) m = 49000; print m }' /proc/meminfo)
 fi
 reading() { nvidia-smi --id="$pci" --query-gpu="$1" --format=csv,noheader,nounits 2>/dev/null || :; }
 state() {
