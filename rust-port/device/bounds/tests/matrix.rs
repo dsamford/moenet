@@ -223,8 +223,8 @@ fn project(c: Case, plant: Plant) -> Result<[bool; 2], String> {
     let mut p = [0; 32];
     p[1..9].copy_from_slice(&[out, codes, scales, c.k, c.n, c.n, c.kind, c.mode]);
     (p[10], p[11]) = (c.experts.1, c.experts.1 + c.experts.0);
-    (p[13], p[14]) = (c.rows, group);
-    let large = c.kernel == "matrix_project_large";
+    (p[13], p[14]) = (jobs, group);
+    let large = matches!(c.kernel, "matrix_project_large" | "matrix_project_reuse");
     let batch = if large {
         32
     } else if c.kernel.ends_with("sixteen") {
@@ -301,6 +301,28 @@ fn packed_matrices_stay_in_their_bank_and_multiply_right() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn strip_and_short_products() {
+    for (kernel, kind, n, experts, rows, mode, threads) in [
+        ("matrix_project_reuse", Q8, 136, (1, 0), 256, 0, 64),
+        ("matrix_short_q8", Q8, 80, (1, 0), 1, 0, 128),
+        ("matrix_short_mx", MX, 48, (2, 7), 4, 1, 64),
+        ("matrix_short_mx", MX, 80, (2, 7), 40, 2, 256),
+    ] {
+        let c = Case {
+            kernel,
+            kind,
+            k: 128,
+            n,
+            experts,
+            rows,
+            mode,
+            threads,
+        };
+        assert_eq!(project(c, Plant::default()), Ok([mode == 0, true]));
     }
 }
 

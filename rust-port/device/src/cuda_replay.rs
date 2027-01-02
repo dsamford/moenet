@@ -21,6 +21,34 @@ struct Request {
     attention: bool,
     recurrence: bool,
     rollback: bool,
+    // Optional prefix length for small-row tests. The first pass is always
+    // the entire authenticated recording, including the reference suffix.
+    #[serde(default)]
+    rows: Option<usize>,
+    #[serde(default)]
+    trial: Option<Trial>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct Trial {
+    kernels: Option<String>,
+    overlap: u8,
+    large: bool,
+    short: bool,
+    reuse: bool,
+}
+
+impl Trial {
+    fn validate(&self, reference: bool) -> Result<()> {
+        if self.overlap > 2 || (self.reuse && !self.large) {
+            return Err("invalid overlap or reuse without large products".into());
+        }
+        if !reference && (self.overlap != 0 || self.large || self.short || self.kernels.is_some()) {
+            return Err("establish the reference before changing dispatch".into());
+        }
+        Ok(())
+    }
 }
 
 impl Request {
@@ -28,7 +56,10 @@ impl Request {
         if !(1..=max).contains(&self.width) {
             return Err("replay width outside admitted tile".into());
         }
-        if !reference && (self.attention || self.recurrence) {
+        if let Some(trial) = &self.trial {
+            trial.validate(reference)?;
+        }
+        if !reference && (self.attention || self.recurrence || self.rows.is_some()) {
             return Err("run the reference first".into());
         }
         Ok(())
@@ -99,6 +130,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
     response(
         json!({"ready":true,"auth_ns":auth_ns,"setup_ns":setup.elapsed().as_nanos(),"device_bytes":device_bytes}),
     )?;
+    let mut trials = None;
     let mut stdin = io::stdin().lock();
     loop {
         let mut line = String::new();
@@ -115,14 +147,30 @@ pub(crate) fn run(path: &Path) -> Result<()> {
         }
         let req: Request = serde_json::from_str(&line).map_err(|_| "invalid replay request")?;
         req.validate(p.tile, !expected.is_empty())?;
+        if *trials.get_or_insert(req.trial.is_some()) != req.trial.is_some() {
+            return Err("a replay session cannot mix trial and legacy requests".into());
+        }
+        let rows = req.rows.unwrap_or(p.tokens.len());
+        if !(1..=p.tokens.len()).contains(&rows) {
+            return Err("replay prefix outside the recording".into());
+        }
         seg.audit_cuda_profile(Experiments {
             attention: req.attention,
             recurrence: req.recurrence,
         })?;
+        if let Some(t) = &req.trial {
+            crate::cuda::kernels::replay_policy(t.kernels.as_deref())?;
+            crate::cuda::step::set_overlap_profile(Some(t.overlap))?;
+            seg.replay_products(t.short, t.large, t.reuse)?;
+        }
+        let initial = seg.replay_counts()?;
         let mut ns = Vec::new();
         output.clear();
         let before = seg.dispatch_count();
-        for (index, x) in values.chunks(stride * req.width).enumerate() {
+        for (index, x) in values[..rows * stride]
+            .chunks(stride * req.width)
+            .enumerate()
+        {
             lifetime::boundary()?;
             let pos = index * req.width;
             let t = Instant::now();
@@ -155,11 +203,46 @@ pub(crate) fn run(path: &Path) -> Result<()> {
             expected.extend_from_slice(&output);
         }
         let digest = format!("{:x}", Sha256::digest(raw(&output)));
-        response(
-            json!({"ns":ns,"dispatches":seg.dispatch_count()-before,"digest":digest,"rows":p.tokens.len()}),
-        )?;
+        let mut reply = json!({
+            "ns":ns, "dispatches":seg.dispatch_count()-before, "digest":digest, "rows":rows
+        });
+        if req.trial.is_some() {
+            let mut counts = seg.replay_counts()?;
+            for (n, at) in counts.iter_mut().zip(initial) {
+                *n = n
+                    .checked_sub(at)
+                    .ok_or("CUDA graph counters went backwards")?;
+            }
+            reply["graph"] = json!(counts);
+        }
+        response(reply)?;
     }
     seg.audit()
+}
+
+#[test]
+fn require_full_reference_and_independent_profiles() {
+    let mut r: Request = serde_json::from_str(
+        r#"{"width":4,"attention":false,"recurrence":false,"rollback":true,"trial":{}}"#,
+    )
+    .unwrap();
+    assert!(r.validate(512, false).is_ok());
+    r.rows = Some(128);
+    assert!(r.validate(512, false).is_err());
+    assert!(r.validate(512, true).is_ok());
+    let mut trial = Trial {
+        overlap: 2,
+        ..Trial::default()
+    };
+    assert!(trial.validate(false).is_err());
+    assert!(trial.validate(true).is_ok());
+    trial.overlap = 3;
+    assert!(trial.validate(true).is_err());
+    trial.overlap = 1;
+    trial.reuse = true;
+    assert!(trial.validate(true).is_err());
+    trial.large = true;
+    assert!(trial.validate(true).is_ok());
 }
 
 #[test]
@@ -169,6 +252,8 @@ fn guard_replay_control_and_width() {
         attention: false,
         recurrence: false,
         rollback: false,
+        trial: None,
+        rows: None,
     };
     assert!(r.validate(16, false).is_ok());
     for (a, b) in [(true, false), (false, true), (true, true)] {

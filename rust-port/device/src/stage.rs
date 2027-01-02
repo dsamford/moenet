@@ -1596,6 +1596,24 @@ impl Segment {
         Ok(self.bytes)
     }
 
+    #[cfg(all(feature = "qualification", feature = "cuda"))]
+    pub(crate) fn replay_counts(&mut self) -> Result<[u64; 5]> {
+        Ok(self
+            .ctx
+            .gpu
+            .cuda_mut()
+            .ok_or("expected CUDA replay")?
+            .replay_counts())
+    }
+
+    #[cfg(all(feature = "qualification", feature = "cuda"))]
+    pub(crate) fn replay_products(&mut self, short: bool, large: bool, reuse: bool) -> Result<()> {
+        let gpu = self.ctx.gpu.cuda_mut().ok_or("expected CUDA replay")?;
+        gpu.audit_reuse(false)?;
+        gpu.audit_products(short, large)?;
+        gpu.audit_reuse(reuse)
+    }
+
     pub(crate) fn dispatch_count(&self) -> u64 {
         self.ctx.dispatches
     }
