@@ -789,7 +789,7 @@ const cases = {
     last = await begin(1, 0.1, late);
     const from = session.log.length;
     whole.p.kill('SIGKILL');
-    await until(() => session.log.slice(from).some(l => l.startsWith('moenet_waiting,nobody here can take the blocks 4-44. ')), 'the missing blocks\n' + session.log.slice(-20).join('\n'), 120_000);
+    await until(() => session.log.slice(from).some(l => /^moenet_waiting,worker [0-9a-f]{32} is away, and without it nobody here can take the blocks 4-44\. /.test(l)), 'the missing blocks\n' + session.log.slice(-20).join('\n'), 120_000);
     assert.equal(session.p.exitCode, null);
     // A third one brings exactly these.
     const n = events().length, early = await begin(2, 1, {...some, model: files(1, 32), device: device(2, 35)});

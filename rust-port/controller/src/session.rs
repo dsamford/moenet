@@ -1122,15 +1122,21 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
                     continue;
                 }
             }
-            // It came back while this asked the others. Small differences
-            // between two measurements can move a cut, which is no reason.
-            Ok(_) if blamed.is_empty() && matches!(all_here(folder, chosen).await, Ok(true)) => continue,
+            // They came back while this asked the others. Small differences
+            // between two measurements can move a cut, which is no reason. At
+            // this moment their links may just be opening, so the new chain
+            // tells it more surely than the list of connections.
+            Ok(c) if blamed.is_empty() && (missing.iter().all(|id| c.uses(id)) || matches!(all_here(folder, chosen).await, Ok(true))) => {
+                since = None;
+                continue;
+            }
             // Loading everything again for the same chain helps nobody.
             Ok(c) if (c.chain(), c.attention().0) != (chosen.chain(), chosen.attention().0) => return c,
             Ok(_) => eprintln!("moenet_waiting,there is no better chain than the present one"),
             // Each look measures the links, so later the pauses grow.
             Err(e) => {
-                let e = e.to_string();
+                // The plan alone would only complain about too little memory.
+                let e = if missing.is_empty() { e.to_string() } else { format!("worker {} is away, and without it {e}", missing.join(" and ")) };
                 if e != said {
                     eprintln!("moenet_waiting,{e}");
                     said = e;
