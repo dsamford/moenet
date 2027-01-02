@@ -1507,7 +1507,7 @@ const cases = {
   },
 
   // The packets just vanish. Nobody closes anything.
-  async 'a silent connection is lost after 20 s, and a long calculation is not silence'() {
+  async 'a silent connection is lost after 25 s, and a long calculation is not silence'() {
     const s = await serve(folder('server')), all = [];
     const proxy = createServer({allowHalfOpen: true}, c => {
       const d = connect({host, port: s.port, allowHalfOpen: true}), pair = {dead: false, c, d};
@@ -1545,7 +1545,7 @@ const cases = {
     for (const when of ['idle', 'while it calculates']) {
       if (when !== 'idle') {
         l = await open();
-        cards(30_000);
+        cards(35_000);
         l.p.stdin.write(batch);
         await delay(1000);
       }
@@ -1554,7 +1554,7 @@ const cases = {
       assert.notEqual((await l.done).code, 0);
       const seconds = (Date.now() - began) / 1000;
       console.log(`  noticed after ${seconds.toFixed(1)} s, ${when}`);
-      assert.ok(seconds > 14 && seconds < 45, seconds + ' s');
+      assert.ok(seconds > 19 && seconds < 50, seconds + ' s');
       await until(() => count('moenet_held') === held + 1, 'the engine stays', 60_000);
       cards();
     }
@@ -1567,9 +1567,20 @@ const cases = {
     await clean(l);
     // One batch takes longer than the limit.
     l = await open();
-    cards(30_000);
-    assert.equal(await l.answer(60_000), expected);
+    cards(35_000);
+    assert.equal(await l.answer(70_000), expected);
     cards();
+    l.p.stdin.end();
+    await clean(l);
+    // So does an interruption of 18 s, with up to 5 s since the last sign of life.
+    l = await open();
+    await delay(6000);
+    const held = count('moenet_held'), now = all.filter(p => !p.dead);
+    for (const p of now) { p.c.pause(); p.d.pause(); }
+    await delay(18_000);
+    for (const p of now) { p.c.resume(); p.d.resume(); }
+    assert.equal(await l.answer(), expected);
+    assert.equal(count('moenet_held'), held);
     l.p.stdin.end();
     await clean(l);
     w.kill('SIGTERM');

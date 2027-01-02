@@ -380,6 +380,6 @@ mod tests {
         within(silent_after(&[]).await, 300, 301);
         within(silent_after(&[5]).await, 300, 301);
         within(silent_after(&[60, 60]).await, 300, 301);
-        within(silent_after(&[5, 5]).await, 20, 21);
+        within(silent_after(&[5, 5]).await, 25, 26);
     }
 }
