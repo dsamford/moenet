@@ -300,7 +300,7 @@ async function serve(file) {
   const three = async () => {
     for (const rows of [16, 4, 16]) if (await once(rows) === false) return;
     if (await chats() === false) return;
-    for (const n of [64, 32, 16]) console.error('answer,' + n + ',0,8,10,20,length\ndraft,4,8,' + n / 16);
+    for (const n of [64, 32, 16]) console.error('answer,' + n + ',0,8,10,20,length\ndraft,4,8,' + n / 16 + '\nanswer_times,10,20,30,40,50,60,,\nlink_times,18,38,3,46000,61000,7,44500,49900');
     console.error('answered,3');
   };
   await three();

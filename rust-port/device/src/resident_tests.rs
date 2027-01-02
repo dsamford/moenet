@@ -212,6 +212,14 @@ fn runtime_pack_is_disjoint_from_all_live_ffn_buffers() -> Result<()> {
             }
             assert!(room >= d.expert_width / 32 * 544);
             assert!(s.partials as usize * 4 + room <= s.products as usize * 4);
+            // One tile of 64 columns of every matrix, for the dot kernels.
+            for id in 0..f.blocks() {
+                for t in d.shapes(f.block(id)?)? {
+                    if t.linear && dot::fits(t.k, t.n) {
+                        assert!(t.k / 32 * 64 * 34 <= s.products as usize * 4, "{}", t.name);
+                    }
+                }
+            }
         }
     }
     Ok(())

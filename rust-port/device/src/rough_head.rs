@@ -147,7 +147,9 @@ impl RoughHead {
                 ids,
                 scores,
                 full.k / 32,
-                u32::from(full.amd_packed) + 2 * u32::from(full.intel_packed),
+                u32::from(full.amd_packed)
+                    + 2 * u32::from(full.intel_packed)
+                    + 3 * u32::from(full.dot_packed),
                 self.first,
                 full.kind,
             ],

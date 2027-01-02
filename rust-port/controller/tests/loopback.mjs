@@ -15,6 +15,8 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {connect as tlsConnect, createServer as tlsServer} from 'node:tls';
 
 const exe = resolve(process.argv[2]), host = '127.0.0.1';
+/** Workers may run another version: WORK=FILE. */
+const workExe = resolve(process.env.WORK ?? exe);
 const sha = b => createHash('sha256').update(b).digest('hex');
 const json = f => JSON.parse(readFileSync(f, 'utf8'));
 const root = mkdtempSync(join(tmpdir(), 'moenet-net-'));
@@ -26,7 +28,7 @@ const folder = name => join(root, name + '-' + count++);
 const own = (state, ...f) => join(state, 'enrolment-2', ...f);
 
 function start(...args) {
-  const p = spawn(exe, args, {cwd: root});
+  const p = spawn(args[0] === 'work' ? workExe : exe, args, {cwd: root});
   children.add(p);
   const log = [], out = [];
   createInterface({input: p.stderr}).on('line', l => log.push(l));
@@ -779,6 +781,14 @@ const cases = {
       for (const n of [part.sent_bytes, part.received_bytes]) assert.ok(n > bytes && n < bytes + 5000, n + ' of ' + bytes);
     }
     for (const state of [s.state, states[0]]) assert.match(await tool('report', '--state', state), /^Session [0-9a-f]{32}: stopped[^]*Prompt 112 tokens[^]*Worker 2: /);
+    // Only this site has the times of each answer.
+    const times = state => readdirSync(join(state, 'enrolment-2/reports')).filter(f => f.startsWith('times-')).map(f => JSON.parse(readFileSync(join(state, 'enrolment-2/reports', f))));
+    const [mine] = times(s.state);
+    assert.deepEqual([mine.moenet_session, mine.answers.map(a => a.answer.prompt)], [all.coordinator.moenet_session ?? null, [64, 32, 16]]);
+    assert.deepEqual(mine.answers[0].output, {card_us: 50, convert_us: 60, ran_us: null, waited_us: null});
+    assert.deepEqual(mine.answers[0].links[0].prompt, {number: 3, middle_us: 46000, slow_us: 61000});
+    assert.ok(!times(states[0]).length && !JSON.stringify(all).includes('card_us'));
+    assert.match(await tool('report', '--state', s.state), /Times of the newest 3 of 3 answers[^]*blocks 18 to 37: 3 batches away for 46.0/);
 
     // The faster attention needs the yes of every machine, 32-bit values and
     // a Q8_0 file. Otherwise all of them use the usual one.

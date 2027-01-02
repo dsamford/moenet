@@ -1,6 +1,7 @@
 //! Allocation for two private editions. No public answers enter these slots.
 use serde_json::{json, Value};
 
+/// Input and expected output. The second only sizes a case. It is no limit.
 const SHAPES: [(u32, u32); 16] = [
     (512, 128),
     (1024, 512),
@@ -64,9 +65,9 @@ pub fn private(panels: usize) -> Vec<Value> {
                 for (i, shape) in quota.bytes().enumerate() {
                     let cluster = format!("{panel}-{domain}-{family}-{}", i + 1);
                     let mut add = |arm: &str, size: u8, turns: usize, depth: Option<usize>| {
-                        let (input, cap) = SHAPES[(size - b'A') as usize];
+                        let (input, output) = SHAPES[(size - b'A') as usize];
                         let mut r = json!({"id":format!("{cluster}-{arm}"),"cluster":cluster,"arm":arm,
-            "family":family,"domain":domain,"shape":char::from(size),"input":input,"cap":cap,"turns":turns});
+            "family":family,"domain":domain,"shape":char::from(size),"input":input,"plannedOutput":output,"turns":turns});
                         if let Some(d) = depth {
                             r["depthPct"] = json!(d);
                         }
@@ -114,7 +115,7 @@ pub fn private(panels: usize) -> Vec<Value> {
 }
 
 #[test]
-fn larger_plans_are_balanced_and_reserve_the_entire_output() {
+fn larger_plans_are_balanced_and_fit_one_million_tokens() {
     for n in [1, 10] {
         let rows = private(n);
         assert_eq!(rows.len(), 840 * n);
@@ -149,8 +150,8 @@ fn larger_plans_are_balanced_and_reserve_the_entire_output() {
                 120 * n
             );
         }
-        assert!(rows
-            .iter()
-            .all(|r| r["input"].as_u64().unwrap() + r["cap"].as_u64().unwrap() <= 1000000));
+        assert!(rows.iter().all(|r| r["input"].as_u64().unwrap()
+            + r["plannedOutput"].as_u64().unwrap()
+            <= 1000000));
     }
 }

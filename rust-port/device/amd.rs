@@ -68,10 +68,12 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
             target == "gfx1201" || !only_gfx1201.iter().any(|n| name.starts_with(n))
         })
         .filter(|line| {
-            arch.has_matrix()
-                || !line
-                    .trim_start()
-                    .starts_with("MN_ENTRY void matrix_project(")
+            let missing = if arch.has_matrix() {
+                "MN_ENTRY void dot_"
+            } else {
+                "MN_ENTRY void matrix_project("
+            };
+            !line.trim_start().starts_with(missing)
         })
         .count();
     assert!(
@@ -121,7 +123,7 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
     // Check each entry in isolation. Finding a dot or matrix instruction in
     // some other kernel in the bundle is insufficient.
     let symbols = if !arch.has_matrix() {
-        "--disassemble-symbols=quant_project"
+        "--disassemble-symbols=quant_project,dot_dense,dot_expert"
     } else if target == "gfx1201" {
         "--disassemble-symbols=quant_project,matrix_project,amd_dense,amd_dense_joined,amd_dense_wide,amd_joined_wide,amd_vocab_short,amd_dense_ahead,amd_joined_ahead,amd_expert_ahead,amd_expert_pack,amd_expert_many,amd_dense_fold,amd_expert_fold"
     } else {
@@ -142,18 +144,23 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
         entry.split("\n\n").next().unwrap()
     };
     let signed = |line: &str| line.replace(' ', "").contains("neg_lo:[1,1,0]");
-    let mut dots = body("quant_project")
-        .lines()
-        .map(str::trim_start)
-        .filter(|l| l.starts_with("v_dot4"));
-    assert!(
-        dots.clone().next().is_some()
-            && dots.all(|l| l.starts_with("v_dot4_i32_i8 ")
-                || l.starts_with("v_dot4c_i32_i8 ")
-                || l.starts_with("v_dot4c_i32_i8_e32 ")
-                || (l.starts_with("v_dot4_i32_iu8 ") && signed(l))),
-        "missing native signed packed dot instructions in {target} quant_project"
-    );
+    // The packed kernels hold 15 rows of 64 products in their variants.
+    let packed = [("dot_dense", 960), ("dot_expert", 960)];
+    let entries = if arch.has_matrix() { &[][..] } else { &packed };
+    for &(name, minimum) in [("quant_project", 1)].iter().chain(entries) {
+        let mut dots = body(name)
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| l.starts_with("v_dot4"));
+        assert!(
+            dots.clone().count() >= minimum
+                && dots.all(|l| l.starts_with("v_dot4_i32_i8 ")
+                    || l.starts_with("v_dot4c_i32_i8 ")
+                    || l.starts_with("v_dot4c_i32_i8_e32 ")
+                    || (l.starts_with("v_dot4_i32_iu8 ") && signed(l))),
+            "missing native signed packed dot instructions in {target} {name}"
+        );
+    }
     let (opcode, minimum) = match arch.isa {
         Isa::Dot32 | Isa::Dot64 => return,
         Isa::Mfma16 => ("v_mfma_i32_16x16x16i8", 2),
