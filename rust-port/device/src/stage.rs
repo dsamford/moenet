@@ -217,6 +217,18 @@ impl Stage {
     pub(crate) fn resident_cuda(&self) -> bool {
         self.device.backend == "cuda" && self.helpers.is_empty() && self.expert_slots.is_none()
     }
+    /// This stage with one of its blocks. Only for one card without cuts.
+    #[cfg(feature = "qualification")]
+    pub(crate) fn only(&self, block: usize) -> Result<Self> {
+        if !self.helpers.is_empty() || self.pass_rows.is_some() || self.expert_pool_slots.is_some()
+        {
+            return Err("single blocks need one card and no passes".into());
+        }
+        let mut one = self.clone();
+        (one.first, one.end) = (block, block + 1);
+        one.expert_order.retain(|&b, _| b == block);
+        Ok(one)
+    }
     /// The owner first, then its helpers, as in `footprint`.
     fn cards(&self) -> impl Iterator<Item = &Card> {
         std::iter::once(&self.device).chain(self.helpers.iter().map(|h| &h.device))
@@ -1550,11 +1562,11 @@ impl Segment {
     pub(crate) fn host_cost(&mut self) -> [u64; 3] {
         self.ctx.gpu.cuda_mut().map_or([0; 3], |g| g.host_cost())
     }
-    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    #[cfg(feature = "qualification")]
     pub(crate) fn card(&self) -> String {
         self.ctx.gpu.name().to_string()
     }
-    #[cfg(all(feature = "cuda", feature = "qualification"))]
+    #[cfg(feature = "qualification")]
     pub(crate) fn kernels(&self) -> &'static str {
         if self.ctx.matrix {
             "matrix"
