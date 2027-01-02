@@ -1594,6 +1594,24 @@ impl Segment {
         self.window = Window::seek(0, self.window.capacity, self.rollback);
         Ok(())
     }
+    /// For the next connection. Nothing that the last one left is used again.
+    pub(crate) fn fresh(&mut self) -> Result<()> {
+        for h in &mut self.helpers {
+            h.gpu.finish()?;
+        }
+        self.reset()?;
+        for e in std::iter::once(&mut self.ctx).chain(&mut self.helpers) {
+            if e.chain.is_some() {
+                return Err("a batch is still open".into());
+            }
+            e.carry = Default::default();
+            (e.fed, e.taps) = (None, None);
+        }
+        if self.window.end != 0 {
+            return Err("a stage didn't go back to its start".into());
+        }
+        self.ctx.gpu.finish()
+    }
     pub fn rollback(&mut self, pos: usize) -> Result<()> {
         if !self
             .window

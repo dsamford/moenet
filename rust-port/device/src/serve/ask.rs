@@ -85,6 +85,8 @@ pub(super) struct Ask {
     pub(super) prompt: Vec<u32>,
     pub(super) newest: usize,
     pub(super) cap: usize,
+    /// What sets `cap`, for an answer that reaches it.
+    pub(super) limit: &'static str,
     pub(super) sampling: Option<sampling::Options>,
     pub(super) rules: Option<Rules>,
     pub(super) stops: Vec<String>,
@@ -246,7 +248,7 @@ pub(super) fn parse(
         (true, ..) => return refuse(400, "chat completions need messages and no prompt"),
         (false, ..) => return refuse(400, "completions need a prompt and no messages"),
     };
-    let cap = room(&b, prompt.len(), limits)?;
+    let (cap, limit) = room(&b, prompt.len(), limits)?;
     if prompt.iter().any(|&id| id as usize >= crate::VOCAB) {
         return refuse(400, "a prompt ID is outside the vocabulary");
     }
@@ -270,6 +272,7 @@ pub(super) fn parse(
     Ok(Ask {
         newest,
         cap,
+        limit,
         sampling,
         rules,
         stops,
@@ -335,18 +338,20 @@ fn fields(body: &[u8], model: &str, session: &str) -> Checked<Body> {
     Ok(b)
 }
 
-/// Tokens that the answer may have.
-fn room(b: &Body, prompt: usize, limits: &Limits) -> Checked<usize> {
+/// Tokens that the answer may have and the name of that limit. Without
+/// `max_tokens` the answer may fill the context.
+fn room(b: &Body, prompt: usize, limits: &Limits) -> Checked<(usize, &'static str)> {
     let left = limits.capacity.saturating_sub(prompt);
     if prompt == 0 || left == 0 {
         return refuse(400, "the prompt is empty or fills the whole context");
     }
     match b.max_completion_tokens.or(b.max_tokens) {
-        None => Ok(left.min(limits.output)),
+        None if limits.output < left => Ok((limits.output, "max_output")),
+        None => Ok((left, "context")),
         Some(0) => refuse(400, "max_tokens must be at least 1"),
         Some(n) if n > limits.output => refuse(400, "max_tokens is above this service's limit"),
         Some(n) if n > left => refuse(400, "prompt and max_tokens together exceed the context"),
-        Some(n) => Ok(n),
+        Some(n) => Ok((n, "max_tokens")),
     }
 }
 
@@ -446,7 +451,17 @@ mod tests {
             capacity: 100,
             output: 50,
         };
-        let room = |v, prompt| super::room(&body(v).ok().unwrap(), prompt, &l).ok();
+        let limit = |v, prompt| super::room(&body(v).ok().unwrap(), prompt, &l).ok();
+        let room = |v, prompt| limit(v, prompt).map(|r| r.0);
+        // No default: null is the same as no field.
+        let none = || json!({"max_tokens":null,"max_completion_tokens":null});
+        assert_eq!(limit(none(), 10), Some((50, "max_output")));
+        assert_eq!(limit(none(), 50), Some((50, "context")));
+        assert_eq!(limit(json!({}), 99), Some((1, "context")));
+        assert_eq!(
+            limit(json!({"max_tokens":50}), 50),
+            Some((50, "max_tokens"))
+        );
         assert_eq!(room(json!({}), 10), Some(50));
         assert_eq!(room(json!({}), 90), Some(10));
         assert_eq!(room(json!({"max_tokens":10}), 90), Some(10));
@@ -476,7 +491,7 @@ mod tests {
         };
         let admit = |l: &Limits, prompt, cap| {
             let b = body(json!({"max_tokens":cap})).unwrap();
-            room(&b, prompt, l).ok()
+            room(&b, prompt, l).ok().map(|r| r.0)
         };
         for (prompt, cap) in [
             (990_932, 2_048),

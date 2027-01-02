@@ -1,7 +1,7 @@
 //! One answer and its constraint: thinking first, then maybe free text up to
 //! a trigger, then the grammar. Guesses are looked at without being accepted.
 use super::json::Json;
-use super::matcher::{Matcher, ANSWER_WORK, DEAD, POSITION_WORK};
+use super::matcher::{Matcher, ANSWER_WORK, DEAD, POSITION_WORK, TOKEN_WORK};
 use super::program::{compile, Expr, Source};
 use super::{pattern, Error, Grammar, Schema, Vocabulary};
 use serde::Deserialize;
@@ -206,6 +206,7 @@ impl Rules {
             now: State::Over,
             ahead: None,
             counts: Counts::default(),
+            read: 0,
         };
         c.now = match open {
             Some(true) => State::Thinking,
@@ -253,7 +254,9 @@ pub struct Constraint {
     now: State,
     /// After the last choice, with the position of the next one.
     ahead: Option<(usize, State)>,
-    counts: Counts,
+    pub(super) counts: Counts,
+    /// Accepted tokens.
+    read: u64,
 }
 
 impl Constraint {
@@ -466,10 +469,9 @@ impl Constraint {
         self.now = to;
         self.counts.work += POSITION_WORK - m.left;
         m.left = POSITION_WORK;
-        if self.counts.work > ANSWER_WORK {
-            return Err(Error::Limit(
-                "the grammar needs too much work for this answer",
-            ));
+        self.read += 1;
+        if self.counts.work > ANSWER_WORK + self.read * TOKEN_WORK {
+            return Err(Error::Limit(super::ANSWER_WORK));
         }
         Ok(())
     }
