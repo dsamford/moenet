@@ -508,6 +508,26 @@ fn memory(gpu: &mut Gpu) -> Result<()> {
         return Err("page-locked memory came back wrong".into());
     }
     println!("memory,locked,write_gib_s,{rate:.2}");
+    // Paged experts arrive in many small copies.
+    for (name, size) in [("1.67", 1_671_168), ("3.34", 3_342_336), ("16", 16 << 20)] {
+        let count = (1 << 30) / size;
+        let start = Instant::now();
+        for i in 0..count {
+            let at = i % (PART / size) * size;
+            gpu.store_load((last, at), (block, at), size)?;
+        }
+        gpu.finish()?;
+        let took = start.elapsed().as_secs_f64();
+        println!(
+            "memory,locked,copies_of_mb,{name},gb_s,{:.2},ms_each,{:.3}",
+            (count * size) as f64 / 1e9 / took,
+            took * 1e3 / count as f64
+        );
+    }
+    gpu.read_output(last, 0, &mut got)?;
+    if got != data {
+        return Err("small copies from page-locked memory came back wrong".into());
+    }
     Ok(())
 }
 
