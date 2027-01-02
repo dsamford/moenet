@@ -203,6 +203,10 @@ pub struct Stage {
     /// GPU slots per unsplit layer or border owner's share. Helpers are static.
     #[serde(default)]
     expert_slots: Option<usize>,
+    /// Slots of single blocks, for blocks that need more or fewer than
+    /// `expert_slots`, or "auto". An empty map keeps the automatic choice even.
+    #[serde(default)]
+    block_slots: Option<expert_plan::BlockSlots>,
     /// A local CUDA stage can lend one bounded pool to every layer.
     /// Explicit pools also hold overflow jobs outside of a prompt pass.
     #[serde(default)]
@@ -283,6 +287,9 @@ impl Stage {
         let mut one = self.clone();
         (one.first, one.end) = (block, block + 1);
         one.expert_order.retain(|&b, _| b == block);
+        if let Some(expert_plan::BlockSlots::Blocks(slots)) = &mut one.block_slots {
+            slots.retain(|&b, _| b == block);
+        }
         Ok(one)
     }
     /// The owner first, then its helpers, as in `footprint`.
@@ -724,6 +731,17 @@ fn plan_segment(
     if stage.expert_slots.is_some_and(|n| !(1..=512).contains(&n)) {
         return Err("expert_slots must be between 1 and 512".into());
     }
+    if let Some(expert_plan::BlockSlots::Blocks(slots)) = &stage.block_slots {
+        // An offer names blocks before it is known which ones come here.
+        if slots.keys().any(|b| !f.routed().contains(b)) {
+            return Err("block_slots names a block without experts".into());
+        }
+        if !slots.is_empty() && stage.expert_slots.is_none()
+            || slots.values().any(|n| !(1..=512).contains(n))
+        {
+            return Err("block_slots needs expert_slots and 1 to 512 slots per block".into());
+        }
+    }
     if stage.expert_store_mib.is_some_and(|n| n > 0)
         && (stage.expert_slots.is_none()
             || !matches!(&*stage.device.backend, "cuda" | "hip" | "intel"))
@@ -807,7 +825,7 @@ fn plan_segment(
                     }
                     continue;
                 }
-                if let Some(n) = stage.expert_slots {
+                if let Some(n) = stage.slots_of(b) {
                     bytes[0] = bytes[0]
                         .checked_add(
                             upload_bounds::pool_bytes(size, n).ok_or("invalid paged tensor")?,
@@ -1348,6 +1366,11 @@ impl<'a> Opened<'a> {
             }
             _ => None,
         };
+        // For choices that go by the slots of all layers together.
+        let own = |l: &Layer| stage.slots_of(l.block.id).filter(|_| l.split.is_none());
+        let routed = plan.layers.iter().filter(|l| l.block.ffn == Ffn::Routed);
+        let own: Vec<usize> = routed.filter_map(own).collect();
+        let own_slots = own.iter().sum::<usize>() / own.len().max(1);
         let mut paged_count = 0;
         #[cfg(feature = "cuda")]
         let automatic_paging = f == Family::Flash
@@ -1380,7 +1403,7 @@ impl<'a> Opened<'a> {
         };
         for layer in plan.layers.iter_mut().filter(|_| !half) {
             if layer.block.ffn == Ffn::Routed && layer.split.is_none() {
-                if let Some(slots) = stage.expert_slots {
+                if let Some(slots) = stage.slots_of(layer.block.id) {
                     let mut r = resident::Resident::new(slots)?;
                     #[cfg(feature = "cuda")]
                     if f == Family::Flash && matches!(engines[0].gpu, Gpu::Cuda(_)) {
@@ -1536,7 +1559,7 @@ impl<'a> Opened<'a> {
             // Measured on HIP. CUDA keeps its own choice.
             pool_tiles: match &*stage.device.backend {
                 "cuda" => 2,
-                _ => pool_tiles(stage.expert_slots.unwrap_or(1)),
+                _ => pool_tiles(own_slots),
             },
         })
     }

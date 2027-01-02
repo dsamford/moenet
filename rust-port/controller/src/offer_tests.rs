@@ -252,6 +252,40 @@ fn each_card_has_its_own_slots_and_the_store_stays_here() {
 }
 
 #[test]
+fn block_slots_go_to_the_engine_and_auto_stays_within_the_even_split() {
+    let files = ["1", "2", "3"].map(|v| json!({"file": std::env::current_exe().unwrap(), "sha256": v.repeat(64)}));
+    let card = json!({"index": 0, "product": "test", "pci": "0", "backend": "hip", "budget_mib": 28000});
+    let mut v = json!({"family": "flash", "engine": files[0], "model": files, "device": [card, card],
+        "capacity": 131072, "available_mib": 8192, "expert_slots": 320, "block_slots": {"5": 512, "7": 200}});
+    v["device"][1]["pci"] = "1".into();
+    v["device"][1]["index"] = 1.into();
+    v["device"][1]["block_slots"] = "auto".into();
+    let open = |v: &Value| serde_json::from_value::<Allowed>(v.clone()).map_err(|e| e.into()).and_then(Allowed::check);
+    let w = open(&v).unwrap();
+    let parts: Vec<Value> = w.device.iter().map(|d| w.part(d, 9000, "auto")).collect();
+    assert_eq!((&parts[0]["block_slots"], &parts[1]["block_slots"]), (&json!({"5": 512, "7": 200}), &json!("auto")));
+    let given = |first: usize, end: usize, slots: usize| {
+        let mut s = json!({"block_slots": "auto", "expert_slots": slots});
+        place(&mut s, first, end);
+        favour(&mut s, Family::Flash);
+        (s["expert_slots"].as_u64().unwrap(), s["block_slots"].clone())
+    };
+    assert_eq!(given(0, 8, 320), (182, json!({"3": 364, "4": 364, "5": 364})));
+    assert_eq!(given(5, 14, 320), (288, json!({"5": 512})));
+    // Only such blocks, none of them, too few slots, and all experts.
+    for (first, end, slots) in [(3, 6, 320), (7, 20, 320), (3, 20, 63), (3, 20, 512)] {
+        assert_eq!(given(first, end, slots), (slots as u64, Value::Null));
+    }
+    for bad in [json!({"6": 64}), json!({"5": 513}), json!({"5": 0}), json!({}), json!("all"), json!(5)] {
+        v["block_slots"] = bad;
+        assert!(open(&v).is_err());
+    }
+    v["block_slots"] = "auto".into();
+    v["expert_slots"] = Value::Null;
+    assert!(open(&v).is_err_and(|e| e.to_string().contains("for each card")));
+}
+
+#[test]
 fn legacy_nano_is_unchanged_and_flash_reach_needs_36_entries() {
     let w = flash();
     let mut v = json!({"engine_sha256":"a".repeat(64),"session":2,"model_sha256":"1".repeat(64),"capacity":4096,"paths":["auto"],

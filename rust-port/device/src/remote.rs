@@ -174,6 +174,12 @@ fn admit(
     Ok((window.min(depth) as usize, offer))
 }
 
+impl Peer {
+    pub(super) fn holds(&self, block: usize) -> bool {
+        (self.first..self.end).contains(&block)
+    }
+}
+
 /// This stage as it will be loaded: without the blocks that other machines
 /// take. `place` checks the intervals later.
 pub(super) fn kept(stage: &Stage, peers: &[Peer]) -> Stage {

@@ -150,8 +150,13 @@ impl<'a> Budget<'a> {
         Ok(None)
     }
     pub(super) fn report(&self, card: usize, kept: usize, experts: usize) {
+        let rest = if kept < experts {
+            ",the rest comes from the file"
+        } else {
+            ""
+        };
         eprintln!(
-            "expert_store,locked_bytes,{},experts,{kept},of,{experts},the rest comes from the file",
+            "expert_store,locked_bytes,{},experts,{kept},of,{experts}{rest}",
             self.used
         );
         eprintln!(

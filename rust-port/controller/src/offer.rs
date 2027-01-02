@@ -105,6 +105,9 @@ pub struct Device {
     /// For this card instead of the file's `expert_slots`.
     #[serde(default)]
     pub expert_slots: Option<usize>,
+    /// For this card instead of the file's `block_slots`.
+    #[serde(default)]
+    pub block_slots: Option<BlockSlots>,
     /// Further cards that hold some experts of this card's layers.
     #[serde(default)]
     pub helpers: Vec<Helper>,
@@ -122,6 +125,63 @@ pub enum Store {
 #[serde(rename_all = "lowercase")]
 pub enum Auto {
     Auto,
+}
+
+/// As in the engine's own stages.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockSlots {
+    Auto,
+    #[serde(untagged)]
+    Blocks(BTreeMap<usize, usize>),
+}
+
+/// By hand, as serde's untagged enums can't read numbers as keys.
+impl<'de> serde::Deserialize<'de> for BlockSlots {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        if v == "auto" {
+            return Ok(Self::Auto);
+        }
+        let blocks = serde_json::from_value(v).map_err(|_| {
+            serde::de::Error::custom("`block_slots` must be \"auto\" or a number of slots per block")
+        })?;
+        Ok(Self::Blocks(blocks))
+    }
+}
+
+impl BlockSlots {
+    fn check(&self, family: Family) -> Result<()> {
+        let Self::Blocks(slots) = self else { return Ok(()) };
+        let (routed, experts) = (family.routed(), family.config().experts);
+        if slots.is_empty() || slots.iter().any(|(b, n)| !routed.contains(b) || !(1..=experts).contains(n)) {
+            return Err("`block_slots` needs \"auto\" or a number of slots for blocks with experts".into());
+        }
+        Ok(())
+    }
+}
+
+/// What "auto" means for the blocks that a stage got. As in the engine, the
+/// model's first three routed blocks get up to twice the slots of the others,
+/// within the memory of the even split.
+pub fn favour(stage: &mut Value, family: Family) {
+    if stage["block_slots"] != "auto" {
+        return;
+    }
+    let bound = |key: &str| stage[key].as_u64().unwrap_or(0) as usize;
+    let (range, even) = (bound("first")..bound("end"), bound("expert_slots"));
+    let here = |blocks: &[usize]| blocks.iter().filter(|b| range.contains(b)).copied().collect::<Vec<_>>();
+    let (early, all) = (here(&family.routed()[..3]), here(family.routed()).len());
+    let most = family.config().experts;
+    stage.as_object_mut().map(|s| s.remove("block_slots"));
+    let fits = |n: &usize| n * (all - early.len()) + (2 * n).min(most) * early.len() <= even * all;
+    if !(64..most).contains(&even) || early.is_empty() {
+        return;
+    }
+    if let Some(n) = (1..=even).rev().find(fits).filter(|n| 2 * n > even) {
+        stage["expert_slots"] = n.into();
+        stage["block_slots"] = early.iter().map(|b| (b.to_string(), json!((2 * n).min(most)))).collect::<serde_json::Map<_, _>>().into();
+    }
 }
 
 /// A card with experts only. Its owner chooses them, for each model block by
@@ -158,7 +218,7 @@ impl Device {
     pub fn all(&self) -> impl Iterator<Item = Self> + '_ {
         let helper = |h: &Helper| Self {
             backend: h.backend.clone(), index: h.index, product: h.product.clone(), pci: h.pci.clone(), budget_mib: h.budget_mib,
-            paths: self.paths.clone(), layer_ms: None, expert_slots: self.expert_slots, helpers: vec![],
+            paths: self.paths.clone(), layer_ms: None, expert_slots: self.expert_slots, block_slots: None, helpers: vec![],
         };
         std::iter::once(Self { helpers: vec![], ..self.clone() }).chain(self.helpers.iter().map(helper))
     }
@@ -283,6 +343,9 @@ pub struct Allowed {
     /// Optional expert residency limit per routed layer on each card, set only by the owner.
     #[serde(default)]
     pub expert_slots: Option<usize>,
+    /// Another number of slots for single blocks, or "auto".
+    #[serde(default)]
+    pub block_slots: Option<BlockSlots>,
     /// Most host memory for the experts of each card that don't stay on it,
     /// or "auto". Only for the engine here. Without it, the engine decides.
     #[serde(default)]
@@ -541,6 +604,14 @@ impl Allowed {
         if slots.flatten().any(|n| !(1..=a.family.config().experts).contains(&n)) {
             return Err("invalid expert_slots in the offer".into());
         }
+        for d in &a.device {
+            if let Some(slots) = a.block_slots(d) {
+                slots.check(a.family)?;
+                if a.slots(d).is_none() {
+                    return Err("`block_slots` in the offer needs `expert_slots` for each card".into());
+                }
+            }
+        }
         if a.expert_store_mib.is_some() && a.device.iter().any(|d| a.slots(d).is_none()) {
             return Err("`expert_store_mib` in the offer needs `expert_slots` for each card".into());
         }
@@ -620,6 +691,10 @@ impl Allowed {
 
     fn slots(&self, d: &Device) -> Option<usize> {
         d.expert_slots.or(self.expert_slots)
+    }
+
+    fn block_slots<'a>(&'a self, d: &'a Device) -> Option<&'a BlockSlots> {
+        d.block_slots.as_ref().or(self.block_slots.as_ref())
     }
 
     /// Every card for the test before the first use, with one of `paths`.
@@ -712,6 +787,9 @@ impl Allowed {
         let mut stage = json!({"first": 0, "end": 1, "device": d.engine(budget, path)});
         if let Some(slots) = self.slots(d) {
             stage["expert_slots"] = slots.into();
+        }
+        if let Some(slots) = self.block_slots(d) {
+            stage["block_slots"] = json!(slots);
         }
         if let Some(store) = &self.expert_store_mib {
             stage["expert_store_mib"] = json!(store);
@@ -832,6 +910,7 @@ impl Allowed {
                 return Err("these layers don't fit on the card".into());
             }
             place(&mut stage, r[0], r[1]);
+            favour(&mut stage, self.family);
             stages.push(stage);
         }
         let keeps = cards.iter().all(|c| c["keep"] == true);

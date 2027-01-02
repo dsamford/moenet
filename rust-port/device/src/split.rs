@@ -125,7 +125,7 @@ impl Split {
         for (edge, sender) in [(&edges.incoming, false), (&edges.outgoing, true)] {
             if let Some(session) = edge {
                 let split = splits.entry(session.block()).or_insert_with(Self::new);
-                split.restrict(session.held(), sender, stage.expert_slots)?;
+                split.restrict(session.held(), sender, stage.slots_of(session.block()))?;
             }
         }
         Ok(splits)
