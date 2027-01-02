@@ -28,6 +28,7 @@ use std::{
 mod edge;
 mod pieces;
 mod queue;
+mod request;
 mod slots;
 #[cfg(test)]
 mod tests;

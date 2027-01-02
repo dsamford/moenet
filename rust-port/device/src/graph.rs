@@ -207,6 +207,7 @@ impl Engine {
         let _ = rows;
         "pack_codes"
     }
+    #[cfg(any(test, feature = "qualification"))]
     pub(super) fn group(&mut self, rows: u32) -> Result<()> {
         self.group_ids(rows, self.s.ids)
     }

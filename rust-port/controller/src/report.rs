@@ -849,13 +849,17 @@ impl Outbox {
     }
 
     /// The report for a part of this worker. Everything else is refused.
-    fn accept(&self, sha256: &str, r: &Report) -> Result<PathBuf> {
+    /// None if it is here already: after a reconnection it may come twice.
+    fn accept(&self, sha256: &str, r: &Report) -> Result<Option<PathBuf>> {
         r.check()?;
         if digest(r)? != sha256 {
             return Err("damaged report".into());
         }
         let _one = lock(&self.disk);
         let dir = folder(&self.state)?;
+        if report(&dir, &r.session).exists() {
+            return Ok(None);
+        }
         let file = draft(&dir, &r.session);
         let d: Draft = state::load(&file).map_err(|_| "a report for an unknown session")?;
         let mut ours = false;
@@ -870,7 +874,7 @@ impl Outbox {
         }
         let saved = keep(&dir, r)?;
         std::fs::remove_file(&file)?;
-        Ok(saved)
+        Ok(Some(saved))
     }
 
     fn waiting(&self) -> Vec<Value> {
@@ -929,9 +933,11 @@ pub fn answer(here: &Arc<Here>, body: Value) -> Result<()> {
         let same = here.clone();
         let saved = tokio::task::spawn_blocking(move || same.reports.accept(&sha256, &report)).await;
         match saved.map_err(crate::Error::from).and_then(|r| r) {
-            Ok(f) => eprintln!("moenet_report,{}", f.display()),
-            Err(e) => {
-                eprintln!("moenet_warning,{e}");
+            Ok(Some(f)) => eprintln!("moenet_report,{}", f.display()),
+            again => {
+                if let Err(e) = again {
+                    eprintln!("moenet_warning,{e}");
+                }
                 sleep(Duration::from_secs(1)).await;
             }
         }
