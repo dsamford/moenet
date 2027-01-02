@@ -181,7 +181,7 @@ fn cuda(files: &[syn::File], out: &Path) {
                     Err(reason) => open.push(format!("{name}: {reason}")),
                 }
             }
-            assert!(proven.len() > 60, "no proof for sm_61: {open:#?}");
+            assert!(proven.len() > 70, "no proof for sm_61: {open:#?}");
             fs::write(out.join("sm61.rs"), format!("&[{}]", proven.join(", "))).unwrap();
             fs::write(out.join("sm61-open.txt"), open.join("\n")).unwrap();
         }
@@ -206,12 +206,14 @@ fn main() {
         "matrix.rs",
         "attention_near.rs",
         "attention_cuda.rs",
+        "attention_find.rs",
         "recurrent_cuda.rs",
         "ggml_attention.rs",
         "ggml_gate.rs",
         "ggml_mx120.rs",
         "bundle.rs",
         "matrix_wide.rs",
+        "dot_cuda.rs",
         "portable.rs",
     ] {
         println!("cargo:rerun-if-changed={f}");

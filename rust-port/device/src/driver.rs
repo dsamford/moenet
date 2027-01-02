@@ -179,6 +179,10 @@ impl Gpu {
             r9700::initialize()?;
             dot::initialize()?;
         }
+        #[cfg(feature = "cuda")]
+        if backend == "cuda" {
+            dot::initialize()?;
+        }
         #[cfg(feature = "intel")]
         if backend == "intel" {
             intel::initialize()?;
@@ -369,7 +373,7 @@ fn valid_tile(label: &str, columns: u32, threads: u32) -> bool {
     native_tile(kind, columns, threads)
 }
 
-#[cfg(all(feature = "hip", feature = "qualification"))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), feature = "qualification"))]
 #[path = "dot_check.rs"]
 pub(crate) mod dot_check;
 #[cfg(all(test, feature = "hip"))]

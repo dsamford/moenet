@@ -1,4 +1,4 @@
-//! `dots ORDINAL [speed]`: a card without matrix units against known answers,
+//! `dots [BACKEND] ORDINAL [speed]`: a card without matrix units against known answers,
 //! without model files. Compares the general int8 kernel with a calculation on
 //! the CPU, and the packed dot kernels with the general one, bit for bit. Then
 //! writes and reads back most of the memory. `speed` adds times by row count.
@@ -72,8 +72,8 @@ struct Case {
 }
 
 impl Case {
-    fn new(ordinal: usize, words: u32) -> Result<Self> {
-        let mut gpu = Gpu::open("hip", ordinal)?;
+    fn new(backend: &str, ordinal: usize, words: u32) -> Result<Self> {
+        let mut gpu = Gpu::open(backend, ordinal)?;
         if gpu.matrix_info().is_some() {
             return Err("this check needs a device without matrix units".into());
         }
@@ -240,7 +240,7 @@ fn dense(c: &mut Case) -> Result<u32> {
         let raw = weights(kind, (n * blocks) as usize, &mut noise);
         let (plain, target) = c.upload(&raw, blocks, kind, true)?;
         let stride = n + 13;
-        let codes = GUARD * 2 + most * stride;
+        let codes = (GUARD * 2 + most * stride).next_multiple_of(64);
         let scales = codes + most * blocks * 8;
         let (values, steps) = c.inputs(codes, scales, blocks, &mut noise)?;
         for rows in [1, 2, 3, 4, 5, 8, 9, 16, 17, 33] {
@@ -322,7 +322,7 @@ fn experts(c: &mut Case) -> Result<u32> {
             let jobs = rows * 10;
             let inputs = if mode == 1 { rows } else { jobs };
             let words = jobs * n;
-            let codes = GUARD * 2 + words;
+            let codes = (GUARD * 2 + words).next_multiple_of(64);
             let scales = codes + inputs * blocks * 8;
             let ids = scales + inputs * blocks;
             let records = ids + jobs;
@@ -506,8 +506,8 @@ fn time(
 }
 
 /// Milliseconds per launch of both kernels on matrices of Nano's size.
-fn speed(ordinal: usize) -> Result<()> {
-    let mut c = Case::new(ordinal, 48 << 20)?;
+fn speed(backend: &str, ordinal: usize) -> Result<()> {
+    let mut c = Case::new(backend, ordinal, 48 << 20)?;
     let mut noise = Noise(5);
     println!("speed,product,rows,general_ms,packed_ms");
     for (name, mode, kind, k, n, experts) in [
@@ -522,7 +522,7 @@ fn speed(ordinal: usize) -> Result<()> {
         for rows in [1u32, 2, 4, 8, 16, 64, 256, 512] {
             let jobs = if mode == 0 { rows } else { rows * 10 };
             let inputs = if mode == 2 { jobs } else { rows };
-            let codes = GUARD * 2 + jobs * n;
+            let codes = (GUARD * 2 + jobs * n).next_multiple_of(64);
             let scales = codes + inputs * blocks * 8;
             let ids = scales + inputs * blocks;
             let records = ids + jobs;
@@ -575,9 +575,19 @@ fn speed(ordinal: usize) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn run(ordinal: &str, rest: &[String]) -> Result<()> {
+/// The only backend with these kernels in most builds.
+const BACKEND: &str = if cfg!(feature = "hip") { "hip" } else { "cuda" };
+
+pub(crate) fn run(args: &[String]) -> Result<()> {
+    let (backend, args) = match args {
+        [b, rest @ ..] if matches!(b.as_str(), "cuda" | "hip") => (b.as_str(), rest),
+        _ => (BACKEND, args),
+    };
+    let [ordinal, rest @ ..] = args else {
+        return Err("expected dots [BACKEND] ORDINAL [speed]".into());
+    };
     let ordinal = ordinal.parse().map_err(|_| "invalid device ordinal")?;
-    let mut c = Case::new(ordinal, 12 << 20)?;
+    let mut c = Case::new(backend, ordinal, 12 << 20)?;
     println!("device,{},{:?}", c.gpu.name(), c.gpu.architecture());
     for turn in 1..=2 {
         println!(
@@ -591,8 +601,8 @@ pub(crate) fn run(ordinal: &str, rest: &[String]) -> Result<()> {
     drop(c);
     match rest {
         [] => (),
-        [s] if s == "speed" => speed(ordinal)?,
-        _ => return Err("expected dots ORDINAL [speed]".into()),
+        [s] if s == "speed" => speed(backend, ordinal)?,
+        _ => return Err("expected dots [BACKEND] ORDINAL [speed]".into()),
     }
     println!("ALL PASSED");
     Ok(())
@@ -606,7 +616,9 @@ mod tests {
     #[ignore = "requires a device without matrix units"]
     fn packed_products_equal_the_general_kernel_and_the_cpu() -> Result<()> {
         let ordinal = std::env::var("MOENET_TEST_DEVICE").map_or(Ok(0), |v| v.parse());
-        let mut c = Case::new(ordinal.map_err(|_| "invalid HIP device ordinal")?, 12 << 20)?;
+        let backend = std::env::var("MOENET_TEST_BACKEND").unwrap_or(BACKEND.into());
+        let ordinal = ordinal.map_err(|_| "invalid device ordinal")?;
+        let mut c = Case::new(&backend, ordinal, 12 << 20)?;
         assert_eq!(
             (dense(&mut c)?, experts(&mut c)?, float(&mut c)?),
             (64, 20, 12)

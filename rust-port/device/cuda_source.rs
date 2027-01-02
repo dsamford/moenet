@@ -42,9 +42,6 @@ pub fn assemble(files: &[syn::File], matrix: bool, mx: bool) -> String {
                 panic!("device functions only")
             };
             let name = &f.sig.ident;
-            if !matrix && (name == "matrix_group" || name.to_string().starts_with("group_")) {
-                continue;
-            }
             let params = &f.sig.inputs;
             let ret = &f.sig.output;
             let mut body = f.block.clone();
@@ -64,10 +61,13 @@ pub fn assemble(files: &[syn::File], matrix: bool, mx: bool) -> String {
     src.push_str(include_str!("float_cuda.rs"));
     if !matrix {
         src.push_str("impl Thread { #[inline(always)] fn fast_tanh(&self,x:f32)->f32 {unsafe { native_tanhf(x) }} }");
+        src.push_str(include_str!("attention_find.rs"));
+        src.push_str(include_str!("dot_cuda.rs"));
     }
     if matrix {
         src.push_str(include_str!("matrix.rs"));
         src.push_str(include_str!("attention_near.rs"));
+        src.push_str(include_str!("attention_find.rs"));
         src.push_str(include_str!("attention_cuda.rs"));
         src.push_str(include_str!("recurrent_cuda.rs"));
         src.push_str(include_str!("ggml_attention.rs"));

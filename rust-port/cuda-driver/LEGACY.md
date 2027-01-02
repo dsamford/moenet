@@ -4,6 +4,14 @@ The Tesla P40 is [SM61](https://developer.nvidia.com/cuda/gpus/legacy). The Turi
 
 [Image selection](src/image.rs) loads a direct-only PTX 8.0 module targeting SM61 on SM61/62/70/72/75. MXFP4 and Q8_0 use native signed DP4A, FP16 uses widened FP32 FMAs. SM80+ retains the original module including grouped kernels. The [PTX ISA](https://docs.nvidia.com/cuda/archive/12.9.1/parallel-thread-execution/index.html) requires SM61 for DP4A and SM80 for the signed integer `m16n8k32` MMA used here. `Kernel::Auto` picks direct on older devices. Explicit grouped requests fail there. `Cuda::capability()` and `Cuda::kernel()` report the hardware and resolved request. An unsupported device, failed module load or CUDA execution error propagates to the caller.
 
+## Segment worker
+
+The [segment worker](../DEVICE.md) has its own image for these GPUs, also PTX for SM61. It contains packed products that share each weight read between up to eight rows, or eight jobs of one expert ([kernels](../device/dot_cuda.rs)). They use `dp4a` and no shuffles. Index search reads each key once for eight rows.
+
+Before Volta all 32 lanes of a warp must reach a shuffle, vote or barrier together. Otherwise the result is undefined. The build therefore [checks the finished PTX](../device/convergence.rs) of every kernel in this image. The worker refuses to start a kernel on SM6x that the check could not prove. Today that is only `ggml_project`, which belongs to the GGML qualification.
+
+Qualification builds run this image on a newer card with `MOENET_CUDA_AS=61`. That tests the results and the generated code for the newer card. It says nothing about the speed of an older card, or about the warp rule, which newer cards don't have.
+
 ## Offline evidence
 
 On Windows x86-64, revision `b29265ec` plus this local Rust port, Rust 1.97.1 and CUDA 12.9.41 assembled the selected SM61 and SM75 images. Disassembly showed `IDP.4A.S8.S8` in both expert projections and the separate INT8 probe, with no MMA. The grouped image retained IMMA on SM80 and SM120 using CUDA 12.9.41 and 13.2.51 respectively. **Neither a P40 nor a Quadro RTX 6000 was run.** Driver JIT, bit equality, throughput and memory behavior on those devices remain untested.

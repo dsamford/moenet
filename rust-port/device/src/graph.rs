@@ -1204,8 +1204,16 @@ impl Engine {
                     && (end >= 4096 || reuse);
                 #[cfg(not(feature = "cuda"))]
                 let wide = false;
+                // Before sm_80 eight rows share the keys too. Only the
+                // selection of the best needs instructions of newer cards.
+                #[cfg(feature = "cuda")]
+                let old = !self.ggml
+                    && matches!(&self.gpu, Gpu::Cuda(g) if g.capability().0 < 8)
+                    && self.wide(crate::cuda::kernels::INDEX, count);
+                #[cfg(not(feature = "cuda"))]
+                let old = false;
                 let amd = self.gpu.gfx1201(r9700::INDEX);
-                if (wide || amd) && count >= 8 {
+                if (wide || old || amd) && count >= 8 {
                     self.op(
                         if amd {
                             "amd_attn_find"

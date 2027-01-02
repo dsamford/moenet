@@ -456,6 +456,11 @@ impl Device {
             if sms <= 0 {
                 return Err("invalid CUDA multiprocessor count".into());
             }
+            // A newer card can run the sm_61 image, for tests without an old one.
+            #[cfg(feature = "qualification")]
+            if std::env::var("MOENET_CUDA_AS").as_deref() == Ok("61") {
+                (major, minor) = (6, 1);
+            }
             if (major, minor) < (6, 1) {
                 return Err("CUDA segment kernels need SM61 or newer".into());
             }
