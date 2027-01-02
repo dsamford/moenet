@@ -85,7 +85,8 @@ impl Plan {
             }
             None
         };
-        Ok(relay::Timing { idle, heartbeat })
+        // The other end's own file says how often it does.
+        Ok(relay::Timing { idle, heartbeat, peer: None })
     }
 
     fn validate(&self) -> Result<()> {

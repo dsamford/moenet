@@ -116,7 +116,7 @@ async fn a_waiting_link_keeps_early_bytes() {
     let (a, b) = (a.hold(), b.hold());
     sleep(Duration::from_millis(3500)).await;
     assert!(!a.lost() && !b.lost());
-    let timing = || relay::Timing { idle: Duration::from_secs(5), heartbeat: Some(Duration::from_millis(50)) };
+    let timing = || relay::Timing { idle: Duration::from_secs(5), heartbeat: Some(Duration::from_millis(50)), peer: None };
     let (up, down) = (vec![3u8; 200_000], vec![4u8; 70_000]);
     let (mut got_up, mut got_down) = (vec![], vec![]);
     let (a, _keep) = a.take().await.unwrap();

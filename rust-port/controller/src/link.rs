@@ -2,7 +2,7 @@
 //! connected worker from the running coordinator and carries the session on
 //! standard input and output, like `moenet-transport` does on a dialled link.
 use crate::{
-    client::heartbeat,
+    client::timing,
     platform,
     state::{self, Control},
     wire::{get, put, LIMITS, MEMBER, STEP},
@@ -105,7 +105,7 @@ pub async fn run(path: &Path) -> Result<()> {
         s = open => s,
         _ = gone => return Err("the engine has ended".into()),
     };
-    let timing = relay::Timing { idle, heartbeat: Some(heartbeat(idle)) };
+    let timing = timing(link.timeout_ms);
     let part = async { relay::run(socket?, stdin, io::stdout(), timing, None).await };
     part.await.inspect_err(|e| eprintln!("{PART}{},{e}", link.worker))
 }
