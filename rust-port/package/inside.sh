@@ -2,7 +2,7 @@
 # In the container, without internet. Writes /out/SYSTEM.
 set -euo pipefail
 cd /src/rust-port
-export CUDA_PATH=/opt/cuda MOENET_CUDA_AOT=1 ROCM_PATH=/opt/rocm/core-$ROCM MOENET_PTX_CACHE=/target/nvptx SOURCE_DATE_EPOCH=0
+export CUDA_PATH=/opt/cuda MOENET_CUDA_AOT=1 MOENET_PTXAS_SM61=/opt/cuda-12.9/ptxas ROCM_PATH=/opt/rocm/core-$ROCM MOENET_PTX_CACHE=/target/nvptx SOURCE_DATE_EPOCH=0
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
 maps="--remap-path-prefix=/src=moenet --remap-path-prefix=/target=target --remap-path-prefix=/cargo=cargo --remap-path-prefix=/opt/rustup=rustup -Cstrip=symbols"
 for system in $SYSTEMS; do
@@ -27,7 +27,7 @@ for system in $SYSTEMS; do
     cp "$check" "$to/moenet-check$suffix"
     if [[ $system = linux-x64 && ${TESTS:-0} = 1 ]]; then
         build build --example block_check
-        cp "/target/$target/release/examples/block_check" package/first-session-amd.sh "$to/"
+        cp "/target/$target/release/examples/block_check" package/first-session-amd.sh package/first-session-nvidia.sh "$to/"
     fi
     cp "package/$system.md" "$to/START.md"
     cp /src/LICENSE "$to/LICENSE"
@@ -35,6 +35,6 @@ for system in $SYSTEMS; do
     printf 'moenet %s\nsystem %s\nengine features %s\n' "$COMMIT" "$system" "$features" > "$to/VERSION.txt"
     chmod 644 "$to"/*
     chmod 755 "$to"/moenet-*
-    [[ ! -e $to/block_check ]] || chmod 755 "$to/block_check" "$to/first-session-amd.sh"
+    [[ ! -e $to/block_check ]] || chmod 755 "$to/block_check" "$to"/first-session-*.sh
     (cd "$to" && sha256sum -- * > /tmp/sums && mv /tmp/sums SHA256SUMS && chmod 644 SHA256SUMS && cat SHA256SUMS)
 done

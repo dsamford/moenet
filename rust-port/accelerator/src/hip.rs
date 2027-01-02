@@ -589,7 +589,10 @@ impl Host {
         Ok(Some(memory))
     }
     fn wait_for(&self, producer: &Self) -> Result<()> {
-        producer.signal(|event| self.await_event(event))
+        producer.signal(|event| self.await_event(event))?;
+        // The producer was selected last, to release its event. A launch on
+        // this stream needs this device.
+        self.select()
     }
     fn await_event(&self, event: Ptr) -> Result<()> {
         self.select()?;
@@ -656,7 +659,7 @@ impl Driver for Host {
         self.queue.link(&src.queue);
         let submitted = (|| {
             self.wait_for(src)?;
-            // SAFETY: the source fence selected this device. The checked
+            // SAFETY: the fence above left this device selected. The checked
             // regions are retained by the group through both completions.
             self.api.check("peer copy", unsafe {
                 (self.api.copy_peer)(

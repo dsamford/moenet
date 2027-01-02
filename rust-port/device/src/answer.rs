@@ -613,6 +613,7 @@ fn page_experts(
     early: &[usize],
     (capacity, rows, sweeps, room): (usize, (usize, usize), bool, u64),
     beside: impl Fn(&Stage) -> Result<Option<u64>>,
+    ceiling: impl Fn(&Stage) -> Result<Option<u64>>,
     price: impl Fn(usize, &Stage, usize) -> Result<u64>,
 ) -> Result<Paged> {
     let mut paged = Paged::No;
@@ -624,7 +625,8 @@ fn page_experts(
                 _ => beside(stage)?,
             };
             let price = |s: &Stage, tile| price(i, &remote::kept(s, peers), tile);
-            let now = stage.page_if_needed(capacity, rows, sweeps, (room, left), price)?;
+            let limits = (room, left, ceiling(stage)?);
+            let now = stage.page_if_needed(capacity, rows, sweeps, limits, price)?;
             if stage.asks_to_favour() {
                 // Other machines hold the blocks between.
                 let away = |b: &usize| peers.iter().any(|p| p.holds(*b));
@@ -747,6 +749,7 @@ impl Loaded {
                 Some(d) => d.leaves(s, shared),
                 None => Ok(None),
             },
+            Stage::ceiling,
             |i, s, tile| {
                 // The usual places come first. Only Intel has others.
                 let parts = choices.first().into_iter().flatten().zip(&head_bytes);
@@ -1708,6 +1711,7 @@ mod tests {
                 peers,
                 &Family::Nano.routed()[..EARLY],
                 (4096, (16, 1024), false, 64 << 30),
+                |_| Ok(None),
                 |_| Ok(None),
                 |_, s, _| {
                     let here = s.local_blocks();

@@ -103,6 +103,7 @@ pub(super) fn engine_on(index: usize, max_rows: usize) -> Result<Engine> {
         taps: None,
         ggml: false,
         dispatches: 0,
+        shared_from: 0,
         chain: None,
         carry: Default::default(),
         fed: None,

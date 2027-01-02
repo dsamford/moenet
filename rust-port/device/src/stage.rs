@@ -74,6 +74,27 @@ const HEADROOM: u64 = 2 << 30;
 /// 8 MB per block, so about 300 MB for 20 blocks of an IQ8R file. Other
 /// drivers have not been measured.
 const HIP_RUNTIME: u64 = 384 << 20;
+/// What the HIP runtime takes beside a plan for each block, as it rounds every
+/// allocation up. Measured on one R9700 with 9, 15 and 21 blocks: 4.9 MiB with
+/// the matrix kernels, and with the kernels of older cards, which keep more
+/// tensors apart, 9.6 MiB.
+const HIP_BLOCK: u64 = 5 << 20;
+const HIP_BLOCK_DOT: u64 = 10 << 20;
+/// The unit of large allocations.
+const HIP_UNIT: u64 = 2 << 20;
+/// Refuse before loading what could only fail after it. `rest` is what the
+/// stage still has to put on the card, with everything its owner loads later.
+fn admit_load(free: u64, rest: u64, runtime: u64) -> Result<()> {
+    let need = rest.saturating_add(runtime).saturating_add(HEADROOM);
+    if need > free {
+        let short = (need - free).div_ceil(1 << 20);
+        return Err(format!(
+            "the plan needs {short} MiB more free memory on the card, with {} MiB for the HIP runtime and 2048 MiB that stay free",
+            runtime >> 20
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,7 +143,7 @@ impl Card {
         if !exchange_bounds::shared_target_room(room, budget, used) {
             let left = room.saturating_sub(budget);
             return Err(format!(
-                "the target needs {used} bytes on the draft's card, {left} are left beside the draft budget"
+                "the target needs {used} bytes on the draft's card, {left} are left beside the draft budget. A smaller \"budget_mib\" in \"draft\", another card or leaving out \"draft\" makes room, \"depth\" and \"extend\" do not"
             ));
         }
         Ok(())
@@ -1039,6 +1060,8 @@ struct Engine {
     s: Scratch,
     ggml: bool,
     dispatches: u64,
+    /// The fewest rows for the router's shared weight reads, see dot.rs.
+    shared_from: u32,
     fusion: graph::Fusion,
     matrix: bool,
     /// Launches go here instead of to the device while a block is planned.
@@ -1093,6 +1116,7 @@ impl Engine {
             taps: None,
             ggml: false,
             dispatches: 0,
+            shared_from: 0,
             fusion,
             matrix,
             chain: None,
@@ -1252,6 +1276,9 @@ struct Opened<'a> {
     bytes: u64,
     half: bool,
     engines: Vec<Engine>,
+    /// Free memory of the first card now, and what will still go there.
+    free: Option<u64>,
+    planned: u64,
     opening: std::time::Duration,
 }
 
@@ -1292,6 +1319,20 @@ impl<'a> Opened<'a> {
             }
         }
         Engine::admit_helpers(&mut engines, &stage.helpers)?;
+        // The budget can't see what the runtime takes during loading.
+        let rest = bytes
+            .saturating_sub(4 * u64::from(plan.words))
+            .saturating_add(stage.later);
+        let free = engines[0].gpu.free_bytes();
+        if let (Some(free), "hip") = (free, stage.device.backend.as_str()) {
+            let each = if engines[0].matrix {
+                HIP_BLOCK
+            } else {
+                HIP_BLOCK_DOT
+            };
+            let runtime = each * plan.layers.len() as u64 + stage.rounds(files, &plan.layers);
+            admit_load(free, rest, runtime)?;
+        }
         Ok(Self {
             stage,
             family: f,
@@ -1302,6 +1343,8 @@ impl<'a> Opened<'a> {
             bytes,
             half,
             engines,
+            free,
+            planned: rest - stage.later,
             opening: open.elapsed(),
         })
     }
@@ -1333,6 +1376,8 @@ impl<'a> Opened<'a> {
             bytes,
             half,
             mut engines,
+            free,
+            planned,
             opening,
         } = self;
         let d = f.config();
@@ -1523,12 +1568,18 @@ impl<'a> Opened<'a> {
             (submitted - ready).as_nanos(),
             submitted.elapsed().as_nanos()
         );
+        if let (Some(free), Some(left)) = (free, engines[0].gpu.free_bytes()) {
+            let taken = free.saturating_sub(left);
+            eprintln!("stage_memory,planned,{planned},taken,{taken}");
+        }
         #[cfg(feature = "cuda")]
         for engine in &mut engines {
             if let Some(device) = engine.gpu.cuda_mut() {
                 device.report_uploads();
             }
         }
+        #[cfg(feature = "cuda")]
+        engines[0].choose_router(&plan.layers, limits.max_rows as u32)?;
         let ctx = engines.remove(0);
         let rollback = limits.max_rollback as u32;
         let sender = if borders.outgoing.is_some() {
@@ -2789,6 +2840,7 @@ mod tests {
             taps: None,
             ggml: false,
             dispatches: 0,
+            shared_from: 0,
             fusion: super::graph::Fusion::All,
             chain: None,
             carry: Default::default(),
@@ -3050,6 +3102,19 @@ fn transfer_boxes_never_cost_a_stage_its_place() -> Result<()> {
         assert!(bytes.saturating_add(later) <= budget || used.saturating_add(later) > budget);
     }
     Ok(())
+}
+
+/// A 16 GB card with 182 MiB beside the plan and the reserve: the stage
+/// loaded, then the vocabulary head had no room.
+#[test]
+fn a_plan_that_only_fails_after_loading_is_refused_before() {
+    let (free, mib) = (16_972_251_136u64, 1u64 << 20);
+    let plan = |spare: u64, runtime| admit_load(free, free - HEADROOM - spare * mib, runtime);
+    assert!(plan(382, 40 * HIP_BLOCK_DOT)
+        .unwrap_err()
+        .contains("18 MiB more"));
+    assert!(plan(400, 40 * HIP_BLOCK_DOT).is_ok());
+    assert!(admit_load(free, u64::MAX, 0).is_err());
 }
 
 /// Figures from one R9700. The first plan passed a check without the

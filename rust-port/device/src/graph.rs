@@ -459,7 +459,7 @@ impl Engine {
                 && mode == 0
                 && !self.ggml
                 && (bank.first, bank.end) == (0, 1)
-                && rows > dot::FEW_FLOAT_ROWS
+                && rows >= self.gpu.shares_from(self.shared_from)
                 && self.gpu.dots(dot::FLOAT)
             {
                 if let Some((groups, batches)) =
@@ -1206,9 +1206,17 @@ impl Engine {
                     && (end >= 4096 || reuse);
                 #[cfg(not(feature = "cuda"))]
                 let wide = false;
+                // Before sm_80 eight rows share the keys too. Only the
+                // selection of the best needs instructions of newer cards.
+                #[cfg(feature = "cuda")]
+                let old = !self.ggml
+                    && matches!(&self.gpu, Gpu::Cuda(g) if g.capability().0 < 8)
+                    && self.wide(crate::cuda::kernels::INDEX, count);
+                #[cfg(not(feature = "cuda"))]
+                let old = false;
                 let amd = self.gpu.gfx1201(r9700::INDEX);
                 let arc = self.matrix && self.gpu.intel(crate::driver::intel::ATTENTION);
-                if (wide || amd) && count >= 8 {
+                if (wide || old || amd) && count >= 8 {
                     self.op(
                         if amd {
                             "amd_attn_find"
@@ -1483,6 +1491,24 @@ impl Engine {
             &[s.products, s.probs, s.combined, up.k, rows],
         )?;
         Ok(s.combined)
+    }
+    /// Measures the router's product once, before the first batch.
+    #[cfg(feature = "cuda")]
+    pub(super) fn choose_router(&mut self, layers: &[Layer], rows: u32) -> Result<()> {
+        let routers = layers
+            .iter()
+            .filter_map(|l| l.matrices.get("ffn_gate_inp.weight"));
+        let Some((m, bank)) = routers
+            .filter(|m| m.kind == 0)
+            .find_map(|m| Some((m, m.banks.first()?)))
+        else {
+            return Ok(());
+        };
+        let (s, buffers) = (self.s, (self.arena, bank.buffer));
+        self.shared_from = self
+            .gpu
+            .shared_from(buffers, (s.q, s.logits), (m.k, m.n), rows)?;
+        Ok(())
     }
     pub(super) fn route_experts(&mut self, l: &Layer, d: &Config, rows: u32) -> Result<()> {
         let q = self.pick_experts(l, d, rows)?;
