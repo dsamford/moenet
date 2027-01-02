@@ -176,6 +176,31 @@ fn run(pairs: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Tests a smaller card: fill HIP device 0 until only MOENET_TEST_FREE_MIB
+/// are free, for as long as the process runs.
+#[cfg(all(feature = "hip", feature = "qualification"))]
+fn crowd() -> Result<Option<moenet_accelerator::Device>> {
+    let Some(mib) = std::env::var_os("MOENET_TEST_FREE_MIB") else {
+        return Ok(None);
+    };
+    let keep = mib.to_str().and_then(|s| s.parse::<u64>().ok());
+    let keep = keep.ok_or("invalid MOENET_TEST_FREE_MIB")? << 20;
+    // Not through the driver, which would choose the session's kernels.
+    let images: &[&[u8]] = include!(concat!(env!("OUT_DIR"), "/hip_images.rs"));
+    let mut gpu = moenet_accelerator::Device::open_hip(0, images)?;
+    gpu.alloc(4)?;
+    let free = |gpu: &moenet_accelerator::Device| gpu.free_bytes().ok_or("free memory unknown");
+    for _ in 0..8 {
+        let more = free(&gpu)?.saturating_sub(keep) & !0x1f_ffff;
+        if more == 0 {
+            break;
+        }
+        gpu.alloc(more.min(gpu.max_allocation() as u64) as usize)?;
+    }
+    eprintln!("test_card,free_bytes,{}", free(&gpu)?);
+    Ok(Some(gpu))
+}
+
 fn main() -> Result<()> {
     lifetime::start()?;
     #[cfg(feature = "hip")]
@@ -184,6 +209,8 @@ fn main() -> Result<()> {
         moenet_accelerator::enable_hip_worker_watchdog();
     }
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(all(feature = "hip", feature = "qualification"))]
+    let _full = crowd()?;
     // A Mac would go to sleep in the middle of a long answer.
     #[cfg(target_os = "macos")]
     let _awake = match args.first().map(String::as_str) {
