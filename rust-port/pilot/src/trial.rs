@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, time::Duration};
 const HELP: &str =
     "moenet-pilot code prepare RUN_DIR CASE FOLDER | check FOLDER | take RUN_DIR CASE FOLDER";
 /// Names the files, the programs around an answer and the rules below.
-const TOOL: &str = "code-check-v1";
+const TOOL: &str = "code-check-v2";
 const PLANS: &str = include_str!("../data/code-trials.json");
 const BUILD: Duration = Duration::from_secs(240);
 const TESTS: Duration = Duration::from_secs(120);
@@ -64,6 +64,20 @@ fn helper(line: &str) -> Option<&str> {
     let safe = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
     let source = ["mjs", "js", "py", "go", "rs", "java", "json"].contains(&kind);
     (source && !stem.is_empty() && name.len() < 65 && name.chars().all(safe)).then_some(name)
+}
+/// The file that Java requires for the one public top-level type of a block.
+fn by_class(text: &str) -> Option<String> {
+    let mut names = text.lines().filter_map(|line| {
+        let mut words = line.strip_prefix("public ")?.split_whitespace();
+        let kind = words
+            .find(|w| !["final", "abstract", "sealed", "non-sealed", "strictfp"].contains(w))?;
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let name = words.next()?.split(|c| !word(c)).next()?;
+        let of_type = ["class", "interface", "enum", "record"].contains(&kind);
+        (of_type && !name.is_empty()).then(|| format!("{name}.java"))
+    });
+    let name = names.next()?;
+    names.next().is_none().then_some(name)
 }
 /// The wanted files among the fenced blocks, and labelled helper files. The label is in the line that
 /// opens the block, in the line before it or in its first line.
@@ -128,6 +142,18 @@ fn files(answer: &str, wanted: &[&str]) -> (BTreeMap<String, String>, Vec<String
     if found.is_empty() && wanted.len() == 1 && more.len() == 1 {
         notes.push(format!("{} has no label", wanted[0]));
         found.insert(wanted[0].to_owned(), more.remove(0).1);
+    }
+    // Without a label a wanted Java file is known by its public type, if only one block fits.
+    for w in wanted {
+        let fits =
+            |m: &(Option<String>, String)| m.0.is_none() && by_class(&m.1).as_deref() == Some(*w);
+        if !found.contains_key(*w) && more.iter().filter(|m| fits(m)).count() == 1 {
+            let at = more.iter().position(fits).unwrap();
+            notes.push(format!(
+                "the answer does not name {w}, its public class does"
+            ));
+            found.insert((*w).to_owned(), more.remove(at).1);
+        }
     }
     for (name, text) in more {
         let Some(name) = name else { continue };
@@ -888,6 +914,24 @@ mod tests {
         assert_eq!((f.len(), notes.len()), (4, 3), "{f:?} {notes:?}");
         let (f, _) = files("```main.rs\nfn a() {}\n```", &["lib.rs"]);
         assert!(f.len() == 1 && f.contains_key("lib.rs"));
+        let java = ["Solution.java", "SolutionTest.java"];
+        let one = "```java\nimport java.util.*;\n\npublic final class Solution {\n  public static class Solved {}\n}\n```\n";
+        let two = "```java\npublic class SolutionTest{\n}\n```\n";
+        let (f, notes) = files(&format!("{one}{two}"), &java);
+        assert!(f["Solution.java"].contains("Solved") && f["SolutionTest.java"].contains("Test{"));
+        assert_eq!((f.len(), notes.len()), (2, 2), "{notes:?}");
+        // Two blocks that fit, and a label that names another file, decide nothing.
+        let (f, notes) = files(&format!("{one}{one}{two}"), &java);
+        assert_eq!((f.len(), notes.len()), (1, 2), "{notes:?}");
+        assert!(notes.contains(&"Solution.java is missing".to_owned()));
+        let (f, _) = files(&format!("**Old.java**\n{one}"), &java);
+        assert!(!f.contains_key("Solution.java"));
+        // A label wins, and then nothing is noted.
+        let (f, notes) = files(
+            &format!("**Solution.java**\n{one}**SolutionTest.java**\n{two}"),
+            &java,
+        );
+        assert!(f.len() == 2 && notes.is_empty(), "{notes:?}");
         let (f, notes) = files("nothing", &["lib.rs"]);
         assert!(f.is_empty() && notes == ["lib.rs is missing"]);
     }

@@ -201,6 +201,10 @@ pilot code take RUN CASE FOLDER      # the observations go to the run
 
 `code prepare` takes the files that the task names and further source files that carry their own label, such as a shared helper module, and notes each of those.
 
+A missing label is noted and tolerated in two cases: the task wants a single file and the answer has a single block, or, in Java, exactly one unlabelled block holds the public class of the wanted file. Reviewers see the note, because a task that asks for named files was then not followed in full.
+
+**Change after the freeze (`code-check-v2`, 2 January 2027).** The Java rule was added after the rubric was frozen and the first development runs were graded. One development answer prompted it: case a2dcce11, llama.cpp with SYCL. It holds for every engine. `code-check-v1` reports such an answer as one that does not build; results of that case are shown under both rules.
+
 Pull the image of the language first; `code check` names it. The five public images (Rust 1.97.1, Go 1.23, Java 21, Python 3.12, Node 24) are pinned by digest in `src/trial.rs`, and every report records them.
 
 **Isolation.** Every build, every test file and every call gets a container of its own: no network, read-only system, no rights, not root, 2 CPUs, limits on memory, processes, file size, output and time. It sees the answer's files and the small program that makes the call. Nothing it writes survives, except the compiled program, which later containers can only read.
