@@ -627,6 +627,7 @@ mod tests {
                 carry: Default::default(),
                 fed: None,
                 pool: None,
+                pool_ahead: None,
                 matrix: false,
             })
         };
