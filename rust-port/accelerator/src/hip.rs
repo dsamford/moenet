@@ -1,6 +1,7 @@
 //! AMDGPU code-object loader with a private stream and by-value arguments.
 //! The HIP library outlives every submitted kernel and allocation.
 mod bounce;
+mod copies;
 #[cfg(test)]
 mod faults;
 mod fence;
@@ -8,7 +9,11 @@ mod fence;
 mod targets;
 mod verify;
 pub(crate) mod watch;
-use super::{Driver, Launch, PeerCopy, Result, RESERVE, WORDS};
+use super::{copies::Fence, Driver, Launch, PeerCopy, Piece, Result, RESERVE, WORDS};
+use crate::{
+    shared::{HostBlock, Moves},
+    window::Place,
+};
 use fence::Queue;
 use libloading::Library;
 use std::rc::Rc;
@@ -116,6 +121,8 @@ hip_api! {
     enable_peer:hipDeviceEnablePeerAccess(i32,u32)->i32,
     host_alloc:hipHostMalloc(*mut Ptr,usize,u32)->i32,
     host_free:hipHostFree(Ptr)->i32,
+    register:hipHostRegister(Ptr,usize,u32)->i32,
+    unregister:hipHostUnregister(Ptr)->i32,
     copy_peer:hipMemcpyPeerAsync(Ptr,i32,*const c_void,i32,usize,Ptr)->i32,
     create_event:hipEventCreateWithFlags(*mut Ptr,u32)->i32,
     record_event:hipEventRecord(Ptr,Ptr)->i32,
@@ -236,6 +243,7 @@ pub(super) struct Host {
     verifier: verify::Verifier,
     shared: Vec<Shared>,
     bounce: bounce::Bounce,
+    stage: copies::Stage,
     /// Page-locked weights, only read by copies on this device's stream.
     blocks: Vec<Ptr>,
     // Keep an aligned backing image alive for lazy module initialization.
@@ -290,6 +298,7 @@ impl Drop for Host {
         if let Err(error) = self.release() {
             // Quarantine until process exit. Keep the code and backing ELF
             // resident too. In particular, do not call hipFree on a timeout.
+            self.stage.abandon();
             std::mem::forget(self.api._module.take());
             std::mem::forget(std::mem::take(&mut self.image));
             // The other device must never see itself as the last user.
@@ -362,6 +371,7 @@ impl Host {
             verifier: verify::Verifier::default(),
             shared: Vec::new(),
             bounce: bounce::Bounce::new()?,
+            stage: copies::Stage::default(),
             blocks: Vec::new(),
             kernels: BTreeMap::new(),
             image: vec![0u64; source.len().div_ceil(8)],
@@ -480,6 +490,17 @@ impl Host {
                 self.api
                     .check("free weight store", (self.api.host_free)(block))?;
             }
+            for slot in self
+                .stage
+                .out
+                .close()
+                .into_iter()
+                .chain(self.stage.inward.close())
+            {
+                self.api
+                    .check("free staging memory", (self.api.host_free)(slot.cast()))?;
+            }
+            self.stage.blocks.clear();
             if !self.bounce.memory.is_null() {
                 self.api.check(
                     "free locked host memory",
@@ -924,6 +945,40 @@ impl Driver for Host {
             )
         })
     }
+    fn copy_out(&mut self, id: usize, region: Range<usize>) -> Result<Option<Rc<Piece>>> {
+        self.send_piece(id, region)
+    }
+    fn copy_in(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
+        self.receive_piece(id, region, data)
+    }
+    fn lend_host(&mut self) -> Result<Option<Rc<HostBlock>>> {
+        self.lend_block()
+    }
+    fn when_pages_move(&self) -> Moves {
+        match cfg!(target_os = "linux") {
+            true => Moves::Stops,
+            false => Moves::Waits,
+        }
+    }
+    fn lends_host(&self) -> bool {
+        true
+    }
+    fn join_host(&mut self, block: &Rc<HostBlock>) -> Result<Option<usize>> {
+        self.join_block(block)
+    }
+    fn copy_own(&mut self, from: Place, to: Place, bytes: usize) -> Result<Box<dyn Fence>> {
+        self.within(from, to, bytes)?;
+        self.landed()
+    }
+    fn copy_chained(
+        &mut self,
+        src: &mut dyn Driver,
+        first: (Place, Place),
+        second: (Place, Place),
+        bytes: usize,
+    ) -> Result<Option<Box<dyn Fence>>> {
+        self.chained(src, first, second, bytes)
+    }
     fn transfers_beside(&self) -> bool {
         true
     }
@@ -1072,8 +1127,7 @@ impl Host {
         if call.name == verify::ENTRY {
             return Err("private HIP peer verification entry".into());
         }
-        if call.name == "matrix_project" && self.matrix_info().is_none_or(|m| call.threads != m.2)
-        {
+        if call.name == "matrix_project" && self.matrix_info().is_none_or(|m| call.threads != m.2) {
             return Err("wrong native AMD matrix geometry".into());
         }
         if call.threads > self.threads || call.groups > self.groups {

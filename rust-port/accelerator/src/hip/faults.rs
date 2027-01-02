@@ -228,6 +228,7 @@ fn host(ordinal: i32) -> (Host, usize) {
         image: vec![],
         shared: vec![],
         bounce: bounce::Bounce::set(false),
+        stage: copies::Stage::default(),
         blocks: vec![],
     };
     (host, size)
@@ -241,6 +242,7 @@ fn device(ordinal: i32) -> Device {
         blocks: vec![],
         pending: None,
         failed: false,
+        copies: Default::default(),
     }
 }
 

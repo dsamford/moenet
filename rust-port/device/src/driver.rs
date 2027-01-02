@@ -25,6 +25,16 @@ pub(crate) mod times;
 )))]
 compile_error!("Enable at least one native GPU target: cuda, hip, intel, metal");
 
+/// How copies from one GPU to another travel, see `Gpu::route`: "shared"
+/// or "processor", and why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopyRoute {
+    pub way: &'static str,
+    pub why: String,
+}
+#[cfg(feature = "cuda")]
+const COPY_PIECE: usize = 4 << 20;
+
 pub enum Gpu {
     #[cfg(feature = "cuda")]
     Cuda(crate::cuda::Device),
@@ -120,6 +130,51 @@ impl Gpu {
                 any(feature = "hip", feature = "intel", feature = "metal")
             ))]
             _ => Ok(false),
+        }
+    }
+    /// Copy between any two GPUs, in order with the launches on both, see
+    /// `moenet_accelerator::Device::copy_to`. With CUDA on either side it
+    /// goes through system memory and waits.
+    pub fn copy_to(
+        &mut self,
+        from: (u32, usize),
+        to: &mut Self,
+        at: (u32, usize),
+        len: usize,
+    ) -> Result<()> {
+        match (self, to) {
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            (Self::Other(a), Self::Other(b)) => a.copy_to(from, b, at, len),
+            #[cfg(feature = "cuda")]
+            (a, b) => {
+                let mut bytes = vec![0; len.min(COPY_PIECE)];
+                for done in (0..len).step_by(COPY_PIECE) {
+                    let piece = &mut bytes[..COPY_PIECE.min(len - done)];
+                    a.read(from.0, from.1 + done, piece)?;
+                    b.write(at.0, at.1 + done, piece)?;
+                }
+                Ok(())
+            }
+        }
+    }
+    /// How copies from here to `to` travel, decided once.
+    pub fn route(&mut self, to: &mut Self) -> Result<CopyRoute> {
+        match (self, to) {
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            (Self::Other(a), Self::Other(b)) => {
+                let route = a.route(b)?;
+                Ok(CopyRoute {
+                    way: route.way,
+                    why: route.why,
+                })
+            }
+            #[cfg(feature = "cuda")]
+            _ => {
+                Ok(CopyRoute {
+                    way: "processor",
+                    why: "no shared buffer with a CUDA GPU yet".into(),
+                })
+            }
         }
     }
     /// A page-locked block for finished weights. None without a store or

@@ -25,7 +25,7 @@ pub fn enable_hip_worker_watchdog() {
     WORKER.store(true, Ordering::Release);
 }
 
-pub(super) fn cancelled() -> bool {
+pub(crate) fn cancelled() -> bool {
     CANCEL.get().is_some_and(|check| check())
 }
 

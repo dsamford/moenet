@@ -1,12 +1,14 @@
 //! Intel Xe-HPG, Xe-HPC and Xe2. Use the Khronos ABI and a private
 //! in-order queue for complete decoder kernels.
-use super::{Driver, Launch, Result, BYTES, QUEUE, RESERVE};
+use super::{Driver, Launch, Piece, Result, BYTES, QUEUE, RESERVE};
+use crate::copies::Fence;
 use libloading::Library;
 mod awake;
+mod copies;
 #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
 mod peer;
 mod store;
-use std::{collections::BTreeMap, ops::Range};
+use std::{collections::BTreeMap, ops::Range, rc::Rc};
 use std::{
     ffi::{c_char, c_void, CStr, CString},
     ptr::{null, null_mut},
@@ -74,8 +76,11 @@ api! {
     clEnqueueWriteBuffer(H,H,u32,usize,usize,*const c_void,u32,*const H,*mut H)->i32;
     clEnqueueReadBuffer(H,H,u32,usize,usize,H,u32,*const H,*mut H)->i32;
     clEnqueueFillBuffer(H,H,*const c_void,usize,usize,usize,u32,*const H,*mut H)->i32;
+    clEnqueueCopyBuffer(H,H,H,usize,usize,usize,u32,*const H,*mut H)->i32;
     clFlush(H)->i32;
     clFinish(H)->i32;
+    clGetEventInfo(H,u32,usize,H,*mut usize)->i32;
+    clReleaseEvent(H)->i32;
     clReleaseMemObject(H)->i32;
     clReleaseKernel(H)->i32;
     clReleaseProgram(H)->i32;
@@ -429,6 +434,7 @@ pub(super) struct Host {
     kernels: BTreeMap<String, Entry>,
     allocations: Vec<Object>,
     store: store::Store,
+    stage: copies::Stage,
     limit: usize,
     remaining: usize,
     queued: usize,
@@ -442,6 +448,7 @@ impl Drop for Host {
         // SAFETY: drain every submitted command before releasing its storage.
         let drained = unsafe { (self.api.clFinish)(self.queue.0) } == 0;
         self.store.close(self.ctx.0, drained);
+        self.stage.close(self.ctx.0, drained);
     }
 }
 
@@ -519,6 +526,7 @@ impl Host {
                 name: d.text(0x102b)?,
                 allocations: vec![],
                 store: store::Store::default(),
+                stage: copies::Stage::default(),
                 kernels: BTreeMap::new(),
                 limit: d.u64(0x1010)? as usize,
                 remaining: (d.u64(0x101f)? as usize).saturating_sub(RESERVE),
@@ -646,6 +654,23 @@ impl Driver for Host {
         };
         link.submit(self.queue.0, self.allocations[copy.dst].0, src, copy)?;
         Ok(true)
+    }
+    fn copy_out(&mut self, id: usize, region: Range<usize>) -> Result<Option<Rc<Piece>>> {
+        self.send_piece(id, region)
+    }
+    fn copy_in(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
+        self.receive_piece(id, region, data)
+    }
+    fn join_host(&mut self, block: &Rc<super::shared::HostBlock>) -> Result<Option<usize>> {
+        self.join_block(block)
+    }
+    fn copy_own(
+        &mut self,
+        from: super::window::Place,
+        to: super::window::Place,
+        bytes: usize,
+    ) -> Result<Box<dyn Fence>> {
+        self.within(from, to, bytes)
     }
     fn name(&self) -> &str {
         &self.name
@@ -849,7 +874,7 @@ impl Driver for Host {
 impl Host {
     /// Make room for one more queued command.
     fn admit(&mut self) -> Result<()> {
-        if self.queued == QUEUE {
+        if self.queued >= QUEUE {
             // Internal backpressure is not a completed batch.
             self.drain()?;
         }

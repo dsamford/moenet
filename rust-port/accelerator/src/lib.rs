@@ -4,7 +4,7 @@
 //! the compiled port image or the corresponding generated shader source.
 //! This module checks host ranges and dispatch geometry. The caller plans
 //! the device offsets and kernel-specific aliasing and lifetime contracts.
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 #[macro_use]
 #[path = "../../log_line.rs"]
@@ -21,6 +21,12 @@ mod apple_passes;
 mod apple_queue;
 #[cfg(any(target_os = "macos", apple_emulated, test))]
 mod apple_text;
+mod copies;
+mod shared;
+mod window;
+use copies::Piece;
+pub use copies::Route;
+use shared::Moves;
 mod hip;
 pub use hip::watch::{enable_hip_worker_watchdog, set_hip_cancel_check};
 mod intel;
@@ -46,6 +52,7 @@ pub struct Device {
     // therefore cannot pass validation for a read or kernel launch.
     pending: Option<(usize, usize)>,
     failed: bool,
+    copies: copies::Copies,
 }
 
 struct Launch<'a> {
@@ -100,6 +107,59 @@ trait Driver: std::any::Any {
     }
     fn peer_copy(&mut self, _src: &mut dyn Driver, _copy: PeerCopy) -> Result<bool> {
         Ok(false)
+    }
+    /// Queue a copy of the region to host memory, in order with launches.
+    /// None if there is no staging memory left.
+    fn copy_out(&mut self, id: usize, region: Range<usize>) -> Result<Option<Rc<Piece>>> {
+        let mut bytes = vec![0; region.len()];
+        self.read(id, region, &mut bytes)?;
+        Ok(Some(Piece::here(bytes)))
+    }
+    /// Queue a copy to the card, in order with launches. Takes its own copy
+    /// of the bytes before it returns.
+    fn copy_in(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
+        self.write(id, region, data)
+    }
+    /// Both halves of a copy from `src` through a host block of both, the
+    /// second ordered behind the first without the processor. None if the
+    /// two share no events.
+    fn copy_chained(
+        &mut self,
+        _src: &mut dyn Driver,
+        _first: (window::Place, window::Place),
+        _second: (window::Place, window::Place),
+        _bytes: usize,
+    ) -> Result<Option<Box<dyn copies::Fence>>> {
+        Ok(None)
+    }
+    /// A page-locked host block that drivers of other cards may take. None if
+    /// this backend has none or the system locks no more.
+    fn lend_host(&mut self) -> Result<Option<Rc<shared::HostBlock>>> {
+        Ok(None)
+    }
+    fn when_pages_move(&self) -> Moves {
+        Moves::Waits
+    }
+    /// Whether `lend_host` may return memory.
+    fn lends_host(&self) -> bool {
+        false
+    }
+    /// Take a block, allocated here or by another driver, into the list of
+    /// host blocks. Its number, or None if this driver cannot use it.
+    /// `copy_own` never touches host memory outside this list.
+    fn join_host(&mut self, _block: &Rc<shared::HostBlock>) -> Result<Option<usize>> {
+        Ok(None)
+    }
+    /// Queue a copy between one of this device's buffers and another of its
+    /// buffers or host blocks, in order with launches, and say when it is
+    /// complete.
+    fn copy_own(
+        &mut self,
+        _from: window::Place,
+        _to: window::Place,
+        _bytes: usize,
+    ) -> Result<Box<dyn copies::Fence>> {
+        Err("no copies on this device".into())
     }
     /// Add one zeroed, page-locked host allocation to the buffer list.
     fn host_buffer(&mut self, _bytes: usize) -> Result<bool> {
@@ -237,6 +297,7 @@ impl Device {
             blocks: Vec::new(),
             pending: None,
             failed: false,
+            copies: Default::default(),
         })
     }
 
@@ -269,6 +330,7 @@ impl Device {
             blocks: vec![],
             pending: None,
             failed: false,
+            copies: Default::default(),
         })
     }
     pub fn matrix_info(&self) -> Option<(&'static str, u32, u32)> {
@@ -300,7 +362,9 @@ impl Device {
         if self.failed {
             return Err("GPU queue failed, recreate device".into());
         }
-        let result = action(self.driver.as_mut());
+        // Copies from other devices come before whatever is next.
+        let result = copies::settle(&mut self.copies, self.driver.as_mut(), true)
+            .and_then(|_| action(self.driver.as_mut()));
         self.failed = result.is_err();
         result
     }
@@ -514,7 +578,9 @@ impl Device {
         if self.failed || other.failed {
             return Err("GPU queue failed, recreate device".into());
         }
-        let result = submit(self.driver.as_mut(), other.driver.as_mut());
+        let result = copies::settle(&mut self.copies, self.driver.as_mut(), true)
+            .and_then(|_| copies::settle(&mut other.copies, other.driver.as_mut(), true))
+            .and_then(|_| submit(self.driver.as_mut(), other.driver.as_mut()));
         if result.is_err() {
             self.failed = true;
             other.failed = true;
@@ -550,7 +616,14 @@ impl Device {
     }
     /// Submit queued work to this device without waiting for completion.
     pub fn flush(&mut self) -> Result<()> {
-        self.execute(|d| d.flush())
+        // Pieces that have not arrived yet wait for the next launch.
+        if self.failed {
+            return Err("GPU queue failed, recreate device".into());
+        }
+        let result = copies::settle(&mut self.copies, self.driver.as_mut(), false)
+            .and_then(|_| self.driver.flush());
+        self.failed = result.is_err();
+        result
     }
     pub fn finish(&mut self) -> Result<()> {
         self.execute(|d| d.finish())
@@ -558,7 +631,17 @@ impl Device {
     /// Whether everything queued is complete, without waiting for it if the
     /// device can tell. Only `finish` has a time limit.
     pub fn idle(&mut self) -> Result<bool> {
-        self.execute(|d| d.idle())
+        if self.failed {
+            return Err("GPU queue failed, recreate device".into());
+        }
+        match copies::settle(&mut self.copies, self.driver.as_mut(), false) {
+            Ok(false) => Ok(false),
+            Ok(true) => self.execute(|d| d.idle()),
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -605,6 +688,7 @@ mod tests {
             blocks: vec![],
             pending: None,
             failed: false,
+            copies: Default::default(),
         }
     }
     #[test]
