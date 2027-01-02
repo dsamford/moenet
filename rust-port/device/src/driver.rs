@@ -369,9 +369,9 @@ fn valid_tile(label: &str, columns: u32, threads: u32) -> bool {
     native_tile(kind, columns, threads)
 }
 
-#[cfg(all(test, feature = "hip"))]
-#[path = "dot_tests.rs"]
-mod dot_tests;
+#[cfg(all(feature = "hip", feature = "qualification"))]
+#[path = "dot_check.rs"]
+pub(crate) mod dot_check;
 #[cfg(all(test, feature = "hip"))]
 #[path = "r9700_dense_tests.rs"]
 mod r9700_dense_tests;

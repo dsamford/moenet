@@ -158,6 +158,32 @@ MN_ENTRY void dot_expert(__global uint *a, __global const uint *w, mn_parameters
     DOT_RUN(1u, 0u)
 }
 
+// FP32 rows, for the router. 32 lanes keep the partial sums of one column, as
+// in float_project, and up to eight rows share one weight read. The weights
+// stay in the file's order.
+MN_ENTRY void dot_float(__global uint *a, __global const uint *w, mn_parameters params) {
+    __private const uint *p = params.words;
+    __local float s[MN_LOCAL_WORDS];
+    uint gid = (uint)get_group_id(0), tid = MN_LANE;
+    uint col = gid / p[16] * 8u + tid / 32u, first = (gid % p[16]) * DOT_ROWS;
+    if (first >= p[13] || col >= p[5]) return;
+    uint k = p[4], count = min(p[13] - first, DOT_ROWS);
+    float acc[DOT_ROWS] = {0.0f};
+    for (uint j = tid & 31u; j < k; j += 32u) {
+        float v = as_float(w[col * k + j]);
+#pragma unroll
+        for (uint r = 0u; r < DOT_ROWS; ++r) {
+            uint row = first + (r < count ? r : 0u);
+            acc[r] = fma(v, as_float(a[p[0] + row * k + j]), acc[r]);
+        }
+    }
+#pragma unroll
+    for (uint r = 0u; r < DOT_ROWS; ++r) {
+        float x = mn_sum(acc[r], tid, s);
+        if (r < count && (tid & 31u) == 0u) a[p[1] + (first + r) * p[6] + col] = as_uint(x);
+    }
+}
+
 // Lossless permutation of GGUF rows into the tiles above. One group per tile
 // and K32 block. p[1] blocks per row, p[2] first destination block, p[5] the
 // source in the arena, which starts at a whole tile.

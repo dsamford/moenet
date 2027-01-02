@@ -454,6 +454,22 @@ impl Engine {
                 self.launch(name, groups, dot::THREADS, bank.buffer, &params)?;
                 continue;
             }
+            if m.kind == 0
+                && mode == 0
+                && !self.ggml
+                && (bank.first, bank.end) == (0, 1)
+                && self.gpu.dots(dot::FLOAT)
+            {
+                if let Some((groups, batches)) =
+                    dot::float_grid(m.k, m.n, rows).filter(|_| !activate)
+                {
+                    let mut params = [0; 17];
+                    params[..16].copy_from_slice(&p);
+                    params[16] = batches;
+                    self.launch("dot_float", groups, 256, bank.buffer, &params)?;
+                    continue;
+                }
+            }
             if m.intel_packed && int8 {
                 if !self.matrix || self.ggml || mode != 0 || (bank.first, bank.end) != (0, 1) {
                     return Err("invalid packed Intel projection".into());
