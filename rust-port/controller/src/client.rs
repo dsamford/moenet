@@ -220,6 +220,10 @@ pub async fn work(w: Work, stop: watch::Receiver<bool>) -> Result<()> {
     let _lock = Lock::take(&w.state)?;
     if let Plan::Offer(a) = &w.plan {
         eprintln!("moenet_host_memory,up to {} MiB", a.memory());
+        // They only end the connection, without a reason.
+        if a.cards().count() > 8 {
+            eprintln!("moenet_warning,this offer has {} cards. Coordinators from before 2027-01-02 take 8 at most and leave this worker out", a.cards().count());
+        }
     }
     let mut notes = None;
     let mut held = None;
