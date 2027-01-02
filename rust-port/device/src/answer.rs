@@ -28,11 +28,14 @@ pub(crate) mod sampling;
 #[path = "target_prefill.rs"]
 mod target_prefill;
 
+/// Most guesses that every block can take back.
+const ROLLBACK: usize = 7;
+
 /// Limits the tokens of one answer, for example to a grammar. The object
 /// belongs to one request. It sees only tokens of the answer, in order.
 pub(crate) trait Rule {
-    /// How many of the drafter's guesses to verify, from the first one.
-    fn keep(&mut self, guesses: &[u32]) -> Result<usize>;
+    /// The guesses to verify, at most `most`, made from the drafter's.
+    fn draft(&mut self, guesses: &[u32], most: usize) -> Result<Vec<u32>>;
     /// Confirm or replace the free choice for one row. `position` is the
     /// absolute position of the chosen token, as in `sampling::Options`.
     /// `scores` copies the complete row of scores from the card.
@@ -1122,8 +1125,13 @@ impl Loaded {
                     eprintln!("draft_proposal,{pos},{anchor},{guesses:?}");
                 }
                 if let Some(r) = &mut rule {
-                    let keep = r.rule.keep(&guesses);
-                    guesses.truncate(r.note(keep).unwrap_or(0));
+                    // No row may ask for a token behind the cap.
+                    let most = ROLLBACK.min(cap - tokens.len() - 1);
+                    let better = r.rule.draft(&guesses, most);
+                    guesses = r.note(better).unwrap_or_default();
+                    if guesses.len() > most {
+                        return Err("a rule made too many guesses".into());
+                    }
                     if let Some(e) = failed(&mut rule) {
                         stop = Some(Stop::Rule(e));
                         break;
@@ -1549,8 +1557,12 @@ mod tests {
 
     struct Only(u32);
     impl Rule for Only {
-        fn keep(&mut self, guesses: &[u32]) -> Result<usize> {
-            Ok(guesses.iter().take_while(|&&g| g == self.0).count())
+        fn draft(&mut self, guesses: &[u32], _: usize) -> Result<Vec<u32>> {
+            Ok(guesses
+                .iter()
+                .copied()
+                .take_while(|&g| g == self.0)
+                .collect())
         }
         fn choose(
             &mut self,

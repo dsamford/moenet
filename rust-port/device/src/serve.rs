@@ -287,7 +287,10 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
     }
     if let Some(l) = &limited {
         let c = l.constraint().counts();
-        eprintln!("constraint,{},{},{}", c.checked, c.replaced, c.cut);
+        eprintln!(
+            "constraint,{},{},{},{}",
+            c.checked, c.replaced, c.cut, c.made
+        );
     }
     let _ = job.events.send(match event {
         Some(message) => Event::Failed(message),
