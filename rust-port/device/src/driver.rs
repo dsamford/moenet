@@ -1,5 +1,8 @@
 //! Private dispatch surface. Never accept a library or shader path in a plan.
 use moenet_reference::Result;
+#[path = "dot.rs"]
+#[cfg_attr(not(feature = "hip"), allow(dead_code))]
+pub(crate) mod dot;
 #[path = "intel.rs"]
 #[cfg_attr(not(feature = "intel"), allow(dead_code))]
 pub(crate) mod intel;
@@ -12,6 +15,8 @@ pub(crate) mod metal;
 pub(crate) mod r9700;
 #[path = "selection.rs"]
 pub(crate) mod selection;
+#[path = "times.rs"]
+pub(crate) mod times;
 #[cfg(not(any(
     feature = "cuda",
     feature = "hip",
@@ -117,6 +122,42 @@ impl Gpu {
             _ => Ok(false),
         }
     }
+    /// A page-locked block for finished weights. None without a store or
+    /// when the system locks no more. CUDA has its own.
+    pub(crate) fn store(&mut self, _bytes: usize) -> Result<Option<u32>> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Ok(None),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.store(_bytes),
+        }
+    }
+    pub(crate) fn store_save(
+        &mut self,
+        _from: (u32, usize),
+        _to: (u32, usize),
+        _len: usize,
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("CUDA keeps its own store".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.store_save(_from, _to, _len),
+        }
+    }
+    pub(crate) fn store_load(
+        &mut self,
+        _to: (u32, usize),
+        _from: (u32, usize),
+        _len: usize,
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("CUDA keeps its own store".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.store_load(_to, _from, _len),
+        }
+    }
     /// One host buffer that kernels use in place. None when this backend
     /// has none.
     pub fn host_buffer(&mut self, bytes: usize) -> Result<Option<u32>> {
@@ -174,6 +215,7 @@ impl Gpu {
         #[cfg(feature = "hip")]
         if backend == "hip" {
             r9700::initialize()?;
+            dot::initialize()?;
         }
         #[cfg(feature = "intel")]
         if backend == "intel" {
@@ -314,10 +356,10 @@ impl Gpu {
         call!(self, write(b, off, bytes))
     }
     pub fn read(&mut self, b: u32, off: usize, bytes: &mut [u8]) -> Result<()> {
-        call!(self, read(b, off, bytes))
+        times::card(|| call!(self, read(b, off, bytes)))
     }
     pub fn read_output(&mut self, b: u32, off: usize, bytes: &mut [u8]) -> Result<()> {
-        match self {
+        times::card(|| match self {
             // Synchronous cuMemcpyDtoH_v2 completes the prior work on
             // this context's default stream before returning.
             #[cfg(feature = "cuda")]
@@ -327,7 +369,7 @@ impl Gpu {
                 g.read(b, off, bytes)?;
                 g.finish()
             }
-        }
+        })
     }
     pub fn launch(&mut self, k: &str, g: u32, t: u32, a: u32, w: u32, p: &[u32]) -> Result<()> {
         call!(self, launch(k, [g, 1, 1], t, &[a, w], p))
@@ -351,7 +393,7 @@ impl Gpu {
         }
     }
     pub fn finish(&mut self) -> Result<()> {
-        call!(self, finish())
+        times::card(|| call!(self, finish()))
     }
     /// Poll a submitted hop so other cards and network frames can progress.
     /// Backends with independent peer streams may still need a full drain.
@@ -374,6 +416,9 @@ fn valid_tile(label: &str, columns: u32, threads: u32) -> bool {
     native_tile(kind, columns, threads)
 }
 
+#[cfg(all(feature = "hip", feature = "qualification"))]
+#[path = "dot_check.rs"]
+pub(crate) mod dot_check;
 #[cfg(all(test, feature = "intel"))]
 #[path = "intel_index_tests.rs"]
 mod intel_index_tests;

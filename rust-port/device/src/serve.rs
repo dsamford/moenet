@@ -6,7 +6,7 @@ use super::generate::answer::{
     self, chats, limited::Limited, Answer, Checked, Loaded, Setup, Sink, Stop, Turn,
 };
 use super::{draft, lifetime};
-use crate::{open_shards, Plan};
+use crate::{open_checking, Plan};
 use ask::{Ask, Limits};
 use http::{Connection, Gate, Listener, Refusal};
 use moenet_reference::{tokenizer::Tokenizer, Result};
@@ -228,6 +228,7 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         fault: None,
     };
     let clock = Instant::now();
+    crate::driver::times::start();
     let rules = ask.rules.as_ref();
     let mut limited = rules.map(|r| Limited::new(r, &ask.prompt, ask.sampling));
     let ends = ["[/INST]", "[/TOOL_RESULTS]"].map(|name| tok.control(name));
@@ -285,6 +286,9 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
     if let Some(d) = loaded.draft_report() {
         eprintln!("draft,{},{},{}", d["rounds"], d["guesses"], d["accepted"]);
     }
+    for l in crate::driver::times::lines() {
+        eprintln!("{l}");
+    }
     if let Some(l) = &limited {
         let c = l.constraint().counts();
         eprintln!("constraint,{},{},{}", c.checked, c.replaced, c.cut);
@@ -338,8 +342,8 @@ pub(crate) fn run(path: &Path) -> Result<()> {
     // the address is in use.
     let listener = Listener::open(&config.listen)?;
     let _name = listener.cleanup();
-    let files = open_shards(&plan.shards)?;
-    let tok = Arc::new(Tokenizer::open(&plan.shards[0].file)?);
+    let (files, checks) = open_checking(&plan.shards)?;
+    let tok = Arc::new(Tokenizer::read(checks.first()?)?);
     let (jobs, work_list) = mpsc::sync_channel(config.queue);
     let shared = Arc::new(Shared {
         gate: Gate {
@@ -388,6 +392,11 @@ pub(crate) fn run(path: &Path) -> Result<()> {
         files,
         &shared.tok,
     )?;
+    // No request is read before this.
+    if let Err(e) = checks.finish() {
+        loaded.close()?;
+        return Err(e);
+    }
     if config.stop_with_stdin {
         std::thread::spawn(|| {
             let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());

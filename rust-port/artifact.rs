@@ -33,7 +33,7 @@ fn open_shards(shards: &[Artifact]) -> Result<Vec<Gguf>> {
     Ok(files)
 }
 
-fn verify(path: &Path, hash: &str) -> Result<()> {
+fn pinned(path: &Path, hash: &str) -> Result<File> {
     if !path.is_absolute()
         || !path.is_file()
         || hash.len() != 64
@@ -41,10 +41,23 @@ fn verify(path: &Path, hash: &str) -> Result<()> {
     {
         return Err("expected an absolute path and a trusted SHA-256".into());
     }
-    let mut file = File::open(path).map_err(|_| "cannot open pinned file")?;
+    File::open(path).map_err(|_| "cannot open pinned file".into())
+}
+
+fn verify(path: &Path, hash: &str) -> Result<()> {
+    let file = pinned(path, hash)?;
+    digest(&file, &file, hash, lifetime::boundary)
+}
+
+fn digest(
+    file: &File,
+    mut from: impl Read,
+    hash: &str,
+    boundary: impl FnMut() -> Result<()>,
+) -> Result<()> {
     // Length selects the I/O strategy only. Always authenticate through EOF.
     let large = file.metadata().is_ok_and(|m| m.len() >= 64 << 20);
-    let sha = hash_stream(&mut file, 4 << 20, large, lifetime::boundary)?;
+    let sha = hash_stream(&mut from, 4 << 20, large, boundary)?;
     if !format!("{:x}", sha.finalize()).eq_ignore_ascii_case(hash) {
         return Err("artifact digest mismatch".into());
     }

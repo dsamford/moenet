@@ -241,6 +241,7 @@ fn main() {
             if target == "hip" {
                 for kernel in [
                     "amd_pack.cl",
+                    "amd_dot.cl",
                     "amd_dense.cl",
                     "amd_wide.cl",
                     "amd_attention.cl",

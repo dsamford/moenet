@@ -35,7 +35,7 @@ fn div(cost: f64, count: usize) -> Option<f64> {
 fn incomplete(all: &Rows) -> bool {
     all.iter().any(|r| r.status == "unsupported")
 }
-fn basket(
+pub(super) fn basket(
     all: &Rows,
     accepted: impl Fn(&Sample) -> bool,
     cost: impl Fn(&Sample) -> f64,
@@ -93,7 +93,7 @@ fn summarize(all: &Rows) -> Value {
         "belowReady":below,"ratingCounts":ratings})
 }
 
-pub(super) fn by_cap(all: &Rows) -> Value {
+pub(super) fn slice(all: &Rows) -> Value {
     let ready = n(all, |r| r.grade.ready);
     let usd = sum(all, |r| r.cost);
     let mut visible: Vec<_> = all
@@ -106,7 +106,7 @@ pub(super) fn by_cap(all: &Rows) -> Value {
     } else {
         div(usd, ready)
     };
-    json!({"n":all.len(),"ready":ready,"spendUsd":usd,"pooledPerReadyUsd":price,"truncated":n(all,|r|r.status=="truncated"),"finalVisible":visible})
+    json!({"n":all.len(),"ready":ready,"spendUsd":usd,"pooledPerReadyUsd":price,"contextFull":n(all,|r|r.status=="context-full"),"finalVisible":visible})
 }
 
 fn contrasts(all: &Rows) -> Checked<Value> {

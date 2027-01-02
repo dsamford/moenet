@@ -56,10 +56,7 @@ pub fn lengths(items: &[Value], study: &Value, controls: &Value) -> Checked<Valu
         let mut runs = vec![];
         for item in variants.into_iter().chain([full]) {
             let id = required(&item["id"])?;
-            if item["cap"] != full["cap"]
-                || item["nanoInput"] != full["nanoInput"]
-                || !matched.insert(id)
-            {
+            if item["nanoInput"] != full["nanoInput"] || !matched.insert(id) {
                 return Err("unmatched register conditions".into());
             }
             let control = !item["parent"].is_null();
@@ -79,12 +76,12 @@ pub fn lengths(items: &[Value], study: &Value, controls: &Value) -> Checked<Valu
                 "answerWithBos":item["answerWithBos"],"status":s.status,"serviceUsd":s.cost,"elapsedMs":s.elapsed,"usage":row["usage"],
                 "ready":s.grade.ready,"register":diagnostics(item,row),"commonTotal":common["records"],"commonCorrect":common_correct}));
         }
-        pairs.push(json!({"parent":full["id"],"title":full["title"],"fold":full["fold"],"cap":full["cap"],"input":full["input"],"runs":runs}));
+        pairs.push(json!({"parent":full["id"],"title":full["title"],"fold":full["fold"],"input":full["input"],"runs":runs}));
     }
     if pairs.len() != 6 || !extra_cost.is_finite() {
         return Err("incomplete or unpriced length trial".into());
     }
     Ok(
-        json!({"edition":crate::EDITION,"system":study["system"],"policyId":study["policyId"],"extraUsd":extra_cost,"pairs":pairs}),
+        json!({"scope":crate::SCOPE,"edition":crate::EDITION,"keys":crate::KEYS,"system":study["system"],"policyId":study["policyId"],"extraUsd":extra_cost,"pairs":pairs}),
     )
 }

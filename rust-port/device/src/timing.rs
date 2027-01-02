@@ -59,9 +59,16 @@ fn settled(groups: &[(u64, f64)]) -> Option<u64> {
 }
 
 /// ns of one batch. None: the times never settled.
-pub(crate) fn measure(s: &mut Segment, rows: usize, input: &[f32], d: &Config) -> Result<Option<u64>> {
+pub(crate) fn measure(
+    s: &mut Segment,
+    rows: usize,
+    input: &[f32],
+    d: &Config,
+) -> Result<Option<u64>> {
     let stride = d.width * d.streams;
-    let input = input.get(..rows * stride).ok_or("too few rows to measure")?;
+    let input = input
+        .get(..rows * stride)
+        .ok_or("too few rows to measure")?;
     let (places, warm, samples) = match s.window.capacity as usize / rows {
         n if rows > SHORT => (n.max(1), n.max(1), n.max(1) * PASSES),
         _ => (1, WARM, SAMPLES),

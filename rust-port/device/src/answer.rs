@@ -6,6 +6,7 @@
 //! depends on earlier requests.
 use super::*;
 use crate::driver::r9700::{self, Attention};
+use crate::driver::times;
 use crate::private::Private;
 use crate::stage::remote_wire::control::Control;
 use crate::{topology, HeadPart, Plan, VOCAB};
@@ -1041,7 +1042,8 @@ impl Loaded {
         let mut prefixes = Vec::new();
         let mut tiles = None;
         macro_rules! finish {
-            ($tokens:expr, $stop:expr, $prefilled:expr, $sha:expr) => {
+            ($tokens:expr, $stop:expr, $prefilled:expr, $sha:expr) => {{
+                times::next();
                 return Ok((
                     Answer {
                         tokens: $tokens,
@@ -1055,8 +1057,8 @@ impl Loaded {
                         decode_logits: $sha,
                     },
                     line,
-                ))
-            };
+                ));
+            }};
         }
         // Wall time at each 8,192 positions shows how the rate changes with context.
         let progress = |before: usize, after: usize| {
@@ -1323,6 +1325,7 @@ impl Loaded {
             eprintln!("prompt_row,{pos},{sum:x}");
         }
         let prefilled = start.elapsed();
+        times::next();
         if swept {
             eprintln!(
                 "prompt_pass,swept_rows,{},pooled_rows,{pooled_rows},serial_rows,{}",

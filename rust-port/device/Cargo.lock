@@ -216,6 +216,7 @@ name = "moenet-pilot"
 version = "0.1.0"
 dependencies = [
  "base64ct",
+ "moenet-reference",
  "serde",
  "serde_json",
  "sha2",

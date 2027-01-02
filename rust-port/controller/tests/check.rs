@@ -467,7 +467,11 @@ async fn card(gpu: &Path, plan: &Path, times: u32, root: &Path) {
             if status.success() {
                 late += 1;
             } else {
-                assert!(text.contains("stopped at safe boundary"), "stop {i}: {status} {text}");
+                // HIP can notice the stop first, when it is about to take more
+                // work. It then waits for the card and frees everything, too.
+                let ended = ["stopped at safe boundary", "HIP work cancelled"];
+                let clean = ended.iter().any(|e| text.contains(e)) && !text.contains("quarantined");
+                assert!(clean, "stop {i}: {status} {text}");
             }
         }
         let _ = fs::remove_file(&out);

@@ -14,6 +14,8 @@ mod arena_map;
 #[path = "../../device_bounds.rs"]
 mod device_bounds;
 mod driver;
+#[cfg(feature = "qualification")]
+mod layer_check;
 #[path = "../../native-worker/src/lifetime.rs"]
 mod lifetime;
 #[cfg(feature = "qualification")]
@@ -30,6 +32,7 @@ mod stage;
 mod step_check;
 use driver::r9700::{self, Attention};
 include!("../../file_runner.rs");
+include!("../../checking.rs");
 
 #[cfg(test)]
 mod context_tests;
@@ -229,7 +232,13 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        #[cfg(all(feature = "hip", feature = "qualification"))]
+        [cmd, ordinal, rest @ ..] if cmd == "dots" => driver::dot_check::run(ordinal, rest),
         [cmd, backend, rest @ ..] if cmd == "check" => stage::operators::run(backend, rest),
+        #[cfg(feature = "qualification")]
+        [cmd, plan, dir, rest @ ..] if cmd == "layers" && rest.len() < 2 => {
+            layer_check::run(Path::new(plan), Path::new(dir), rest.first().map(Path::new))
+        }
         #[cfg(all(feature = "cuda", feature = "qualification"))]
         [cmd, plan] if cmd == "steps" => step_check::run(Path::new(plan)),
         [cmd, pairs @ ..]
