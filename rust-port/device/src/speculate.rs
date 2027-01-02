@@ -199,6 +199,16 @@ impl Options {
         self.target_head
     }
 
+    /// What the draft's budget leaves on a stage's own card, if it uses it.
+    pub(crate) fn leaves(&self, stage: &Stage, room: Option<u64>) -> Result<Option<u64>> {
+        match stage.cards().next() {
+            Some(card) if self.device.same(card) => {
+                room.map(|n| self.device.left_beside(n)).transpose()
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// `target` has the bytes of every stage on each of its cards.
     pub(crate) fn beside(&self, stages: &[Stage], target: &[Vec<u64>], room: u64) -> Result<()> {
         let used = stages.iter().zip(target);

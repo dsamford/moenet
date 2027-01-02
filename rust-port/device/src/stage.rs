@@ -32,7 +32,7 @@ mod draft_weights;
 #[path = "../../exchange_bounds.rs"]
 mod exchange_bounds;
 #[path = "expert_plan.rs"]
-mod expert_plan;
+pub(crate) mod expert_plan;
 #[path = "expert_store.rs"]
 mod expert_store;
 #[path = "fold.rs"]
@@ -115,12 +115,7 @@ impl Card {
             .try_fold(0u64, |sum, (_, n)| sum.checked_add(n))
             .ok_or("target size overflow")?;
         let budget = self.budget()?;
-        let runtime = if self.backend == "hip" {
-            HIP_RUNTIME
-        } else {
-            0
-        };
-        let room = room.saturating_sub(runtime);
+        let room = room.saturating_sub(self.runtime());
         if !exchange_bounds::shared_target_room(room, budget, used) {
             let left = room.saturating_sub(budget);
             return Err(format!(
@@ -128,6 +123,18 @@ impl Card {
             ));
         }
         Ok(())
+    }
+    fn runtime(&self) -> u64 {
+        if self.backend == "hip" {
+            HIP_RUNTIME
+        } else {
+            0
+        }
+    }
+    /// The most that `admit_beside` lets a target use on the draft's card.
+    fn left_beside(&self, room: u64) -> Result<u64> {
+        let taken = self.runtime().saturating_add(self.budget()?);
+        Ok(room.saturating_sub(taken))
     }
     /// Free bytes that a budget may use now, when the driver reports them.
     fn room(&self) -> Result<Option<u64>> {

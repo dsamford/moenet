@@ -7,6 +7,7 @@
 use super::*;
 use crate::driver::r9700::{self, Attention};
 use crate::private::Private;
+use crate::stage::expert_plan::Paged;
 use crate::stage::remote_wire::control::Control;
 use crate::{topology, HeadPart, Plan, VOCAB};
 use chats::{Cards, Chats};
@@ -691,9 +692,19 @@ impl Loaded {
             let parts = choices.first().into_iter().flatten().zip(&head_bytes);
             let head: u64 = parts.filter(|(p, _)| **p == (i, 0)).map(|(_, b)| b).sum();
             let rows = (if automatic { 16 } else { tile }, tile);
-            paged |= stage.page_if_needed(p.capacity, rows, sweeps, room, |s, tile| {
-                Ok(footprint(s, family, &files, limits(tile))?[0] + head)
-            })?;
+            let beside = match &draft {
+                Some(d) => d.leaves(stage, shared)?,
+                None => None,
+            };
+            let price = |s: &Stage, tile| Ok(footprint(s, family, &files, limits(tile))?[0] + head);
+            match stage.page_if_needed(p.capacity, rows, sweeps, (room, beside), price)? {
+                Paged::No => {}
+                Paged::Yes => paged = true,
+                Paged::Alone => {
+                    paged = true;
+                    draft = None;
+                }
+            }
         }
         let automatic = automatic && !paged;
         if paged {
