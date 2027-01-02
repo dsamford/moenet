@@ -178,6 +178,7 @@ pub(crate) type Times = [[Option<[u64; 2]>; MEASURED.len()]; 2];
 
 /// How a device chooses between the two forms.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // One value per process.
 pub(crate) enum Policy {
     /// The form that was faster in an earlier backend on one device of each
     /// family. That backend had no expert product with tensor operations.

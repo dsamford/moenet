@@ -374,6 +374,10 @@ mod r9700_dense_tests;
 #[path = "r9700_mixer_tests.rs"]
 mod r9700_mixer_tests;
 
+#[cfg(all(test, feature = "metal"))]
+#[path = "apple_kernel_tests.rs"]
+mod apple_kernel_tests;
+
 // The standalone peer target includes cuda.rs without this dispatch module.
 #[cfg(all(test, feature = "cuda", not(feature = "bounds")))]
 #[test]

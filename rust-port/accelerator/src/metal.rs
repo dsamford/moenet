@@ -992,6 +992,12 @@ impl Driver for Host {
     fn free_bytes(&self) -> Option<u64> {
         let (available, total) = apple_memory::system()?;
         let (allocated, recommended) = self.device.taken();
+        // The driver's own tests and single products need little memory. A
+        // build server's 7 GiB would otherwise be one large reserve.
+        if cfg!(feature = "driver-tests") {
+            let free = recommended.saturating_sub(allocated) as u64;
+            return Some(apple_memory::small_test(free, available));
+        }
         Some(apple_memory::budget(
             recommended as u64,
             allocated as u64,
