@@ -27,7 +27,8 @@ mod pages;
 mod tests;
 #[cfg(unix)]
 mod trial;
-const HELP:&str="moenet-pilot inventory | plan [pilot|condensed|comprehensive] | init NEW_DIR | status DIR | check DIR [ID] | run DIR ID|development|validation [--limit N] | collect DIR ID | judge DIR ID | analyze DIR | lengths DIR | join DIR REPORT [controls] | weights FILE... | compare DIR_A DIR_B | carry OLD_DIR DIR | grade new|pack|show|enter|status|third|finish ... | page|code prepare|check|take ...";
+mod workload;
+const HELP:&str="moenet-pilot inventory | plan [pilot|condensed|comprehensive] | init NEW_DIR | status DIR | check DIR [ID] | run DIR ID|development|validation [--limit N] | collect DIR ID | judge DIR ID | analyze DIR | lengths DIR | join DIR REPORT [controls] | weights FILE... | compare DIR_A DIR_B | carry OLD_DIR DIR | grade new|pack|show|enter|status|third|finish ... | page|code prepare|check|take ... | workload TEXT 4k|16k|128k NEW_FILE | replay CONDITION FIXTURE NEW_DIR [BASE_DIR]";
 fn ensure(b: bool, msg: &str) -> R<()> {
     if b {
         Ok(())
@@ -206,7 +207,7 @@ fn config_ok(c: &Value) -> R<()> {
     && c["routeUsdPerHour"].as_f64().is_some_and(|x|x>0.0&&x.is_finite())
     && (c.get("timeoutMs").is_some_and(Value::is_null)||matches!(c["timeoutMs"].as_u64(),Some(1..=2147483647)))
     && matches!(c["remoteCount"].as_u64(),Some(0..=8))
-    && (c["family"]=="nano"||(c["family"]=="flash"&&c["remoteCount"]==0)),
+    && matches!(c["family"].as_str(),Some("nano" | "flash")),
     "Complete condition.json, including revision, route price, family, remote count and timeout")?;
     engine::declared(c)
 }
@@ -482,6 +483,9 @@ fn side(dir: &Path, items: &[Value]) -> R<Side> {
 
 fn execute(args: &[String]) -> R<Value> {
     let op = args.first().ok_or(HELP)?.as_str();
+    if matches!(op, "workload" | "replay") {
+        return workload::execute(args);
+    }
     if op == "weights" && args.len() > 1 {
         return args[1..].iter().map(|p| weights(Path::new(p))).collect();
     }

@@ -12,6 +12,7 @@ use std::{
 pub mod engine;
 mod http;
 mod remote;
+pub mod replay;
 mod report;
 pub mod template;
 #[cfg(test)]
@@ -47,10 +48,13 @@ fn nonce(v: &Value) -> bool {
     })
 }
 pub fn seq(id: &Value) -> Result<u32, String> {
+    sequence(id, "chatcmpl-")
+}
+fn sequence(id: &Value, prefix: &str) -> Result<u32, String> {
     let err = "Malformed native response ID";
     let (stamp, n) = id
         .as_str()
-        .and_then(|s| s.strip_prefix("chatcmpl-"))
+        .and_then(|s| s.strip_prefix(prefix))
         .and_then(|s| s.split_once('-'))
         .ok_or(err)?;
     let decimal = |s: &str| {
