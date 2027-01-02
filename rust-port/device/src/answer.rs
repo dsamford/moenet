@@ -598,6 +598,27 @@ fn scored(family: Family, head: DType, stages: &[Stage]) -> bool {
         && stages.iter().all(Stage::scored)
 }
 
+/// Move experts that do not fit to system memory, unless the plan says where
+/// they go. Returns whether it did. `price` gets a stage without the blocks
+/// that other machines take. A linked session only pages if the plan asks for
+/// it: there, another machine can take more blocks instead.
+fn page_experts(
+    stages: &mut [Stage],
+    peers: &[remote::Peer],
+    (capacity, rows, sweeps, room): (usize, (usize, usize), bool, u64),
+    price: impl Fn(usize, &Stage, usize) -> Result<u64>,
+) -> Result<bool> {
+    let mut paged = false;
+    for (i, stage) in stages.iter_mut().enumerate() {
+        if peers.is_empty() || stage.pages() {
+            paged |= stage.page_if_needed(capacity, rows, sweeps, room, |s, tile| {
+                price(i, &remote::kept(s, peers), tile)
+            })?;
+        }
+    }
+    Ok(paged)
+}
+
 impl Loaded {
     /// Load once. `files` are the plan's own shards, already authenticated.
     pub(crate) fn open(setup: Setup, mut files: Vec<Gguf>, tok: &Tokenizer) -> Result<Self> {
@@ -686,18 +707,21 @@ impl Loaded {
             true => PAGED_TILE,
             false => p.tile,
         };
-        let (mut paged, count) = (false, p.stages.len());
+        let count = p.stages.len();
         // The stages load one after the other, so each gets a fixed share.
         let room = crate::host_room::unasked_room() / count.max(1) as u64;
-        for (i, stage) in p.stages.iter_mut().enumerate() {
-            // The usual places come first. Only Intel has others.
-            let parts = choices.first().into_iter().flatten().zip(&head_bytes);
-            let head: u64 = parts.filter(|(p, _)| **p == (i, 0)).map(|(_, b)| b).sum();
-            let rows = (if automatic { 16 } else { tile }, tile);
-            paged |= stage.page_if_needed(p.capacity, rows, sweeps, room, |s, tile| {
+        let rows = (if automatic { 16 } else { tile }, tile);
+        let paged = page_experts(
+            &mut p.stages,
+            &remote,
+            (p.capacity, rows, sweeps, room),
+            |i, s, tile| {
+                // The usual places come first. Only Intel has others.
+                let parts = choices.first().into_iter().flatten().zip(&head_bytes);
+                let head: u64 = parts.filter(|(p, _)| **p == (i, 0)).map(|(_, b)| b).sum();
                 Ok(footprint(s, family, &files, limits(tile))?[0] + head)
-            })?;
-        }
+            },
+        )?;
         let automatic = automatic && !paged;
         if paged {
             p.tile = tile;
@@ -1596,6 +1620,46 @@ fn only_a_session_like_the_scored_one_takes_other_bits() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A coordinator once counted the blocks of the other machine too, and
+    /// moved experts to system memory although its own blocks fitted.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_linked_session_never_pages_experts_unasked() -> Result<()> {
+        let read = |v| serde_json::from_value(v).map_err(|e| e.to_string());
+        let card = json!({"backend":"hip","index":0,"product":"card","budget_mib":28_000});
+        let whole: Stage = read(json!({"first":0,"end":40,"device":card}))?;
+        let file = json!({"file":"test","sha256":"ab".repeat(32)});
+        let link = json!({"transport":file,"link":file,"timeout_ms":1000});
+        let peer = json!([{"first":18,"end":38,"endpoint":link}]);
+        let peer: Vec<remote::Peer> = serde_json::from_value(peer).map_err(|e| e.to_string())?;
+        // 3 MiB per expert slot of each block that stays here.
+        let go = |stage: &Stage, peers: &[remote::Peer]| -> Result<(bool, Stage, usize)> {
+            let most = std::cell::Cell::new(0);
+            let mut stages = [stage.clone()];
+            let paged = page_experts(
+                &mut stages,
+                peers,
+                (4096, (16, 1024), false, 64 << 30),
+                |_, s, _| {
+                    let here = s.local_blocks();
+                    most.set(here.max(most.get()));
+                    Ok(((here * s.slots_or(512) * 3) as u64) << 20)
+                },
+            )?;
+            let [s] = stages;
+            Ok((paged, s, most.get()))
+        };
+        assert!(go(&whole, &[])?.0, "40 blocks do not fit");
+        let (paged, s, _) = go(&whole, &peer)?;
+        assert!(!paged && !s.pages() && !s.stores_experts());
+        // The plan may ask for it. Only the blocks here count then.
+        let asked: Stage = read(json!({"first":0,"end":40,"device":card,"expert_slots":64}))?;
+        let (paged, s, counted) = go(&asked, &peer)?;
+        assert!(!paged && s.stores_experts());
+        assert_eq!(counted, 20);
+        Ok(())
+    }
 
     /// A planner that counts other memory than the engine either refuses what
     /// fits or promises what doesn't.
