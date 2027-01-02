@@ -152,6 +152,19 @@ fn admit(
     Ok((window.min(depth) as usize, offer))
 }
 
+/// This stage as it will be loaded: without the blocks that other machines
+/// take. `place` checks the intervals later.
+pub(super) fn kept(stage: &Stage, peers: &[Peer]) -> Stage {
+    let mut s = stage.clone();
+    for p in peers {
+        if s.first <= p.first && s.end >= p.end {
+            s.offloaded.push(p.first..p.end);
+            s.keep_helpers(|b| !(p.first..p.end).contains(&b));
+        }
+    }
+    s
+}
+
 pub(super) fn place(plan: &mut Plan, family: Family, peers: &[Peer]) -> Result<()> {
     if peers.is_empty() {
         return Ok(());
@@ -920,12 +933,11 @@ mod tests {
             .unwrap()
         };
         let mut p = plan();
-        place(
-            &mut p,
-            Family::Nano,
-            &[peer(3, 12), peer(12, 17), peer(27, 38)],
-        )
-        .unwrap();
+        let peers = [peer(3, 12), peer(12, 17), peer(27, 38)];
+        let kept = [0, 1, 2].map(|i| super::kept(&p.stages[i], &peers).offloaded);
+        place(&mut p, Family::Nano, &peers).unwrap();
+        // Prices before the placement already leave out the same blocks.
+        assert_eq!(kept, [0, 1, 2].map(|i| p.stages[i].offloaded.clone()));
         let limits = Limits {
             capacity: 4096,
             max_rows: 64,

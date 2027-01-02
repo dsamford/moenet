@@ -695,7 +695,8 @@ impl Loaded {
             let head: u64 = parts.filter(|(p, _)| **p == (i, 0)).map(|(_, b)| b).sum();
             let rows = (if automatic { 16 } else { tile }, tile);
             paged |= stage.page_if_needed(p.capacity, rows, sweeps, room, |s, tile| {
-                Ok(footprint(s, family, &files, limits(tile))?[0] + head)
+                let s = remote::kept(s, &remote);
+                Ok(footprint(&s, family, &files, limits(tile))?[0] + head)
             })?;
         }
         let automatic = automatic && !paged;
