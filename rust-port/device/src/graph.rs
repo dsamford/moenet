@@ -1172,6 +1172,7 @@ impl Engine {
                 #[cfg(not(feature = "cuda"))]
                 let wide = false;
                 let amd = self.gpu.gfx1201(r9700::INDEX);
+                let arc = self.matrix && self.gpu.intel(crate::driver::intel::ATTENTION);
                 if (wide || amd) && count >= 8 {
                     self.op(
                         if amd {
@@ -1184,26 +1185,27 @@ impl Engine {
                         count.div_ceil(8) * end.div_ceil(8),
                         &tile,
                     )?;
-                } else if self.matrix
-                    && matches!(g, 4 | 8)
-                    && self.gpu.intel(crate::driver::intel::ATTENTION)
-                {
+                } else if arc && matches!(g, 4 | 8) {
                     let groups = count.div_ceil(8) * end.div_ceil(64);
                     self.launch("intel_find", groups, 128, self.dummy, &tile)?;
                 } else {
                     self.op("attn_find", count * end.div_ceil(8), &tile)?;
                 }
-                self.op(
-                    if amd {
-                        "amd_attn_pick"
-                    } else if wide {
-                        "attn_pick_radix"
-                    } else {
-                        "attn_pick"
-                    },
-                    count,
-                    &tile,
-                )?;
+                if arc {
+                    self.launch("intel_pick", count, 256, self.dummy, &tile)?;
+                } else {
+                    self.op(
+                        if amd {
+                            "amd_attn_pick"
+                        } else if wide {
+                            "attn_pick_radix"
+                        } else {
+                            "attn_pick"
+                        },
+                        count,
+                        &tile,
+                    )?;
+                }
             }
             if self.ggml {
                 if end > top {

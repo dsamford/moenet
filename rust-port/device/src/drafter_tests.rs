@@ -156,7 +156,7 @@ fn native_drafters_take_wide_tiles() -> Result<()> {
             let tiles = tokens.chunks(tile).zip(states.chunks(tile * width));
             for (i, (t, x)) in tiles.enumerate() {
                 let depth = if i + 1 == count { DEPTH } else { 0 };
-                active.feed(t, x, width, 99, depth)?;
+                active.feed(t, x, width, 99, depth, None)?;
             }
             let (pos, limit, proposal) = active.cursor();
             assert_eq!((pos as usize, limit), (tokens.len(), ROWS));
@@ -271,7 +271,9 @@ fn native_lent_weights_survive_their_owner() -> Result<()> {
 }
 
 /// MTP with embeddings in system memory and with the target's output matrix
-/// against MTP with its own copies. All bits must agree.
+/// against MTP with its own copies. All bits must agree. With
+/// MOENET_TEST_SECOND=1 also with the output matrices in halves on devices
+/// 0 and 1.
 #[test]
 #[ignore = "requires idle native HIP or CUDA GPU and the published container"]
 fn native_mtp_needs_no_copies() -> Result<()> {
@@ -288,22 +290,49 @@ fn native_mtp_needs_no_copies() -> Result<()> {
     let w = files[0].load_tensor("output.weight", u64::MAX)?;
     let (kind, rows) = device_rows(&w)?;
     let head = target.upload(shape, kind, &rows, None)?;
+    let mut halves = None;
+    if std::env::var_os("MOENET_TEST_SECOND").is_some() {
+        let mut other = crate::stage::grouped_tests::engine_on(1, 16)?;
+        let half = Shape {
+            n: shape.n / 2,
+            ..*shape
+        };
+        let (low, high) = rows.split_at(rows.len() / 2);
+        let low = target.upload(&half, kind, low, None)?;
+        let high = other.upload(&half, kind, high, None)?;
+        halves = Some((other, low, high));
+    }
     let mut expected = None;
-    for (far, shared) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (far, shared, split) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        if split && halves.is_none() {
+            continue;
+        }
         let mut p: Plan = serde_json::from_value(
             json!({"family":"nano","strategy":"mtp","device":device,"capacity":4096,"host_embeddings":far}),
         )
         .map_err(|e| e.to_string())?;
         p.target_head = shared;
+        p.split_head = split;
         p.inside = true;
         p.prompt_rows = ROWS;
         p.select(Family::Nano)?;
         let mut file = files[0].mtp()?;
-        let lent = shared.then_some((&mut target, &head));
+        let lent = match &mut halves {
+            Some((other, low, high)) if split => vec![(&mut target, &*low), (other, &*high)],
+            _ if shared => vec![(&mut target, &head)],
+            _ => vec![],
+        };
         let mut s = Session::load_beside(Family::Nano, &p, &mut file, lent, Engine::open)?;
         let mut out = vec![];
         propose(&table, 1, |r| {
-            s.round(r)?;
+            let other = halves.as_mut().filter(|_| split).map(|h| &mut h.0);
+            s.round_with(r, other)?;
             out.push((
                 s.proposal.as_ref().map(|p| p.tokens.clone()),
                 s.read(s.hidden, r.depth * 3072)?,
@@ -313,18 +342,20 @@ fn native_mtp_needs_no_copies() -> Result<()> {
         // One confirmed row and three guesses per round, as while decoding.
         let mut times = vec![];
         for i in 0..if quick { 2 } else { 400 } {
-            let v = s.round(&Round {
+            let round = Round {
                 tokens: vec![5000 + 611 * i],
                 states: table.row(0, 9000 + i as usize)?,
                 pending: 900 + 433 * i,
                 depth: 3,
-            })?;
+            };
+            let other = halves.as_mut().filter(|_| split).map(|h| &mut h.0);
+            let v = s.round_with(&round, other)?;
             times.push(v["timing_ns"].as_u64().ok_or("no time")?);
             out.push((s.proposal.as_ref().map(|p| p.tokens.clone()), vec![]));
         }
         times.sort();
         println!(
-            "host embeddings {far}, target matrix {shared}: {} device bytes, three guesses median {} p10 {} us",
+            "host embeddings {far}, target matrix {shared}, in halves {split}: {} device bytes, three guesses median {} p10 {} us",
             s.device_bytes,
             times[times.len() / 2] / 1000,
             times[times.len() / 10] / 1000
