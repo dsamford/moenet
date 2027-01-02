@@ -356,6 +356,7 @@ fn native_apple_index() -> Result<()> {
             (16, 2047, 2, 2048),
             (16, 5000, 9, 2048),
             (32, 9000, 1, 2048),
+            (16, 65_600, 2, 2048),
         ] {
             for ties in [false, true] {
                 b.attention((heads, position, rows, top, ties), true)?;
