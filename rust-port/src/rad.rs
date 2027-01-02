@@ -246,9 +246,15 @@ impl Rad<File> {
 
     /// Whether a file starts like a RAD file.
     pub fn magic(path: &Path) -> Result<bool> {
+        Self::starts(&mut File::open(path).map_err(|_| "cannot open model file")?)
+    }
+
+    /// The same for an open file, which is at its beginning afterwards.
+    pub fn starts(file: &mut File) -> Result<bool> {
         let mut head = [0; 4];
-        let mut file = File::open(path).map_err(|_| "cannot open model file")?;
-        Ok(file.read_exact(&mut head).is_ok() && u32::from_le_bytes(head) == MAGIC)
+        let whole = file.rewind().and_then(|()| file.read_exact(&mut head));
+        file.rewind().map_err(|_| "cannot read model file")?;
+        Ok(whole.is_ok() && u32::from_le_bytes(head) == MAGIC)
     }
 
     /// Hash every byte, then read the directory through the same handle. A

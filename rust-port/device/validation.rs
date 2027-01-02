@@ -51,6 +51,7 @@ mod matrix_bounds;
 use serde::Deserialize;
 use serde_json::json;
 include!("../artifact.rs");
+include!("../checking.rs");
 use stage::Stage;
 include!("../file_plan.rs");
 
