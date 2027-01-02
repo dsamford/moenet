@@ -275,7 +275,7 @@ fn cards<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Devi
 }
 
 /// Most cards of one worker, helpers included.
-pub const CARDS: usize = 8;
+pub const CARDS: usize = 16;
 
 fn paths() -> Vec<String> {
     vec!["auto".into()]

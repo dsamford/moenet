@@ -1056,7 +1056,13 @@ async fn attend(online: &Online, tls: TlsStream, mut queue: mpsc::Receiver<Job>)
                     job = Some((j, Instant::now() + PREPARE));
                 }
                 None => {
-                    let (r, value) = inspect(incoming, &mut w).await?;
+                    let (r, value) = match inspect(incoming, &mut w).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = put(&mut j.local, &json!({"error": format!("its offer didn't arrive or isn't valid: {e}")})).await;
+                            return Err(e);
+                        }
+                    };
                     incoming = Box::pin(message(r));
                     online.hub.borrow_mut().registry.free(online.code, online.session);
                     let _ = put(&mut j.local, &json!({"value": value})).await;

@@ -89,7 +89,7 @@ struct Config {
     stop_with_stdin: bool,
 }
 static CLOSED: AtomicBool = AtomicBool::new(false);
-fn stopping() -> bool {
+pub(crate) fn stopping() -> bool {
     lifetime::cancelled() || CLOSED.load(Relaxed)
 }
 fn queue() -> usize {

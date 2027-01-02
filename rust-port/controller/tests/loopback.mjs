@@ -789,7 +789,7 @@ const cases = {
     last = await begin(1, 0.1, late);
     const from = session.log.length;
     whole.p.kill('SIGKILL');
-    await until(() => session.log.slice(from).some(l => l.startsWith('moenet_waiting,nobody here can take the blocks 4-44. ')), 'the missing blocks\n' + session.log.slice(-20).join('\n'), 120_000);
+    await until(() => session.log.slice(from).some(l => /^moenet_waiting,worker [0-9a-f]{32} is away, and without it nobody here can take the blocks 4-44\. /.test(l)), 'the missing blocks\n' + session.log.slice(-20).join('\n'), 120_000);
     assert.equal(session.p.exitCode, null);
     // A third one brings exactly these.
     const n = events().length, early = await begin(2, 1, {...some, model: files(1, 32), device: device(2, 35)});
@@ -799,6 +799,34 @@ const cases = {
     session.kill('SIGTERM');
     assert.equal((await session.done).code, 0);
     for (const w of [last, early]) { w.kill('SIGTERM'); await w.done; }
+    await s.stop();
+  },
+
+  async 'nothing loads while another program fills a card of the coordinator'() {
+    const s = await serve(folder('server')), GiB = 2 ** 30, {shards} = flashFiles();
+    const cards = [0, 1].map(i => ({backend: 'hip', product: 'Test card', pci: '0000:0' + i + ':00.0', free: 80 * GiB, attention: ['exact']}));
+    const free = gib => { cards[1].free = gib * GiB; writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2, cards})); };
+    const device = (index, layers) => ({backend: 'hip', product: 'Test card', pci: cards[index].pci, index, budget_mib: 1024 + 1700 * layers});
+    const engine = {file: process.execPath, sha256: exeSha}, state = folder('worker'), offer = folder('offer') + '.json', f = folder('session') + '.json';
+    const id = await enrol(s, state), before = flashStarts();
+    free(11);
+    writeFileSync(offer, JSON.stringify({engine, family: 'flash', model: shards, device: device(0, 35), capacity: 65536, available_mib: 8192, tile_rows: 64, skip_selftest: true}));
+    const w = work(state, {args: ['--offer', offer]});
+    await ready(s, id);
+    writeFileSync(f, JSON.stringify({engine, required: [], network: 'wan', skip_selftest: true, timeout_ms: 30_000, layer_ms: {prompt: 0.8, answer: 0.6},
+      serve: {listen: '127.0.0.1:1', plan: {family: 'flash', capacity: 32768, shards, tokens: [], logits: true, stages: [{first: 0, end: 52, device: device(1, 5)}]}}}));
+    const session = start('session', '--state', s.state, '--plan', f);
+    await session.line("moenet_waiting,this machine's Test card (hip 1) has room for 9216 MiB now, and its `budget_mib` is 9524. ");
+    await delay(12_000);
+    assert.equal(flashStarts(), before);
+    assert.equal(session.log.filter(l => /^moenet_(waiting|session)/.test(l)).length, 1, session.log.join('\n'));
+    free(12);
+    await session.line('answered,3', 60_000);
+    assert.equal(flashStarts(), before + 1);
+    session.kill('SIGTERM');
+    assert.equal((await session.done).code, 0);
+    w.kill('SIGTERM');
+    await w.done;
     await s.stop();
   },
 
@@ -1286,7 +1314,7 @@ const cases = {
     };
     const card = (i, change = {}) => ({backend: 'hip', index: i, product: 'Test card ' + i, pci: pci(i), budget_mib: 20_000, ...change});
     const state = folder('worker'), id = await enrol(s, state, 'pair');
-    for (const [list, why] of [[[card(0), card(1, {pci: pci(0).toUpperCase()})], /names a card twice/], [[], /expected 1 to 8 cards/],
+    for (const [list, why] of [[[card(0), card(1, {pci: pci(0).toUpperCase()})], /names a card twice/], [[], /expected 1 to 16 cards/],
       [[card(0, {helpers: [{...card(1), blocks: {3: [1]}}]}), card(1)], /names a card twice/], [[card(0, {helpers: [{...card(1), blocks: {6: [1]}}]})], /experts of block 6 are empty, unknown or named twice/],
       [[card(0), card(1, {paths: ['direct']})], /no kernels in common/], [[card(0), card(1, {paths: ['x']})], /may name auto/]]) {
       const r = await work(state, offer(...list)).done;
@@ -1307,7 +1335,7 @@ const cases = {
           shards: [{file: model, sha256: target}], stages}, draft, listen: '127.0.0.1:1'}}));
       return start('session', '--state', s.state, '--plan', config);
     };
-    for (const [stages, why] of [[[], /one stage for each card/], [Array(9).fill(device(1)), /one stage for each card/],
+    for (const [stages, why] of [[[], /one stage for each card/], [Array(17).fill(device(1)), /one stage for each card/],
       [[device(9000), device(9000, {path: 'direct'})], /the same for all/]])
       assert.match((await run(stages).done).log, why);
 
@@ -1379,6 +1407,38 @@ const cases = {
     await refused(await link(s, id, {sha: sha(whole)}, {assignment: whole}), /card is missing or full/);
     v.kill('SIGTERM');
     assert.equal((await v.done).code, 0);
+    await s.stop();
+  },
+
+  // With WORK=FILE and a coordinator from before 16 cards: it says why it leaves this worker out.
+  async 'nine cards in one computer'() {
+    const s = await serve(folder('server')), {shards} = flashFiles(), old = workExe !== exe;
+    const cards = [...Array(10).keys()].map(i => ({backend: 'hip', product: 'Test card', pci: '0000:0' + i + ':00.0', free: 2 ** 36, attention: ['exact']}));
+    writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2, cards}));
+    const device = (index, layers) => ({backend: 'hip', product: 'Test card', pci: cards[index].pci, index, budget_mib: 1024 + 1700 * layers});
+    const engine = {file: process.execPath, sha256: exeSha}, state = folder('worker'), offer = folder('offer') + '.json', f = folder('session') + '.json';
+    const id = await enrol(s, state);
+    writeFileSync(offer, JSON.stringify({engine, family: 'flash', model: shards, device: cards.slice(1).map((_, i) => device(i + 1, 4)), capacity: 65536, available_mib: 8192, tile_rows: 64, skip_selftest: true}));
+    const w = work(state, {args: ['--offer', offer]});
+    await ready(s, id);
+    writeFileSync(f, JSON.stringify({engine, required: [id], network: 'wan', skip_selftest: true, timeout_ms: 30_000, layer_ms: {prompt: 0.8, answer: 0.6},
+      serve: {listen: '127.0.0.1:1', plan: {family: 'flash', capacity: 32768, shards, tokens: [], logits: true, stages: [{first: 0, end: 52, device: device(0, 5)}]}}}));
+    const session = start('session', '--state', s.state, '--plan', f), t = performance.now();
+    if (old) {
+      await session.line(`moenet_skipped,${id},`);
+      await w.line('moenet_warning,this offer has 9 cards. ');
+      const r = await session.done;
+      console.log('  an older coordinator ends after ' + ((performance.now() - t) / 1000).toFixed(1) + ' s: ' + r.log.split('\n').at(-1));
+      assert.equal(r.code, 1);
+    } else {
+      await session.line('answered,3', 60_000);
+      const {start: a} = readFileSync(join(root, 'flash-events'), 'utf8').trim().split('\n').map(JSON.parse).filter(e => e.start).at(-1);
+      assert.deepEqual([a.stage, ...a.more].map(x => x.device.index), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+      session.kill('SIGTERM');
+      assert.equal((await session.done).code, 0);
+    }
+    w.kill('SIGTERM');
+    await w.done;
     await s.stop();
   },
 

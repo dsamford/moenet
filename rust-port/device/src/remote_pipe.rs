@@ -197,10 +197,19 @@ impl Pipe {
         }
     }
     pub fn read(&self) -> Result<Vec<u8>> {
-        self.read_within(self.timeout)
+        self.receive(self.timeout, lifetime::boundary)?
+            .ok_or("premature remote EOF".into())
     }
-    pub(super) fn read_within(&self, timeout: Duration) -> Result<Vec<u8>> {
-        self.receive(timeout, lifetime::boundary)?
+    /// The worker's first reply, once it is connected and has loaded.
+    pub(super) fn first(&self, timeout: Duration) -> Result<Vec<u8>> {
+        let check = || {
+            lifetime::boundary()?;
+            if crate::stage::serve::stopping() {
+                return Err("the service is stopping".into());
+            }
+            Ok(())
+        };
+        self.receive(timeout, check)?
             .ok_or("premature remote EOF".into())
     }
     /// The next reply, if it is here.

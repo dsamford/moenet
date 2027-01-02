@@ -367,6 +367,23 @@ impl Session {
         Ok(ends)
     }
 
+    /// Waits while a card lacks the free memory for its budget. The engine
+    /// would refuse that too, but only after the workers have loaded.
+    async fn room(&self) -> Result<()> {
+        for d in self.devices() {
+            let (Some(backend), Some(index), Some(budget)) = (d["backend"].as_str(), d["index"].as_u64(), d["budget_mib"].as_u64()) else { continue };
+            let v = offer::probe(&self.engine.file, backend, index.try_into()?).await?;
+            let Some(free) = v["free"].as_u64().map(|n| n.saturating_sub(offer::HEADROOM) >> 20) else { continue };
+            if budget > free {
+                let name = d["product"].as_str().unwrap_or("card");
+                return Err(Absent(format!(
+                    "this machine's {name} ({backend} {index}) has room for {free} MiB now, and its `budget_mib` is {budget}. Close other programs that use it, or start again with a smaller budget"
+                )).into());
+            }
+        }
+        Ok(())
+    }
+
     /// Takes the drafter's budget off the quotes for its card.
     async fn leave_draft(&self, stages: &mut [Value]) -> Result<()> {
         let draft = &self.serve["draft"]["device"];
@@ -857,6 +874,7 @@ impl Starts {
 
 /// The first chain of an engine, without a worker whose part never loads.
 async fn start(folder: &Path, s: &Session, doubts: &Doubts, starts: &Starts) -> Result<Chosen> {
+    s.room().await?;
     let began = Instant::now();
     loop {
         let chosen = prepare(folder, s, None, &HashSet::new(), doubts).await?;
@@ -1084,6 +1102,11 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             }
             continue;
         }
+        // The last one came back a moment ago. The next request goes on with
+        // this chain, and another one would only load everything again.
+        if missing.is_empty() && blamed.is_empty() {
+            continue;
+        }
         // Each new request opens all links again. If they come quickly, a
         // healthy worker is hardly ever free to be asked. What it said for
         // this engine still counts then.
@@ -1099,12 +1122,21 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
                     continue;
                 }
             }
+            // They came back while this asked the others. Small differences
+            // between two measurements can move a cut, which is no reason. At
+            // this moment their links may just be opening, so the new chain
+            // tells it more surely than the list of connections.
+            Ok(c) if blamed.is_empty() && (missing.iter().all(|id| c.uses(id)) || matches!(all_here(folder, chosen).await, Ok(true))) => {
+                since = None;
+                continue;
+            }
             // Loading everything again for the same chain helps nobody.
             Ok(c) if (c.chain(), c.attention().0) != (chosen.chain(), chosen.attention().0) => return c,
             Ok(_) => eprintln!("moenet_waiting,there is no better chain than the present one"),
             // Each look measures the links, so later the pauses grow.
             Err(e) => {
-                let e = e.to_string();
+                // The plan alone would only complain about too little memory.
+                let e = if missing.is_empty() { e.to_string() } else { format!("worker {} is away, and without it {e}", missing.join(" and ")) };
                 if e != said {
                     eprintln!("moenet_waiting,{e}");
                     said = e;

@@ -154,7 +154,8 @@ pub fn choose(family: Family, local: &[Card], remotes: &[Remote], rows: u32, fra
 }
 
 /// A worker isn't connected, for example because it still tests its card, or
-/// nobody has some blocks. That isn't a failed start: a worker may still come.
+/// nobody has some blocks, or another program fills a card here. That isn't a
+/// failed start: a worker may still come, and memory gets free.
 #[derive(Debug)]
 pub struct Absent(pub String);
 
