@@ -1,5 +1,6 @@
 //! One answer and its constraint: thinking first, then maybe free text up to
 //! a trigger, then the grammar. Guesses are looked at without being accepted.
+use super::drafts::{guesses, Layout};
 use super::json::Json;
 use super::matcher::{Matcher, ANSWER_WORK, DEAD, POSITION_WORK, TOKEN_WORK};
 use super::program::{compile, Expr, Source};
@@ -45,6 +46,8 @@ pub struct Rules {
     /// Finds texts and patterns.
     search: Option<(Matcher, u32)>,
     pub(super) lazy: bool,
+    /// If the text of the grammar is JSON: the layout to expect at its start.
+    pub(super) layout: Option<Layout>,
     /// Keywords of the schema without an effect. Part of the request: for
     /// its sender, not for a log.
     pub ignored: Vec<String>,
@@ -132,6 +135,7 @@ impl Spec {
         }
         let mut r = Rules::free(grammar, v, ignored);
         r.think = r.think.filter(|_| !whole);
+        r.layout = json.then(Layout::default);
         r.lazy = !self.grammar_triggers.is_empty();
         r.triggers(&self.grammar_triggers)?;
         Ok(Some(r))
@@ -148,6 +152,7 @@ impl Rules {
             tokens: vec![],
             search: None,
             lazy: false,
+            layout: None,
             ignored,
         }
     }
@@ -195,6 +200,15 @@ impl Rules {
         }
         Ok(())
     }
+    /// Keep the layout up to date with a token that led to `now`.
+    fn note(&self, layout: &mut Option<Layout>, now: &State, token: u32) {
+        if let (Some(l), State::Grammar(_)) = (&mut *layout, now) {
+            match self.v.text(token) {
+                Some(t) => l.read(t),
+                None => layout.clone_from(&self.layout),
+            }
+        }
+    }
     /// Start an answer to this prompt.
     pub fn answer(&self, prompt: &[u32]) -> Constraint {
         let open = self.think.and_then(|(think, answer)| {
@@ -207,6 +221,7 @@ impl Rules {
             ahead: None,
             counts: Counts::default(),
             read: 0,
+            layout: self.layout.clone(),
         };
         c.now = match open {
             Some(true) => State::Thinking,
@@ -228,6 +243,8 @@ pub struct Counts {
     pub replaced: u64,
     /// Guesses dropped before the model saw them.
     pub cut: u64,
+    /// Guesses made from the grammar.
+    pub made: u64,
     /// Most parallel states.
     pub states: usize,
     pub work: u64,
@@ -257,6 +274,7 @@ pub struct Constraint {
     pub(super) counts: Counts,
     /// Accepted tokens.
     read: u64,
+    layout: Option<Layout>,
 }
 
 impl Constraint {
@@ -356,8 +374,26 @@ impl Constraint {
         let now = self.now.clone();
         Ok(self.after(&now, token)?.is_some())
     }
-    /// How many of these guesses are worth checking.
+    /// Full work for the next position. What the last one used counts for the
+    /// answer.
+    fn position(&mut self) {
+        let left = &mut self.rules.grammar.matcher.left;
+        self.counts.work += POSITION_WORK - std::mem::replace(left, POSITION_WORK);
+    }
+    /// Look at guesses with work of their own, so that they never take any
+    /// from the answer.
+    fn aside<T>(&mut self, look: impl FnOnce(&mut Self) -> T) -> T {
+        let left = std::mem::replace(&mut self.rules.grammar.matcher.left, POSITION_WORK);
+        let out = look(self);
+        self.rules.grammar.matcher.left = left;
+        out
+    }
+    /// How many of these guesses are worth checking. Those that would take
+    /// too much work are not.
     pub fn keep(&mut self, guesses: &[u32]) -> Result<usize, Error> {
+        self.aside(|c| c.kept(guesses))
+    }
+    fn kept(&mut self, guesses: &[u32]) -> Result<usize, Error> {
         let mut state = self.now.clone();
         let mut n = 0;
         for &t in guesses {
@@ -375,6 +411,60 @@ impl Constraint {
         }
         self.counts.cut += (guesses.len() - n) as u64;
         Ok(n)
+    }
+    /// Improve the guesses of a drafter, at most `most` in all: where the
+    /// grammar leaves hardly any choice its text goes first, then everything
+    /// that fits, then once more the text of the grammar.
+    pub fn draft(&mut self, guesses: &[u32], most: usize) -> Result<Vec<u32>, Error> {
+        let mut all = self.aside(|c| c.forced(&[], most));
+        self.counts.made += all.len() as u64;
+        if guesses.starts_with(&all) {
+            self.counts.made -= all.len() as u64;
+            all = guesses[..guesses.len().min(most)].to_vec();
+        }
+        let n = self.keep(&all)?;
+        if n < all.len() {
+            all.truncate(n);
+            return Ok(all);
+        }
+        let more = self.aside(|c| c.forced(&all, most - n));
+        self.counts.made += more.len() as u64;
+        all.extend(more);
+        Ok(all)
+    }
+    /// Tokens behind these, which all fit: text that the grammar leaves
+    /// hardly any choice about.
+    fn forced(&mut self, kept: &[u32], most: usize) -> Vec<u32> {
+        if most == 0 {
+            return vec![];
+        }
+        let (mut state, mut layout) = (self.now.clone(), self.layout.clone());
+        for &t in kept {
+            let Ok(Some(next)) = self.after(&state, t) else {
+                return vec![];
+            };
+            self.rules.note(&mut layout, &next, t);
+            state = next;
+        }
+        let State::Grammar(at) = state else {
+            return vec![];
+        };
+        let r = &mut self.rules;
+        let m = &mut r.grammar.matcher;
+        let mut out = guesses(m, at, layout, &r.layout, &*r.v, most);
+        out.truncate(most);
+        // The text fits, so its tokens do too, unless the grammar also
+        // names tokens.
+        for (n, &t) in out.iter().enumerate() {
+            match self.after(&state, t) {
+                Ok(Some(next)) => state = next,
+                _ => {
+                    out.truncate(n);
+                    break;
+                }
+            }
+        }
+        out
     }
     /// The model's choice if it fits, otherwise the best one that does. Ask in
     /// the order of positions. Nothing is accepted yet.
@@ -402,6 +492,7 @@ impl Constraint {
     /// `replace`.
     pub fn take(&mut self, picked: u32, position: usize) -> Result<Option<u32>, Error> {
         self.counts.checked += 1;
+        self.position();
         let from = self.at(position);
         let to = self.after(&from, picked)?;
         let fits = to.is_some();
@@ -458,17 +549,18 @@ impl Constraint {
     /// A token became part of the answer.
     pub fn accept(&mut self, token: u32) -> Result<(), Error> {
         self.ahead = None;
+        self.position();
         let now = std::mem::replace(&mut self.now, State::Over);
         let to = self.after(&now, token)?;
         let mut to = to.ok_or(Error::Grammar("the token does not fit".into()))?;
+        self.rules.note(&mut self.layout, &to, token);
         let m = &mut self.rules.grammar.matcher;
         if let State::Grammar(at) = &mut to {
             *at = m.tidy(*at);
             self.counts.states = self.counts.states.max(m.live(*at));
         }
         self.now = to;
-        self.counts.work += POSITION_WORK - m.left;
-        m.left = POSITION_WORK;
+        self.position();
         self.read += 1;
         if self.counts.work > ANSWER_WORK + self.read * TOKEN_WORK {
             return Err(Error::Limit(super::ANSWER_WORK));
@@ -486,6 +578,10 @@ impl Constraint {
             State::Waiting { .. } | State::Over => true,
             State::Grammar(at) => self.rules.grammar.matcher.ends(at),
         }
+    }
+    #[cfg(test)]
+    pub(super) fn now(&self) -> String {
+        format!("{:?}", self.now)
     }
     pub fn counts(&self) -> Counts {
         self.counts

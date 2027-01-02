@@ -223,7 +223,16 @@ impl Driver<'_> {
         Ok(())
     }
     fn mouse(&mut self, e: &str) -> R<()> {
-        let p = self.on(e, "point")?;
+        // The page may still be scrolling smoothly.
+        let mut p = self.on(e, "point")?;
+        for _ in 0..40 {
+            self.b.rest(Duration::from_millis(50))?;
+            let now = self.on(e, "point")?;
+            if now == p {
+                break;
+            }
+            p = now;
+        }
         if p["at"].is_null() {
             return Err("the element is covered or outside the page".into());
         }
@@ -372,7 +381,7 @@ impl Driver<'_> {
         Ok(())
     }
     fn select(&mut self, t: &Value, option: &str) -> R<()> {
-        let (e, about) = self.enter(t)?;
+        let (mut e, about) = self.enter(t)?;
         let options = about["options"]
             .as_array()
             .ok_or("the element is no select")?;
@@ -390,6 +399,15 @@ impl Driver<'_> {
                 return Ok(());
             }
             self.press(if now < goal { "ArrowDown" } else { "ArrowUp" })?;
+            if self.on(&e, "about")?["index"].as_i64() == Some(goal) {
+                return Ok(());
+            }
+            // Some pages draw the list anew after every change.
+            let new = self.wait_for(t)?;
+            if self.on(&new, "focused")? != true {
+                self.enter(t)?;
+            }
+            e = new;
         }
         Err(format!("{option} cannot be chosen"))
     }

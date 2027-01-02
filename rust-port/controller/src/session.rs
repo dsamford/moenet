@@ -875,7 +875,9 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
         // open it again, whether the worker is connected or not.
         // A worker that always comes back and fails again is connected most of
         // the time, so its losses are counted too.
-        let failing: Vec<&str> = chosen.failing(broken).collect();
+        // No chain can do without a required one, and looking for another would
+        // free the cards that wait for its next connection.
+        let failing: Vec<&str> = chosen.failing(broken).filter(|id| !s.required.iter().any(|r| r == id)).collect();
         if failing.is_empty() && broken.lock().unwrap().down.is_empty() {
             since = None;
             (pause, looks) = (LOOK, 0);
@@ -883,7 +885,12 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             continue;
         }
         let blamed: Vec<&str> = chosen.refusing(broken).chain(failing.iter().copied()).collect();
-        match all_here(folder, chosen).await {
+        let here = all_here(folder, chosen).await;
+        // The next absence is news again.
+        if matches!(here, Ok(true)) && said.starts_with("away") {
+            said.clear();
+        }
+        match here {
             // One that fails again and again may be away at each look.
             Ok(here) if here && !blamed.is_empty() || !failing.is_empty() => {
                 since = None;
@@ -896,7 +903,19 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             Ok(false) if since.get_or_insert_with(Instant::now).elapsed() > AWAY => (),
             _ => continue,
         }
-        settled(folder, chosen, &failing).await;
+        // Asking the others for a new plan frees their cards. Without a
+        // required worker there is none, so they keep their models meanwhile.
+        let seen = settled(folder, chosen, &failing).await;
+        let chain = chosen.plan.ranges.iter().map(|r| &chosen.all[r.worker].id);
+        let missing: Vec<_> = chain.filter(|id| !seen.contains(*id)).cloned().collect();
+        if missing.iter().any(|id| s.required.contains(id)) {
+            let why = format!("away: {}", missing.join(" and "));
+            if why != said {
+                eprintln!("moenet_waiting,{why}");
+                said = why;
+            }
+            continue;
+        }
         match prepare(folder, s, Some(chosen), doubts).await {
             // With fewer layers, a worker that refuses its part may take it.
             // One that fails again and again wouldn't get better. Another
@@ -947,20 +966,22 @@ async fn all_here(folder: &Path, chosen: &Chosen) -> Result<bool> {
 
 /// A lost link ends all links of a session, so for a moment healthy workers
 /// are away too. This waits until all that were seen meanwhile are here at
-/// the same time, for 10 s at most.
-async fn settled(folder: &Path, chosen: &Chosen, failing: &[&str]) {
+/// the same time, for 10 s at most. Returns everyone who was seen.
+async fn settled(folder: &Path, chosen: &Chosen, failing: &[&str]) -> HashSet<String> {
     let began = Instant::now();
     let others = chosen.plan.ranges.len().saturating_sub(failing.len());
-    let mut seen = HashSet::new();
+    let (mut seen, mut all) = (HashSet::new(), HashSet::new());
     while began.elapsed() < LOOK * 2 {
         let mut now: HashSet<String> = here(folder, chosen).await.unwrap_or_default().into_iter().collect();
+        all.extend(now.iter().cloned());
         now.retain(|id| !failing.contains(&id.as_str()));
         seen.extend(now.iter().cloned());
         if now.len() == others || began.elapsed() > LOOK && now == seen {
-            return;
+            return all;
         }
         sleep(Duration::from_millis(250)).await;
     }
+    all
 }
 
 /// The best chain now. `resident` is the one whose engine still runs.

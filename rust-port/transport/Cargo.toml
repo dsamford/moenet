@@ -34,6 +34,7 @@ getrandom = "=0.4.4"
 moenet-windows = { path = "../windows" }
 
 [dev-dependencies]
+tokio = { version = "=1.54.2", features = ["test-util"] }
 libc = "=0.2.192"
 moenet-reference = { path = ".." }
 

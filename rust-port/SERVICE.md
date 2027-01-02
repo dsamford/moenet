@@ -15,6 +15,8 @@
 
 `"head":[{"stage":1}]` in `plan` puts the output matrix on the card of `stages[1]`. Without it, the last card holds the matrix. If all local cards are Intel, the worker times each card that has room for it, and takes another one only if it is at least 10% faster. The tokens are the same on every card. Other backends may use the setting too, but have not been tested with it.
 
+`extend` in `draft` also guesses from text that repeats. It is on by default for Nano with MTP and off for other drafters and models. `true` or `false` in the request always decides, and `depth` is the number of guesses the drafter makes, 3 if it is not set. If the last two tokens and all of the drafter's guesses already stood earlier in the prompt or the answer, the tokens that followed there are added, up to 7 guesses in all. The target checks every guess as before, also when sampling and with a grammar. Batches then vary more in size, which can change the last bits of a result and, at near ties, a greedy answer. The log line `draft_extend,ADDED,RIGHT` counts the added guesses of an answer.
+
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `listen` | required | `127.0.0.1:PORT`, `[::1]:PORT` or `unix:/absolute/path` (only its owner can open it) |

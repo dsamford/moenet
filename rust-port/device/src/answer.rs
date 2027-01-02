@@ -8,6 +8,7 @@ use super::*;
 use crate::driver::r9700::{self, Attention};
 use crate::driver::times;
 use crate::private::Private;
+use crate::stage::expert_plan::Paged;
 use crate::stage::remote_wire::control::Control;
 use crate::{topology, HeadPart, Plan, VOCAB};
 use chats::{Cards, Chats};
@@ -29,11 +30,14 @@ pub(crate) mod sampling;
 #[path = "target_prefill.rs"]
 mod target_prefill;
 
+/// Most guesses that every block can take back.
+const ROLLBACK: usize = 7;
+
 /// Limits the tokens of one answer, for example to a grammar. The object
 /// belongs to one request. It sees only tokens of the answer, in order.
 pub(crate) trait Rule {
-    /// How many of the drafter's guesses to verify, from the first one.
-    fn keep(&mut self, guesses: &[u32]) -> Result<usize>;
+    /// The guesses to verify, at most `most`, made from the drafter's.
+    fn draft(&mut self, guesses: &[u32], most: usize) -> Result<Vec<u32>>;
     /// Confirm or replace the free choice for one row. `position` is the
     /// absolute position of the chosen token, as in `sampling::Options`.
     /// `scores` copies the complete row of scores from the card.
@@ -481,6 +485,10 @@ pub(crate) fn family(plan: &Plan) -> Result<Family> {
     }
 }
 
+/// Prompt rows per tile with experts in system memory. Wide tiles use each
+/// expert more often after its upload.
+const PAGED_TILE: usize = 1024;
+
 /// MOENET_LOCAL_OVERLAP. 1: a card takes its next tile once its last one has
 /// left. 2: both wait on the card, so that it never stands still. The bits
 /// are the same.
@@ -591,6 +599,36 @@ fn scored(family: Family, head: DType, stages: &[Stage]) -> bool {
         && stages.iter().all(Stage::scored)
 }
 
+/// Move experts that do not fit to system memory, unless the plan says where
+/// they go. `beside` is what a drafter leaves on a stage's card. `price` gets
+/// a stage without the blocks that other machines take. A linked session only pages if the plan asks for
+/// it: there, another machine can take more blocks instead.
+fn page_experts(
+    stages: &mut [Stage],
+    peers: &[remote::Peer],
+    (capacity, rows, sweeps, room): (usize, (usize, usize), bool, u64),
+    beside: impl Fn(&Stage) -> Result<Option<u64>>,
+    price: impl Fn(usize, &Stage, usize) -> Result<u64>,
+) -> Result<Paged> {
+    let mut paged = Paged::No;
+    for (i, stage) in stages.iter_mut().enumerate() {
+        if peers.is_empty() || stage.pages() {
+            // A drafter that had to go leaves its memory to the later stages.
+            let left = match paged {
+                Paged::Alone => None,
+                _ => beside(stage)?,
+            };
+            let price = |s: &Stage, tile| price(i, &remote::kept(s, peers), tile);
+            match stage.page_if_needed(capacity, rows, sweeps, (room, left), price)? {
+                Paged::No => {}
+                Paged::Yes if paged == Paged::Alone => {}
+                now => paged = now,
+            }
+        }
+    }
+    Ok(paged)
+}
+
 impl Loaded {
     /// Load once. `files` are the plan's own shards, already authenticated.
     pub(crate) fn open(setup: Setup, mut files: Vec<Gguf>, tok: &Tokenizer) -> Result<Self> {
@@ -671,6 +709,41 @@ impl Loaded {
             Some(d) => d.room(&p.stages)?,
             None => None,
         };
+        // Experts that do not fit move to system memory, unless the plan says
+        // where they go.
+        let sweeps = p.stages.len() == 1 && remote.is_empty() && !overlap()? && pipeline.is_none();
+        let tile = match automatic {
+            true if local == target_prefill::Local::Frame => 16,
+            true => PAGED_TILE,
+            false => p.tile,
+        };
+        let count = p.stages.len();
+        // The stages load one after the other, so each gets a fixed share.
+        let room = crate::host_room::unasked_room() / count.max(1) as u64;
+        let rows = (if automatic { 16 } else { tile }, tile);
+        let paged = page_experts(
+            &mut p.stages,
+            &remote,
+            (p.capacity, rows, sweeps, room),
+            |s| match &draft {
+                Some(d) => d.leaves(s, shared),
+                None => Ok(None),
+            },
+            |i, s, tile| {
+                // The usual places come first. Only Intel has others.
+                let parts = choices.first().into_iter().flatten().zip(&head_bytes);
+                let head: u64 = parts.filter(|(p, _)| **p == (i, 0)).map(|(_, b)| b).sum();
+                Ok(footprint(s, family, &files, limits(tile))?[0] + head)
+            },
+        )?;
+        if paged == Paged::Alone {
+            draft = None;
+        }
+        let paged = paged != Paged::No;
+        let automatic = automatic && !paged;
+        if paged {
+            p.tile = tile;
+        }
         if automatic {
             if local == target_prefill::Local::Cuda {
                 for stage in &mut p.stages {
@@ -1379,9 +1452,15 @@ impl Loaded {
                 if std::env::var_os("MOENET_TEST_PROPOSALS").is_some() {
                     eprintln!("draft_proposal,{pos},{anchor},{guesses:?}");
                 }
+                // No row may ask for a token behind the cap.
+                let most = ROLLBACK.min(cap - tokens.len() - 1);
+                guesses = c.extend(prompt, &tokens, guesses, most);
                 if let Some(r) = &mut rule {
-                    let keep = r.rule.keep(&guesses);
-                    guesses.truncate(r.note(keep).unwrap_or(0));
+                    let better = r.rule.draft(&guesses, most);
+                    guesses = r.note(better).unwrap_or_default();
+                    if guesses.len() > most {
+                        return Err("a rule made too many guesses".into());
+                    }
                     if let Some(e) = failed(&mut rule) {
                         stop = Some(Stop::Rule(e));
                         break;
@@ -1437,7 +1516,8 @@ impl Loaded {
             }
             let before = tokens.len();
             tokens.extend_from_slice(&target);
-            if before / 128 != tokens.len() / 128 {
+            let crossed = |n: usize| before / n != tokens.len() / n;
+            if crossed(128) || before < 32 && crossed(32) {
                 eprintln!(
                     "generation_progress,{pos},{},{},{}",
                     tokens.len(),
@@ -1558,6 +1638,47 @@ fn only_a_session_like_the_scored_one_takes_other_bits() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A coordinator once counted the blocks of the other machine too, and
+    /// moved experts to system memory although its own blocks fitted.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_linked_session_never_pages_experts_unasked() -> Result<()> {
+        let read = |v| serde_json::from_value(v).map_err(|e| e.to_string());
+        let card = json!({"backend":"hip","index":0,"product":"card","budget_mib":28_000});
+        let whole: Stage = read(json!({"first":0,"end":40,"device":card}))?;
+        let file = json!({"file":"test","sha256":"ab".repeat(32)});
+        let link = json!({"transport":file,"link":file,"timeout_ms":1000});
+        let peer = json!([{"first":18,"end":38,"endpoint":link}]);
+        let peer: Vec<remote::Peer> = serde_json::from_value(peer).map_err(|e| e.to_string())?;
+        // 3 MiB per expert slot of each block that stays here.
+        let go = |stage: &Stage, peers: &[remote::Peer]| -> Result<(bool, Stage, usize)> {
+            let most = std::cell::Cell::new(0);
+            let mut stages = [stage.clone()];
+            let paged = page_experts(
+                &mut stages,
+                peers,
+                (4096, (16, 1024), false, 64 << 30),
+                |_| Ok(None),
+                |_, s, _| {
+                    let here = s.local_blocks();
+                    most.set(here.max(most.get()));
+                    Ok(((here * s.slots_or(512) * 3) as u64) << 20)
+                },
+            )?;
+            let [s] = stages;
+            Ok((paged != Paged::No, s, most.get()))
+        };
+        assert!(go(&whole, &[])?.0, "40 blocks do not fit");
+        let (paged, s, _) = go(&whole, &peer)?;
+        assert!(!paged && !s.pages() && !s.stores_experts());
+        // The plan may ask for it. Only the blocks here count then.
+        let asked: Stage = read(json!({"first":0,"end":40,"device":card,"expert_slots":64}))?;
+        let (paged, s, counted) = go(&asked, &peer)?;
+        assert!(!paged && s.stores_experts());
+        assert_eq!(counted, 20);
+        Ok(())
+    }
 
     /// A planner that counts other memory than the engine either refuses what
     /// fits or promises what doesn't.
@@ -1862,8 +1983,12 @@ mod tests {
 
     struct Only(u32);
     impl Rule for Only {
-        fn keep(&mut self, guesses: &[u32]) -> Result<usize> {
-            Ok(guesses.iter().take_while(|&&g| g == self.0).count())
+        fn draft(&mut self, guesses: &[u32], _: usize) -> Result<Vec<u32>> {
+            Ok(guesses
+                .iter()
+                .copied()
+                .take_while(|&g| g == self.0)
+                .collect())
         }
         fn choose(
             &mut self,

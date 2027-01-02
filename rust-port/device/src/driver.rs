@@ -421,6 +421,8 @@ fn valid_tile(label: &str, columns: u32, threads: u32) -> bool {
 }
 
 #[cfg(all(feature = "hip", feature = "qualification"))]
+// Only moenet-gpu runs these checks, moenet-compare includes this file too.
+#[allow(dead_code)]
 #[path = "dot_check.rs"]
 pub(crate) mod dot_check;
 #[cfg(all(test, feature = "intel"))]

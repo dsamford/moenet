@@ -2,6 +2,7 @@
 //! stays whenever it fits, so an answer that is valid by itself never changes.
 //! Nothing here touches a card or another site.
 mod constraint;
+mod drafts;
 mod gbnf;
 mod json;
 mod language;
@@ -58,6 +59,10 @@ pub trait Vocabulary: Send + Sync {
     fn ends(&self, id: u32) -> bool;
     /// A token by its text, control tokens included.
     fn named(&self, text: &str) -> Option<u32>;
+    /// Ordinary text as the model would write it. Only for guesses.
+    fn split(&self, _text: &str) -> Vec<u32> {
+        vec![]
+    }
 }
 
 /// A compiled grammar with everything one answer has read of it. Cloning

@@ -1,5 +1,6 @@
 //! Calls of a model that writes `[TOOL_CALLS]name[ARGS]{...}` with two control
 //! tokens, once or several times.
+use super::drafts::Layout;
 use super::json::Json;
 use super::program::{Expr, Source};
 use super::{schema, Error, Grammar, Rules, Schema, Vocabulary};
@@ -135,6 +136,7 @@ impl Rules {
         ignored.truncate(32);
         let grammar = Grammar::new(&source, source.rules.len() - 1, &*v)?;
         let mut r = Self::free(grammar, v, ignored);
+        r.layout = Some(Layout::spaced());
         if choice == Choice::Auto {
             r.lazy = true;
             r.tokens.push(call);
