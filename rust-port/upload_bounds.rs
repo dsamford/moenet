@@ -367,7 +367,8 @@ pub fn pack_chunk(group:usize, available:usize, bytes:usize, pos:usize)
 pub fn pack_tiles(tile:usize, offset:usize, len:usize, bank:usize)
     -> (out:Option<(u32,u32)>)
     ensures
-        out.is_some() == ((tile == 136 || tile == 272 || tile == 544)
+        out.is_some() == ((tile == 136 || tile == 272 || tile == 544
+                || tile == 1088 || tile == 2176)
             && 0 < len && offset + len <= bank && offset % tile == 0
             && len % tile == 0 && bank <= u32::MAX),
         out.is_some() ==> {
@@ -379,7 +380,7 @@ pub fn pack_tiles(tile:usize, offset:usize, len:usize, bank:usize)
             &&& (base + count) * tile <= bank
         },
 {
-    if (tile != 136 && tile != 272 && tile != 544)
+    if (tile != 136 && tile != 272 && tile != 544 && tile != 1088 && tile != 2176)
         || len == 0 || offset > bank || len > bank - offset
         || offset % tile != 0 || len % tile != 0 || bank > u32::MAX as usize {
         return None;
@@ -391,8 +392,12 @@ pub fn pack_tiles(tile:usize, offset:usize, len:usize, bank:usize)
             assert((base + count) * 136 == offset + len);
         } else if tile == 272 {
             assert((base + count) * 272 == offset + len);
-        } else {
+        } else if tile == 544 {
             assert((base + count) * 544 == offset + len);
+        } else if tile == 1088 {
+            assert((base + count) * 1088 == offset + len);
+        } else {
+            assert((base + count) * 2176 == offset + len);
         }
     }
     Some((base as u32,count as u32))

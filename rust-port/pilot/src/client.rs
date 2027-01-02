@@ -1,5 +1,6 @@
 //! Native coordinator client. Count and generate receive identical bytes.
-//! Every turn has one absolute deadline spanning both operations.
+//! An answer ends by itself or when it fills the context. No request has an
+//! output limit, and a turn has a deadline only if the condition sets one.
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -8,12 +9,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod engine;
 mod http;
 mod remote;
 mod report;
+pub mod template;
 #[cfg(test)]
 mod tests;
-use http::request;
+mod thinking;
+use http::{exchange, request};
 pub use report::join;
 
 fn count(v: &Value) -> Result<u64, String> {
@@ -59,12 +63,21 @@ pub fn seq(id: &Value) -> Result<u32, String> {
     }
     n.parse().map_err(|_| err.into())
 }
-fn timeout(c: &Value) -> Result<Duration, String> {
+/// For everything but the answer itself.
+const BRIEF: Duration = Duration::from_secs(1800);
+/// The longest time of one turn, or null for no limit.
+fn timeout(c: &Value) -> Result<Option<Duration>, String> {
+    if c.get("timeoutMs").is_some_and(Value::is_null) {
+        return Ok(None);
+    }
     let ms = positive(&c["timeoutMs"])?;
     if ms > i32::MAX as u64 {
         return Err("Invalid native timeout".into());
     }
-    Ok(Duration::from_millis(ms))
+    Ok(Some(Duration::from_millis(ms)))
+}
+fn soon(limit: Option<Duration>, most: Duration) -> Instant {
+    Instant::now() + limit.map_or(most, |l| l.min(most))
 }
 fn elapsed(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.
@@ -72,7 +85,7 @@ fn elapsed(start: Instant) -> f64 {
 
 pub fn service(origin: &str, condition: &Value) -> Result<Value, String> {
     let addr = http::address(origin)?;
-    let end = Instant::now() + timeout(condition)?.min(Duration::from_secs(60));
+    let end = soon(timeout(condition)?, Duration::from_secs(60));
     if request(addr, "/health", None, end)?["status"] != "ok" {
         return Err("Native service is not ready".into());
     }
@@ -91,20 +104,23 @@ pub fn service(origin: &str, condition: &Value) -> Result<Value, String> {
     {
         return Err("Native model, session, protocol or remote count mismatch".into());
     }
+    if positive(&m["max_output"])? < positive(&m["context_length"])? {
+        return Err("The service limits its answers. Leave max_output out of its plan".into());
+    }
     Ok(
         json!({"session":m["moenet_session"],"model":m["id"],"family":m["family"],
-        "remoteCount":m["remote_count"],"window":m["context_length"],"output":positive(&m["max_output"])?,
+        "remoteCount":m["remote_count"],"window":m["context_length"],
         "bodyBytes":positive(&m["body_bytes"])?}),
     )
 }
 
-/// Keep the wire format stable for the offline tokenizer audit.
-pub fn body(service: &Value, messages: &[Value], cap: u64) -> String {
+/// Keep the wire format stable for the offline tokenizer audit. Without a
+/// limit the service uses what the prompt leaves of the context.
+pub fn body(service: &Value, messages: &[Value]) -> String {
     #[derive(Serialize)]
     struct Request<'a> {
         model: &'a Value,
         messages: &'a [Value],
-        max_tokens: u64,
         temperature: u8,
         reasoning_effort: &'static str,
         stream: bool,
@@ -113,7 +129,6 @@ pub fn body(service: &Value, messages: &[Value], cap: u64) -> String {
     serde_json::to_string(&Request {
         model: &service["model"],
         messages,
-        max_tokens: cap,
         temperature: 0,
         reasoning_effort: "low",
         stream: false,
@@ -122,62 +137,83 @@ pub fn body(service: &Value, messages: &[Value], cap: u64) -> String {
     .expect("JSON values serialize")
 }
 
-fn window(s: &Value, input: u64, cap: u64) -> Result<(), String> {
-    if input == 0
-        || cap == 0
-        || cap > positive(&s["output"])?.min(256_000)
-        || input > positive(&s["window"])?.min(1_000_000).saturating_sub(cap)
-    {
-        return Err("Request exceeds the shared token profile or assigned capacity".into());
-    }
-    Ok(())
+/// What a case lacks before it is sent: free space after the first prompt.
+/// The same rule for every engine. It admits a case and never ends an answer.
+pub fn lacks(service: &Value, item: &Value) -> Result<Option<Value>, String> {
+    let (input, reserve) = (positive(&item["nanoInput"])?, crate::reserve(item));
+    let (need, window) = (input + reserve, positive(&service["window"])?);
+    Ok((need > window).then(|| {
+        json!({"limit":"context","needed":need,"available":window,"input":input,"reserve":reserve})
+    }))
 }
 
-fn turns<'a>(s: &Value, item: &'a Value) -> Result<Vec<(&'a str, u64)>, String> {
-    let err = "Invalid native pilot item";
-    let messages = item["turns"].as_array().ok_or(err)?;
-    let caps = item["caps"].as_array().ok_or(err)?;
-    if messages.is_empty() || messages.len() != caps.len() || !nonce(&s["session"]) {
+fn turns(item: &Value) -> Result<Vec<&str>, String> {
+    let err = "Invalid pilot item";
+    let all = item["turns"].as_array().ok_or(err)?;
+    if all.is_empty() {
         return Err(err.into());
     }
-    messages
-        .iter()
-        .zip(caps)
-        .map(|(m, cap)| {
-            let text = m.as_str().filter(|x| !x.trim().is_empty()).ok_or(err)?;
-            let cap = positive(cap)?;
-            window(s, 1, cap)?;
-            Ok((text, cap))
-        })
-        .collect()
+    let text = |t: &'_ Value| t.as_str().is_some_and(|s| !s.trim().is_empty());
+    if !all.iter().all(text) {
+        return Err(err.into());
+    }
+    Ok(all.iter().filter_map(Value::as_str).collect())
 }
 
+/// One request and its counts. `room` is what the prompt leaves.
+struct Counted {
+    payload: String,
+    input: u64,
+    room: u64,
+}
+/// None when the history alone fills the context.
 fn measure(
     addr: SocketAddr,
     s: &Value,
     item: &Value,
     messages: &[Value],
-    cap: u64,
     end: Instant,
-) -> Result<(String, u64), String> {
-    let payload = body(s, messages, cap);
+) -> Result<Option<Counted>, String> {
+    let payload = body(s, messages);
     if payload.len() as u64 > positive(&s["bodyBytes"])? {
         return Err("Prompt exceeds native HTTP body limit".into());
     }
-    let x = request(addr, "/v1/chat/count", Some(&payload), end)?;
+    let (status, bytes) = exchange(addr, "/v1/chat/count", Some(&payload), end)?;
+    let x: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid native JSON")?;
+    if status != 200 {
+        let why = x["error"]["message"].as_str().unwrap_or_default();
+        return if status == 400 && messages.len() > 1 && why.contains(FULL) {
+            Ok(None)
+        } else {
+            Err("Native request refused".into())
+        };
+    }
     let input = positive(&x["prompt_tokens"])?;
+    let window = positive(&s["window"])?;
+    let room = window
+        .checked_sub(input)
+        .filter(|n| *n > 0)
+        .ok_or("Invalid native count")?;
     if x["model"] != s["model"]
         || x["moenet_session"] != s["session"]
-        || x["context_length"] != s["window"]
-        || x["max_output"] != s["output"]
-        || x["max_tokens"] != cap
+        || x["context_length"] != window
+        || positive(&x["max_output"])? < window
+        || x["max_tokens"] != room
         || (messages.len() == 1 && s["family"] == "nano" && item["nanoInput"] != input)
     {
         return Err("Native tokenizer, session or limits changed".into());
     }
-    window(s, input, cap)?;
-    Ok((payload, input))
+    Ok(Some(Counted {
+        payload,
+        input,
+        room,
+    }))
 }
+/// How the service refuses a prompt that leaves nothing.
+const FULL: &str = "fills the whole context";
+/// Reasons of the status `context-full`.
+const FILLED: &str = "the answer filled the context";
+const NO_ROOM: &str = "the next turn no longer fits the context";
 
 /// Only the first turn is knowable before a run. Future turns are measured
 /// with the model's own visible history, right before each submission.
@@ -188,24 +224,17 @@ pub fn check(
     item: &Value,
 ) -> Result<Value, String> {
     let addr = http::address(origin)?;
-    let turns = turns(service, item)?;
-    let (first, cap) = turns[0];
-    let messages = [json!({"role":"user","content":first})];
-    let (payload, input) = measure(
-        addr,
-        service,
-        item,
-        &messages,
-        cap,
-        Instant::now() + timeout(condition)?,
-    )?;
+    let turns = turns(item)?;
+    let messages = [json!({"role":"user","content":turns[0]})];
+    let end = soon(timeout(condition)?, BRIEF);
+    let n = measure(addr, service, item, &messages, end)?.ok_or("Invalid native count")?;
     Ok(
-        json!({"id":item["id"],"input":input,"bodyBytes":payload.len(),"cap":cap,
-        "finalCap":turns.last().unwrap().1,"pendingTurns":turns.len()-1}),
+        json!({"id":item["id"],"input":n.input,"bodyBytes":n.payload.len(),"room":n.room,
+        "reserve":crate::reserve(item),"pendingTurns":turns.len()-1}),
     )
 }
 
-fn project(reply: &Value, s: &Value, call: &mut Value) -> Result<(String, Value), String> {
+fn project(reply: &Value, s: &Value, call: &mut Value) -> Result<(String, Value, Value), String> {
     let u = &reply["usage"];
     let input = positive(&u["prompt_tokens"])?;
     let generated = positive(&u["completion_tokens"])?;
@@ -217,7 +246,7 @@ fn project(reply: &Value, s: &Value, call: &mut Value) -> Result<(String, Value)
     let choice = &reply["choices"][0];
     let m = &choice["message"];
     let finish = &choice["finish_reason"];
-    let cap = positive(&call["cap"])?;
+    let room = positive(&call["room"])?;
     let hidden = &m["reasoning_content"];
     if reply["model"] != s["model"]
         || reply["moenet_session"] != s["session"]
@@ -228,8 +257,8 @@ fn project(reply: &Value, s: &Value, call: &mut Value) -> Result<(String, Value)
         || !reply["error"].is_null()
         || !matches!(finish.as_str(), Some("stop" | "length"))
         || input != positive(&call["input"])?
-        || generated > cap
-        || (finish == "length" && generated != cap)
+        || generated > room
+        || (finish == "length" && generated != room)
         || input + generated != count(&u["total_tokens"])?
         || visible + reasoning + control != generated
         || cached > input
@@ -253,10 +282,21 @@ fn project(reply: &Value, s: &Value, call: &mut Value) -> Result<(String, Value)
     call.as_object_mut()
         .unwrap()
         .extend(stats.as_object().unwrap().clone());
+    let thinking = thinking::text(m, Some(reasoning));
+    thinking::note(call, &thinking, text);
     Ok((
         text.to_owned(),
         json!({"input":input,"visible":visible,"reasoning":reasoning,"control":control}),
+        thinking,
     ))
+}
+
+/// A case that does not fit. Nothing was sent and nothing is owed.
+pub fn unsupported(item: &Value, service: &Value, mode: &str, lacks: Value) -> Value {
+    let mut telemetry = service.clone();
+    telemetry["calls"] = json!([]);
+    json!({"id":item["id"],"status":"unsupported","responses":[],"usage":[],"elapsedMs":0,"serviceUsd":0,
+        "diagnostics":{"mode":mode,"reason":"does not fit this service","lacks":lacks,"telemetry":telemetry}})
 }
 
 pub fn run(
@@ -267,7 +307,10 @@ pub fn run(
     mut save: impl FnMut(&Value) -> Result<(), String>,
 ) -> Result<Value, String> {
     let addr = http::address(origin)?;
-    let turns = turns(service, item)?;
+    let turns = turns(item)?;
+    if !nonce(&service["session"]) {
+        return Err("Invalid native session".into());
+    }
     let limit = timeout(condition)?;
     let hourly = condition["routeUsdPerHour"]
         .as_f64()
@@ -277,30 +320,41 @@ pub fn run(
     let mut seen = HashSet::new();
     let start = Instant::now();
     let (mut status, mut reason) = ("complete", None);
-    for (i, (content, cap)) in turns.into_iter().enumerate() {
+    for (i, content) in turns.into_iter().enumerate() {
         let begin = Instant::now();
-        let end = begin + limit;
+        let end = limit.map(|l| begin + l);
         messages.push(json!({"role":"user","content":content}));
-        calls.push(json!({"turn":i+1,"cap":cap}));
+        calls.push(json!({"turn":i+1}));
         let call = calls.last_mut().unwrap();
         let mut stage = "preflight";
         let result = (|| {
-            let (payload, input) = measure(addr, service, item, &messages, cap, end)?;
-            call["input"] = input.into();
-            call["requestSha256"] = crate::digest(payload.as_bytes()).into();
+            let until = end.unwrap_or(begin + BRIEF);
+            let Some(n) = measure(addr, service, item, &messages, until)? else {
+                return Ok(None);
+            };
+            call["input"] = n.input.into();
+            call["room"] = n.room.into();
+            call["requestSha256"] = crate::digest(n.payload.as_bytes()).into();
             call["countMs"] = elapsed(begin).into();
             stage = "generation";
-            let reply = request(addr, "/v1/chat/completions", Some(&payload), end)?;
+            let reply = request(addr, "/v1/chat/completions", Some(&n.payload), end)?;
             stage = "response verification";
             if !seen.insert(seq(&reply["id"])?) {
                 return Err("Repeated native response".into());
             }
-            project(&reply, service, call)
+            project(&reply, service, call).map(Some)
         })();
-        let (visible, used) = match result {
-            Ok(x) => x,
+        let (visible, used, thinking) = match result {
+            Ok(Some(x)) => x,
+            Ok(None) => {
+                // Nothing was sent for this turn.
+                calls.pop();
+                status = "context-full";
+                reason = Some(NO_ROOM.into());
+                break;
+            }
             Err(e) => {
-                status = if e == http::TIMEOUT || Instant::now() >= end {
+                status = if e == http::TIMEOUT || end.is_some_and(|t| Instant::now() >= t) {
                     "timeout"
                 } else {
                     "error"
@@ -310,13 +364,13 @@ pub fn run(
             }
         };
         call["elapsedMs"] = elapsed(begin).into();
-        // Only verified visible text and numeric accounting enter the record.
-        save(&json!({"call":call,"visible":visible}))?;
+        // The thinking text goes to the private turn file and nowhere else.
+        save(&json!({"call":call,"visible":visible,"thinking":thinking}))?;
         responses.push(visible.clone());
         usage.push(used);
         if call["finish"] == "length" {
-            status = "truncated";
-            reason = Some("generation limit reached".into());
+            status = "context-full";
+            reason = Some(FILLED.into());
             break;
         }
         if visible.trim().is_empty() {

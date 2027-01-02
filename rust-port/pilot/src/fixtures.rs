@@ -17,7 +17,9 @@ impl Draw {
     }
 }
 
-fn archive(item: &Value) -> String {
+/// The prompt and its one key: the decision, then the index, file and sheet
+/// rows as the trail leads, then the qualifying readings ascending.
+fn archive(item: &Value) -> (String, String) {
     let i = item["archive"]["index"].as_u64().unwrap() as usize;
     let count = item["archive"]["count"].as_u64().unwrap() as usize;
     let (x, base, other) = [
@@ -94,6 +96,16 @@ fn archive(item: &Value) -> String {
             if binary { 1 - alt } else { alt + 1 }
         )));
     }
+    // Every row ID has six digits, so text order is number order.
+    let id = |row: &String| row.split(' ').next().unwrap().to_owned();
+    let mut readings: Vec<_> = target[3..]
+        .iter()
+        .filter(|r| r.contains(" signed "))
+        .map(id)
+        .collect();
+    readings.sort();
+    let mut cited: Vec<_> = target[..3].iter().map(id).collect();
+    cited.append(&mut readings);
     draw.shuffle(&mut rows);
     let mut positions = vec![
         10 + draw.next(11),
@@ -108,10 +120,14 @@ fn archive(item: &Value) -> String {
     for (pct, row) in insertions {
         rows.insert(((count * 8 - 1) * pct as usize + 50) / 100, row);
     }
-    format!(
-        "{} | {}",
-        item["turns"][0].as_str().unwrap(),
-        rows.join(" | ")
+    let decision = item["expected"].as_str().unwrap().split(' ').next();
+    (
+        format!(
+            "{} | {}",
+            item["turns"][0].as_str().unwrap(),
+            rows.join(" | ")
+        ),
+        format!("{} {}", decision.unwrap(), cited.join(" ")),
     )
 }
 
@@ -221,15 +237,19 @@ fn register(item: &mut Value) {
 pub fn items() -> Result<Vec<Value>, String> {
     let mut all: Vec<Value> =
         serde_json::from_str(include_str!("../data/episodes.json")).map_err(|e| e.to_string())?;
-    // Bind keys, review anchors, caps and language as well as exported prompts.
-    let hash = digest(&serde_json::to_vec(&all).unwrap());
-    if crate::EDITION != format!("pilot-v2-{hash}") {
+    // Bind keys, review anchors, language and the reserve as well as prompts.
+    let hash = digest(&serde_json::to_vec(&(crate::RESERVE, &all)).unwrap());
+    if crate::EDITION != format!("pilot-v4-{hash}") {
         return Err("Unexpected pilot data. Check the edition and the frozen keys.".into());
     }
     let mut ids = HashSet::new();
     for row in &mut all {
         if row.get("archive").is_some() {
-            row["turns"][0] = json!(archive(row));
+            let (prompt, key) = archive(row);
+            row["turns"][0] = json!(prompt);
+            if row["expected"] != key {
+                return Err(format!("Changed evidence key {}", row["id"]));
+            }
         }
         if row.get("records").is_some() {
             register(row);
@@ -243,7 +263,30 @@ pub fn items() -> Result<Vec<Value>, String> {
             return Err(format!("Changed or duplicate prompt {}", row["id"]));
         }
     }
+    if crate::KEYS != format!("pilot-keys-v3-{}", keys(&all)) {
+        return Err("Unexpected direct keys. Check the key version.".into());
+    }
     Ok(all)
+}
+/// Every direct key. Scores under different keys never mix.
+fn keys(all: &[Value]) -> String {
+    let direct: Vec<_> = all
+        .iter()
+        .filter(|i| i["expected"].is_string())
+        .map(|i| json!([i["id"], i["expected"]]))
+        .collect();
+    digest(&serde_json::to_vec(&direct).unwrap())
+}
+
+/// The prompt hashes of version 3, frozen. Nobody marks a case by hand.
+fn version_3() -> Value {
+    serde_json::from_str(include_str!("../data/prompts-v3.json")).expect("frozen prompt hashes")
+}
+/// Whether every turn has the same bytes as in version 3. Only then can an
+/// answer from that version still count.
+pub fn unchanged(item: &Value) -> bool {
+    let (id, hash) = (item["id"].as_str(), &item["promptSha256"]);
+    id.is_some_and(|id| hash.is_string() && version_3()[id] == *hash)
 }
 
 #[test]
@@ -251,6 +294,8 @@ fn native_edition_matches_every_frozen_prompt_and_register() {
     let all = items().unwrap();
     let main: Vec<_> = all.iter().filter(|r| r.get("parent").is_none()).collect();
     assert_eq!((main.len(), all.len()), (130, 142));
+    // One line per question, and no second accepted answer anywhere.
+    assert!(all.iter().all(|i| i.get("alternatives").is_none()));
     assert_eq!(
         main.iter()
             .map(|r| r["turns"].as_array().unwrap().len())
@@ -274,14 +319,36 @@ fn native_edition_matches_every_frozen_prompt_and_register() {
         }
     }
     for row in &all {
-        assert_eq!(
-            row["turns"].as_array().unwrap().len(),
-            row["caps"].as_array().unwrap().len()
-        );
+        // No case tests an output limit, so none has one.
+        assert!(row.get("cap").is_none() && row.get("caps").is_none());
         if let Some(parent) = row.get("parent") {
             let full = main.iter().find(|i| &i["id"] == parent).unwrap();
             assert_eq!(row["nanoInput"], full["nanoInput"]);
-            assert_eq!(row["cap"], full["cap"]);
         }
     }
+}
+
+#[test]
+fn version_4_changes_only_the_accepted_cases() {
+    let text = include_str!("../data/prompts-v3.json").replace('\r', "");
+    assert_eq!(
+        digest(text.as_bytes()),
+        "92b5185c3bbb23791c637a910f4227921d329e99be78243e66767c9543b6b6b8"
+    );
+    let all = items().unwrap();
+    assert_eq!(version_3().as_object().unwrap().len(), all.len());
+    let mut n = [[0; 2]; 2];
+    for i in &all {
+        let same = unchanged(i);
+        n[usize::from(i.get("parent").is_some())][usize::from(same)] += 1;
+        // All evidence and revision cases have a new prompt.
+        assert!(!same || !matches!(i["domain"].as_str(), Some("evidence" | "revision")));
+    }
+    assert_eq!(n, [[89, 41], [2, 10]]);
+    let mut other = all[0].clone();
+    other["promptSha256"] = json!("0");
+    assert!(!unchanged(&other));
+    other["id"] = json!("unknown");
+    other["promptSha256"] = Value::Null;
+    assert!(!unchanged(&other));
 }

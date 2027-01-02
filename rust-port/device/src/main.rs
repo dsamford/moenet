@@ -33,6 +33,7 @@ mod stage;
 mod step_check;
 use driver::r9700::{self, Attention};
 include!("../../file_runner.rs");
+include!("../../checking.rs");
 
 #[cfg(test)]
 mod context_tests;
@@ -234,6 +235,8 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        #[cfg(all(feature = "hip", feature = "qualification"))]
+        [cmd, ordinal, rest @ ..] if cmd == "dots" => driver::dot_check::run(ordinal, rest),
         [cmd, backend, rest @ ..] if cmd == "check" => stage::operators::run(backend, rest),
         #[cfg(feature = "qualification")]
         [cmd, plan, dir, rest @ ..] if cmd == "layers" && rest.len() < 2 => {

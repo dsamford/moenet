@@ -344,12 +344,15 @@ pub(super) fn serve(path: &Path, several: bool) -> Result<()> {
     settings.flags = (u32::from(borders.incoming.is_some()) * 64)
         | (u32::from(plan.sends()) * 32)
         | (u32::from(plan.local_slots) * 128);
-    let mut files = stage::open_target(
+    let (mut files, checks) = stage::open_target(
         &plan.shards,
         &plan.family,
         std::slice::from_ref(&plan.stage),
     )?;
-    eprintln!("authenticated_files_ns,{}", start.elapsed().as_nanos());
+    // On Unix the check goes on while the weights load.
+    if cfg!(not(unix)) {
+        eprintln!("authenticated_files_ns,{}", start.elapsed().as_nanos());
+    }
     let stage = &plan.stage;
     if plan.layer_files {
         let last = plan.more.last().unwrap_or(stage).end;
@@ -457,6 +460,8 @@ pub(super) fn serve(path: &Path, several: bool) -> Result<()> {
     }
     Segment::connect(&mut gpus)?;
     drop(files);
+    // Neither the greeting nor anything else leaves before this.
+    checks.finish()?;
     eprintln!("admission_and_load_ns,{}", start.elapsed().as_nanos());
     eprintln!(
         "prefill_window,rows,{},depth,{},upgraded,{},device_bytes,{bytes}",

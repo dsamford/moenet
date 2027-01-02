@@ -74,8 +74,8 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     }
     answer::check_layout(&p.stages, p.tile, &remote, draft.as_ref())?;
     let start = Instant::now();
-    let files = crate::stage::open_target(&p.shards, &p.family, &p.stages)?;
-    let tok = Arc::new(Tokenizer::open(&p.shards[0].file)?);
+    let (files, checks) = crate::stage::open_target(&p.shards, &p.family, &p.stages)?;
+    let tok = Arc::new(Tokenizer::read(checks.first()?)?);
     let rules = match constraint {
         Some(c) => c.rules(tok.clone())?,
         None => None,
@@ -110,6 +110,10 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         files,
         &tok,
     )?;
+    if let Err(e) = checks.finish() {
+        loaded.close()?;
+        return Err(e);
+    }
     let mut out = File::create_new(output).map_err(|e| e.to_string())?;
     let opened = start.elapsed().as_millis();
     let mut limited = rules.as_ref().map(|r| Limited::new(r, &tokens, sampling));

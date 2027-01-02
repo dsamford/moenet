@@ -223,13 +223,14 @@ pub(crate) struct Probe {
     index: usize,
     gpu: Gpu,
 }
-/// Automatic parallel authentication requires a paged Flash target. Other
-/// three-file users, including the standalone native worker, keep their policy.
+/// The target's files and what is left of their check. Automatic parallel
+/// authentication requires a paged Flash target. Other three-file users,
+/// including the standalone native worker, keep their policy.
 pub(crate) fn open_target(
     shards: &[crate::Artifact],
     _family: &str,
     _stages: &[Stage],
-) -> Result<Vec<Gguf>> {
+) -> Result<(Vec<Gguf>, crate::Checks)> {
     #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
     if _family == "flash"
         && shards.len() == 3
@@ -240,11 +241,14 @@ pub(crate) fn open_target(
     {
         for stage in _stages {
             if stage.flash_defaults()? {
-                return crate::shard_triplet(2, |i, check| crate::open_shard(&shards[i], check));
+                let open = |i: usize, check: &dyn Fn() -> Result<()>| {
+                    crate::open_shard(&shards[i], check)
+                };
+                return crate::checked(crate::shard_triplet(2, open)?, shards);
             }
         }
     }
-    crate::open_shards(shards)
+    crate::open_checking(shards)
 }
 
 impl Stage {
@@ -432,6 +436,8 @@ pub(crate) struct Matrix {
     amd_packed: bool,
     intel_packed: bool,
     apple_packed: bool,
+    /// Tiles of 64 columns for packed dot instructions, see dot.rs.
+    dot_packed: bool,
     k: u32,
     n: u32,
     kind: u32,
@@ -1146,6 +1152,7 @@ impl Engine {
             amd_packed: transfer.amd_packed(),
             intel_packed: transfer.intel_packed(),
             apple_packed: transfer.apple_packed(),
+            dot_packed: transfer.dot_packed(),
             k: t.k as u32,
             n: t.n as u32,
             kind,
@@ -1160,7 +1167,7 @@ impl Engine {
             // A device repack writes the final allocation by kernel.
             // Use an initialized buffer to preserve the driver's full
             // contiguous host-write rule for ordinary static allocations.
-            let buffer = if m.amd_packed || m.intel_packed || m.apple_packed {
+            let buffer = if transfer.packs() {
                 self.gpu.alloc(n as usize)?
             } else {
                 self.gpu.alloc_weight(n as usize)?
