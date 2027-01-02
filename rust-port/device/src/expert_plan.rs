@@ -214,11 +214,15 @@ mod tests {
         };
         let go = |s: &mut Stage, room: u64| {
             let rows = (16, 1024);
-            s.page_if_needed(9216, rows, true, room << 30, real).unwrap()
+            s.page_if_needed(9216, rows, true, room << 30, real)
+                .unwrap()
         };
         let mut s = stage("hip", "");
         assert!(go(&mut s, 60));
-        assert_eq!((s.pass_rows, s.expert_store_mib), (Some(9216), Some(60 << 10)));
+        assert_eq!(
+            (s.pass_rows, s.expert_store_mib),
+            (Some(9216), Some(60 << 10))
+        );
         assert!(real(&s, 1024).is_ok() && s.expert_slots > Some(180));
         let mut s = stage("intel", "");
         assert!(go(&mut s, 60) && s.pass_rows.is_none());
