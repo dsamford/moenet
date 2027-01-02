@@ -43,11 +43,12 @@ fn search(
 }
 
 impl Stage {
-    /// Whether the page-locked store works here without being sized. On
-    /// Windows, CUDA's store also competes for commit, so the plan decides.
+    /// Whether to lock memory unasked. On Windows, CUDA's store also competes
+    /// for commit, so the plan decides. No Intel card has run without
+    /// settings yet.
     fn stores(&self) -> bool {
         let backend = self.device.backend.as_str();
-        cfg!(target_os = "linux") && matches!(backend, "cuda" | "hip" | "intel")
+        cfg!(target_os = "linux") && matches!(backend, "cuda" | "hip")
     }
     /// Bytes of all paged experts at any number of slots.
     fn expert_bytes(&self, price: &mut impl FnMut(&Self) -> Result<u64>) -> Result<u64> {
@@ -120,9 +121,8 @@ impl Stage {
         if whole <= budget {
             return Ok(false);
         }
-        // No Intel card has run a prompt layer by layer yet.
         let most = capacity.min(PASS) / tile * tile;
-        let pass = Some(most).filter(|n| self.device.backend != "intel" && sweeps && *n > tile);
+        let pass = Some(most).filter(|n| sweeps && *n > tile);
         let mut paged = self.clone();
         paged.expert_store_mib = Some(room >> 20);
         let fit = search(budget, pass, |fit| {
@@ -225,7 +225,7 @@ mod tests {
         );
         assert!(real(&s, 1024).is_ok() && s.expert_slots > Some(180));
         let mut s = stage("intel", "");
-        assert!(go(&mut s, 60) && s.pass_rows.is_none());
+        assert!(!go(&mut s, 60) && s.expert_slots.is_none());
         for (more, room) in [("", 20), (r#","expert_store_mib":0"#, 60)] {
             let mut s = stage("hip", more);
             assert!(!go(&mut s, room) && s.expert_slots.is_none());
