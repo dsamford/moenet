@@ -20,7 +20,9 @@
 # numbers. Ctrl-C stops in order. Never use kill -9 while the card computes.
 #   DEVICE        number of the HIP device, default 0
 #   MAX_C         stops between two steps above this junction or memory temperature, default 90
-#   SLOTS         experts per layer on the card in part 4, default 96
+#   SLOTS         experts per layer on the card when the others wait in system
+#                 memory, default what fits, at most 250
+#   BUDGET_MIB    use no more of the card, to test a larger one like a smaller one
 #   LONG_ROWS     rows of the longer block tests, default 401
 #   STOP_ROWS     rows of the run that is stopped, default 4096
 #   STORE         page-locked memory for paged experts in MiB, default auto, 0 for none
@@ -33,7 +35,7 @@ export HSA_USE_SVM=0 HSA_USERPTR_FOR_PAGED_MEM=0
 bin=$(cd -- "$1" && pwd) base=$(cd -- "$2" && pwd) part=${3:-1}
 case $part in 1 | 2 | 3 | 4) ;; *) echo "Usage: $0 BIN BASE [1|2|3|4]" >&2; exit 2 ;; esac
 long=${LONG_ROWS:-401}
-device=${DEVICE:-0} most=${MAX_C:-90} slots=${SLOTS:-96} store=${STORE:-auto}
+device=${DEVICE:-0} most=${MAX_C:-90} slots=${SLOTS:-} store=${STORE:-auto}
 log=$base/first-session.log
 work=$base/first-session-work
 mark=$work/made-by-first-session-amd
@@ -87,6 +89,14 @@ free=$(printf '%s\n' "$probe" | sed -n 's/.*"free":\([0-9]*\).*/\1/p')
 [ -n "$free" ] || fail 'no figure for the free memory'
 # The engine keeps 2 GiB free beside its budget.
 budget=$(((free >> 20) - 2100))
+[ "${BUDGET_MIB:-$budget}" -ge "$budget" ] || budget=$BUDGET_MIB
+# Whole Nano takes 89.25 MiB per slot of all layers. The rest is 4.4 GiB, and
+# 1.7 GiB more for a prompt that goes through layer by layer.
+if [ -z "$slots" ]; then
+    slots=$(((budget - 6300) / 90))
+    [ "$slots" -le 250 ] || slots=250
+    [ "$slots" -ge 16 ] || slots=16
+fi
 [ "$budget" -ge 6000 ] || fail 'less than 8 GiB of the card are free. Close other programs on it'
 card=/sys/bus/pci/devices/$pci
 state() {
@@ -209,10 +219,11 @@ part_3() {
         state
     done
 }
-# ask NAME PROMPT CAP: an answer of the whole model, its report in $work/answer
+# ask NAME PROMPT CAP [ROWS]: with ROWS, that many go through a layer at a time.
+# an answer of the whole model, its report in $work/answer
 ask() {
-    printf '{"plan":{"family":"nano","capacity":4096,"tile":64,"tokens":[],"logits":true,"shards":[{"file":"%s","sha256":"%s"}],"stages":[{"first":0,"end":40,"device":{"backend":"hip","index":%s,"product":"%s","pci":"%s","path":"direct","budget_mib":%s},"expert_slots":%s%s}]},%s,"cap":%s,"return_completion":true}\n' \
-        "$file" "$pin" "$device" "$product" "$pci" "$budget" "$slots" "$(keep "$store")" "$2" "$3" > "$work/plan.json"
+    printf '{"plan":{"family":"nano","capacity":4096,"tile":64,"tokens":[],"logits":true,"shards":[{"file":"%s","sha256":"%s"}],"stages":[{"first":0,"end":40,"device":{"backend":"hip","index":%s,"product":"%s","pci":"%s","path":"direct","budget_mib":%s},"expert_slots":%s%s%s}]},%s,"cap":%s,"return_completion":true}\n' \
+        "$file" "$pin" "$device" "$product" "$pci" "$budget" "$slots" "$(keep "$store")" "${4:+,\"pass_rows\":$4}" "$2" "$3" > "$work/plan.json"
     rm -f "$work/answer"
     say "== whole Nano, $1"
     attempt "$bin/moenet-gpu" generate "$work/plan.json" "$work/answer" || { show 40; fail "whole Nano, $1"; }
@@ -222,18 +233,23 @@ ask() {
     done
     state
 }
+tokens() { tr -d ' \n' < "$work/answer" | sed -n 's/.*"token_sha256":"\([0-9a-f]*\)".*/\1/p'; }
+same() { { [ -n "$1" ] && [ "$1" = "$(tokens)" ]; } || fail "$2"; }
 part_4() {
     # 44.6 GiB of experts and 8 GiB that stay free.
     room=$(awk '$1 == "MemAvailable:" { print int($2 / 1048576) }' /proc/meminfo)
     [ "$room" -ge 53 ] || fail "part 4 needs 53 GiB of available system memory, this PC has $room"
     model NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347
-    question='"prompt":"Here are the numbers from 1 to 40: 1, 2, 3, 4, 5, 6, 7, 8, 9,"'
-    ask 'numbers, first start' "$question" 64
-    a=$(tr -d ' \n' < "$work/answer" | sed -n 's/.*"token_sha256":"\([0-9a-f]*\)".*/\1/p')
-    ask 'numbers, second start' "$question" 64
-    b=$(tr -d ' \n' < "$work/answer" | sed -n 's/.*"token_sha256":"\([0-9a-f]*\)".*/\1/p')
-    { [ -n "$a" ] && [ "$a" = "$b" ]; } || fail 'two starts gave different tokens'
-    ask 'a prompt of 1,000 tokens, for the time only' "\"prompt_ids\":[$(awk 'BEGIN { for (i = 0; i < 1000; i++) printf "%s%d", i ? "," : "", 1000 + i }')]" 2
+    numbers='"prompt":"Here are the numbers from 1 to 40: 1, 2, 3, 4, 5, 6, 7, 8, 9,"'
+    text="\"prompt_ids\":[$(awk 'BEGIN { for (i = 0; i < 1000; i++) printf "%s%d", i ? "," : "", 1000 + i }')]"
+    ask 'numbers, first start' "$numbers" 64
+    a=$(tokens)
+    ask 'numbers, second start' "$numbers" 64
+    same "$a" 'two starts gave different tokens'
+    ask '1,000 tokens, batch by batch' "$text" 16
+    a=$(tokens)
+    ask '1,000 tokens, layer by layer' "$text" 16 2048
+    same "$a" 'layer by layer gave different tokens'
 }
 "part_$part"
 state
