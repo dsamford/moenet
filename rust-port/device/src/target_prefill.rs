@@ -12,6 +12,7 @@ pub(super) enum Local {
     Frame,
     Hip,
     Cuda,
+    Intel,
 }
 
 impl Local {
@@ -36,6 +37,7 @@ impl Local {
         match backend {
             "cuda" => Self::Cuda,
             "hip" => Self::Hip,
+            "intel" => Self::Intel,
             _ => Self::Frame,
         }
     }
@@ -43,7 +45,7 @@ impl Local {
     pub(super) fn ceiling(self, tokens: usize) -> usize {
         match self {
             Self::Cuda => exchange_bounds::cuda_prompt_cap(tokens),
-            Self::Hip => 256,
+            Self::Hip | Self::Intel => 256,
             Self::Frame => 16,
         }
     }
@@ -317,6 +319,7 @@ mod tests {
         ] {
             assert_eq!(Local::Cuda.ceiling(tokens), want);
             assert_eq!(Local::Hip.ceiling(tokens), 256);
+            assert_eq!(Local::Intel.ceiling(tokens), 256);
             assert_eq!(Local::Frame.ceiling(tokens), 16);
         }
         for (budget, want) in [(512, 512), (511, 256), (255, 128), (127, 64), (63, 16)] {
@@ -370,6 +373,10 @@ mod tests {
         );
         assert_eq!(
             policy(Family::Nano, true, stage("intel", "intel"), None),
+            Local::Intel
+        );
+        assert_eq!(
+            policy(Family::Nano, false, stage("intel", "intel"), None),
             Local::Frame
         );
         assert_eq!(

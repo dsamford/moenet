@@ -144,7 +144,7 @@ pub async fn check(folder: &Path, mut s: Subject<'_>, stop: watch::Receiver<bool
 }
 
 /// Everything that could change the card's results.
-fn identity(s: &Subject, card: &Value, system: &[String]) -> Result<String> {
+pub(crate) fn identity(s: &Subject, card: &Value, system: &[String]) -> Result<String> {
     let mut card = card.clone();
     // This one changes all the time.
     card.as_object_mut().ok_or("unexpected answer from the engine")?.remove("free");
@@ -159,21 +159,21 @@ fn identity(s: &Subject, card: &Value, system: &[String]) -> Result<String> {
 
 /// The versions of the system and its drivers.
 #[cfg(target_os = "macos")]
-fn system() -> Result<Vec<String>> {
+pub(crate) fn system() -> Result<Vec<String>> {
     // Metal's compiler and driver are parts of macOS. The chip's name is the
     // product. Without the number, an update would go unnoticed.
     Ok(vec![moenet_macos::build()?])
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn system() -> Result<Vec<String>> {
+pub(crate) fn system() -> Result<Vec<String>> {
     let files = ["/proc/version", "/proc/driver/nvidia/version", "/sys/module/amdgpu/srcversion", "/sys/module/xe/srcversion",
         "/sys/module/i915/srcversion", "/sys/module/nvidia/srcversion"];
     Ok(files.iter().map(|f| std::fs::read_to_string(f).unwrap_or_default()).collect())
 }
 
 #[cfg(windows)]
-fn system() -> Result<Vec<String>> {
+pub(crate) fn system() -> Result<Vec<String>> {
     let root = std::env::var_os("SystemRoot").unwrap_or_default();
     let script = "Get-CimInstance Win32_VideoController | Sort-Object PNPDeviceID | ForEach-Object { $_.PNPDeviceID + ' ' + $_.DriverVersion }; [Environment]::OSVersion.Version.ToString()";
     let out = std::process::Command::new(Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
@@ -207,7 +207,7 @@ fn attends(family: Family, block: usize) -> bool {
 
 /// The attention kernels that a session can ask this card for. None: an engine
 /// that can't be told.
-fn kinds(card: &Value, path: &str, owner: Option<Attention>) -> Vec<Option<&'static str>> {
+pub(crate) fn kinds(card: &Value, path: &str, owner: Option<Attention>) -> Vec<Option<&'static str>> {
     match offer::attention(std::slice::from_ref(card), path, owner) {
         Some(Attention::Precise) => vec![Some("exact"), Some("precise")],
         Some(Attention::Exact) => vec![Some("exact")],
@@ -215,7 +215,7 @@ fn kinds(card: &Value, path: &str, owner: Option<Attention>) -> Vec<Option<&'sta
     }
 }
 
-fn open(family: Family, files: &[offer::File]) -> moenet_reference::Result<Vec<Gguf>> {
+pub(crate) fn open(family: Family, files: &[offer::File]) -> moenet_reference::Result<Vec<Gguf>> {
     files.iter().map(|f| {
         if Rad::magic(&f.file)? { Gguf::from_rad(Rad::open(&f.file)?, family) } else { Gguf::open(&f.file) }
     }).collect()
@@ -223,7 +223,7 @@ fn open(family: Family, files: &[offer::File]) -> moenet_reference::Result<Vec<G
 
 /// Made-up activations, always the same: sums of 12 even numbers are nearly
 /// normally distributed.
-fn inputs(family: Family) -> Vec<f32> {
+pub(crate) fn inputs(family: Family, rows: usize) -> Vec<f32> {
     let mut noise = 0x6d6f_656e_6574u64;
     let mut next = || {
         noise ^= noise << 13;
@@ -231,7 +231,7 @@ fn inputs(family: Family) -> Vec<f32> {
         noise ^= noise << 17;
         (noise >> 40) as f32 / (1 << 24) as f32
     };
-    (0..ROWS * row(family)).map(|_| (0..12).map(|_| next()).sum::<f32>() - 6.).collect()
+    (0..rows * row(family)).map(|_| (0..12).map(|_| next()).sum::<f32>() - 6.).collect()
 }
 
 /// The reference. Smaller batches than the card's give the same numbers here.
@@ -288,7 +288,7 @@ async fn examine(dir: &Path, s: &Subject<'_>, kinds: &[Option<&str>], mut stop: 
         if blocks.is_empty() {
             return Err("the model's file has no block for it".into());
         }
-        let x = Arc::new(inputs(family));
+        let x = Arc::new(inputs(family, ROWS));
         let end = Ended(Arc::default());
         // On the CPU while the card works.
         // A single Flash expert block already needs several GiB. Serialize
@@ -351,7 +351,7 @@ impl Drop for Ended {
     }
 }
 
-fn bytes(x: &[f32]) -> Vec<u8> {
+pub(crate) fn bytes(x: &[f32]) -> Vec<u8> {
     x.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 

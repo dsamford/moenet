@@ -554,7 +554,13 @@ fn compare(a: &mut Engine, b: &mut Engine, l: &Layer, d: &Config, rows: u32) -> 
 
 impl Engine {
     // The kernel writes `a` = shared memory and reads `w` = this arena.
-    fn publish(&mut self, name: &str, groups: u32, shared: u32, p: &[u32]) -> Result<()> {
+    pub(crate) fn publish(
+        &mut self,
+        name: &str,
+        groups: u32,
+        shared: u32,
+        p: &[u32],
+    ) -> Result<()> {
         let mut args = [0; 32];
         args[..p.len()].copy_from_slice(p);
         if let Some(chain) = &mut self.chain {

@@ -1,6 +1,6 @@
 //! What a worker's owner allows, and how a coordinator's request becomes the
 //! engine's start file. Only the owner names programs, files and cards.
-use crate::{class::Format, crypto, mac, report, selftest::Subject, session_rules, state, wire::LIMITS, Result};
+use crate::{class::Format, crypto, mac, report, selftest::Subject, session_rules, speed, state, wire::LIMITS, Result};
 use moenet_reference::{prefill, Family};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -284,6 +284,9 @@ pub struct Allowed {
     /// 0: not at all.
     #[serde(default)]
     pub keep_s: Option<u64>,
+    /// For cards without the owner's `layer_ms`.
+    #[serde(skip)]
+    pub known: speed::Known,
 }
 
 impl Allowed {
@@ -332,9 +335,9 @@ impl Speed {
     }
 }
 
-/// What the worker tells its coordinator. No paths, no PCI address.
+/// What the worker tells its coordinator. No paths, no PCI address. Fields
+/// from a newer worker are dropped.
 #[derive(Clone, Serialize, Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
 pub struct Offer {
     #[serde(default = "family::nano", with = "family", skip_serializing_if = "family::is_nano")]
     pub family: Family,
@@ -356,12 +359,15 @@ pub struct Offer {
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
 pub struct Card {
     pub product: String,
     /// Free now, and allowed by the owner.
     pub budget_mib: u64,
     pub layer_ms: Option<Speed>,
+    /// The same with the exact attention kernels, if `layer_ms` is for others.
+    /// Older programs refuse an offer that has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_ms: Option<Speed>,
     /// How many further cards hold experts of its layers.
     #[serde(default, skip_serializing_if = "none")]
     pub helpers: usize,
@@ -426,7 +432,9 @@ impl Offer {
         }
         let n = self.family.routed().len();
         for c in &self.cards {
-            c.layer_ms.map(Speed::check).transpose()?;
+            for speed in [c.layer_ms, c.exact_ms].into_iter().flatten() {
+                speed.check()?;
+            }
             let printable = c.product.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
             if c.product.len() > 128 || !printable || c.budget_mib > 1 << 24 {
                 return Err("invalid offer".into());
@@ -482,7 +490,11 @@ fn layer(family: Family, block: usize) -> Option<usize> {
 
 impl Allowed {
     pub fn open(path: &Path) -> Result<Self> {
-        let a: Self = state::load(path)?;
+        state::load::<Self>(path)?.check()
+    }
+
+    pub fn check(self) -> Result<Self> {
+        let a = self;
         a.engine.check()?;
         pin(a.family, &a.model)?;
         for shard in &a.model {
@@ -625,7 +637,8 @@ impl Allowed {
         reach(&self.engine.file, self.family, &self.model, stage.clone(), contexts, rows, Place::Worker).await
     }
 
-    pub async fn offer(&self) -> Result<Offer> {
+    /// `newer`: the coordinator agreed on `wire::TUNNEL`.
+    pub async fn offer(&self, newer: bool) -> Result<Offer> {
         self.engine.verify().await?;
         let session = version(&self.engine.file, self.family).await?;
         let (paths, contexts) = (self.paths(), contexts(self.capacity));
@@ -635,10 +648,15 @@ impl Allowed {
             all.push(card);
             let reach = self.reach(&stage, &contexts).await?;
             let budget_mib = stage["device"]["budget_mib"].as_u64().unwrap_or_default();
-            cards.push(Card { product: d.product.clone(), budget_mib, layer_ms: d.layer_ms.or(self.layer_ms), helpers: d.helpers.len(), reach });
+            cards.push(Card { product: d.product.clone(), budget_mib, layer_ms: None, exact_ms: None, helpers: d.helpers.len(), reach });
         }
         let path = paths.iter().find(|p| *p != "direct").map_or("direct", String::as_str);
         let attention = attention(&all, path, self.attention()).unwrap_or_default();
+        for (card, d) in cards.iter_mut().zip(&self.device) {
+            let speed = |kind| self.known.speed(d, self.layer_ms, kind);
+            card.layer_ms = speed(attention);
+            card.exact_ms = speed(Attention::Exact).filter(|s| newer && card.layer_ms != Some(*s));
+        }
         Offer {
             engine_sha256: self.engine.sha256.clone(),
             session,

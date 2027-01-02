@@ -287,6 +287,15 @@ impl Gpu {
     pub fn free_bytes(&self) -> Option<u64> {
         call!(self, free_bytes())
     }
+    /// Bytes that this queue may still allocate, where the driver counts them.
+    pub fn unallocated(&self) -> Option<usize> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => None,
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.unallocated(),
+        }
+    }
     pub fn max_allocation(&self) -> usize {
         call!(self, max_allocation())
     }
@@ -365,6 +374,9 @@ fn valid_tile(label: &str, columns: u32, threads: u32) -> bool {
     native_tile(kind, columns, threads)
 }
 
+#[cfg(all(test, feature = "intel"))]
+#[path = "intel_index_tests.rs"]
+mod intel_index_tests;
 #[cfg(all(test, feature = "hip"))]
 #[path = "r9700_dense_tests.rs"]
 mod r9700_dense_tests;

@@ -59,6 +59,16 @@ The target still decides every token.
 
 On two Radeon AI PRO R9700s with `fold`, `halves`, both options and three guesses, this layout gave 123 tok/s over 31 chat prompts. Whole blocks per card gave 96 tok/s with the drafter's own matrix. That is one start each on a busy host.
 
+## Output matrices on two cards
+
+`MOENET_HEAD_SPLIT=1` gives each of the last two local cards half of the vocabulary, in this layout and with whole blocks per card. Off by default.
+
+Every score comes from its own matrix row, so scores and choices keep their bits. Each card sends its best token and score. A tie across the border goes to the lower ID, as on one card. With `min_p` each card sends its own short list of candidates, and the host reads a complete row only if a list that matters is too long. `top_k` moves all scores through the host. Grammars see the same rows as before.
+
+With `target_head` the MTP drafter's 2-bit matrix is split too. For each guess the cards exchange the hidden row and ten candidates through page-locked host memory, in order, without a CPU wait. Only the ten best by rough score count, as on one card. A drafter with its own output matrix keeps it whole.
+
+Both cards must use one backend. Remote stages and overlapped prefix checks are refused. No speed has been measured on cards yet.
+
 ## Seven-block test
 
 Nano blocks 3–9, calibrated Q8_0 trunk, MXFP4 experts, 4,096 recorded rows. Two Radeon AI PRO R9700s, ROCm 10.1.0, `MOENET_GFX1201=all,joined,beside` with all fusion. Two fresh processes per layout and batch size in alternating order, timed through the final wait of both cards. The host was busy, with a load average of 35–55.
