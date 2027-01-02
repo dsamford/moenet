@@ -45,7 +45,11 @@ impl Budget {
     }
     /// Whole experts of `size` bytes for the next layer.
     pub(super) fn share(&mut self, size: u64) -> usize {
-        let room = if self.open { crate::host_room::room() } else { 0 };
+        let room = if self.open {
+            crate::host_room::room()
+        } else {
+            0
+        };
         let n = share(self.left.min(room), self.layers, size);
         self.layers = self.layers.saturating_sub(1);
         n
