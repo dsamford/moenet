@@ -40,6 +40,8 @@ const RESERVE: usize = 2 << 30;
 pub struct Device {
     driver: Box<dyn Driver>,
     sizes: Vec<usize>,
+    /// Bytes of each page-locked block behind `store`.
+    blocks: Vec<usize>,
     // A partially initialized weight bank has no entry in sizes and
     // therefore cannot pass validation for a read or kernel launch.
     pending: Option<(usize, usize)>,
@@ -114,6 +116,36 @@ trait Driver: std::any::Any {
     }
     fn exchange_fence(&mut self, _other: &mut dyn Driver) -> Result<bool> {
         Ok(false)
+    }
+    /// Add one page-locked host block for finished weights to the block list.
+    /// The driver owns it and frees it only after all its work is complete.
+    /// False if the backend has no store or the system locks no more memory.
+    /// That is no device error.
+    fn store(&mut self, _bytes: usize) -> Result<bool> {
+        Ok(false)
+    }
+    /// Copy finished weights from the card to block bytes `at..`. Waits for
+    /// earlier work and until the copy is complete.
+    fn store_save(
+        &mut self,
+        _id: usize,
+        _region: Range<usize>,
+        _block: usize,
+        _at: usize,
+    ) -> Result<()> {
+        Err("no weight store on this device".into())
+    }
+    /// Queue a copy of block bytes `at..` to the card. It runs after every
+    /// earlier launch that uses the region and before every later one. May
+    /// return before the copy is complete.
+    fn store_load(
+        &mut self,
+        _id: usize,
+        _region: Range<usize>,
+        _block: usize,
+        _at: usize,
+    ) -> Result<()> {
+        Err("no weight store on this device".into())
     }
     /// Whether the next four calls work. They let transfers run beside launches.
     fn transfers_beside(&self) -> bool {
@@ -202,6 +234,7 @@ impl Device {
         Ok(Self {
             driver: Box::new(hip::Host::open_images(ordinal, images)?),
             sizes: Vec::new(),
+            blocks: Vec::new(),
             pending: None,
             failed: false,
         })
@@ -233,6 +266,7 @@ impl Device {
         Ok(Self {
             driver,
             sizes: vec![],
+            blocks: vec![],
             pending: None,
             failed: false,
         })
@@ -384,6 +418,44 @@ impl Device {
         self.sizes.push(bytes);
         Ok(Some(id))
     }
+    /// One page-locked host block that only the two calls below use, or None
+    /// if this backend has none or the system locks no more.
+    pub fn store(&mut self, bytes: usize) -> Result<Option<u32>> {
+        if self.pending.is_some() {
+            return Err("incomplete device weight bank".into());
+        }
+        if bytes == 0 || bytes > isize::MAX as usize {
+            return Err("invalid allocation size".into());
+        }
+        let id = u32::try_from(self.blocks.len()).map_err(|_| "too many host blocks")?;
+        if !self.execute(|d| d.store(bytes))? {
+            return Ok(None);
+        }
+        self.blocks.push(bytes);
+        Ok(Some(id))
+    }
+    /// Keep finished weights of a buffer in a block. Waits for earlier work.
+    pub fn store_save(
+        &mut self,
+        (buf, offset): (u32, usize),
+        (block, at): (u32, usize),
+        len: usize,
+    ) -> Result<()> {
+        let from = region(&self.sizes, buf, offset, len)?;
+        let to = region(&self.blocks, block, at, len)?;
+        self.execute(|d| d.store_save(buf as usize, from, block as usize, to.start))
+    }
+    /// Copy kept weights to the card, in order with launches and writes.
+    pub fn store_load(
+        &mut self,
+        (buf, offset): (u32, usize),
+        (block, at): (u32, usize),
+        len: usize,
+    ) -> Result<()> {
+        let to = region(&self.sizes, buf, offset, len)?;
+        let from = region(&self.blocks, block, at, len)?;
+        self.execute(|d| d.store_load(buf as usize, to, block as usize, from.start))
+    }
     /// Let `other`, a second queue of the same physical device, read a
     /// finished weight buffer. Returns its id there. Neither side can write
     /// it from now on. The one that closes last frees it.
@@ -530,6 +602,7 @@ mod tests {
         Device {
             driver: Box::new(Recorder(call)),
             sizes: vec![],
+            blocks: vec![],
             pending: None,
             failed: false,
         }
@@ -581,6 +654,24 @@ mod tests {
         other.sizes.push(8);
         assert!(other.try_peer_copy(0, 0, &mut src, 0, 0, 8).is_err());
         other.finish().unwrap();
+    }
+    #[test]
+    fn a_device_without_a_store_declines_and_ranges_are_checked_first() {
+        let mut d = recorder(None);
+        d.sizes.push(8);
+        assert_eq!(d.store(16), Ok(None));
+        assert!(d.store(0).is_err());
+        assert!(d.store_load((0, 0), (0, 0), 8).is_err());
+        // Neither refusal is a device error.
+        d.finish().unwrap();
+        d.blocks.push(16);
+        for (buf, at, len) in [(0, 0, 9), (0, 9, 8), (1, 0, 8), (0, 0, 0)] {
+            assert!(d.store_save((buf, 0), (0, at), len).is_err());
+        }
+        d.finish().unwrap();
+        // In range, the driver without a store reports it.
+        assert!(d.store_load((0, 0), (0, 8), 8).is_err());
+        assert!(d.finish().is_err());
     }
     #[test]
     fn publish_only_after_complete_sequential_upload() {

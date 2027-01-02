@@ -480,6 +480,10 @@ pub(crate) fn family(plan: &Plan) -> Result<Family> {
     }
 }
 
+/// Prompt rows per tile with experts in system memory. Wide tiles use each
+/// expert more often after its upload.
+const PAGED_TILE: usize = 1024;
+
 /// MOENET_LOCAL_OVERLAP. 1: a card takes its next tile once its last one has
 /// left. 2: both wait on the card, so that it never stands still. The bits
 /// are the same.
@@ -671,6 +675,30 @@ impl Loaded {
             Some(d) => d.room(&p.stages)?,
             None => None,
         };
+        // Experts that do not fit move to system memory, unless the plan says
+        // where they go.
+        let sweeps = p.stages.len() == 1 && remote.is_empty() && !overlap()? && pipeline.is_none();
+        let tile = match automatic {
+            true if local == target_prefill::Local::Frame => 16,
+            true => PAGED_TILE,
+            false => p.tile,
+        };
+        let (mut paged, count) = (false, p.stages.len());
+        // The stages load one after the other, so each gets a fixed share.
+        let room = crate::host_room::unasked_room() / count.max(1) as u64;
+        for (i, stage) in p.stages.iter_mut().enumerate() {
+            // The usual places come first. Only Intel has others.
+            let parts = choices.first().into_iter().flatten().zip(&head_bytes);
+            let head: u64 = parts.filter(|(p, _)| **p == (i, 0)).map(|(_, b)| b).sum();
+            let rows = (if automatic { 16 } else { tile }, tile);
+            paged |= stage.page_if_needed(p.capacity, rows, sweeps, room, |s, tile| {
+                Ok(footprint(s, family, &files, limits(tile))?[0] + head)
+            })?;
+        }
+        let automatic = automatic && !paged;
+        if paged {
+            p.tile = tile;
+        }
         if automatic {
             if local == target_prefill::Local::Cuda {
                 for stage in &mut p.stages {
@@ -1451,7 +1479,8 @@ impl Loaded {
             }
             let before = tokens.len();
             tokens.extend_from_slice(&target);
-            if before / 128 != tokens.len() / 128 {
+            let crossed = |n: usize| before / n != tokens.len() / n;
+            if crossed(128) || before < 32 && crossed(32) {
                 eprintln!(
                     "generation_progress,{pos},{},{},{}",
                     tokens.len(),

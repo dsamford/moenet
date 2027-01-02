@@ -5,6 +5,7 @@ use libloading::Library;
 mod awake;
 #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
 mod peer;
+mod store;
 use std::{collections::BTreeMap, ops::Range};
 use std::{
     ffi::{c_char, c_void, CStr, CString},
@@ -427,6 +428,7 @@ pub(super) struct Host {
     xmx: bool,
     kernels: BTreeMap<String, Entry>,
     allocations: Vec<Object>,
+    store: store::Store,
     limit: usize,
     remaining: usize,
     queued: usize,
@@ -438,9 +440,8 @@ impl Drop for Host {
         // Stop the independent timer before draining the decoder queue.
         self.awake = awake::Policy::Off;
         // SAFETY: drain every submitted command before releasing its storage.
-        unsafe {
-            (self.api.clFinish)(self.queue.0);
-        }
+        let drained = unsafe { (self.api.clFinish)(self.queue.0) } == 0;
+        self.store.close(self.ctx.0, drained);
     }
 }
 
@@ -517,6 +518,7 @@ impl Host {
                 architecture,
                 name: d.text(0x102b)?,
                 allocations: vec![],
+                store: store::Store::default(),
                 kernels: BTreeMap::new(),
                 limit: d.u64(0x1010)? as usize,
                 remaining: (d.u64(0x101f)? as usize).saturating_sub(RESERVE),
@@ -734,44 +736,59 @@ impl Driver for Host {
         Ok(())
     }
     fn read(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()> {
-        let previous_batch = self.awake.pause_for_read();
-        // SAFETY: CL_TRUE read into a checked, exclusive host slice.
+        // SAFETY: the wrapper has checked that the region has dst's length.
+        unsafe { self.read_to(id, region, dst.as_mut_ptr()) }
+    }
+    fn store(&mut self, bytes: usize) -> Result<bool> {
+        self.awake.pause();
+        self.store.add(self.api, self.ctx.0, self.device, bytes)
+    }
+    fn store_save(
+        &mut self,
+        id: usize,
+        region: Range<usize>,
+        block: usize,
+        at: usize,
+    ) -> Result<()> {
+        // SAFETY: both ranges are checked. The blocking read comes after
+        // every earlier copy from this block in the in-order queue.
+        unsafe { self.read_to(id, region, self.store.at(block, at).cast()) }
+    }
+    fn store_load(
+        &mut self,
+        id: usize,
+        region: Range<usize>,
+        block: usize,
+        at: usize,
+    ) -> Result<()> {
+        self.admit()?;
+        // SAFETY: both ranges are checked. The in-order queue runs the copy
+        // between earlier and later launches. Blocks only change in
+        // `store_save`, which waits for it, and live until the queue drains.
         status(
             unsafe {
-                (self.api.clEnqueueReadBuffer)(
+                (self.api.clEnqueueWriteBuffer)(
                     self.queue.0,
                     self.allocations[id].0,
-                    1,
+                    0,
                     region.start,
-                    dst.len(),
-                    dst.as_mut_ptr().cast(),
+                    region.len(),
+                    self.store.at(block, at),
                     0,
                     null(),
                     null_mut(),
                 )
             },
-            "readback",
+            "load kept weights",
         )?;
-        if self.queued != 0 {
-            self.awake.idle();
-        } else if let Some(batch) = previous_batch {
-            // Further transfers must not renew the 900 ms window.
-            self.awake.resume(batch);
-        }
-        self.queued = 0;
+        self.queued += 1;
         Ok(())
     }
     fn enqueue(&mut self, call: Launch<'_>) -> Result<()> {
         if call.name == "matrix_project" && (!self.xmx || call.threads != XMX_TILE.2) {
             return Err("Intel XMX unavailable or incorrect workgroup size".into());
         }
-        if self.queued == QUEUE {
-            // Internal backpressure is not a completed batch.
-            self.drain()?;
-        }
-        if self.queued == 0 {
-            self.awake.begin(self.api, self.ctx.0, self.device);
-        }
+        self.admit()?;
         let entry = self.entry(call.name)?;
         let local = call.threads as usize;
         if local > entry.limit {
@@ -830,6 +847,47 @@ impl Driver for Host {
 }
 
 impl Host {
+    /// Make room for one more queued command.
+    fn admit(&mut self) -> Result<()> {
+        if self.queued == QUEUE {
+            // Internal backpressure is not a completed batch.
+            self.drain()?;
+        }
+        if self.queued == 0 {
+            self.awake.begin(self.api, self.ctx.0, self.device);
+        }
+        Ok(())
+    }
+    /// # Safety
+    /// `dst` has room for the whole region and nothing else uses it.
+    unsafe fn read_to(&mut self, id: usize, region: Range<usize>, dst: *mut u8) -> Result<()> {
+        let previous_batch = self.awake.pause_for_read();
+        // SAFETY: CL_TRUE read of a checked region into exclusive host memory.
+        status(
+            unsafe {
+                (self.api.clEnqueueReadBuffer)(
+                    self.queue.0,
+                    self.allocations[id].0,
+                    1,
+                    region.start,
+                    region.len(),
+                    dst.cast(),
+                    0,
+                    null(),
+                    null_mut(),
+                )
+            },
+            "readback",
+        )?;
+        if self.queued != 0 {
+            self.awake.idle();
+        } else if let Some(batch) = previous_batch {
+            // Further transfers must not renew the 900 ms window.
+            self.awake.resume(batch);
+        }
+        self.queued = 0;
+        Ok(())
+    }
     fn drain(&mut self) -> Result<()> {
         // SAFETY: the queue and referenced buffers remain live.
         status(unsafe { (self.api.clFinish)(self.queue.0) }, "finish")?;

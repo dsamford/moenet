@@ -29,15 +29,15 @@ fn flash_automatic_paging_keeps_full_residency_and_overrides() {
 fn heat_is_bounded_decays_and_rejects_bad_routes() -> Result<()> {
     let mut heat = [0; 512];
     for _ in 0..120 {
-        observe(&mut heat, &[34; 512])?;
+        observe(&mut heat, &[34; 512], Decay::Fast)?;
     }
     assert!((65_000..=65_280).contains(&heat[34]));
     assert_eq!(heat[33], 0);
     let before = heat;
-    assert!(observe(&mut heat, &[0, ABSENT]).is_err());
+    assert!(observe(&mut heat, &[0, ABSENT], Decay::Fast).is_err());
     assert_eq!(before, heat);
     for _ in 0..100 {
-        observe(&mut heat, &[33])?;
+        observe(&mut heat, &[33], Decay::Fast)?;
     }
     assert_eq!(heat[34], 0);
     assert_ne!(heat[33], 0);
@@ -124,7 +124,7 @@ fn hot_sweeps_and_decode_return_every_job_to_its_layer_and_slot() -> Result<()> 
                         &pool.tags[a..b]
                     };
                     let scores = &mut heat[owner];
-                    observe(scores, &ids)?;
+                    observe(scores, &ids, Decay::Fast)?;
                     let own = &mut owners[owner];
                     let [kept, rest] = partition(&ids, &own.tags, retained, Some(scores))?
                         .unwrap_or_else(|| {
