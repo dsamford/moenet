@@ -2,6 +2,7 @@
 //! target owns every emitted decision, including corrections and EOG.
 use super::*;
 use crate::private::Private;
+use crate::stage::generate::answer::Place;
 pub(crate) type Tap = (usize, usize, Vec<f32>);
 pub(crate) const BLOCKS: [usize; 4] = [3, 12, 22, 32];
 
@@ -34,6 +35,8 @@ pub(crate) struct Options {
 
 pub(crate) struct Coordinator {
     active: Active,
+    /// The cards of the target's output matrix.
+    places: Vec<Place>,
     width: usize,
     /// Prompt rows of one target tile.
     tile: usize,
@@ -88,6 +91,15 @@ impl Options {
         }
     }
 
+    /// Bytes on the second card if it ranks half of the guesses' tokens.
+    pub(crate) fn far_bytes(&self, width: usize) -> u64 {
+        if self.target_head {
+            rough_head::bytes(VOCAB as usize / 2, width)
+        } else {
+            0
+        }
+    }
+
     fn plan(&self, family: Family, files: &[Gguf], capacity: usize, tile: u32) -> Result<Plan> {
         let named = self.dflash2.is_some() || !self.checkpoint.as_os_str().is_empty();
         // The generator also checks the target placement. Validate the draft
@@ -106,6 +118,7 @@ impl Options {
             draft_head: self.draft_head.clone(),
             host_embeddings: self.host_embeddings,
             target_head: self.target_head,
+            split_head: self.target_head && generate::answer::head_split()?,
             expert_slots: self.expert_slots,
             dflash2: self.dflash2.clone().map(|checkpoint| dflash::Model {
                 checkpoint,
@@ -174,6 +187,18 @@ impl Options {
         }
     }
 
+    /// Bytes that the draft will take on this card.
+    pub(crate) fn budget_on(&self, card: &Card) -> Result<u64> {
+        if self.device.same(card) {
+            self.device.budget()
+        } else {
+            Ok(0)
+        }
+    }
+    pub(crate) fn borrows_head(&self) -> bool {
+        self.target_head
+    }
+
     /// `target` has the bytes of every stage on each of its cards.
     pub(crate) fn beside(&self, stages: &[Stage], target: &[Vec<u64>], room: u64) -> Result<()> {
         let used = stages.iter().zip(target);
@@ -204,7 +229,7 @@ impl Coordinator {
         family: Family,
         files: &mut [Gguf],
         stages: &mut [Segment],
-        head: &Matrix,
+        (heads, places): (&[Matrix], &[Place]),
         capacity: usize,
         tile: u32,
     ) -> Result<Self> {
@@ -220,10 +245,11 @@ impl Coordinator {
                 Some(file) => file,
                 None => mtp(family, &p, &p.checkpoint, files)?,
             };
-            let lent = match (p.target_head, stages.last_mut()) {
-                (false, _) => None,
-                (true, Some(s)) => Some((&mut s.ctx, head)),
-                (true, None) => return Err("target_head needs a local last stage".into()),
+            let lent = if p.target_head {
+                let cards = generate::answer::head_cards(stages, places)?;
+                cards.into_iter().zip(heads).collect()
+            } else {
+                vec![]
             };
             let session = Session::load_beside(family, &p, &mut file, lent, Engine::open)?;
             eprintln!(
@@ -235,6 +261,7 @@ impl Coordinator {
         };
         Ok(Self {
             active,
+            places: places.to_vec(),
             width: p.width(family),
             tile: tile as usize,
             depth: o.depth,
@@ -394,9 +421,13 @@ impl Coordinator {
             last
         };
         let depth = self.depth.min(remaining.saturating_sub(1) as u32);
+        let mut far = None;
+        if depth > 0 && matches!(&self.active, Active::Mtp(s) if s.far.is_some()) {
+            far = generate::answer::head_cards(stages, &self.places)?.pop();
+        }
         self.nanos += self
             .active
-            .feed(tokens, &states, self.width, pending, depth)?;
+            .feed(tokens, &states, self.width, pending, depth, far)?;
         let proposal = self.active.cursor().2.ok_or("missing proposal")?;
         if proposal.tokens.len() != depth as usize {
             return Err("incorrect proposal depth".into());
@@ -441,7 +472,8 @@ impl Coordinator {
 
 impl Active {
     /// Commit confirmed rows in strips of the current limit. Only the last
-    /// strip proposes. Returns the time in nanoseconds.
+    /// strip proposes. Returns the time in nanoseconds. `far` is the card
+    /// with the other half of a split output matrix.
     pub(super) fn feed(
         &mut self,
         tokens: &[u32],
@@ -449,6 +481,7 @@ impl Active {
         width: usize,
         pending: u32,
         depth: u32,
+        mut far: Option<&mut Engine>,
     ) -> Result<u64> {
         let strip = self.cursor().1 as usize;
         if states.len() != tokens.len() * width {
@@ -462,12 +495,16 @@ impl Active {
             .enumerate()
         {
             let last = i + 1 == count;
-            let result = self.round(&Round {
+            let round = Round {
                 tokens: t.to_vec(),
                 states: x.to_vec(),
                 pending: if last { pending } else { 0 },
                 depth: if last { depth } else { 0 },
-            })?;
+            };
+            let result = match self {
+                Self::Mtp(s) => s.round_with(&round, far.as_deref_mut())?,
+                Self::Dflash(s) => s.round(&round)?,
+            };
             nanos += result["timing_ns"].as_u64().ok_or("invalid draft timing")?;
         }
         Ok(nanos)

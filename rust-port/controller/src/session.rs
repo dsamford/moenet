@@ -11,6 +11,7 @@ use crate::{
     report::{self, Kernels, Own, Reason, Shared, Teller, Tested},
     rules::pause,
     selftest::{self, Subject},
+    speed,
     state, Final, Result,
 };
 use moenet_reference::{gguf::Gguf, weights::DType, Family};
@@ -39,7 +40,8 @@ struct Session {
     engine: File,
     /// The engine's own configuration for `serve`, without `remote`.
     serve: Value,
-    layer_ms: Speed,
+    /// The owner's number for every card without one. It isn't measured then.
+    layer_ms: Option<Speed>,
     /// Without it, each link uses what its two sides agreed on, see class.rs.
     /// "wan" makes all of them internet links, "lan" local ones.
     network: Option<String>,
@@ -60,6 +62,9 @@ struct Session {
     skip_selftest: bool,
     #[serde(skip)]
     tested: Option<Tested>,
+    /// Of each stage's card.
+    #[serde(skip)]
+    speeds: Vec<speed::Speeds>,
 }
 
 /// So many starts in a row without success end this program.
@@ -89,7 +94,7 @@ impl Session {
             // The engine and the workers' links have to agree on it.
             s.serve["draft"]["strategy"] = name.into();
         }
-        s.layer_ms.check()?;
+        s.layer_ms.map(Speed::check).transpose()?;
         offer::check_timeout(s.timeout_ms)?;
         for id in &s.required {
             crypto::parse_code(id)?;
@@ -108,6 +113,9 @@ impl Session {
             return Err("`serve.plan` needs one stage for each card of this computer".into());
         }
         if family == Family::Flash {
+            if s.layer_ms.is_none() {
+                return Err("write `layer_ms` in the session file. Cards are only measured for Nano, and the speed for Flash is another one".into());
+            }
             s.check_flash()?;
         }
         // The planner decides which blocks each one gets.
@@ -729,11 +737,11 @@ pub async fn run(folder: PathBuf, path: &Path, stop: watch::Receiver<bool>) -> R
         let expert_slots = serde_json::from_value(stage["expert_slots"].clone())?;
         Ok(Subject { engine: &s.engine, family: s.family()?, shards: &shards, expert_slots, device: device.clone(), attention: s.attention, skip: s.skip_selftest })
     };
+    let own = s.stages().iter().map(|stage| Ok((card((stage, &stage["device"]))?, stage["helpers"].as_array().is_some_and(|h| !h.is_empty())))).collect::<Result<_>>()?;
     let cards = s.stages().iter().flat_map(|stage| devices(stage).map(move |d| (stage, d))).map(card).collect::<Result<_>>()?;
-    s.tested = selftest::each(&folder, cards, &stop).await?;
-    if s.tested.is_none() {
-        return Ok(());
-    }
+    let Some(tested) = selftest::each(&folder, cards, &stop).await? else { return Ok(()) };
+    let Some(speeds) = speed::coordinator(&folder, own, s.layer_ms, &stop).await? else { return Ok(()) };
+    (s.tested, s.speeds) = (Some(tested), speeds);
     let mut last = None;
     let result = engines(&folder, &s, stop, &mut last).await;
     if let Some(session) = last {
@@ -1128,24 +1136,34 @@ fn select(
     s: &Session, all: Vec<Candidate>, ends: Vec<Vec<usize>>, best: Option<std::result::Result<(), &'static str>>, doubts: &Doubts
 ) -> Result<Chosen> {
     let capacity = s.capacity()?;
-    let local: Vec<Card> = ends.iter().map(|e| Card { ends: e.clone(), speed: s.layer_ms }).collect();
+    if s.speeds.len() != ends.len() {
+        return Err("a card without a speed".into());
+    }
     let (family, decode_rows, minimum) = (s.family()?, s.decode_rows()?, s.local_minimum()?);
-    let choose = |without: bool| {
+    let choose = |without: bool, kind: Attention| {
+        let local: Vec<_> = ends.iter().zip(&s.speeds).map(|(ends, s)| Card { ends: ends.clone(), speed: s.with(kind) }).collect();
         let remotes = all.iter().map(|c| {
             let required = s.required.contains(&c.id);
             let out = without && !required && doubts.about(&c.id);
             let ends = c.offer.ends(capacity).filter(|_| !out).unwrap_or_default();
             let card = |(i, card): (usize, &offer::Card)| {
                 let ends = ends.get(i).map(|e| e.to_vec()).unwrap_or_default();
-                Card { ends, speed: card.layer_ms.unwrap_or(s.layer_ms) }
+                let known = card.exact_ms.filter(|_| kind.is_exact()).or(card.layer_ms);
+                Card { ends, speed: known.or(s.layer_ms).unwrap_or_else(|| speed::slowest(&s.speeds, kind)) }
             };
             Remote { cards: c.offer.cards.iter().enumerate().map(card).collect(), link: c.link, way: c.way, required }
         });
         plan::choose(family, &local, &remotes.collect::<Vec<_>>(), s.rows(), s.frames(), decode_rows, minimum)
     };
-    let plan = choose(true).or_else(|_| choose(false))?;
+    let plan = |kind| choose(true, kind).or_else(|_| choose(false, kind));
+    let (fast, exact) = (plan(Attention::Precise)?, plan(Attention::Exact)?);
     // One that isn't connected at this moment is left out too.
-    Ok(Chosen { local_ends: ends, all, plan, best, doubted: doubts.all() })
+    let mut chosen = Chosen { all: all.clone(), plan: fast, best, doubted: doubts.all(), local_ends: ends.clone() };
+    // The chain decides which kernels all its machines can use, and they decide its speed.
+    if chosen.attention().0.is_exact() {
+        chosen.plan = exact;
+    }
+    Ok(chosen)
 }
 
 /// The engine ends its links in order. It is never killed: a card may be

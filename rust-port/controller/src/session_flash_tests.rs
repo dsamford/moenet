@@ -328,3 +328,12 @@ fn nano_helpers_do_not_change_its_plan() {
     let s = open(&dir, &v).unwrap();
     assert_eq!((s.local_minimum().unwrap(), s.decode_rows().unwrap(), s.rows()), (0, 4, 512));
 }
+
+#[test]
+fn flash_needs_the_owners_speed_because_only_nano_is_measured() {
+    let dir = Folder::new();
+    let mut v = fixture();
+    v.as_object_mut().unwrap().remove("layer_ms");
+    let why = open(&dir, &v).err().unwrap().to_string();
+    assert!(why.contains("layer_ms"), "{why}");
+}

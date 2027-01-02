@@ -76,11 +76,14 @@ fn device_rows_repeat_the_scale_and_keep_every_code() {
 }
 
 pub(super) fn engine(max_rows: usize) -> Result<Engine> {
-    let backend = std::env::var("MOENET_TEST_BACKEND").map_err(|_| "set MOENET_TEST_BACKEND")?;
     let index = std::env::var("MOENET_TEST_DEVICE")
         .unwrap_or_else(|_| "0".into())
         .parse()
         .map_err(|_| "invalid device")?;
+    engine_on(index, max_rows)
+}
+pub(super) fn engine_on(index: usize, max_rows: usize) -> Result<Engine> {
+    let backend = std::env::var("MOENET_TEST_BACKEND").map_err(|_| "set MOENET_TEST_BACKEND")?;
     let mut gpu = Gpu::open(&backend, index)?;
     let native = gpu.select_path("auto")?;
     let limits = Limits {

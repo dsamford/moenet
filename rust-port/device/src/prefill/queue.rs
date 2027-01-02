@@ -297,6 +297,7 @@ struct Total {
     busy: Duration,
     /// How often this many rows were one computation.
     batches: std::collections::BTreeMap<u32, u64>,
+    request: super::request::Request,
 }
 impl Drop for Total {
     fn drop(&mut self) {
@@ -387,6 +388,7 @@ pub(super) fn serve(
         let rows = reply.frames.iter().map(|f| f.rows).sum();
         total.rows += u64::from(rows);
         *total.batches.entry(rows).or_default() += 1;
+        total.request.batch(rows, start.elapsed());
         send.send(reply).map_err(|_| "worker output stopped")?;
         finished = Instant::now();
     }

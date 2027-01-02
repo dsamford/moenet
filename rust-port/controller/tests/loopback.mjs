@@ -752,6 +752,15 @@ const cases = {
     let r = await run.done;
     assert.equal(r.code, 0, r.log);
     await until(() => events().filter(e => e.end).length === 2, 'orderly end');
+    // Each worker learned its speed from that, for this way to use the card.
+    for (const [i, w] of running.slice(0, 2).entries()) {
+      assert.ok(w.log.includes('moenet_speed,Test card,unknown,a coordinator counts with its own number'));
+      assert.match(await w.line('moenet_speed,Test card,0.800'), /0\.600 ms per layer for a short batch,from finished requests(,\w+ attention)?$/);
+      const kept = () => existsSync(own(states[i], 'speeds')) ? readdirSync(own(states[i], 'speeds')).map(f => json(own(states[i], 'speeds', f))) : [];
+      await until(() => kept()[0]?.answer.sure, 'nothing kept');
+      const [{key, measured}] = kept(), {product, backend, family, placement, pci} = key;
+      assert.deepEqual([kept().length, measured, product, backend, family, placement, pci], [1, false, 'Test card', 'hip', 'nano', 'whole', cards.cards[i].pci]);
+    }
     // 24 batches of three answers. Two chats: tiles of 512 and 16 rows each, then three short answers.
     const frames = 24 + 2 * 33 + 3, rows = 192 + 2 * 528 + 3 * 4;
     for (const {end} of events().filter(e => e.end)) {
@@ -1045,6 +1054,32 @@ const cases = {
     await s.stop();
   },
 
+  async 'a list of cards and a ready offer'() {
+    const dir = folder('cards'), model = join(dir, 'model.gguf'), to = join(dir, 'offer.json'), GiB = 2 ** 30;
+    mkdirSync(dir);
+    writeFileSync(model, 'some model');
+    const card = (product, pci, free, backend = 'hip') => ({backend, product, pci, free: Math.floor(free * GiB)});
+    writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2,
+      cards: [card('Old', undefined, 20), undefined, card('Large', '0000:03:00.0', 30.1), card('Full', '0000:04:00.0', 3), card('Other', '0000:05:00.0', 16, 'cuda')]}));
+    const engine = ['--engine', process.execPath];
+    const list = await run('cards', ...engine);
+    assert.match(list, /^hip 2: Large, 0000:03:00\.0, 30822 MiB free, suggested budget 28672 MiB$/m);
+    assert.match(list, /^hip 0: Old, no address, .*not in the file: its driver tells no address/m);
+    assert.match(list, /^hip 3: Full, .*too little free memory$/m);
+    assert.ok(!existsSync(to));
+    const made = await run('cards', ...engine, '--model', model, '--write', to);
+    assert.match(made, /Every session uses all cards in it/);
+    const o = json(to);
+    assert.deepEqual(o.device.map(d => [d.backend, d.index, d.product, d.pci, d.budget_mib]), [['hip', 2, 'Large', '0000:03:00.0', 28672]]);
+    assert.deepEqual([o.engine.sha256, o.model.sha256], [sha(readFileSync(engine[1])), sha('some model')]);
+    assert.equal(statSync(to).mode & 0o777, 0o600);
+    // An old file stays, and half a command does nothing.
+    writeFileSync(to, 'mine');
+    await assert.rejects(run('cards', ...engine, '--model', model, '--write', to), /exists already and stays/);
+    assert.equal(readFileSync(to, 'utf8'), 'mine');
+    await assert.rejects(run('cards', ...engine, '--model', model), /belong together/);
+  },
+
   async 'several cards in each computer'() {
     const s = await serve(folder('server')), GiB = 2 ** 30;
     const model = join(root, 'model.gguf'), target = sha('the model'), pci = i => '0000:0' + i + ':00.0';
@@ -1155,6 +1190,70 @@ const cases = {
     v.kill('SIGTERM');
     assert.equal((await v.done).code, 0);
     await s.stop();
+  },
+
+  async 'a newer worker and an older coordinator'() {
+    const s = await serve(folder('server')), model = join(root, 'model.gguf'), target = sha('the model'), pci = '0000:01:00.0';
+    writeFileSync(model, 'not a model');
+    writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2, cards: [{backend: 'hip', product: 'Test card', pci, free: 2 ** 35, attention: ['exact', 'precise']}]}));
+    const file = folder('offer') + '.json', worker = folder('worker'), id = await enrol(s, worker);
+    writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
+      device: [{backend: 'hip', index: 0, product: 'Test card', pci, budget_mib: 24_000}], capacity: 32768, available_mib: 4096, skip_selftest: true}));
+    // It learns both kinds' times first.
+    const w = work(worker, {args: ['--offer', file]});
+    for (const [attention, ms] of [['exact', '0.800'], ['precise', '0.600']]) {
+      await ready(s, id);
+      const assignment = JSON.stringify({version: 1, family: 'nano', target_sha256: target, first: 32, end: 38, capacity: 32768, network: 'lan', readouts: false, path: 'auto', attention});
+      const l = await link(s, id, {sha: sha(assignment)}, {assignment});
+      let greeted = 0;
+      l.p.stdout.on('data', b => { greeted += b.length; });
+      await until(() => greeted >= 104 || l.p.exitCode !== null, 'no greeting');
+      l.p.stdin.end();
+      const r = await l.done;
+      assert.equal(r.code, 0, r.log + w.log.slice(-20).join('\n'));
+      await w.line(`moenet_speed,Test card,${ms} ms per layer and 16 prompt rows,`);
+    }
+    await until(() => existsSync(own(worker, 'speeds')) && readdirSync(own(worker, 'speeds')).filter(f => json(own(worker, 'speeds', f)).answer.sure).length === 2, 'both kinds kept');
+    await s.stop();
+    // A coordinator of the same enrolment that only asks for the offer.
+    const m = member(worker), identity_ = {key: readFileSync(own(s.state, 'authority/coordinator.key')), cert: readFileSync(own(s.state, 'authority/coordinator.crt'))};
+    const ask = async ALPNProtocols => {
+      let offered, protocol;
+      const fake = tlsServer({minVersion: 'TLSv1.3', ecdhCurve: 'X25519MLKEM768', ...identity_, ca: m.ca, requestCert: true, ALPNProtocols}, c => {
+        let data = Buffer.alloc(0), hello;
+        c.on('error', () => {});
+        c.on('data', b => {
+          data = Buffer.concat([data, b]);
+          while (data.length >= 4 && data.length >= 4 + data.readUInt32BE(0)) {
+            const text = data.subarray(4, 4 + data.readUInt32BE(0));
+            data = data.subarray(4 + text.length);
+            if (!text.length) continue; // a sign of life
+            if (!hello) {
+              hello = JSON.parse(text);
+              const exported = c.exportKeyingMaterial(32, 'EXPORTER-moenet-login/2', Buffer.concat([hex(s.pin), m.digest]));
+              c.write(frame({accepted: true, proof: mac(hex(m.secret), 'moenet-login/2 coordinator', exported)}));
+              if (hello.purpose === 'work') c.write(frame({op: 'offer'}));
+            } else if (hello.purpose === 'work') [offered, protocol] = [JSON.parse(text), c.alpnProtocol];
+          }
+        });
+        open.add(c);
+      });
+      const open = new Set();
+      fake.on('tlsClientError', () => {});
+      await new Promise(r => fake.listen(s.port, host, r));
+      await until(() => offered, 'no offer', 60_000).catch(e => { throw Error(e.message + '\n' + w.log.slice(-15).join('\n')); });
+      for (const c of open) c.destroy();
+      await new Promise(r => fake.close(r));
+      return [protocol, offered.offer.cards[0]];
+    };
+    let [protocol, card] = await ask(['moenet-tunnel/3']);
+    assert.equal(protocol, 'moenet-tunnel/3');
+    assert.deepEqual([card.layer_ms.prompt.toFixed(3), 'exact_ms' in card], ['0.600', false]);
+    [protocol, card] = await ask(['moenet-tunnel/4', 'moenet-tunnel/3']);
+    assert.equal(protocol, 'moenet-tunnel/4');
+    assert.deepEqual([card.layer_ms.prompt.toFixed(3), card.exact_ms.prompt.toFixed(3)], ['0.600', '0.800']);
+    w.kill('SIGTERM');
+    assert.equal((await w.done).code, 0);
   },
 
   async 'an engine outlives a lost link, but only for the same request'() {

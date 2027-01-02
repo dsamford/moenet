@@ -24,7 +24,7 @@ fn every_kind_of_attention_is_tested() {
 
 #[test]
 fn planted_errors_are_found() {
-    let x = inputs(Family::Nano);
+    let x = inputs(Family::Nano, ROWS);
     let width = row(Family::Nano);
     let rms = (x.iter().map(|v| f64::from(v * v)).sum::<f64>() / x.len() as f64).sqrt();
     assert!((0.99..1.01).contains(&rms), "{rms}");

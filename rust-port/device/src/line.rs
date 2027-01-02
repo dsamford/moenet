@@ -92,6 +92,8 @@ pub(super) struct Line {
     pub(super) stored: usize,
     /// When it was last used, for a waiting chat.
     pub(super) used: u64,
+    /// Where the last cancelled prompt ended, if a state was kept there.
+    stopped: Option<usize>,
 }
 impl Line {
     pub(super) fn new(limit: usize) -> Self {
@@ -103,6 +105,7 @@ impl Line {
             home: None,
             stored: 0,
             used: 0,
+            stopped: None,
         }
     }
     pub(super) fn empty(&self, key: Option<[u8; 32]>) -> Self {
@@ -184,6 +187,7 @@ impl Line {
         self.copies.cut(pos);
         self.stored = self.stored.min(pos);
         self.points.kept.retain(|k| k.pos <= pos);
+        self.stopped = self.stopped.filter(|&at| at <= pos);
     }
     pub(super) fn holds(&self, pos: usize) -> bool {
         self.points.kept.iter().any(|k| k.pos == pos)
@@ -193,6 +197,17 @@ impl Line {
             return Err("saved state is not at the end of the finished rows".into());
         }
         self.points.add(point.pos, point.bytes(), Arc::new(point));
+        Ok(())
+    }
+    /// The state at the end of a cancelled prompt. It replaces that of an
+    /// earlier cancel, so cancelling again and again keeps one.
+    pub(super) fn add_stopped(&mut self, point: Point) -> Result<()> {
+        if let Some(old) = self.stopped.take() {
+            self.points.kept.retain(|k| k.pos != old);
+        }
+        let pos = point.pos;
+        self.add(point)?;
+        self.stopped = self.holds(pos).then_some(pos);
         Ok(())
     }
 }
@@ -259,6 +274,47 @@ mod tests {
         let mut none = Points::new(0);
         none.add(16, 1, 16);
         assert!(all(&none).is_empty());
+    }
+
+    #[test]
+    fn cancelled_prompts_keep_one_state_together() {
+        let state = |pos| Point {
+            pos,
+            stages: vec![],
+            draft: None,
+        };
+        let all = |l: &Line| l.states().map(|p| p.pos).collect::<Vec<_>>();
+        let prompt: Vec<u32> = (0..100).collect();
+        let mut line = Line::new(1000);
+        line.rows = prompt[..16].to_vec().into();
+        line.add(state(16)).unwrap();
+        for pos in [32, 48, 64] {
+            line.rows = prompt[..pos].to_vec().into();
+            line.add_stopped(state(pos)).unwrap();
+            assert_eq!(all(&line), [16, pos]);
+        }
+        // The same prompt again goes on there. Another end continues from the
+        // last state in the common part, another beginning from none.
+        assert_eq!(line.find(&prompt).unwrap().pos, 64);
+        let mut other = prompt.clone();
+        other[40] = 999;
+        assert_eq!(line.find(&other).unwrap().pos, 16);
+        assert_eq!(line.reach(&other, None), 16);
+        other[0] = 999;
+        assert!(line.find(&other).is_none());
+        assert_eq!(line.reach(&other, None), 0);
+        // A state behind the new prompt's first different row is gone. The next
+        // cancel must not remove an ordinary state in its place.
+        line.cut(16);
+        line.rows = prompt[..24].to_vec().into();
+        line.add_stopped(state(24)).unwrap();
+        assert_eq!(all(&line), [16, 24]);
+        assert!(line.add_stopped(state(30)).is_err());
+        let mut off = Line::new(0);
+        off.points.most = 0;
+        off.rows = prompt[..16].to_vec().into();
+        off.add_stopped(state(16)).unwrap();
+        assert!(all(&off).is_empty());
     }
 
     #[test]
