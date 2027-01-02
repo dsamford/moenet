@@ -833,7 +833,9 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
         }
         // Asking the others for a new plan frees their cards. Without a
         // required worker there is none, so they keep their models meanwhile.
-        let missing = missing(folder, chosen).await;
+        let seen = settled(folder, chosen, &failing).await;
+        let chain = chosen.plan.ranges.iter().map(|r| &chosen.all[r.worker].id);
+        let missing: Vec<_> = chain.filter(|id| !seen.contains(*id)).cloned().collect();
         if missing.iter().any(|id| s.required.contains(id)) {
             let why = format!("away: {}", missing.join(" and "));
             if why != said {
@@ -842,7 +844,6 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             }
             continue;
         }
-        settled(folder, chosen, &failing).await;
         match prepare(folder, s, &chosen.all, doubts).await {
             // With fewer layers, a worker that refuses its part may take it.
             // One that fails again and again wouldn't get better. Another
@@ -887,33 +888,28 @@ async fn here(folder: &Path, chosen: &Chosen) -> Result<Vec<String>> {
     Ok(chain.filter(|id| here(id)).cloned().collect())
 }
 
-/// The workers of the chain that aren't connected. None if that isn't known.
-async fn missing(folder: &Path, chosen: &Chosen) -> Vec<String> {
-    let Ok(here) = here(folder, chosen).await else { return vec![] };
-    let chain = chosen.plan.ranges.iter().map(|r| &chosen.all[r.worker].id);
-    chain.filter(|id| !here.contains(id)).cloned().collect()
-}
-
 async fn all_here(folder: &Path, chosen: &Chosen) -> Result<bool> {
     Ok(here(folder, chosen).await?.len() == chosen.plan.ranges.len())
 }
 
 /// A lost link ends all links of a session, so for a moment healthy workers
 /// are away too. This waits until all that were seen meanwhile are here at
-/// the same time, for 10 s at most.
-async fn settled(folder: &Path, chosen: &Chosen, failing: &[&str]) {
+/// the same time, for 10 s at most. Returns everyone who was seen.
+async fn settled(folder: &Path, chosen: &Chosen, failing: &[&str]) -> HashSet<String> {
     let began = Instant::now();
     let others = chosen.plan.ranges.len().saturating_sub(failing.len());
-    let mut seen = HashSet::new();
+    let (mut seen, mut all) = (HashSet::new(), HashSet::new());
     while began.elapsed() < LOOK * 2 {
         let mut now: HashSet<String> = here(folder, chosen).await.unwrap_or_default().into_iter().collect();
+        all.extend(now.iter().cloned());
         now.retain(|id| !failing.contains(&id.as_str()));
         seen.extend(now.iter().cloned());
         if now.len() == others || began.elapsed() > LOOK && now == seen {
-            return;
+            return all;
         }
         sleep(Duration::from_millis(250)).await;
     }
+    all
 }
 
 async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts) -> Result<Chosen> {
