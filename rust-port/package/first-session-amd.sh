@@ -114,9 +114,10 @@ free=$(printf '%s\n' "$probe" | sed -n 's/.*"free":\([0-9]*\).*/\1/p')
 budget=$(((free >> 20) - 2100))
 [ "${BUDGET_MIB:-$budget}" -ge "$budget" ] || budget=$BUDGET_MIB
 # Whole Nano takes 89.25 MiB per slot of all layers. The rest is 6.4 GiB
-# for a prompt that goes through layer by layer, less otherwise.
+# for a prompt that goes through layer by layer, less otherwise. On a card of
+# 16 GB, 182 MiB beside that were too few for AMD's runtime: leave 1 GiB.
 if [ -z "$slots" ]; then
-    slots=$(((budget - 6600) / 90))
+    slots=$(((budget - 7450) / 90))
     [ "$slots" -le 250 ] || slots=250
     [ "$slots" -ge 16 ] || slots=16
 fi

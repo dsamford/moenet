@@ -69,6 +69,23 @@ const HEADROOM: u64 = 2 << 30;
 /// 8 MB per block, so about 300 MB for 20 blocks of an IQ8R file. Other
 /// drivers have not been measured.
 const HIP_RUNTIME: u64 = 384 << 20;
+/// What the HIP runtime takes at least for each block while a stage loads.
+const HIP_BLOCK: u64 = 5 << 20;
+/// Refuse before loading what could only fail after it. `rest` is what the
+/// stage still has to put on the card, with everything its owner loads later.
+fn admit_load(free: u64, rest: u64, blocks: usize) -> Result<()> {
+    let need = rest
+        .saturating_add(HIP_BLOCK * blocks as u64)
+        .saturating_add(HEADROOM);
+    if need > free {
+        let short = (need - free).div_ceil(1 << 20);
+        return Err(format!(
+            "the plan needs {short} MiB more free memory on the card, with {} MiB for the HIP runtime and 2048 MiB that stay free",
+            (HIP_BLOCK * blocks as u64) >> 20
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1289,6 +1306,14 @@ impl Segment {
             }
         }
         Engine::admit_helpers(&mut engines, &stage.helpers)?;
+        // The budget can't see what the runtime takes during loading.
+        let rest = bytes
+            .saturating_sub(4 * u64::from(plan.words))
+            .saturating_add(stage.later);
+        let free = engines[0].gpu.free_bytes();
+        if let (Some(free), "hip") = (free, stage.device.backend.as_str()) {
+            admit_load(free, rest, plan.layers.len())?;
+        }
         let ready = std::time::Instant::now();
         let twin = if half {
             let layers = &mut plan.layers;
@@ -1421,6 +1446,10 @@ impl Segment {
             (submitted - ready).as_nanos(),
             submitted.elapsed().as_nanos()
         );
+        if let (Some(free), Some(left)) = (free, engines[0].gpu.free_bytes()) {
+            let taken = free.saturating_sub(left);
+            eprintln!("stage_memory,planned,{},taken,{taken}", rest - stage.later);
+        }
         #[cfg(feature = "cuda")]
         for engine in &mut engines {
             if let Some(device) = engine.gpu.cuda_mut() {
@@ -2833,6 +2862,17 @@ fn transfer_boxes_never_cost_a_stage_its_place() -> Result<()> {
         assert!(bytes.saturating_add(later) <= budget || used.saturating_add(later) > budget);
     }
     Ok(())
+}
+
+/// A 16 GB card with 182 MiB beside the plan and the reserve: the stage
+/// loaded, then the vocabulary head had no room.
+#[test]
+fn a_plan_that_only_fails_after_loading_is_refused_before() {
+    let (free, mib) = (16_972_251_136u64, 1u64 << 20);
+    let plan = |spare: u64| admit_load(free, free - HEADROOM - spare * mib, 40);
+    assert!(plan(182).unwrap_err().contains("18 MiB more"));
+    assert!(plan(200).is_ok());
+    assert!(admit_load(free, u64::MAX, 40).is_err());
 }
 
 /// Figures from one R9700. The first plan passed a check without the
