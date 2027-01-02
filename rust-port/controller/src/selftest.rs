@@ -441,6 +441,15 @@ async fn run<'a>(
     Ok(Some((all, kernels)))
 }
 
+/// From one line of the engine's log: whether a limit on the experts in the
+/// card's memory was tested. Without replaced ones it shows nothing.
+fn residency(line: &str) -> Option<String> {
+    let all: Vec<_> = line.strip_prefix("expert_residency,")?.split(',').collect();
+    let value = |k: &str| all.chunks_exact(2).find(|p| p[0] == k)?[1].parse::<u64>().ok();
+    let (block, slots, loads) = (value("block")?, value("slots")?, value("misses")?);
+    Some(format!("block {block}, room for {slots}, {loads} loaded, {} replaced", loads.saturating_sub(slots)))
+}
+
 /// The engine's last line, and the kernels that it chose, once each in a row.
 async fn read(log: impl tokio::io::AsyncRead + Unpin) -> (String, Vec<Kernels>) {
     let mut kernels = vec![];
@@ -449,6 +458,9 @@ async fn read(log: impl tokio::io::AsyncRead + Unpin) -> (String, Vec<Kernels>) 
         let text = String::from_utf8_lossy(&line);
         if !text.trim().is_empty() {
             last = text.trim_end().into();
+            if let Some(experts) = residency(&last) {
+                eprintln!("moenet_selftest,experts,{experts}");
+            }
             if let Some(k) = Kernels::chosen(&last).filter(|k| kernels.last() != Some(k)) {
                 // More than a few changes say nothing new.
                 if kernels.len() < 4 { kernels.push(k); }

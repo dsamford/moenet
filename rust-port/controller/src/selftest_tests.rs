@@ -90,3 +90,11 @@ fn flash_selftest_uses_all_streams_and_the_flash_mixer_schedule() {
     let n = row(Family::Nano);
     assert!(judge(f,&x,&y[..n],&y[..n]).is_err());
 }
+
+#[test]
+fn replaced_experts_are_counted() {
+    let line = |misses| format!("expert_residency,block,3,slots,103,waves,9,hits,40,misses,{misses},upload_bytes,7");
+    assert_eq!(residency(&line(250)).unwrap(), "block 3, room for 103, 250 loaded, 147 replaced");
+    assert!(residency(&line(80)).unwrap().ends_with("80 loaded, 0 replaced"));
+    assert!(residency("native_policy,auto,gfx1201,matrix").is_none() && residency("expert_residency,block,3").is_none());
+}
