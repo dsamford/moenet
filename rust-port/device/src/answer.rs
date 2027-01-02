@@ -690,7 +690,9 @@ impl Loaded {
         // The stages load one after the other, so each gets a fixed share.
         let room = crate::host_room::unasked_room() / count.max(1) as u64;
         for (i, stage) in p.stages.iter_mut().enumerate() {
-            let head = if i + 1 == count { head_bytes } else { 0 };
+            // The usual places come first. Only Intel has others.
+            let parts = choices.first().into_iter().flatten().zip(&head_bytes);
+            let head: u64 = parts.filter(|(p, _)| **p == (i, 0)).map(|(_, b)| b).sum();
             let rows = (if automatic { 16 } else { tile }, tile);
             paged |= stage.page_if_needed(p.capacity, rows, sweeps, room, |s, tile| {
                 Ok(footprint(s, family, &files, limits(tile))?[0] + head)
