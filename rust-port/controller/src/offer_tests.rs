@@ -138,7 +138,7 @@ fn flash_admission_binds_all_three_local_files_and_the_format() {
 /// Only the last layers, in files of their own.
 #[test]
 fn single_layers_are_offered_and_opened_alone() {
-    let parent = "AB".repeat(32);
+    let parent = "ab".repeat(32);
     let with = |layers: &[usize]| {
         let mut w = flash();
         w.model = layers.iter().map(|l| File { file: format!("layer-{l}").into(), sha256: format!("{l:064}") }).collect();
@@ -153,12 +153,12 @@ fn single_layers_are_offered_and_opened_alone() {
     assert_eq!(w.base, 32);
     let names = |a: &Value| a["shards"].as_array().unwrap().iter().map(|f| f["file"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     let mut a = assignment(&all);
-    a["target_sha256"] = parent.to_lowercase().into();
+    a["target_sha256"] = parent.clone().into();
     let mut part = |first, end| { (a["first"], a["end"]) = (json!(block(w.family, first)), json!(block(w.family, end))); a.to_string() };
     for (first, end) in [(32, 36), (33, 34), (34, 36)] {
         let plan = plan(&w, &w.accept(&part(first, end)).unwrap(), 21000, true, 64);
         assert_eq!(names(&plan), (first..end).map(|l| format!("layer-{l}")).collect::<Vec<_>>());
-        assert_eq!((&plan["layer_files"], &plan["target_sha256"]), (&json!(true), &json!(parent.to_lowercase())));
+        assert_eq!((&plan["layer_files"], &plan["target_sha256"]), (&json!(true), &json!(parent)));
     }
     for (first, end) in [(31, 36), (0, 32), (0, 36)] {
         assert!(w.accept(&part(first, end)).is_err());

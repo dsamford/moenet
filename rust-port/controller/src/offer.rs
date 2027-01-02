@@ -564,7 +564,7 @@ impl Allowed {
             (true, None) => Err("`layer_files` in the offer needs `target_sha256` of the whole model".into()),
             (true, Some(sha)) => {
                 crypto::digest(sha)?;
-                Ok(sha.to_ascii_lowercase())
+                Ok(sha.clone())
             }
         }
     }
