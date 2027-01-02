@@ -22,10 +22,11 @@ struct Question {
     /// The coordinator's first card: routed layer 0 brings the blocks before it.
     #[serde(default)]
     front: bool,
-    /// The coordinator's last card: the blocks after the routed layers and the
-    /// output matrix stay on it. The other layers up to there are away.
+    /// The coordinator's last card keeps the blocks after the routed layers.
     #[serde(default)]
     tail: bool,
+    /// Older callers always put the output matrix on the last card.
+    head: Option<bool>,
     capacities: Vec<usize>,
     /// Most rows at once.
     rows: Vec<usize>,
@@ -49,6 +50,24 @@ fn ends(layers: usize, mut fits: impl FnMut(usize, usize) -> bool) -> Vec<usize>
             end
         })
         .collect()
+}
+
+/// Only a one-card Flash coordinator may keep zero routed blocks.
+/// Later starts skip the dense prefix and cannot establish that the
+/// coordinator can hold both borders and the output matrix.
+fn tail_fits(
+    family: Family,
+    front: bool,
+    ends: &[usize],
+    mut fits: impl FnMut(usize, usize) -> bool,
+) -> bool {
+    let empty = ends.iter().enumerate().all(|(l, e)| l == *e);
+    !crate::device_bounds::check_borders(
+        family == Family::Flash,
+        front,
+        ends.first().copied().unwrap_or(0),
+        empty,
+    ) || fits(0, 0)
 }
 
 /// The question comes through standard input.
@@ -88,21 +107,20 @@ pub(super) fn run() -> Result<()> {
                 let begin = if q.front && first == 0 { 0 } else { cut(first) };
                 let mut part = q.stage.clone();
                 part.first = begin;
-                let fits = if q.tail {
-                    part.end = family.blocks();
-                    part.keep_helpers(|b| b >= begin);
-                    let away = cut(end)..family.blocks() - 2;
-                    fits_without(&mut part, away, family, &files, limits).map(drop)
+                part.end = if q.tail { family.blocks() } else { cut(end) };
+                let stop = part.end;
+                part.keep_helpers(|b| (begin..stop).contains(&b));
+                let head = q.head.unwrap_or(q.tail);
+                let fits = if q.tail || head {
+                    let until = if q.tail { family.blocks() - 2 } else { stop };
+                    fits_without(&mut part, cut(end)..until, head, family, &files, limits).map(drop)
                 } else {
-                    part.end = cut(end);
-                    part.keep_helpers(|b| (begin..cut(end)).contains(&b));
                     stage::preflight(&part, family, &files, limits).map(drop)
                 };
                 fits.map_err(|e| why = e).is_ok()
             };
             let ends = ends(routed.len(), &mut fits);
-            // Without any layer, the blocks around them may still fit.
-            if q.tail && ends.iter().enumerate().all(|(l, e)| l == *e) && !fits(0, 0) {
+            if q.tail && !tail_fits(family, q.front, &ends, &mut fits) {
                 return Err(why);
             }
             // Not a question of memory, so the owner should read it.
@@ -124,4 +142,22 @@ fn longest_ranges() {
     let need = [3, 1, 1, 9, 2, 2];
     let fits = |a: usize, b: usize| need[a..b].iter().sum::<i32>() <= 5;
     assert_eq!(ends(6, fits), [3, 3, 3, 3, 6, 6]);
+}
+
+#[test]
+fn later_ranges_cannot_admit_a_borders_only_coordinator() {
+    // A 6-unit prefix, 3-unit suffix/head and one unit per routed block.
+    // Later starts fit even when the two dense ends alone exceed budget.
+    for budget in [8, 9, 10] {
+        let fits = |a: usize, b: usize| 6 * usize::from(a == 0) + 3 + (b - a) <= budget;
+        let ranges = ends(3, fits);
+        assert_eq!(ranges[1..], [3, 3]);
+        assert_eq!(ranges[0], usize::from(budget == 10));
+        assert_eq!(tail_fits(Family::Flash, true, &ranges, fits), budget >= 9);
+    }
+    let later = [0, 3, 3];
+    let unexpected = |_, _| -> bool { panic!("this card cannot take a border-only assignment") };
+    assert!(tail_fits(Family::Flash, false, &later, unexpected));
+    assert!(tail_fits(Family::Nano, true, &later, unexpected));
+    assert!(!tail_fits(Family::Nano, true, &[0, 1, 2], |_, _| false));
 }

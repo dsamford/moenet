@@ -123,6 +123,8 @@ For Nano and Flash, `serve` is the engine's own configuration, with one stage fo
 
 ### Flash sessions
 
+The last local card holds the output matrix by default. To put it on another local card, set `"head":[{"stage":0}]` inside `serve.plan`, replacing 0 with the zero-based stage index. Choose one stage without helpers. The last card still runs the dense suffix. When MTP uses `"target_head":true`, put its draft on the card that holds the output matrix. The controller charges the matrix once and reserves the draft budget on that card.
+
 Build each controller and engine from the same revision. On every machine, `moenet-gpu version` must report `"session":2` and `"flash_remote":1`. This is checked before the Flash self-test. Each site needs the same three MXFP4 GGUF shards in checkpoint order. The worker owner can use an offer like this, replacing file names, digests and device details with the local values.
 
 ```json

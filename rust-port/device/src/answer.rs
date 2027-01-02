@@ -263,8 +263,7 @@ fn price(
         let mut bytes = footprint(s, family, files, limits)?;
         for (card, (total, device)) in bytes.iter_mut().zip(s.cards()).enumerate() {
             if let Some(part) = places.iter().position(|p| *p == (i, card)) {
-                *total = total
-                    .checked_add(head[part])
+                *total = crate::device_bounds::price_head(*total, head[part])
                     .ok_or("target head budget overflow")?;
             } else if card > 0 {
                 continue;
@@ -287,16 +286,21 @@ fn head_bytes(files: &[Gguf], family: Family) -> Result<u64> {
     ))
 }
 
-/// Whether this one stage fits beside the output matrix, while the blocks
-/// `away` are on other machines. Returns the bytes on each of its cards.
+/// Price a coordinator stage with its optional head, omitting blocks
+/// assigned to other machines. Only its owner can hold a named head.
 pub(crate) fn fits_without(
     stage: &mut Stage,
     away: std::ops::Range<usize>,
+    head_here: bool,
     family: Family,
     files: &[Gguf],
     limits: Limits,
 ) -> Result<Vec<u64>> {
-    let head = head_bytes(files, family)?;
+    let head = if head_here {
+        head_bytes(files, family)?
+    } else {
+        0
+    };
     stage.later = head;
     stage.keep_helpers(|b| !away.contains(&b));
     stage.offloaded = Some(away).filter(|a| !a.is_empty()).into_iter().collect();
@@ -733,8 +737,12 @@ impl Loaded {
             |i, s, tile| {
                 // The usual places come first. Only Intel has others.
                 let parts = choices.first().into_iter().flatten().zip(&head_bytes);
-                let head: u64 = parts.filter(|(p, _)| **p == (i, 0)).map(|(_, b)| b).sum();
-                Ok(footprint(s, family, &files, limits(tile))?[0] + head)
+                let stage = footprint(s, family, &files, limits(tile))?[0];
+                let total = parts
+                    .filter(|(p, _)| **p == (i, 0))
+                    .try_fold(stage, |sum, (_, &bytes)| crate::device_bounds::price_head(sum, bytes))
+                    .ok_or("target head budget overflow")?;
+                Ok(total)
             },
         )?;
         if paged == Paged::Alone {
@@ -1757,12 +1765,18 @@ mod tests {
                 &[(real.stages.len() - 1, 0)],
             )?;
             let mut asked = plan().stages.remove(0);
-            let planner = fits_without(&mut asked, first..38, Family::Nano, &files, limits)?;
+            let planner = fits_without(&mut asked, first..38, true, Family::Nano, &files, limits)?;
             assert_eq!(
                 engine,
                 std::slice::from_ref(&planner),
                 "blocks {first} to 37 away"
             );
+            // Moving the head to an earlier stage leaves the tail's
+            // dense blocks and remote gaps exactly where they were.
+            let mut tail = plan().stages.remove(0);
+            let moved = fits_without(&mut tail, first..38, false, Family::Nano, &files, limits)?;
+            assert_eq!(&moved[1..], &planner[1..]);
+            assert_eq!(moved[0] + head_bytes(&files, Family::Nano)?, planner[0]);
             seen.push((planner.len(), planner.iter().sum::<u64>()));
         }
         // No block with a helper, one, two, three, four of them.

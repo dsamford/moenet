@@ -82,6 +82,32 @@ fn reject_incompatible_flash_draft_residency_before_loading() {
 }
 
 #[test]
+fn flash_target_head_follows_the_named_owner_before_reach() {
+    let dir = Folder::new();
+    let mut v = fixture();
+    let mut second = v["serve"]["plan"]["stages"][0].clone();
+    second["device"]["index"] = 1.into();
+    v["serve"]["plan"]["stages"].as_array_mut().unwrap().push(second);
+    v["serve"]["draft"]["target_head"] = true.into();
+    v["serve"]["plan"]["head"] = json!([{"stage":0}]);
+    assert_eq!(open(&dir, &v).unwrap().head_stage().unwrap(), 0);
+    v["serve"]["draft"]["device"]["index"] = 1.into();
+    assert!(open(&dir, &v).is_err());
+    for head in [json!([{"stage":1}]), json!([])] {
+        v["serve"]["plan"]["head"] = head;
+        assert_eq!(open(&dir, &v).unwrap().head_stage().unwrap(), 1);
+    }
+    v["serve"]["draft"] = Value::Null;
+    for bad in [json!([{"stage":2}]), json!([{"stage":0},{"stage":1}]), json!([{"stage":0,"extra":1}])] {
+        v["serve"]["plan"]["head"] = bad;
+        assert!(open(&dir, &v).is_err());
+    }
+    v["serve"]["plan"]["head"] = json!([{"stage":0}]);
+    v["serve"]["plan"]["stages"][0]["helpers"] = json!([{"blocks":{"12":[5]}}]);
+    assert!(open(&dir, &v).is_err());
+}
+
+#[test]
 fn target_quotes_leave_the_drafter_its_budget_on_the_same_card_only() {
     for (backend, expect) in [("cuda", 18432), ("hip", 18048)] {
         let mut card = json!({"backend":backend,"index":0,"budget_mib":20000});
