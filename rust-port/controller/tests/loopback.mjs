@@ -1649,7 +1649,7 @@ const cases = {
       n++;
     }
     assert.equal(starts(), before + 2, logs());
-    for (const w of workers) assert.ok(w.count('kept') >= 4 && w.count('kept') === w.count('held') && !w.count('released'), w.p.log.slice(-20).join('\n'));
+    for (const w of workers) assert.ok(w.count('kept') >= 4 && w.count('kept') === w.count('held') && !w.count('released'), logs());
 
     // Both are lost, and one stays away. Nobody asks the other one for a new
     // plan, which would free its card. It does that when its time is up.
@@ -1663,24 +1663,24 @@ const cases = {
     await ready(s, workers[0].id);
     const from = performance.now();
     await until(() => waits(), 'who is missing\n' + run.log.slice(old).join('\n'), 75_000);
-    assert.equal(workers[0].count('released'), 0, workers[0].p.log.slice(-10).join('\n'));
+    assert.equal(workers[0].count('released'), 0, logs());
     for (const w of workers) await until(() => w.count('released,the time is up') === 1, 'the card is free', 90_000);
-    assert.ok(performance.now() - from < 90_000);
+    assert.ok(performance.now() - from < 90_000, logs());
     assert.equal(waits(), 1, run.log.slice(old).join('\n'));
     workers[1].away = false;
     await ready(s, workers[1].id);
     rmSync(quiet);
     await answers(done() + 1);
-    assert.equal(starts(), before + 4);
+    assert.equal(starts(), before + 4, logs());
 
     // A stop in order frees both cards at once.
     run.kill('SIGTERM');
     await run.done;
     for (const w of workers) {
       await ready(s, w.id);
-      assert.equal(w.count('held'), w.count('kept') + 1);
+      assert.equal(w.count('held'), w.count('kept') + 1, logs());
       w.p.kill('SIGTERM');
-      assert.equal((await w.p.done).code, 0);
+      assert.equal((await w.p.done).code, 0, logs());
     }
     await s.stop();
     for (const w of workers) w.proxy.close();
