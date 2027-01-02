@@ -27,30 +27,92 @@ pub(super) fn limit<'de, D: serde::Deserializer<'de>>(
     }
 }
 
-pub(super) struct Budget {
+/// What all stages of this process take from the system's memory. Stages that
+/// load at the same time would otherwise count the same free memory twice.
+pub(super) struct Host(Mutex<Shares>);
+struct Shares {
+    /// Paged layers that have no share yet, in all stages.
+    layers: u64,
+    /// Given to layers, but not locked yet.
+    promised: u64,
+}
+
+impl Host {
+    pub(super) fn new(layers: usize) -> Self {
+        let layers = layers as u64;
+        Self(Mutex::new(Shares {
+            layers,
+            promised: 0,
+        }))
+    }
+    fn shares(&self) -> std::sync::MutexGuard<'_, Shares> {
+        // Only numbers, which are right after every step.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Experts of `size` bytes for one layer, of at most `most` bytes.
+    fn promise(&self, most: u64, size: u64, room: impl FnOnce() -> u64) -> (usize, u64) {
+        let mut s = self.shares();
+        let free = room().saturating_sub(s.promised);
+        let n = share(most.min(free / s.layers.max(1)), 1, size);
+        s.layers = s.layers.saturating_sub(1);
+        let bytes = n as u64 * size;
+        s.promised += bytes;
+        (n, bytes)
+    }
+    fn keep(&self, bytes: u64) {
+        let mut s = self.shares();
+        s.promised = s.promised.saturating_sub(bytes);
+    }
+}
+
+pub(super) struct Budget<'a> {
+    host: &'a Host,
+    /// Of this stage's promise, what is not locked yet.
+    promised: u64,
     left: u64,
     layers: u64,
     used: u64,
     open: bool,
+    /// Nanoseconds for page-locking, for reading experts and packing them on
+    /// the card, and for copying them back.
+    locking: u64,
+    pub(super) filling: u64,
+    pub(super) saving: u64,
 }
 
-impl Budget {
-    pub(super) fn new(mib: u64, layers: usize) -> Result<Self> {
+impl Drop for Budget<'_> {
+    fn drop(&mut self) {
+        self.host.keep(self.promised);
+    }
+}
+
+impl<'a> Budget<'a> {
+    pub(super) fn new(mib: u64, layers: usize, host: &'a Host) -> Result<Self> {
         Ok(Self {
+            host,
+            promised: 0,
             left: mib.checked_mul(1 << 20).ok_or("expert store overflow")?,
             layers: layers as u64,
             used: 0,
             open: true,
+            locking: 0,
+            filling: 0,
+            saving: 0,
         })
     }
     /// Whole experts of `size` bytes for the next layer.
     pub(super) fn share(&mut self, size: u64) -> usize {
-        let room = if self.open {
-            crate::host_room::room()
-        } else {
-            0
+        self.host.keep(std::mem::take(&mut self.promised));
+        let room = || {
+            if self.open {
+                crate::host_room::room()
+            } else {
+                0
+            }
         };
-        let n = share(self.left.min(room), self.layers, size);
+        let most = self.left / self.layers.max(1);
+        let (n, bytes) = self.host.promise(most, size, room);
+        self.promised = bytes;
         self.layers = self.layers.saturating_sub(1);
         n
     }
@@ -65,11 +127,15 @@ impl Budget {
         let mut n = (BLOCK / size).max(1).min(want as u64);
         while self.open && n > 0 {
             let bytes = n.checked_mul(size).ok_or("expert block overflow")?;
-            if let Some(id) =
-                gpu.store(usize::try_from(bytes).map_err(|_| "expert block overflow")?)?
-            {
+            let began = std::time::Instant::now();
+            let id = gpu.store(usize::try_from(bytes).map_err(|_| "expert block overflow")?)?;
+            self.locking += began.elapsed().as_nanos() as u64;
+            if let Some(id) = id {
                 self.left = self.left.saturating_sub(bytes);
                 self.used += bytes;
+                let locked = bytes.min(self.promised);
+                self.promised -= locked;
+                self.host.keep(locked);
                 return Ok(Some((id, n as usize)));
             }
             n /= 2;
@@ -80,10 +146,14 @@ impl Budget {
         }
         Ok(None)
     }
-    pub(super) fn report(&self, kept: usize, experts: usize) {
+    pub(super) fn report(&self, card: usize, kept: usize, experts: usize) {
         eprintln!(
             "expert_store,locked_bytes,{},experts,{kept},of,{experts},the rest comes from the file",
             self.used
+        );
+        eprintln!(
+            "expert_store_ns,card,{card},lock,{},fill,{},save,{}",
+            self.locking, self.filling, self.saving
         );
     }
 }
@@ -121,10 +191,32 @@ mod tests {
         assert_eq!(share(u64::MAX, 1, 1), 512);
         // Flash's pair of matrices, 33 routed layers, 100 GB.
         assert_eq!(share(100_000_000_000, 33, 11_698_176), 259);
-        let mut b = Budget::new(100, 2).unwrap();
+        let host = Host::new(2);
+        let mut b = Budget::new(100, 2, &host).unwrap();
         b.open = false;
         assert_eq!(b.share(1), 0);
-        assert!(Budget::new(u64::MAX, 1).is_err());
+        assert!(Budget::new(u64::MAX, 1, &host).is_err());
+    }
+
+    #[test]
+    fn stages_that_load_together_never_get_the_same_memory() {
+        // Two stages with two paged layers each, and 100 bytes in all.
+        let host = Host::new(4);
+        let (a, first) = host.promise(u64::MAX, 1, || 100);
+        let (b, second) = host.promise(u64::MAX, 1, || 100);
+        assert_eq!((a, b), (25, 25));
+        // The first locks its share. The system then has 25 less.
+        host.keep(first);
+        let (c, third) = host.promise(u64::MAX, 1, || 75);
+        assert_eq!(c, 25);
+        // The second gives its share back, for example after an error.
+        host.keep(second);
+        let (d, last) = host.promise(u64::MAX, 1, || 75);
+        assert_eq!(d, 50);
+        host.keep(third + last);
+        assert_eq!(host.shares().promised, 0);
+        // The plan's own limit counts as well.
+        assert_eq!(Host::new(1).promise(7, 2, || 100), (3, 6));
     }
 
     #[test]
@@ -146,7 +238,7 @@ mod tests {
         let read = |t: &str| serde_json::from_str::<S>(t).map(|s| s.n);
         assert_eq!(read("{}").unwrap(), None);
         assert_eq!(read(r#"{"n":64}"#).unwrap(), Some(64));
-        assert!(Budget::new(read(r#"{"n":"auto"}"#).unwrap().unwrap(), 1).is_ok());
+        assert!(Budget::new(read(r#"{"n":"auto"}"#).unwrap().unwrap(), 1, &Host::new(1)).is_ok());
         for bad in [r#"{"n":"all"}"#, r#"{"n":-1}"#, r#"{"n":1.5}"#] {
             assert!(read(bad).is_err());
         }

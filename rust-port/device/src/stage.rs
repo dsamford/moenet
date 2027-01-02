@@ -51,6 +51,8 @@ pub(crate) mod remote_wire;
 mod resident;
 #[path = "serve.rs"]
 pub(crate) mod serve;
+#[path = "side_by_side.rs"]
+mod side_by_side;
 #[path = "split.rs"]
 mod split;
 #[path = "timing.rs"]
@@ -62,6 +64,7 @@ mod upload_bounds;
 use split::Split;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 /// Free device bytes that no budget may claim.
 const HEADROOM: u64 = 2 << 30;
@@ -167,8 +170,11 @@ impl Card {
             return Err("multi-device plans require explicit physical bindings".into());
         }
         if let Some(free) = gpu.free_bytes() {
-            if self.budget()? > free.saturating_sub(HEADROOM) {
-                return Err("GPU budget leaves insufficient headroom".into());
+            let budget = self.budget()?;
+            if budget > free.saturating_sub(HEADROOM) {
+                return Err(format!(
+                    "GPU budget leaves insufficient headroom: {budget} bytes asked, {free} free, {HEADROOM} stay free"
+                ));
             }
         }
         Ok(())
@@ -1217,6 +1223,325 @@ impl Engine {
         })
     }
 }
+/// A stage whose cards are open and have their arena, but no weights yet.
+struct Opened<'a> {
+    stage: &'a Stage,
+    family: Family,
+    limits: Limits,
+    multi: bool,
+    borders: Borders,
+    plan: Layout,
+    bytes: u64,
+    half: bool,
+    engines: Vec<Engine>,
+    opening: std::time::Duration,
+}
+
+impl<'a> Opened<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        stage: &'a Stage,
+        f: Family,
+        files: &[Gguf],
+        limits: Limits,
+        multi: bool,
+        pci: &mut BTreeSet<Pci>,
+        borders: Borders,
+        probe: Option<Probe>,
+    ) -> Result<Self> {
+        let (plan, bytes) = plan_segment(stage, f, files, limits, &borders)?;
+        let bytes = bytes[0];
+        let open = std::time::Instant::now();
+        let mut engines = vec![Engine::open_probed(
+            &stage.device,
+            &plan,
+            multi,
+            pci,
+            probe,
+        )?];
+        let half = halves::requested(stage, f, &borders)?;
+        let scratch = layout(0..0, f, limits)?;
+        for h in &stage.helpers {
+            let plan = if half { &plan } else { &scratch };
+            engines.push(Engine::open(&h.device, plan, true, pci)?);
+        }
+        if engines.iter().any(|engine| !engine.matrix) {
+            if borders.active() {
+                return Err("border requires an admitted native matrix path".into());
+            }
+            if half {
+                return Err("half_width needs the matrix path on both cards".into());
+            }
+        }
+        Engine::admit_helpers(&mut engines, &stage.helpers)?;
+        Ok(Self {
+            stage,
+            family: f,
+            limits,
+            multi,
+            borders,
+            plan,
+            bytes,
+            half,
+            engines,
+            opening: open.elapsed(),
+        })
+    }
+
+    /// Layers whose experts wait in the system's memory.
+    fn paged(&self) -> usize {
+        if self.half || self.stage.expert_slots.is_none() {
+            return 0;
+        }
+        let paged = |l: &&Layer| l.block.ffn == Ffn::Routed && l.split.is_none();
+        self.plan.layers.iter().filter(paged).count()
+    }
+
+    /// Put the weights on the cards. `go_on` is asked between tensors.
+    fn load(
+        self,
+        files: &Mutex<&mut [Gguf]>,
+        host: &expert_store::Host,
+        go_on: &dyn Fn() -> Result<()>,
+    ) -> Result<Segment> {
+        let paged = self.paged();
+        let Self {
+            stage,
+            family: f,
+            limits,
+            multi,
+            borders,
+            mut plan,
+            bytes,
+            half,
+            mut engines,
+            opening,
+        } = self;
+        let d = f.config();
+        let files = || {
+            files
+                .lock()
+                .map_err(|_| "a stage failed while it read the files")
+        };
+        let ready = std::time::Instant::now();
+        let twin = if half {
+            let layers = &mut plan.layers;
+            Some(halves::Twin::load(
+                &mut engines,
+                layers,
+                f,
+                &mut files()?,
+                limits,
+            )?)
+        } else {
+            None
+        };
+        #[cfg(feature = "cuda")]
+        if let (Some(mib), Some(gpu)) = (stage.expert_store_mib, engines[0].gpu.cuda_mut()) {
+            #[cfg(windows)]
+            gpu.reserve_host(stage.pending_host);
+            gpu.store_limit(mib.checked_mul(1 << 20).ok_or("expert store overflow")?);
+        }
+        let mut store = match stage.expert_store_mib {
+            Some(mib) if stage.device.backend != "cuda" => {
+                Some((expert_store::Budget::new(mib, paged, host)?, 0))
+            }
+            _ => None,
+        };
+        let mut paged_count = 0;
+        #[cfg(feature = "cuda")]
+        let automatic_paging = f == Family::Flash
+            && !half
+            && stage.expert_slots.is_some()
+            && matches!(engines[0].gpu, Gpu::Cuda(_))
+            && stage.flash_defaults()?;
+        #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
+        let host_share = if !half
+            && f == Family::Flash
+            && stage.expert_slots.is_some()
+            && matches!(engines[0].gpu, Gpu::Cuda(_))
+        {
+            let layers = plan
+                .layers
+                .iter()
+                .filter(|l| l.block.ffn == Ffn::Routed && l.split.is_none())
+                .count();
+            if layers == 0 {
+                None
+            } else {
+                resident::window::stage_budget(
+                    layers,
+                    stage.expert_store_mib.unwrap_or(0),
+                    automatic_paging,
+                )?
+            }
+        } else {
+            None
+        };
+        for layer in plan.layers.iter_mut().filter(|_| !half) {
+            if layer.block.ffn == Ffn::Routed && layer.split.is_none() {
+                if let Some(slots) = stage.expert_slots {
+                    let mut r = resident::Resident::new(slots)?;
+                    #[cfg(feature = "cuda")]
+                    if f == Family::Flash && matches!(engines[0].gpu, Gpu::Cuda(_)) {
+                        r.flash_policy(paged_count == 0, automatic_paging)?;
+                        #[cfg(all(windows, target_pointer_width = "64"))]
+                        if let Some(limit) = host_share {
+                            r.window_limit(limit);
+                        }
+                    }
+                    r.pool_owner = Some(paged_count);
+                    paged_count += 1;
+                    layer.resident = Some(r);
+                }
+            }
+            let shapes = borders.shapes(&d, layer.block)?;
+            let mixer: &[&str] = match layer.block.mixer {
+                MixerKind::Recurrent => &RECURRENT_MIXER,
+                MixerKind::Attention => &ATTENTION_MIXER,
+            };
+            let (id, owner) = (layer.block.id, &mut engines[0]);
+            layer.joined = owner.join(id, mixer, &shapes, &mut files()?, limits)?;
+            let mut joined = layer.joined.as_ref().map_or(0, |j| j.1);
+            if joined > 0 && layer.block.mixer == MixerKind::Recurrent {
+                let rest = &mixer[joined..];
+                layer.joined_rest = owner.join_floats(id, rest, &shapes, &mut files()?, limits)?;
+                if layer.joined_rest.is_some() {
+                    joined = mixer.len();
+                }
+            }
+            for t in shapes {
+                lifetime::boundary()?;
+                go_on()?;
+                if mixer[..joined].contains(&t.name) {
+                    continue;
+                }
+                let name = format!("blk.{}.{}", layer.block.id, t.name);
+                let mut all = files()?;
+                let file = all
+                    .iter_mut()
+                    .find(|file| file.tensor_bytes(&name).is_ok())
+                    .ok_or("missing planned tensor")?;
+                if t.m == 512 {
+                    if let Some(pager) = &mut layer.resident {
+                        pager.add(&mut engines[0], file, &name, &t)?;
+                        continue;
+                    }
+                    if let Some(split) = &mut layer.split {
+                        if split.add_paged(&mut engines[0], file, &name, &t)? {
+                            continue;
+                        }
+                    }
+                }
+                let weight = file.load_tensor(&name, limits.max_bytes)?;
+                // Other stages read while this one fills its card.
+                drop(all);
+                if weight.shape() != (t.k, t.n, t.m) {
+                    return Err(format!("invalid shape for {name}"));
+                }
+                if !t.linear {
+                    let values = weight.floats()?;
+                    let owner = &mut engines[0];
+                    owner.gpu.write(
+                        owner.arena,
+                        4 * layer.vectors[t.name] as usize,
+                        raw(&values),
+                    )?;
+                    continue;
+                }
+                let (mut kind, mut data) = device_rows(&weight)?;
+                if t.name == "ffn_gate_inp.weight" && engines[0].selects(&t) {
+                    if let Some(narrow) = gate::narrow(kind, &data, t.k) {
+                        layer.gate = true;
+                        (kind, data) = (30, Cow::Owned(narrow));
+                    }
+                }
+                let data = &data[..];
+                if t.m == 512 {
+                    if let Some(split) = &mut layer.split {
+                        split.upload(&mut engines, &t, kind, data)?;
+                        continue;
+                    }
+                }
+                if let Some(p) = &mut layer.parallel {
+                    if let Some(local) = p.upload(&mut engines, &t, kind, data)? {
+                        layer.matrices.insert(t.name, local);
+                        continue;
+                    }
+                }
+                layer
+                    .matrices
+                    .insert(t.name, engines[0].upload(&t, kind, data, None)?);
+            }
+            if let (Some((budget, kept)), Some(pager)) = (&mut store, &mut layer.resident) {
+                let order = stage.expert_order.get(&layer.block.id);
+                *kept += pager.hold(&mut engines[0], budget, order, go_on)?;
+            }
+        }
+        if let Some((budget, kept)) = &store {
+            budget.report(stage.device.index, *kept, paged_count * 512);
+        }
+        if stage.pass_rows.is_some() || stage.expert_pool_slots.is_some() {
+            let mut paged = plan.layers.iter().filter_map(|l| l.resident.as_ref());
+            let first = paged.next().ok_or("pass_rows needs a paged layer")?;
+            let pool = first.pool(&mut engines[0], stage.expert_pool_slots, paged_count)?;
+            if !paged.all(|r| pool.serves(r)) {
+                return Err("pass_rows needs paged layers of one shape".into());
+            }
+            engines[0].pool = Some(pool);
+        }
+        let submitted = std::time::Instant::now();
+        for engine in &mut engines {
+            engine.gpu.finish()?;
+        }
+        eprintln!(
+            "stage_load_ns,{},{},{}",
+            opening.as_nanos(),
+            (submitted - ready).as_nanos(),
+            submitted.elapsed().as_nanos()
+        );
+        #[cfg(feature = "cuda")]
+        for engine in &mut engines {
+            if let Some(device) = engine.gpu.cuda_mut() {
+                device.report_uploads();
+            }
+        }
+        let ctx = engines.remove(0);
+        let rollback = limits.max_rollback as u32;
+        let sender = if borders.outgoing.is_some() {
+            Some(plan.layers.pop().ok_or("missing border route")?)
+        } else {
+            None
+        };
+        Ok(Segment {
+            remote: Vec::new(),
+            logical_first: stage.first,
+            borders,
+            sender,
+            ctx,
+            helpers: engines,
+            twin,
+            multi,
+            incoming: stage.transfer,
+            relay_bytes: 0,
+            spare: Vec::new(),
+            rollback,
+            layers: plan.layers,
+            family: f,
+            state: plan.state,
+            window: Window::seek(0, limits.capacity as u32, rollback),
+            max_rows: limits.max_rows,
+            bytes,
+            pass: stage.pass_rows.unwrap_or(0),
+            // Measured on HIP. CUDA keeps its own choice.
+            pool_tiles: match &*stage.device.backend {
+                "cuda" => 2,
+                _ => pool_tiles(stage.expert_slots.unwrap_or(1)),
+            },
+        })
+    }
+}
+
 pub struct Segment {
     logical_first: usize,
     pub(crate) remote: Vec<generate::remote::Session>,
@@ -1299,263 +1624,10 @@ impl Segment {
         multi: bool,
         pci: &mut BTreeSet<Pci>,
     ) -> Result<Self> {
-        Self::new_probed(
-            stage,
-            f,
-            files,
-            limits,
-            multi,
-            pci,
-            Borders::default(),
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_probed(
-        stage: &Stage,
-        f: Family,
-        files: &mut [Gguf],
-        limits: Limits,
-        multi: bool,
-        pci: &mut BTreeSet<Pci>,
-        borders: Borders,
-        probe: Option<Probe>,
-    ) -> Result<Self> {
-        let d = f.config();
-        let (mut plan, bytes) = plan_segment(stage, f, files, limits, &borders)?;
-        let bytes = bytes[0];
-        let open = std::time::Instant::now();
-        let mut engines = vec![Engine::open_probed(
-            &stage.device,
-            &plan,
-            multi,
-            pci,
-            probe,
-        )?];
-        let half = halves::requested(stage, f, &borders)?;
-        let scratch = layout(0..0, f, limits)?;
-        for h in &stage.helpers {
-            let plan = if half { &plan } else { &scratch };
-            engines.push(Engine::open(&h.device, plan, true, pci)?);
-        }
-        if engines.iter().any(|engine| !engine.matrix) {
-            if borders.active() {
-                return Err("border requires an admitted native matrix path".into());
-            }
-            if half {
-                return Err("half_width needs the matrix path on both cards".into());
-            }
-        }
-        Engine::admit_helpers(&mut engines, &stage.helpers)?;
-        let ready = std::time::Instant::now();
-        let twin = if half {
-            let layers = &mut plan.layers;
-            Some(halves::Twin::load(&mut engines, layers, f, files, limits)?)
-        } else {
-            None
-        };
-        #[cfg(feature = "cuda")]
-        if let (Some(mib), Some(gpu)) = (stage.expert_store_mib, engines[0].gpu.cuda_mut()) {
-            #[cfg(windows)]
-            gpu.reserve_host(stage.pending_host);
-            gpu.store_limit(mib.checked_mul(1 << 20).ok_or("expert store overflow")?);
-        }
-        let mut store = match stage.expert_store_mib {
-            Some(mib) if stage.device.backend != "cuda" => {
-                let paged = |l: &&Layer| l.block.ffn == Ffn::Routed && l.split.is_none();
-                let layers = plan.layers.iter().filter(paged).count();
-                Some((expert_store::Budget::new(mib, layers)?, 0))
-            }
-            _ => None,
-        };
-        let mut paged_count = 0;
-        #[cfg(feature = "cuda")]
-        let automatic_paging = f == Family::Flash
-            && !half
-            && stage.expert_slots.is_some()
-            && matches!(engines[0].gpu, Gpu::Cuda(_))
-            && stage.flash_defaults()?;
-        #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
-        let host_share = if !half
-            && f == Family::Flash
-            && stage.expert_slots.is_some()
-            && matches!(engines[0].gpu, Gpu::Cuda(_))
-        {
-            let layers = plan
-                .layers
-                .iter()
-                .filter(|l| l.block.ffn == Ffn::Routed && l.split.is_none())
-                .count();
-            if layers == 0 {
-                None
-            } else {
-                resident::window::stage_budget(
-                    layers,
-                    stage.expert_store_mib.unwrap_or(0),
-                    automatic_paging,
-                )?
-            }
-        } else {
-            None
-        };
-        for layer in plan.layers.iter_mut().filter(|_| !half) {
-            if layer.block.ffn == Ffn::Routed && layer.split.is_none() {
-                if let Some(slots) = stage.expert_slots {
-                    let mut r = resident::Resident::new(slots)?;
-                    #[cfg(feature = "cuda")]
-                    if f == Family::Flash && matches!(engines[0].gpu, Gpu::Cuda(_)) {
-                        r.flash_policy(paged_count == 0, automatic_paging)?;
-                        #[cfg(all(windows, target_pointer_width = "64"))]
-                        if let Some(limit) = host_share {
-                            r.window_limit(limit);
-                        }
-                    }
-                    r.pool_owner = Some(paged_count);
-                    paged_count += 1;
-                    layer.resident = Some(r);
-                }
-            }
-            let shapes = borders.shapes(&d, layer.block)?;
-            let mixer: &[&str] = match layer.block.mixer {
-                MixerKind::Recurrent => &RECURRENT_MIXER,
-                MixerKind::Attention => &ATTENTION_MIXER,
-            };
-            let (id, owner) = (layer.block.id, &mut engines[0]);
-            layer.joined = owner.join(id, mixer, &shapes, files, limits)?;
-            let mut joined = layer.joined.as_ref().map_or(0, |j| j.1);
-            if joined > 0 && layer.block.mixer == MixerKind::Recurrent {
-                let rest = &mixer[joined..];
-                layer.joined_rest = owner.join_floats(id, rest, &shapes, files, limits)?;
-                if layer.joined_rest.is_some() {
-                    joined = mixer.len();
-                }
-            }
-            for t in shapes {
-                lifetime::boundary()?;
-                if mixer[..joined].contains(&t.name) {
-                    continue;
-                }
-                let name = format!("blk.{}.{}", layer.block.id, t.name);
-                let file = files
-                    .iter_mut()
-                    .find(|file| file.tensor_bytes(&name).is_ok())
-                    .ok_or("missing planned tensor")?;
-                if t.m == 512 {
-                    if let Some(pager) = &mut layer.resident {
-                        pager.add(&mut engines[0], file, &name, &t)?;
-                        continue;
-                    }
-                    if let Some(split) = &mut layer.split {
-                        if split.add_paged(&mut engines[0], file, &name, &t)? {
-                            continue;
-                        }
-                    }
-                }
-                let weight = file.load_tensor(&name, limits.max_bytes)?;
-                if weight.shape() != (t.k, t.n, t.m) {
-                    return Err(format!("invalid shape for {name}"));
-                }
-                if !t.linear {
-                    let values = weight.floats()?;
-                    let owner = &mut engines[0];
-                    owner.gpu.write(
-                        owner.arena,
-                        4 * layer.vectors[t.name] as usize,
-                        raw(&values),
-                    )?;
-                    continue;
-                }
-                let (mut kind, mut data) = device_rows(&weight)?;
-                if t.name == "ffn_gate_inp.weight" && engines[0].selects(&t) {
-                    if let Some(narrow) = gate::narrow(kind, &data, t.k) {
-                        layer.gate = true;
-                        (kind, data) = (30, Cow::Owned(narrow));
-                    }
-                }
-                let data = &data[..];
-                if t.m == 512 {
-                    if let Some(split) = &mut layer.split {
-                        split.upload(&mut engines, &t, kind, data)?;
-                        continue;
-                    }
-                }
-                if let Some(p) = &mut layer.parallel {
-                    if let Some(local) = p.upload(&mut engines, &t, kind, data)? {
-                        layer.matrices.insert(t.name, local);
-                        continue;
-                    }
-                }
-                layer
-                    .matrices
-                    .insert(t.name, engines[0].upload(&t, kind, data, None)?);
-            }
-            if let (Some((budget, kept)), Some(pager)) = (&mut store, &mut layer.resident) {
-                let order = stage.expert_order.get(&layer.block.id);
-                *kept += pager.hold(&mut engines[0], budget, order)?;
-            }
-        }
-        if let Some((budget, kept)) = &store {
-            budget.report(*kept, paged_count * 512);
-        }
-        if stage.pass_rows.is_some() || stage.expert_pool_slots.is_some() {
-            let mut paged = plan.layers.iter().filter_map(|l| l.resident.as_ref());
-            let first = paged.next().ok_or("pass_rows needs a paged layer")?;
-            let pool = first.pool(&mut engines[0], stage.expert_pool_slots, paged_count)?;
-            if !paged.all(|r| pool.serves(r)) {
-                return Err("pass_rows needs paged layers of one shape".into());
-            }
-            engines[0].pool = Some(pool);
-        }
-        let submitted = std::time::Instant::now();
-        for engine in &mut engines {
-            engine.gpu.finish()?;
-        }
-        eprintln!(
-            "stage_load_ns,{},{},{}",
-            (ready - open).as_nanos(),
-            (submitted - ready).as_nanos(),
-            submitted.elapsed().as_nanos()
-        );
-        #[cfg(feature = "cuda")]
-        for engine in &mut engines {
-            if let Some(device) = engine.gpu.cuda_mut() {
-                device.report_uploads();
-            }
-        }
-        let ctx = engines.remove(0);
-        let rollback = limits.max_rollback as u32;
-        let sender = if borders.outgoing.is_some() {
-            Some(plan.layers.pop().ok_or("missing border route")?)
-        } else {
-            None
-        };
-        Ok(Self {
-            remote: Vec::new(),
-            logical_first: stage.first,
-            borders,
-            sender,
-            ctx,
-            helpers: engines,
-            twin,
-            multi,
-            incoming: stage.transfer,
-            relay_bytes: 0,
-            spare: Vec::new(),
-            rollback,
-            layers: plan.layers,
-            family: f,
-            state: plan.state,
-            window: Window::seek(0, limits.capacity as u32, rollback),
-            max_rows: limits.max_rows,
-            bytes,
-            pass: stage.pass_rows.unwrap_or(0),
-            // Measured on HIP. CUDA keeps its own choice.
-            pool_tiles: match &*stage.device.backend {
-                "cuda" => 2,
-                _ => pool_tiles(stage.expert_slots.unwrap_or(1)),
-            },
-        })
+        let first = Borders::default();
+        let opened = Opened::new(stage, f, files, limits, multi, pci, first, None)?;
+        let host = expert_store::Host::new(opened.paged());
+        opened.load(&Mutex::new(files), &host, &|| Ok(()))
     }
 
     #[cfg(feature = "qualification")]

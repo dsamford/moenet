@@ -856,18 +856,9 @@ impl Loaded {
         {
             return Err("invalid target head".into());
         }
-        let mut stages = vec![];
-        let mut used = BTreeSet::new();
-        for s in &p.stages {
-            stages.push(Segment::new(
-                s,
-                family,
-                &mut files,
-                limits,
-                p.stages.len() > 1 || !s.helpers.is_empty(),
-                &mut used,
-            )?);
-        }
+        let several = p.stages.len() > 1;
+        let first = Default::default();
+        let mut stages = Segment::open_all(&p.stages, family, &mut files, limits, several, first)?;
         if let Some(kind) = attention {
             for s in &stages {
                 if s.precise()? != (kind == Attention::Precise) {

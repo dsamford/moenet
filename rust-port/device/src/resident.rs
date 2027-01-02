@@ -481,7 +481,8 @@ impl Source {
         ids: &[usize],
         (block, base): (u32, usize),
         scratch: &mut Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
+        let mut saving = 0;
         self.held.resize(512, None);
         let slots = self.matrix.banks.last().ok_or("missing expert slots")?.end as usize;
         for (turn, ids) in ids.chunks(slots).enumerate() {
@@ -502,14 +503,16 @@ impl Source {
                 if a < b {
                     let at = base + (turn * slots + a) * self.size;
                     let len = (b - a) * self.size;
+                    let began = Instant::now();
                     engine.gpu.store_save((bank.buffer, 0), (block, at), len)?;
+                    saving += began.elapsed().as_nanos() as u64;
                 }
             }
             for (slot, &id) in ids.iter().enumerate() {
                 self.held[id] = Some((block, base + (turn * slots + slot) * self.size));
             }
         }
-        Ok(())
+        Ok(saving)
     }
 
     /// Pass the experts through the slots once and keep what the card made
@@ -982,12 +985,14 @@ impl Resident {
         engine: &mut Engine,
         budget: &mut expert_store::Budget,
         order: Option<&Vec<u16>>,
+        go_on: &dyn Fn() -> Result<()>,
     ) -> Result<usize> {
         let size = self.pair()?.iter().map(|s| s.size).sum::<usize>();
         let ids = expert_store::choose(order, budget.share(size as u64))?;
         let mut scratch = Vec::new();
         let mut done = 0;
         while done < ids.len() {
+            go_on()?;
             let Some((block, n)) = budget.block(&mut engine.gpu, ids.len() - done, size as u64)?
             else {
                 break;
@@ -996,13 +1001,15 @@ impl Resident {
             let mut base = 0;
             for name in [UP, DOWN] {
                 let source = self.sources.get_mut(name).ok_or("missing paged expert")?;
-                source.hold(engine, &ids[done..done + n], (block, base), &mut scratch)?;
+                let saved = source.hold(engine, &ids[done..done + n], (block, base), &mut scratch);
+                budget.saving += saved?;
                 base += n * source.size;
             }
             done += n;
         }
         for s in self.sources.values() {
-            s.came.take();
+            let came = s.came.take();
+            budget.filling += came.iter().map(|c| c[1]).sum::<u64>();
         }
         Ok(done)
     }

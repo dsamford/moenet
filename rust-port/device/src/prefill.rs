@@ -441,23 +441,15 @@ pub(super) fn serve(path: &Path, several: bool) -> Result<()> {
         .clone()
         .map(moenet_reference::border::Receiver::new);
     let outgoing = borders.outgoing.clone();
-    let mut used = BTreeSet::new();
-    let mut gpus = vec![Segment::new_probed(
-        stage,
+    let multi = split || !plan.more.is_empty();
+    let mut gpus = Segment::open_all(
+        std::iter::once(stage).chain(&plan.more),
         family,
         &mut files,
         settings.limits(width),
-        split || !plan.more.is_empty(),
-        &mut used,
-        borders,
-        live,
-    )?];
-    for s in &plan.more {
-        let limits = settings.limits(width);
-        gpus.push(Segment::new(
-            s, family, &mut files, limits, true, &mut used,
-        )?);
-    }
+        multi,
+        (borders, live),
+    )?;
     Segment::connect(&mut gpus)?;
     drop(files);
     // Neither the greeting nor anything else leaves before this.
