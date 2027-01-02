@@ -127,6 +127,15 @@ impl Gpu {
             Self::Other(g) => g.store(_bytes),
         }
     }
+    /// The same in the free memory of another card.
+    pub(crate) fn store_beside(&mut self, _other: &mut Self, _bytes: usize) -> Result<Option<u32>> {
+        match (self, _other) {
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            (Self::Other(a), Self::Other(b)) => a.store_beside(b, _bytes),
+            #[allow(unreachable_patterns)]
+            _ => Ok(None),
+        }
+    }
     pub(crate) fn store_save(
         &mut self,
         _from: (u32, usize),
@@ -151,6 +160,65 @@ impl Gpu {
             Self::Cuda(_) => Err("CUDA keeps its own store".into()),
             #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
             Self::Other(g) => g.store_load(_to, _from, _len),
+        }
+    }
+    /// Whether the next five calls work. See `accelerator::Device`.
+    pub(crate) fn loads_ahead(&self) -> bool {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => false,
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.loads_ahead(),
+        }
+    }
+    pub(crate) fn store_ahead(
+        &mut self,
+        _to: (u32, usize),
+        _from: (u32, usize),
+        _len: usize,
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("CUDA keeps its own store".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.store_ahead(_to, _from, _len),
+        }
+    }
+    pub(crate) fn ahead_turn(&mut self) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("CUDA keeps its own store".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.ahead_turn(),
+        }
+    }
+    pub(crate) fn ahead_join(&mut self) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Ok(()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.ahead_join(),
+        }
+    }
+    pub(crate) fn ahead_left(&mut self) -> Result<usize> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("CUDA keeps its own store".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.ahead_left(),
+        }
+    }
+    pub(crate) fn copy_within(
+        &mut self,
+        _from: (u32, usize),
+        _to: (u32, usize),
+        _len: usize,
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("CUDA keeps its own store".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.copy_within(_from, _to, _len),
         }
     }
     /// One host buffer that kernels use in place. None when this backend

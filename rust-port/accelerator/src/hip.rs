@@ -13,6 +13,7 @@ use fence::Queue;
 use libloading::Library;
 use std::rc::Rc;
 use std::{
+    cell::Cell,
     collections::{BTreeMap, VecDeque},
     ffi::{c_char, c_void, CStr, CString},
     ops::Range,
@@ -226,6 +227,12 @@ pub(super) struct Host {
     /// Recorded events not yet waited for, the newest is number `marked`.
     marks: VecDeque<Ptr>,
     marked: u64,
+    /// Ends of the loads on the side stream that are perhaps not complete.
+    ahead: VecDeque<Ptr>,
+    /// Loads before the last turn that no launch waits for yet.
+    turned: Option<Ptr>,
+    /// Loads that the launches' stream does not wait for yet.
+    apart: Cell<bool>,
     watch: Watch,
     threads: u32,
     groups: u32,
@@ -360,6 +367,9 @@ impl Host {
             side: null_mut(),
             marks: VecDeque::new(),
             marked: 0,
+            ahead: VecDeque::new(),
+            turned: None,
+            apart: Cell::new(false),
             watch,
             threads: 0,
             groups: 0,
@@ -432,6 +442,7 @@ impl Host {
         Ok(host)
     }
     fn drain(&self) -> Result<()> {
+        self.join_side()?;
         let api = &self.api;
         let mut current = None;
         self.queue.drain(
@@ -510,8 +521,14 @@ impl Host {
             if !self.module.is_null() {
                 self.api.check("unload", (self.api.unload)(self.module))?;
             }
-            // Copies on the side stream block the host, so it is idle.
-            for event in self.marks.drain(..) {
+            // The drain above covers loads on the side stream. Other copies
+            // there block the host. So it is idle.
+            for event in self
+                .marks
+                .drain(..)
+                .chain(self.ahead.drain(..))
+                .chain(self.turned.take())
+            {
                 self.api
                     .check("destroy mark", (self.api.destroy_event)(event))?;
             }
@@ -1009,6 +1026,99 @@ impl Driver for Host {
             (self.api.copy_async)(to, from, region.len(), 1, self.queue.stream)
         })
     }
+    fn loads_ahead(&self) -> bool {
+        true
+    }
+    fn store_ahead(
+        &mut self,
+        id: usize,
+        region: Range<usize>,
+        block: usize,
+        at: usize,
+    ) -> Result<()> {
+        let _guard = self.watch.arm();
+        let Block { at: from, beside } = &self.blocks[block];
+        if beside.is_some() || self.is_shared(id) {
+            return Err("only system memory loads ahead into own weights".into());
+        }
+        let from = from.wrapping_byte_add(at);
+        let to = self.allocations[id].wrapping_byte_add(region.start);
+        self.queue.ready()?;
+        self.select()?;
+        self.open_side()?;
+        self.apart.set(true);
+        // SAFETY: both ranges are checked and live until `release`, which
+        // waits for this stream too. The caller keeps launches off the
+        // region, and blocks only change after a drain.
+        self.api.check("load weights ahead", unsafe {
+            (self.api.copy_async)(to, from, region.len(), 1, self.side)
+        })?;
+        let event = self.record(self.side)?;
+        self.ahead.push_back(event);
+        Ok(())
+    }
+    fn ahead_turn(&mut self) -> Result<()> {
+        let _guard = self.watch.arm();
+        self.queue.ready()?;
+        self.select()?;
+        self.open_side()?;
+        let loads = self.record(self.side)?;
+        // A turn without a join before it covers the loads of both.
+        if let Some(event) = self.turned.replace(loads) {
+            self.forget(event)?;
+        }
+        let launches = self.record(self.queue.stream)?;
+        self.follow(self.side, launches)
+    }
+    fn ahead_join(&mut self) -> Result<()> {
+        let Some(loads) = self.turned.take() else {
+            return Ok(());
+        };
+        let _guard = self.watch.arm();
+        self.queue.ready()?;
+        self.select()?;
+        self.follow(self.queue.stream, loads)
+    }
+    fn ahead_left(&mut self) -> Result<usize> {
+        let _guard = self.watch.arm();
+        self.queue.ready()?;
+        self.select()?;
+        while let Some(&event) = self.ahead.front() {
+            // SAFETY: a live, recorded event. The query never waits.
+            let status = unsafe { (self.api.query_event)(event) };
+            if !fence::query_status(self.ordinal, status)
+                .inspect_err(|_| self.queue.quarantine())?
+            {
+                break;
+            }
+            self.ahead.pop_front();
+            self.forget(event)?;
+        }
+        Ok(self.ahead.len())
+    }
+    fn copy_within(
+        &mut self,
+        (from, source): (usize, Range<usize>),
+        (to, target): (usize, Range<usize>),
+    ) -> Result<()> {
+        let _guard = self.watch.arm();
+        if self.is_shared(to) {
+            return Err("lent weights cannot change".into());
+        }
+        self.queue.ready()?;
+        self.select()?;
+        // SAFETY: both ranges are checked and do not overlap. The stream
+        // orders the copy with this device's launches.
+        self.api.check("copy weights", unsafe {
+            (self.api.copy_async)(
+                self.allocations[to].wrapping_byte_add(target.start),
+                self.allocations[from].wrapping_byte_add(source.start),
+                source.len(),
+                3,
+                self.queue.stream,
+            )
+        })
+    }
     fn transfers_beside(&self) -> bool {
         true
     }
@@ -1099,6 +1209,7 @@ impl Driver for Host {
         }
         self.queue.ready()?;
         let _guard = self.watch.arm();
+        self.join_side()?;
         self.select()?;
         // SAFETY: a live stream of the selected device. The query never waits.
         let status = unsafe { (self.api.query)(self.queue.stream) };
@@ -1128,6 +1239,39 @@ impl Host {
         Ok(event)
     }
 
+    fn open_side(&mut self) -> Result<()> {
+        if self.side.is_null() {
+            // SAFETY: a new stream of the selected device.
+            self.api.check("open side stream", unsafe {
+                (self.api.create)(&mut self.side, 1)
+            })?;
+        }
+        Ok(())
+    }
+    fn forget(&self, event: Ptr) -> Result<()> {
+        // SAFETY: an event of this device that only the caller knew. HIP
+        // keeps one that is still in use after its handle is destroyed.
+        self.api
+            .check("destroy event", unsafe { (self.api.destroy_event)(event) })
+    }
+    /// Later work of `stream` waits for the event, which is used up.
+    fn follow(&self, stream: Ptr, event: Ptr) -> Result<()> {
+        // SAFETY: a live stream and a recorded event of this device.
+        let waits = self.api.check("wait between streams", unsafe {
+            (self.api.wait_event)(stream, event, 0)
+        });
+        waits.and(self.forget(event))
+    }
+    /// The launches' stream is complete only after all loads beside it.
+    fn join_side(&self) -> Result<()> {
+        if self.apart.get() {
+            self.select()?;
+            self.follow(self.queue.stream, self.record(self.side)?)?;
+            self.apart.set(false);
+        }
+        Ok(())
+    }
+
     /// A copy on a second stream that returns when it is complete.
     fn copy_beside(
         &mut self,
@@ -1139,11 +1283,8 @@ impl Host {
         // SAFETY: the caller checked the device region and holds the host
         // slice. Nobody else uses the side stream, and it has no work left
         // when the call returns.
+        self.open_side()?;
         unsafe {
-            if self.side.is_null() {
-                self.api
-                    .check("open side stream", (self.api.create)(&mut self.side, 1))?;
-            }
             self.api.check(
                 "copy beside launches",
                 (self.api.copy_on)(dst, src, bytes, direction, self.side),

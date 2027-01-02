@@ -270,10 +270,11 @@ struct Source {
     upload: Upload,
     /// Host block with the first experts in the card's layout, and how many.
     kept: Option<(u32, usize)>,
-    /// Block and offset of each expert in the store of the other backends.
-    held: Vec<Option<(u32, usize)>>,
-    /// Uploads and nanoseconds, from the store and from the file.
-    came: Cell<[[u64; 2]; 2]>,
+    /// Each expert in the store of the other backends.
+    held: Vec<Option<expert_store::Place>>,
+    /// Uploads and nanoseconds, from page-locked memory, from another card
+    /// and from the file.
+    came: Cell<[[u64; 2]; 3]>,
 }
 
 /// Wait around every upload, so that the reported times are those of the
@@ -298,11 +299,7 @@ impl Source {
         scratch: &mut Vec<u8>,
         _staged: Option<(usize, u32)>,
     ) -> Result<()> {
-        let bank = matrix
-            .banks
-            .iter()
-            .find(|b| b.first <= slot && slot < b.end)
-            .ok_or("missing physical expert slot")?;
+        let bank = matrix.bank(slot)?;
         let offset = (slot - bank.first) as usize * self.size;
         if timed() {
             engine.gpu.finish()?;
@@ -316,7 +313,7 @@ impl Source {
         let result = if let Some(from) = held {
             engine
                 .gpu
-                .store_load((bank.buffer, offset), from, self.size)
+                .store_load((bank.buffer, offset), (from.block, from.at), self.size)
         } else {
             self.fill_bank(bank, engine, id, offset, scratch, _staged)
         };
@@ -325,7 +322,11 @@ impl Source {
             engine.gpu.finish()?;
         }
         let mut came = self.came.get();
-        let c = &mut came[usize::from(!stored)];
+        let c = &mut came[match held {
+            Some(place) if place.beside => 1,
+            _ if stored => 0,
+            _ => 2,
+        }];
         *c = [c[0] + 1, c[1] + began.elapsed().as_nanos() as u64];
         self.came.set(came);
         Ok(())
@@ -386,7 +387,7 @@ impl Source {
         &mut self,
         engine: &mut Engine,
         ids: &[usize],
-        (block, base): (u32, usize),
+        place: expert_store::Place,
         scratch: &mut Vec<u8>,
     ) -> Result<()> {
         self.held.resize(512, None);
@@ -399,13 +400,18 @@ impl Source {
             for bank in &self.matrix.banks {
                 let (a, b) = (bank.first as usize, (bank.end as usize).min(ids.len()));
                 if a < b {
-                    let at = base + (turn * slots + a) * self.size;
+                    let at = place.at + (turn * slots + a) * self.size;
                     let len = (b - a) * self.size;
-                    engine.gpu.store_save((bank.buffer, 0), (block, at), len)?;
+                    engine
+                        .gpu
+                        .store_save((bank.buffer, 0), (place.block, at), len)?;
                 }
             }
             for (slot, &id) in ids.iter().enumerate() {
-                self.held[id] = Some((block, base + (turn * slots + slot) * self.size));
+                self.held[id] = Some(expert_store::Place {
+                    at: place.at + (turn * slots + slot) * self.size,
+                    ..place
+                });
             }
         }
         Ok(())
@@ -629,9 +635,20 @@ pub(super) struct Pool {
     layer: Option<usize>,
     spill: bool,
     owners: usize,
+    /// Experts to load beside the layer before this one, the next one last.
+    todo: Vec<u16>,
+    /// Slots filled that way, and over all layers those filled and used.
+    filled: usize,
+    ahead: [u64; 2],
 }
+/// Loads beside launches that may be under way. A wrong guess costs the
+/// next layer at most this much bandwidth.
+const AHEAD_BYTES: usize = 400 << 20;
 
 impl Pool {
+    pub(super) fn layer(&self) -> Option<usize> {
+        self.layer
+    }
     /// Whether the pool's slots have the shape of this layer's experts.
     pub(super) fn serves(&self, r: &Resident) -> bool {
         let same = |(a, b): (&Matrix, &Source)| {
@@ -657,7 +674,12 @@ impl Pool {
 
     /// Give the pool to a layer, or back. What it held belongs to another.
     pub(super) fn assign(&mut self, layer: Option<usize>) {
+        self.todo.clear();
         let cache = self.cache.get_mut();
+        let used = cache.last[..self.filled].iter().filter(|&&t| t > 0);
+        self.ahead[0] += self.filled as u64;
+        self.ahead[1] += used.count() as u64;
+        self.filled = 0;
         cache.window = None;
         cache.tags.fill(ABSENT);
         cache.last.fill(0);
@@ -675,6 +697,10 @@ impl Pool {
             uploads / 1000,
             launches / 1000
         );
+        if self.ahead[0] > 0 {
+            let [filled, used] = self.ahead;
+            eprintln!("expert_pool_ahead,loaded,{filled},used,{used}");
+        }
     }
 }
 
@@ -701,6 +727,11 @@ pub(super) struct Resident {
     cache: RefCell<Cache>,
     /// Experts found on the card, in the own slots or the shared pool.
     found: Cell<u64>,
+    /// Rows that used each expert. Older prompts count half as much each.
+    /// Empty unless the card loads ahead.
+    seen: RefCell<Vec<u32>>,
+    /// Experts by use as far as the plan knows, the most used first.
+    order: Vec<u16>,
 }
 
 impl Resident {
@@ -714,6 +745,8 @@ impl Resident {
             pool_owner: None,
             cache: RefCell::new(Cache::new(slots)?),
             found: Cell::new(0),
+            seen: RefCell::default(),
+            order: vec![],
         })
     }
 
@@ -781,10 +814,11 @@ impl Resident {
     ) -> Result<usize> {
         let size = self.pair()?.iter().map(|s| s.size).sum::<usize>();
         let ids = expert_store::choose(order, budget.share(size as u64))?;
+        self.order = order.cloned().unwrap_or_default();
         let mut scratch = Vec::new();
         let mut done = 0;
         while done < ids.len() {
-            let Some((block, n)) = budget.block(&mut engine.gpu, ids.len() - done, size as u64)?
+            let Some((place, n)) = budget.block(&mut engine.gpu, ids.len() - done, size as u64)?
             else {
                 break;
             };
@@ -792,7 +826,12 @@ impl Resident {
             let mut base = 0;
             for name in [UP, DOWN] {
                 let source = self.sources.get_mut(name).ok_or("missing paged expert")?;
-                source.hold(engine, &ids[done..done + n], (block, base), &mut scratch)?;
+                source.hold(
+                    engine,
+                    &ids[done..done + n],
+                    expert_store::Place { at: base, ..place },
+                    &mut scratch,
+                )?;
                 base += n * source.size;
             }
             done += n;
@@ -862,6 +901,9 @@ impl Resident {
             layer: None,
             spill: requested.is_some(),
             owners,
+            todo: vec![],
+            filled: 0,
+            ahead: [0; 2],
         })
     }
 
@@ -901,6 +943,14 @@ impl Resident {
         };
         let result = (|| {
             if p.layer.is_some() {
+                engine.gpu.ahead_join()?;
+                if engine.gpu.loads_ahead() {
+                    let mut seen = self.seen.borrow_mut();
+                    seen.resize(512, 0);
+                    for &id in ids {
+                        *seen.get_mut(id as usize).ok_or("invalid GPU route")? += 1;
+                    }
+                }
                 return self.run_in(
                     engine,
                     rows,
@@ -1044,6 +1094,107 @@ impl Resident {
         Ok(())
     }
 
+    /// Give the free pool to this layer while another one still runs, and
+    /// plan what to load into it: what earlier prompts used most, then the
+    /// order from the plan.
+    pub(super) fn plan_ahead(&self, pool: &mut Pool, block: usize) {
+        pool.assign(Some(block));
+        let seen = self.seen.borrow();
+        let mut rank = [512; 512];
+        for (at, &id) in self.order.iter().enumerate() {
+            rank[id as usize] = at;
+        }
+        pool.todo = (0..512).collect();
+        pool.todo.sort_unstable_by_key(|&id| {
+            let id = id as usize;
+            let used = seen.get(id).copied().unwrap_or(0);
+            (used, std::cmp::Reverse((rank[id], id)))
+        });
+    }
+
+    /// Top up the loads beside the running layer.
+    pub(super) fn load_ahead(&self, engine: &mut Engine, pool: &mut Pool) -> Result<()> {
+        if pool.todo.is_empty() {
+            return Ok(());
+        }
+        let pair = self.pair()?;
+        let bytes = pair.iter().map(|s| s.size).sum::<usize>();
+        let most = (AHEAD_BYTES / bytes).max(1);
+        let mut left = engine.gpu.ahead_left()?.div_ceil(2);
+        while left < most {
+            let Some(id) = pool.todo.pop() else { break };
+            let places = pair.map(|s| s.held.get(id as usize).copied().flatten());
+            let [Some(a), Some(b)] = places else { continue };
+            if a.beside || b.beside {
+                continue;
+            }
+            let slot = pool.filled;
+            for ((source, matrix), from) in pair.iter().zip(&pool.matrices).zip([a, b]) {
+                let to = matrix.slot(slot as u32, source.size)?;
+                let from = (from.block, from.at);
+                engine.gpu.store_ahead(to, from, source.size)?;
+            }
+            pool.cache.get_mut().tags[slot] = u32::from(id);
+            pool.filled += 1;
+            left += 1;
+        }
+        Ok(())
+    }
+
+    /// After a prompt, put the experts it used most into the layer's own
+    /// slots, so that decode finds them there.
+    pub(super) fn warm(&self, engine: &mut Engine, pool: &mut Pool) -> Result<()> {
+        let mut seen = self.seen.borrow_mut();
+        let mut cache = self.cache.borrow_mut();
+        let full = pool.cache.get_mut();
+        let mut from = [ABSENT; 512];
+        for (slot, (&id, &used)) in full.tags.iter().zip(&full.last).enumerate() {
+            if id != ABSENT && used > 0 {
+                from[id as usize] = slot as u32;
+            }
+        }
+        let mut want: Vec<_> = (0..seen.len()).filter(|&id| from[id] != ABSENT).collect();
+        want.sort_unstable_by_key(|&id| (std::cmp::Reverse(seen[id]), id));
+        want.truncate(cache.tags.len());
+        let mut rank = [None; 512];
+        for (at, &id) in want.iter().enumerate() {
+            rank[id] = Some(at);
+        }
+        let rank_of = |id: u32| rank.get(id as usize).copied().flatten();
+        // A slot with a wanted expert keeps it. The others take the rest.
+        let mut free: Vec<_> = (0..cache.tags.len())
+            .filter(|&s| rank_of(cache.tags[s]).is_none())
+            .collect();
+        let pair = self.pair()?;
+        for &id in &want {
+            if cache.tags.contains(&(id as u32)) {
+                continue;
+            }
+            let slot = free.pop().ok_or("no slot for a warm expert")?;
+            cache.tags[slot] = ABSENT;
+            for (source, matrix) in pair.iter().zip(&pool.matrices) {
+                engine.gpu.copy_within(
+                    matrix.slot(from[id], source.size)?,
+                    source.matrix.slot(slot as u32, source.size)?,
+                    source.size,
+                )?;
+            }
+            cache.tags[slot] = id as u32;
+        }
+        // The most used one is the last to go.
+        let before = cache.clock;
+        cache.clock = before
+            .checked_add(want.len() as u64)
+            .ok_or("expert cache clock overflow")?;
+        for slot in 0..cache.tags.len() {
+            if let Some(at) = rank_of(cache.tags[slot]) {
+                cache.last[slot] = before + (want.len() - at) as u64;
+            }
+        }
+        seen.iter_mut().for_each(|n| *n /= 2);
+        Ok(())
+    }
+
     pub(super) fn audit_draft(&self, block: usize) {
         let x = self.cache.borrow();
         let bytes: u64 = self.sources.values().map(|s| s.size as u64).sum();
@@ -1063,7 +1214,7 @@ impl Resident {
             x.misses.saturating_mul(bytes)
         );
         // A pair of matrices is one expert. The times cover both.
-        let [store, file] = [0, 1].map(|i| {
+        let [store, beside, file] = [0, 1, 2].map(|i| {
             let all = self.sources.values().map(|s| s.came.get()[i]);
             let pairs = self.sources.get(UP).map_or(0, |s| s.came.get()[i][0]);
             (pairs, all.map(|c| c[1]).sum::<u64>() / 1000)
@@ -1071,8 +1222,8 @@ impl Resident {
         let held = self.sources.get(UP).map_or(0, |s| {
             s.kept.map_or(0, |k| k.1) + s.held.iter().flatten().count()
         });
-        eprintln!("expert_source,block,{block},on_card,{},store,{},file,{},store_us,{},file_us,{},measured,{},in_store,{held}",
-            self.found.get(), store.0, file.0, store.1, file.1, if timed() { "copies" } else { "host" });
+        eprintln!("expert_source,block,{block},on_card,{},store,{},other_card,{},file,{},store_us,{},other_card_us,{},file_us,{},measured,{},in_store,{held}",
+            self.found.get(), store.0, beside.0, file.0, store.1, beside.1, file.1, if timed() { "copies" } else { "host" });
         let [routes, uploads, launches] = x.spent;
         let kept: Vec<_> = self
             .sources

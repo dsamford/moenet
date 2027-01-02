@@ -3,8 +3,6 @@
 //! alone. CUDA has its own store.
 use super::*;
 
-/// System memory that stays available beside the store.
-pub(super) const SPARE: u64 = 8 << 30;
 /// One host block. Small enough that a system that locks less than hoped
 /// still gives most of it, and never less than one expert.
 const BLOCK: u64 = 256 << 20;
@@ -29,11 +27,28 @@ pub(super) fn limit<'de, D: serde::Deserializer<'de>>(
     }
 }
 
+/// Where the store keeps one matrix of an expert.
+#[derive(Clone, Copy)]
+pub(super) struct Place {
+    pub(super) block: u32,
+    pub(super) at: usize,
+    /// In the memory of another card.
+    pub(super) beside: bool,
+}
+
+struct Neighbour {
+    gpu: Gpu,
+    left: u64,
+    used: u64,
+}
+
 pub(super) struct Budget {
     left: u64,
     layers: u64,
     used: u64,
     open: bool,
+    /// Used after system memory, in this order.
+    beside: Vec<Neighbour>,
 }
 
 impl Budget {
@@ -43,44 +58,83 @@ impl Budget {
             layers: layers as u64,
             used: 0,
             open: true,
+            beside: vec![],
         })
+    }
+    /// Another card whose free memory holds up to `bytes` of weights.
+    pub(super) fn add(&mut self, gpu: Gpu, bytes: u64) {
+        self.beside.push(Neighbour {
+            gpu,
+            left: bytes,
+            used: 0,
+        });
+    }
+    fn system(&self) -> u64 {
+        if self.open {
+            self.left.min(crate::host_room::room())
+        } else {
+            0
+        }
     }
     /// Whole experts of `size` bytes for the next layer.
     pub(super) fn share(&mut self, size: u64) -> usize {
-        let room = if self.open { room() } else { 0 };
-        let n = share(self.left.min(room), self.layers, size);
+        let cards = self.beside.iter().map(|n| n.left).sum::<u64>();
+        let n = share(self.system().saturating_add(cards), self.layers, size);
         self.layers = self.layers.saturating_sub(1);
         n
     }
     /// A block for at most `want` experts, and how many it has. None once
-    /// the system locks no more. The plan goes on with what it has.
+    /// neither the system nor another card has more. The plan goes on with
+    /// what it has.
     pub(super) fn block(
         &mut self,
         gpu: &mut Gpu,
         want: usize,
         size: u64,
-    ) -> Result<Option<(u32, usize)>> {
-        let mut n = (BLOCK / size).max(1).min(want as u64);
-        while self.open && n > 0 {
-            let bytes = n.checked_mul(size).ok_or("expert block overflow")?;
-            if let Some(id) =
-                gpu.store(usize::try_from(bytes).map_err(|_| "expert block overflow")?)?
-            {
-                self.left = self.left.saturating_sub(bytes);
-                self.used += bytes;
-                return Ok(Some((id, n as usize)));
+    ) -> Result<Option<(Place, usize)>> {
+        let most = (BLOCK / size).max(1).min(want as u64);
+        let mut n = most.min(self.system() / size);
+        let place = |block, beside| Place {
+            block,
+            at: 0,
+            beside,
+        };
+        while n > 0 {
+            if let Some(id) = gpu.store((n * size) as usize)? {
+                self.left -= n * size;
+                self.used += n * size;
+                return Ok(Some((place(id, false), n as usize)));
             }
             n /= 2;
+            if n == 0 {
+                self.open = false;
+                eprintln!("expert_store,refused,locked_bytes,{}", self.used);
+            }
         }
-        if self.open {
-            self.open = false;
-            eprintln!("expert_store,refused,locked_bytes,{}", self.used);
+        for other in &mut self.beside {
+            let mut n = most.min(other.left / size);
+            while n > 0 {
+                if let Some(id) = gpu.store_beside(&mut other.gpu, (n * size) as usize)? {
+                    other.left -= n * size;
+                    other.used += n * size;
+                    return Ok(Some((place(id, true), n as usize)));
+                }
+                n /= 2;
+                if n == 0 {
+                    other.left = 0;
+                    eprintln!(
+                        "expert_store,no more room or no direct way,card_bytes,{}",
+                        other.used
+                    );
+                }
+            }
         }
         Ok(None)
     }
     pub(super) fn report(&self, kept: usize, experts: usize) {
+        let cards: Vec<_> = self.beside.iter().map(|n| n.used).collect();
         eprintln!(
-            "expert_store,locked_bytes,{},experts,{kept},of,{experts},the rest comes from the file",
+            "expert_store,locked_bytes,{},card_bytes,{cards:?},experts,{kept},of,{experts},the rest comes from the file",
             self.used
         );
     }
@@ -106,43 +160,6 @@ pub(super) fn choose(order: Option<&Vec<u16>>, count: usize) -> Result<Vec<usize
     ids.extend((0..512).filter(|&i| !seen[i]));
     ids.truncate(count);
     Ok(ids)
-}
-
-#[cfg(target_os = "linux")]
-fn room() -> u64 {
-    let read = |p: &str| std::fs::read_to_string(p).ok();
-    let number = |p: &str| read(p)?.trim().parse::<u64>().ok();
-    let field = |text: &str, key: &str| -> Option<u64> {
-        let line = text
-            .lines()
-            .find(|l| l.split_whitespace().next() == Some(key))?;
-        line.split_whitespace().nth(1)?.parse().ok()
-    };
-    // No reading means no store, not an unlimited one.
-    let Some(free) = read("/proc/meminfo").and_then(|t| field(&t, "MemAvailable:")) else {
-        return 0;
-    };
-    let mut room = free.saturating_mul(1024);
-    // A container can have less than the machine. Its file cache is free.
-    let group = "/sys/fs/cgroup";
-    if let (Some(max), Some(now), Some(stat)) = (
-        number(&format!("{group}/memory.max")),
-        number(&format!("{group}/memory.current")),
-        read(&format!("{group}/memory.stat")),
-    ) {
-        let cache = ["active_file", "inactive_file"]
-            .iter()
-            .filter_map(|k| field(&stat, k))
-            .sum();
-        room = room.min(max.saturating_sub(now.saturating_sub(cache)));
-    }
-    room.saturating_sub(SPARE)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn room() -> u64 {
-    // Windows admission so far exists only in the CUDA store.
-    0
 }
 
 #[cfg(test)]
