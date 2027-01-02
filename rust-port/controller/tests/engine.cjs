@@ -85,6 +85,7 @@ async function prefill(file, keep) {
   if (a.mode) return require('./mock.cjs');
   const events = a.family === 'flash' ? 'flash-events' : 'events';
   appendFileSync(events, JSON.stringify({start: a}) + '\n');
+  await new Promise(r => setTimeout(r, json('cards.json').load_ms ?? 0));
   const {first, device} = a.stage, {end} = [a.stage, ...a.more].at(-1);
   const stages = [a.stage, ...a.more], helpers = stages.flatMap(s => s.helpers ?? []);
   assert.equal(a.host_cards, stages.length + helpers.length);

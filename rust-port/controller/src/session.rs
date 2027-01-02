@@ -682,8 +682,10 @@ fn write(folder: &Path, s: &Session, chosen: &Chosen, session: &str) -> Result<P
             "endpoint": {"transport": transport, "link": link, "timeout_ms": s.timeout_ms}});
         if a.family == Family::Flash {
             // The first reply waits for all three shard checks and the cold
-            // load. Keep the owner's shorter deadline for ongoing traffic.
-            peer["endpoint"]["startup_timeout_ms"] = 600_000.into();
+            // load, which takes long with slow disks or cards. A lost worker is
+            // still noticed by its missing signs of life. Keep the owner's
+            // shorter deadline for ongoing traffic.
+            peer["endpoint"]["startup_timeout_ms"] = 1_800_000.into();
         }
         if let Some(format) = a.link_format {
             peer["link_format"] = json!(format);

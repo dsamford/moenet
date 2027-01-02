@@ -31,7 +31,7 @@ pub(crate) struct Endpoint {
 impl Endpoint {
     pub(super) fn startup(&self) -> Result<Duration> {
         let ms = self.startup_timeout_ms.unwrap_or(self.timeout_ms);
-        if !(1..=600_000).contains(&ms) {
+        if !(1..=1_800_000).contains(&ms) {
             return Err("invalid remote startup timeout".into());
         }
         Ok(Duration::from_millis(ms))
@@ -276,10 +276,10 @@ fn cold_start_deadline_does_not_extend_frame_waits() -> Result<()> {
     }))
     .unwrap();
     assert_eq!(e.startup()?, Duration::from_secs(15));
-    e.startup_timeout_ms = Some(600_000);
-    assert_eq!(e.startup()?, Duration::from_secs(600));
+    e.startup_timeout_ms = Some(1_800_000);
+    assert_eq!(e.startup()?, Duration::from_secs(1800));
     assert_eq!(e.timeout_ms, 15_000);
-    for invalid in [0, 600_001, u64::MAX] {
+    for invalid in [0, 1_800_001, u64::MAX] {
         e.startup_timeout_ms = Some(invalid);
         assert!(e.startup().is_err());
     }

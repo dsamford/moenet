@@ -139,7 +139,7 @@ async fn flash_two_workers_receive_ordered_ranges_and_the_same_format_as_the_eng
             assert_eq!(peer["link_format"], expected);
             assert_eq!(peer["residual_only"], true);
             assert_eq!(peer["endpoint"]["timeout_ms"], s.timeout_ms);
-            assert_eq!(peer["endpoint"]["startup_timeout_ms"], 600_000);
+            assert_eq!(peer["endpoint"]["startup_timeout_ms"], 1_800_000);
             let pin = &peer["endpoint"]["link"];
             let file = Path::new(pin["file"].as_str().unwrap());
             assert_eq!(pin["sha256"], file_digest(file).unwrap());
@@ -279,7 +279,7 @@ async fn mixed_local_and_internet_workers_share_exact_attention_without_changing
             assert_eq!(a.link_format, flash.then_some(format));
             if flash {
                 assert_eq!(peer["link_format"], json!(format));
-                assert_eq!(peer["endpoint"]["startup_timeout_ms"], 600_000);
+                assert_eq!(peer["endpoint"]["startup_timeout_ms"], 1_800_000);
             } else {
                 assert!(peer.get("link_format").is_none());
                 assert!(peer["endpoint"].get("startup_timeout_ms").is_none());

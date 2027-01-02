@@ -689,7 +689,8 @@ const cases = {
     };
     const last = [layer(49), layer(45), layer(48), layer(46, 47)];
     const cards = [0, 1, 2, 3].map(i => ({backend: 'hip', product: 'Test card', pci: '0000:0' + i + ':00.0', free: 80 * GiB, attention: ['exact']}));
-    writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2, cards}));
+    // Loading takes longer than `timeout_ms` of the session.
+    writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2, cards, load_ms: 9000}));
     const device = (index, layers) => ({backend: 'hip', product: 'Test card', pci: cards[index].pci, index, budget_mib: 1024 + 1700 * layers});
     const engine = {file: process.execPath, sha256: exeSha};
     const offer = change => {
@@ -718,7 +719,7 @@ const cases = {
       const worker = work(states[0], offer({...some, model, device: device0}));
       for (const id of required) await ready(s, id);
       const f = folder('session') + '.json';
-      writeFileSync(f, JSON.stringify({engine, required, network: 'wan', skip_selftest: true, timeout_ms: 30_000, layer_ms: {prompt: 0.8, answer: 0.6},
+      writeFileSync(f, JSON.stringify({engine, required, network: 'wan', skip_selftest: true, timeout_ms: 4_000, layer_ms: {prompt: 0.8, answer: 0.6},
         serve: {listen: '127.0.0.1:1', plan: {family: 'flash', capacity: 32768, shards, tokens: [], logits: true, stages: [{first: 0, end: 52, device: device(3, 5)}]}}}));
       const session = start('session', '--state', s.state, '--plan', f);
       await session.line('answered,3', 60_000);
