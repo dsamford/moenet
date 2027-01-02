@@ -140,7 +140,7 @@ impl Card {
         if !exchange_bounds::shared_target_room(room, budget, used) {
             let left = room.saturating_sub(budget);
             return Err(format!(
-                "the target needs {used} bytes on the draft's card, {left} are left beside the draft budget"
+                "the target needs {used} bytes on the draft's card, {left} are left beside the draft budget. A smaller \"budget_mib\" in \"draft\", another card or leaving out \"draft\" makes room, \"depth\" and \"extend\" do not"
             ));
         }
         Ok(())
