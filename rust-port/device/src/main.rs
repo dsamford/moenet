@@ -4,6 +4,7 @@
 mod log_line;
 #[cfg(feature = "bounds")]
 mod bounds_check;
+mod copies_check;
 #[cfg(feature = "cuda")]
 mod cuda;
 #[cfg(all(feature = "cuda", feature = "qualification"))]
@@ -234,6 +235,9 @@ fn main() -> Result<()> {
         }
         #[cfg(all(feature = "hip", feature = "qualification"))]
         [cmd, ordinal, rest @ ..] if cmd == "dots" => driver::dot_check::run(ordinal, rest),
+        [cmd, cards @ ..] if cmd == "copies" && (1..=2).contains(&cards.len()) => {
+            copies_check::run(cards)
+        }
         [cmd, backend, rest @ ..] if cmd == "check" => stage::operators::run(backend, rest),
         #[cfg(feature = "qualification")]
         [cmd, plan, dir, rest @ ..] if cmd == "layers" && rest.len() < 2 => {
@@ -248,7 +252,7 @@ fn main() -> Result<()> {
         }
         [cmd, plan, out] if cmd == "speed" => speed(plan, out),
         _ => Err(
-            "expected version, serve CONFIG.json, generate REQUEST.json NEW_OUTPUT.json, prefill PLAN.json, probe BACKEND ORDINAL, check BACKEND ..., speed PLAN.json NEW_OUTPUT.json, draft PLAN.json NEW_OUTPUT.json or run PLAN.json NEW_OUTPUT.f32 [PLAN.json NEW_OUTPUT.f32 ...]"
+            "expected version, serve CONFIG.json, generate REQUEST.json NEW_OUTPUT.json, prefill PLAN.json, probe BACKEND ORDINAL, check BACKEND ..., copies CARD [CARD] (such as cuda:0 hip:1), speed PLAN.json NEW_OUTPUT.json, draft PLAN.json NEW_OUTPUT.json or run PLAN.json NEW_OUTPUT.f32 [PLAN.json NEW_OUTPUT.f32 ...]"
                 .into(),
         ),
     }

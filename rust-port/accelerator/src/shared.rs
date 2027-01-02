@@ -5,20 +5,22 @@
 //! always accept each other's allocations, and one of them crashes on those of
 //! its own other contexts.
 use super::{
-    window::{Place, Window, BYTES},
+    region,
+    window::{Place, Window, BYTES, PIECE},
     Device, Result,
 };
 use std::{
     alloc::{alloc, dealloc, Layout},
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
+    time::Instant,
 };
 
 /// The kernel moves small pages when it makes room for large ones, and a card
-/// with registered pages pauses for that: HIP's and Intel's drivers don't pin
-/// them. So the block has large pages, which compaction skips, and a memory
-/// lock, which stops swapping and keeps the kernel from splitting pages full
-/// of zeros.
+/// with registered pages pauses for that. It leaves pages in place that a
+/// driver has pinned. CUDA pins, HIP and Intel's drivers don't. Without that
+/// the block has large pages, which compaction skips, and a memory lock, which
+/// stops swapping and keeps the kernel from splitting pages full of zeros.
 /// An administrator who takes memory offline can still move them.
 pub(crate) const PAGE: usize = 2 << 20;
 pub(crate) const BLOCK: usize = BYTES.next_multiple_of(PAGE);
@@ -26,6 +28,8 @@ pub(crate) const BLOCK: usize = BYTES.next_multiple_of(PAGE);
 /// What a driver does when the kernel wants to move registered pages.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Moves {
+    /// It keeps them in place.
+    Pins,
     /// It waits for the copies that use them.
     Waits,
     /// It stops everything on its card until they are back.
@@ -33,7 +37,7 @@ pub(crate) enum Moves {
 }
 
 /// Undoes a registration. False if the driver may still use the pages.
-pub(crate) type Unregister = Box<dyn Fn() -> bool>;
+pub type Unregister = Box<dyn Fn() -> bool>;
 
 /// `BLOCK` bytes. Every driver that uses it holds it, and lets go only after
 /// its queue has drained. After a failed queue it is never freed.
@@ -43,6 +47,8 @@ pub(crate) struct HostBlock {
     /// Drivers that know the pages for all their devices, and how each
     /// forgets them again.
     pins: RefCell<Vec<(&'static str, Unregister)>>,
+    /// The kernel never moves the pages while the first driver knows them.
+    still: Cell<bool>,
 }
 impl HostBlock {
     /// `free` runs once, after the last driver has let go.
@@ -51,6 +57,7 @@ impl HostBlock {
             at,
             free,
             pins: Default::default(),
+            still: Cell::new(false),
         })
     }
     /// Memory of the process, in large pages if the kernel has them.
@@ -79,13 +86,17 @@ impl HostBlock {
     pub(crate) fn pin(&self, driver: &'static str, undo: Unregister) {
         self.pins.borrow_mut().push((driver, undo));
     }
+    pub(crate) fn hold_still(&self) {
+        self.still.set(true);
+    }
     pub(crate) fn pinned(&self, driver: &str) -> bool {
         self.pins.borrow().iter().any(|(d, _)| *d == driver)
     }
 }
 impl Drop for HostBlock {
     fn drop(&mut self) {
-        // All of them, even after a failure. Then the pages stay.
+        // All of them, even after a failure. Then the pages stay. The one that
+        // keeps them still came first and goes last.
         let pins = self.pins.borrow();
         if pins.iter().rev().filter(|(_, undo)| !undo()).count() == 0 {
             (self.free)();
@@ -237,6 +248,68 @@ impl Device {
         }
         Ok(Err(why))
     }
+
+    /// Seconds for copies between a buffer and the shared buffer alone: a
+    /// median for each (bytes, copies under way together, repeats), first to
+    /// the host, then back. None if this driver takes no such buffer.
+    pub fn host_times(
+        &mut self,
+        buf: u32,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<Option<Vec<[f64; 2]>>> {
+        for &(bytes, ..) in runs {
+            region(&self.sizes, buf, 0, bytes)?;
+            if bytes > PIECE {
+                return Err("larger than one piece".into());
+            }
+        }
+        let block = match self.driver.lends_host() {
+            true => self.execute(|d| d.lend_host())?,
+            false => HostBlock::plain(),
+        };
+        let Some(block) = block else { return Ok(None) };
+        let Some(id) = self.execute(|d| d.join_host(&block))? else {
+            return Ok(None);
+        };
+        let limit = self.copies.limit;
+        let mut all = vec![];
+        for &(bytes, count, repeats) in runs {
+            let mut medians = [0.0; 2];
+            for (inward, median) in medians.iter_mut().enumerate() {
+                let mut times = vec![];
+                for _ in 0..repeats.max(1) {
+                    times.push(self.execute(|d| {
+                        d.finish()?;
+                        let start = Instant::now();
+                        let mut last = None;
+                        for i in 0..count {
+                            let card = Place::Buffer(buf as usize, 0);
+                            let host = Place::Host(id, i * bytes % (BYTES - bytes + 1) / 64 * 64);
+                            last = Some(match inward {
+                                0 => d.copy_own(card, host, bytes)?,
+                                _ => d.copy_own(host, card, bytes)?,
+                            });
+                        }
+                        // Some drivers start nothing before this.
+                        d.flush()?;
+                        while let Some(fence) = &last {
+                            if fence.done()? {
+                                break;
+                            } else if start.elapsed() > limit {
+                                return Err("host copies did not finish".into());
+                            }
+                            std::hint::spin_loop();
+                        }
+                        Ok(start.elapsed().as_secs_f64())
+                    })?);
+                }
+                times.sort_by(f64::total_cmp);
+                *median = times[times.len() / 2];
+            }
+            all.push(medians);
+        }
+        Ok(Some(all))
+    }
 }
 const LARGE_PAGES: &str = "2 MiB pages";
 
@@ -244,6 +317,8 @@ const LARGE_PAGES: &str = "2 MiB pages";
 fn may_move(block: &HostBlock, pages: &str, trial: bool) -> Option<&'static str> {
     if !trial {
         Some("the kernel may move pages under a running card")
+    } else if block.still.get() {
+        None
     } else if pages != LARGE_PAGES {
         Some("the kernel gave small pages, which it may move")
     } else if watches_pages() {

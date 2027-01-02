@@ -22,11 +22,14 @@ mod apple_queue;
 #[cfg(any(target_os = "macos", apple_emulated, test))]
 mod apple_text;
 mod copies;
+mod outside;
 mod shared;
 mod window;
 use copies::Piece;
 pub use copies::Route;
+pub use outside::{Done, Outside};
 use shared::Moves;
+pub use shared::Unregister;
 mod hip;
 pub use hip::watch::{enable_hip_worker_watchdog, set_hip_cancel_check};
 mod intel;

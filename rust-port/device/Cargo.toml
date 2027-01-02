@@ -10,7 +10,7 @@ license="MIT"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(apple_emulated)"] }
 
 [features]
-cuda=["dep:rayon"]
+cuda=["dep:rayon","dep:moenet-accelerator"]
 qualification=[]
 # Test builds: checks every memory access of the kernels on the card.
 bounds=["cuda","qualification"]

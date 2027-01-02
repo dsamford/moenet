@@ -25,15 +25,7 @@ pub(crate) mod times;
 )))]
 compile_error!("Enable at least one native GPU target: cuda, hip, intel, metal");
 
-/// How copies from one GPU to another travel, see `Gpu::route`: "shared"
-/// or "processor", and why.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CopyRoute {
-    pub way: &'static str,
-    pub why: String,
-}
-#[cfg(feature = "cuda")]
-const COPY_PIECE: usize = 4 << 20;
+pub use moenet_accelerator::Route as CopyRoute;
 
 pub enum Gpu {
     #[cfg(feature = "cuda")]
@@ -132,9 +124,17 @@ impl Gpu {
             _ => Ok(false),
         }
     }
+    /// This GPU as `copy_to` needs it, to write to buffer `_into` if given.
+    fn for_copies(&mut self, _into: Option<u32>) -> Result<&mut moenet_accelerator::Device> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(g) => g.for_copies(_into),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => Ok(g),
+        }
+    }
     /// Copy between any two GPUs, in order with the launches on both, see
-    /// `moenet_accelerator::Device::copy_to`. With CUDA on either side it
-    /// goes through system memory and waits.
+    /// `moenet_accelerator::Device::copy_to`.
     pub fn copy_to(
         &mut self,
         from: (u32, usize),
@@ -142,40 +142,20 @@ impl Gpu {
         at: (u32, usize),
         len: usize,
     ) -> Result<()> {
-        match (self, to) {
-            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
-            (Self::Other(a), Self::Other(b)) => a.copy_to(from, b, at, len),
-            #[cfg(feature = "cuda")]
-            (a, b) => {
-                let mut bytes = vec![0; len.min(COPY_PIECE)];
-                for done in (0..len).step_by(COPY_PIECE) {
-                    let piece = &mut bytes[..COPY_PIECE.min(len - done)];
-                    a.read(from.0, from.1 + done, piece)?;
-                    b.write(at.0, at.1 + done, piece)?;
-                }
-                Ok(())
-            }
-        }
+        let to = to.for_copies(Some(at.0))?;
+        self.for_copies(None)?.copy_to(from, to, at, len)
     }
     /// How copies from here to `to` travel, decided once.
     pub fn route(&mut self, to: &mut Self) -> Result<CopyRoute> {
-        match (self, to) {
-            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
-            (Self::Other(a), Self::Other(b)) => {
-                let route = a.route(b)?;
-                Ok(CopyRoute {
-                    way: route.way,
-                    why: route.why,
-                })
-            }
-            #[cfg(feature = "cuda")]
-            _ => {
-                Ok(CopyRoute {
-                    way: "processor",
-                    why: "no shared buffer with a CUDA GPU yet".into(),
-                })
-            }
-        }
+        self.for_copies(None)?.route(to.for_copies(None)?)
+    }
+    /// See `moenet_accelerator::Device::host_times`. Writes to the buffer.
+    pub fn host_times(
+        &mut self,
+        buf: u32,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<Option<Vec<[f64; 2]>>> {
+        self.for_copies(Some(buf))?.host_times(buf, runs)
     }
     /// A page-locked block for finished weights. None without a store or
     /// when the system locks no more. CUDA has its own.

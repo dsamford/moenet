@@ -22,6 +22,8 @@ mod peer;
 mod pinned;
 #[path = "../../recurrence_bounds.rs"]
 pub(crate) mod recurrence_bounds;
+#[path = "cuda/shared.rs"]
+mod shared;
 #[path = "cuda/staging.rs"]
 mod staging;
 #[path = "cuda/step.rs"]
@@ -339,6 +341,7 @@ pub struct Device {
     pub(crate) experiments: Experiments,
     peer: Box<peer::Endpoint>,
     steps: Option<Box<step::Steps>>,
+    link: Option<Box<shared::Link>>,
 }
 
 fn arguments(groups: [u32; 3], threads: u32, params: &[u32]) -> Result<[u32; 32]> {
@@ -473,6 +476,7 @@ impl Device {
             },
             peer: Box::new(peer::Endpoint::new(gpu)),
             steps,
+            link: None,
         })
     }
 
@@ -730,6 +734,9 @@ impl Device {
         let [a, b] = buffers else {
             return Err("expected CUDA arena and weights".into());
         };
+        if self.link.as_ref().is_some_and(|l| l.expects()) {
+            self.submit()?;
+        }
         let arena = self.buffer(*a)?.ptr;
         let weights = self.buffer(*b)?.ptr;
         let packed = arguments(groups, threads, params)?;
@@ -855,7 +862,12 @@ impl Device {
     /// Start the collected step before the host touches this device.
     fn submit(&mut self) -> Result<()> {
         match &mut self.steps {
-            Some(steps) if steps.pending() => self.ctx.run(|api| steps.submit(api)),
+            Some(steps) if steps.pending() => self.ctx.run(|api| steps.submit(api))?,
+            _ => {}
+        }
+        // Copies from other GPUs come before whatever is next.
+        match &mut self.link {
+            Some(link) if link.expects() => link.arrive(),
             _ => Ok(()),
         }
     }
@@ -931,6 +943,8 @@ impl Drop for Device {
         if let Some(steps) = &self.steps {
             steps.report();
         }
+        // Waits by itself, and lets go of the host memory.
+        self.link = None;
         // The context may live on in another device, so nothing is left to its
         // end, except after a failed wait.
         let result = self.ctx.run(|api| {
