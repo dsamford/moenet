@@ -51,6 +51,20 @@ fn search(
     Ok(None)
 }
 
+/// What a drafter on the same card costs the target.
+fn shared(fit: Fit, alone: Fit) -> String {
+    let batches = match (alone.pass, fit.pass) {
+        (Some(_), None) => {
+            " Long prompts also go batch by batch instead of layer by layer, which is slower."
+        }
+        _ => "",
+    };
+    format!(
+        "The drafter shares this card, so {} instead of {} of 512 experts per layer stay on it on average, and the others are copied from system memory when needed.{batches} In \"draft\", a \"depth\" below 3 or \"extend\": false means fewer copies. Leaving out \"draft\" or a smaller \"budget_mib\" there leaves more room for experts.",
+        fit.slots, alone.slots
+    )
+}
+
 impl Stage {
     /// Whether the plan itself pages experts.
     pub(crate) fn pages(&self) -> bool {
@@ -180,11 +194,14 @@ impl Stage {
         *self = paged;
         if both.is_none() {
             eprintln!(
-                "Going on without the drafter: beside it, fewer than {} of 512 experts per layer fit on the card, and {} fit without it. A smaller budget_mib of the draft or another card keeps it.",
+                "Going on without the drafter: beside it, fewer than {} of 512 experts per layer fit on the card, and {} fit without it. A smaller \"budget_mib\" in \"draft\", a larger one in the stage or another card keeps it. \"depth\" and \"extend\" do not change its size.",
                 SLOTS.min(alone.slots),
                 alone.slots
             );
             return Ok(Paged::Alone);
+        }
+        if fit != alone {
+            eprintln!("{}", shared(fit, alone));
         }
         Ok(Paged::Yes)
     }
@@ -206,6 +223,18 @@ impl Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drafter_on_the_same_card_is_explained() {
+        let fit = |slots, pass| Fit { slots, pass };
+        let text = shared(fit(160, Some(9216)), fit(192, Some(9216)));
+        assert!(text.contains("so 160 instead of 192 of 512 experts"));
+        assert!(!text.contains("batch by batch"));
+        for setting in ["\"depth\"", "\"extend\"", "\"draft\"", "\"budget_mib\""] {
+            assert!(text.contains(setting), "{setting}");
+        }
+        assert!(shared(fit(70, None), fit(100, Some(9216))).contains("batch by batch"));
+    }
 
     // 28 layers with 3.3 MB per slot, and pools of 512 slots.
     fn nano(fit: Fit) -> Result<u64> {
