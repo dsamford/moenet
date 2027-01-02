@@ -30,10 +30,12 @@ impl Request {
 
     fn line(&mut self) -> Option<String> {
         self.answering = false;
-        let all = std::mem::take(&mut self.sizes).into_iter().map(|(rows, (count, mut us))| {
-            us.sort_unstable();
-            format!(",{rows}:{count}:{}", us[us.len() / 2])
-        });
+        let all = std::mem::take(&mut self.sizes)
+            .into_iter()
+            .map(|(rows, (count, mut us))| {
+                us.sort_unstable();
+                format!(",{rows}:{count}:{}", us[us.len() / 2])
+            });
         let all = all.collect::<String>();
         (!all.is_empty()).then(|| format!("segment_request{all}"))
     }
@@ -56,10 +58,21 @@ fn a_prompt_after_an_answer_begins_a_request() {
     let us = Duration::from_micros;
     let mut r = Request::default();
     assert_eq!(r.line(), None);
-    for (rows, time) in [(512, 90), (512, 70), (512, 80), (100, 9), (4, 5), (1, 3), (4, 7)] {
+    for (rows, time) in [
+        (512, 90),
+        (512, 70),
+        (512, 80),
+        (100, 9),
+        (4, 5),
+        (1, 3),
+        (4, 7),
+    ] {
         r.batch(rows, us(time));
     }
     assert!(r.answering);
-    assert_eq!(r.line().unwrap(), "segment_request,1:1:3,4:2:7,100:1:9,512:3:80");
+    assert_eq!(
+        r.line().unwrap(),
+        "segment_request,1:1:3,4:2:7,100:1:9,512:3:80"
+    );
     assert!(!r.answering && r.sizes.is_empty());
 }
