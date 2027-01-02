@@ -90,10 +90,10 @@ free=$(printf '%s\n' "$probe" | sed -n 's/.*"free":\([0-9]*\).*/\1/p')
 # The engine keeps 2 GiB free beside its budget.
 budget=$(((free >> 20) - 2100))
 [ "${BUDGET_MIB:-$budget}" -ge "$budget" ] || budget=$BUDGET_MIB
-# Whole Nano takes 89.25 MiB per slot of all layers. The rest is 4.4 GiB, and
-# 1.7 GiB more for a prompt that goes through layer by layer.
+# Whole Nano takes 89.25 MiB per slot of all layers. The rest is 6.4 GiB
+# for a prompt that goes through layer by layer, less otherwise.
 if [ -z "$slots" ]; then
-    slots=$(((budget - 6300) / 90))
+    slots=$(((budget - 6600) / 90))
     [ "$slots" -le 250 ] || slots=250
     [ "$slots" -ge 16 ] || slots=16
 fi
