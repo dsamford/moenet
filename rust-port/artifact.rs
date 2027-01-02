@@ -4,15 +4,22 @@ struct Artifact {
     file: PathBuf,
     sha256: String,
 }
+#[cfg(any(windows, test))]
+fn shard_override(value: Option<&std::ffi::OsStr>) -> Result<Option<bool>> {
+    match value.map(std::ffi::OsStr::to_str) {
+        None | Some(Some("auto")) => Ok(None),
+        Some(Some("0")) => Ok(Some(false)),
+        Some(Some("1")) => Ok(Some(true)),
+        _ => Err("MOENET_CUDA_SHARD_READS must be auto, 0 or 1".into()),
+    }
+}
 fn open_shards(shards: &[Artifact]) -> Result<Vec<Gguf>> {
     // The standalone native worker includes this file without a cuda feature.
     #[cfg(windows)]
     #[allow(unexpected_cfgs)]
     if cfg!(feature = "cuda") && shards.len() == 3 {
-        match std::env::var("MOENET_CUDA_SHARD_READS").as_deref() {
-            Ok("1") => return shard_triplet(2, |i, check| open_shard(&shards[i], check)),
-            Ok("0") | Err(std::env::VarError::NotPresent) => {}
-            _ => return Err("MOENET_CUDA_SHARD_READS must be 0 or 1".into()),
+        if shard_override(std::env::var_os("MOENET_CUDA_SHARD_READS").as_deref())? == Some(true) {
+            return shard_triplet(2, |i, check| open_shard(&shards[i], check));
         }
     }
     shards
@@ -181,6 +188,18 @@ fn hash_stream(
 #[cfg(test)]
 mod artifact_tests {
     use super::*;
+
+    #[test]
+    fn shard_auto_is_absence_not_a_forced_parallel_read() {
+        use std::ffi::OsStr;
+        assert_eq!(shard_override(None).unwrap(), None);
+        assert_eq!(shard_override(Some(OsStr::new("auto"))).unwrap(), None);
+        assert_eq!(shard_override(Some(OsStr::new("0"))).unwrap(), Some(false));
+        assert_eq!(shard_override(Some(OsStr::new("1"))).unwrap(), Some(true));
+        for bad in ["", "2", "auto "] {
+            assert!(shard_override(Some(OsStr::new(bad))).is_err());
+        }
+    }
 
     #[test]
     fn shard_order_survives_partial_and_full_fallback() {

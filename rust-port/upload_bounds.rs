@@ -90,7 +90,7 @@ pub fn first_stream_group(retained:usize, streamed:usize, width:usize) -> (n:usi
     if streamed < width { streamed } else { width }
 }
 
-/// The limit belongs to a stage, not to each layer independently.
+/// Divide a single allowance among all eligible layers of a model.
 pub fn host_share(bytes:u64, layers:usize) -> (r:Option<u64>)
     ensures
         r.is_some() == (1 <= layers <= 512),
@@ -104,6 +104,28 @@ pub fn host_share(bytes:u64, layers:usize) -> (r:Option<u64>)
         assert(share * layers == layers * share) by(nonlinear_arith);
     }
     Some(share)
+}
+
+/// Partitioning the model over cards never multiplies a host allowance.
+/// The layer count in a partial stage cannot increase its per-layer share.
+#[allow(dead_code)]
+pub fn flash_window_share(bytes:u64, local:usize, routed:usize) -> (r:Option<u64>)
+    ensures
+        r.is_some() == (1 <= local <= routed <= 512),
+        r.is_some() ==> r.unwrap() * routed <= bytes,
+        r.is_some() ==> bytes - r.unwrap() * routed < routed,
+        r.is_some() ==> r.unwrap() * local <= bytes,
+{
+    if local == 0 || local > routed { return None; }
+    let share = host_share(bytes, routed);
+    proof {
+        if share.is_some() {
+            let n = share.unwrap();
+            vstd::arithmetic::mul::lemma_mul_inequality(local as int, routed as int, n as int);
+            assert(n * local == local * n && n * routed == routed * n) by(nonlinear_arith);
+        }
+    }
+    share
 }
 
 /// The read-ahead thread can only see the following group of misses.

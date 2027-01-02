@@ -203,7 +203,7 @@ pub(crate) fn open_target(
     #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
     if _family == "flash"
         && shards.len() == 3
-        && std::env::var_os("MOENET_CUDA_SHARD_READS").is_none()
+        && crate::shard_override(std::env::var_os("MOENET_CUDA_SHARD_READS").as_deref())?.is_none()
         && _stages
             .iter()
             .any(|s| s.device.backend == "cuda" && s.expert_slots.is_some())

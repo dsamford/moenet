@@ -18,13 +18,15 @@ pub(in crate::stage) struct Config {
     policy: Policy,
 }
 
-fn automatic_budget(layers: usize, total: u64, free: u64, staged: bool) -> Result<Config> {
+fn layer_share(bytes: u64, layers: usize) -> Result<u64> {
     let routed = moenet_reference::Family::Flash.routed().len();
-    if layers == 0 || layers > routed {
-        return Err("invalid Flash window count".into());
-    }
+    upload_bounds::flash_window_share(bytes, layers, routed)
+        .ok_or("invalid Flash layer count".into())
+}
+
+fn automatic_budget(layers: usize, total: u64, free: u64, staged: bool) -> Result<Config> {
     let bytes = upload_bounds::flash_host_cap(total, free);
-    let share = upload_bounds::host_share(bytes, routed).ok_or("invalid Flash layer count")?;
+    let share = layer_share(bytes, layers)?;
     let policy = if staged {
         Policy::Overlap
     } else {
@@ -75,8 +77,7 @@ pub(in crate::stage) fn stage_budget(
     if store != 0 {
         return Err("host windows cannot also pin an expert_store_mib prefix".into());
     }
-    let share =
-        upload_bounds::host_share(bytes, layers).ok_or("invalid host window layer count")?;
+    let share = layer_share(bytes, layers)?;
     eprintln!("flash_host_window,limit,{bytes},layers,{layers},share,{share}");
     eprintln!("flash_host_policy,{policy:?}");
     Ok(Some(Config { share, policy }))
@@ -291,6 +292,23 @@ impl Windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_windows_share_one_allowance_even_on_unequal_cards() -> Result<()> {
+        let n = moenet_reference::Family::Flash.routed().len();
+        for budget in [0, 1 << 20, 65536 << 20, u64::MAX] {
+            let one = layer_share(budget, n)?;
+            for a in 1..n {
+                let b = n - a;
+                let held = layer_share(budget, a)? * a as u64 + layer_share(budget, b)? * b as u64;
+                assert_eq!(held, one * n as u64);
+                assert!(held <= budget && budget - held < n as u64);
+            }
+        }
+        assert!(layer_share(0, 0).is_err());
+        assert!(layer_share(1 << 20, n + 1).is_err());
+        Ok(())
+    }
+
     #[test]
     fn automatic_windows_share_one_budget_and_respect_pressure() -> Result<()> {
         let gib = 1u64 << 30;

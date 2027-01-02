@@ -16,11 +16,11 @@ These options are independent of model precision and link format. The historical
 
 | Setting | Effect |
 | --- | --- |
-| `MOENET_CUDA_SHARD_READS=1` | Windows CUDA only, exactly three shards. Open and verify with up to two helper readers and the caller. The normal per-file hash pipeline still reads through EOF. File leases cover verification through mapping. The result retains checkpoint order and reports the first failing shard in that order. If reader creation fails the caller performs its work. |
+| `MOENET_CUDA_SHARD_READS=1` | Windows CUDA only, exactly three shards. Set to `auto` for the same behavior as omission or `0` for serial reads. Set to `1` to open and verify with up to two helper readers and the caller. The normal per-file hash pipeline still reads through EOF. File leases cover verification through mapping. The result retains checkpoint order and reports the first failing shard in that order. If reader creation fails the caller performs its work. |
 | `MOENET_CUDA_PAGING=hot` | Flash target only. Use recent routing frequency to admit pairs to the layer's private slots during prefill and to favor reuse during decode. |
 | `MOENET_CUDA_PAGING=ahead` | With `MOENET_CUDA_STAGING=1`, hint the next group of already selected, mapped misses during the current group's transfers. On Windows one reader serves the process. Unmapped sources and other platforms keep ordinary demand loads. |
 | `MOENET_CUDA_PAGING=all` | Enable both replacement and read-ahead. Requires staging. |
-| `MOENET_CUDA_WINDOW_MIB=N` | On Windows x64 CUDA, limit the charge for retained Flash target expert pairs per paged stage. Zero streams every miss through temporary file views. Omission follows the automatic policy above. Use with `expert_store_mib` omitted or zero. |
+| `MOENET_CUDA_WINDOW_MIB=N` | On Windows x64 CUDA, limit the charge for retained Flash target expert pairs across the model. Each local routed layer gets 1/36 of the limit, rounded down in bytes. A partial worker can use only its layers’ shares. Separate worker processes have independent limits. Zero streams every miss through temporary file views. Omission follows the automatic policy above. Use with `expert_store_mib` omitted or zero. |
 
 For a legacy control, set `MOENET_CUDA_PAGING=0` and unset the shard and window switches. Use identical staging, kernels, fusion, draft, tile, memory budgets and weight pins in each comparison. A conventional paged Flash plan can use `hot` without a shared pool. The layer-major test uses an explicit shared pool on a single local GPU. Keep `pass_rows` and `expert_pool_slots` out of distributed session plans.
 
