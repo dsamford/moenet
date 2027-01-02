@@ -1,8 +1,12 @@
 //! Run a calibration against one local Rust service, one condition per directory.
-use moenet_pilot::{client, digest, items, plan, score, EDITION};
+use moenet_pilot::{
+    client::{self, engine},
+    compare::{self, Side},
+    digest, items, plan, reserve, score, EDITION,
+};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env,
     fs::{self, OpenOptions},
     io::Write,
@@ -11,10 +15,19 @@ use std::{
 };
 
 type R<T> = Result<T, String>;
+mod carry;
+#[cfg(unix)]
+mod closed;
+mod grade;
+mod held;
+#[cfg(unix)]
+mod pages;
 #[cfg(test)]
 #[path = "runner_tests.rs"]
 mod tests;
-const HELP:&str="moenet-pilot inventory | plan [pilot|condensed|comprehensive] | init NEW_DIR | status DIR | check DIR [ID] | run DIR ID|development|validation [--limit N] | collect DIR ID | judge DIR ID | analyze DIR | lengths DIR | join DIR REPORT [controls]";
+#[cfg(unix)]
+mod trial;
+const HELP:&str="moenet-pilot inventory | plan [pilot|condensed|comprehensive] | init NEW_DIR | status DIR | check DIR [ID] | run DIR ID|development|validation [--limit N] | collect DIR ID | judge DIR ID | analyze DIR | lengths DIR | join DIR REPORT [controls] | weights FILE... | compare DIR_A DIR_B | carry OLD_DIR DIR | grade new|pack|show|enter|status|third|finish ... | page|code prepare|check|take ...";
 fn ensure(b: bool, msg: &str) -> R<()> {
     if b {
         Ok(())
@@ -69,7 +82,7 @@ fn intake(i: &Value) -> &'static str {
     }
 }
 fn prompt(i: &Value) -> Value {
-    json!({"id":id(i),"turns":i["turns"],"caps":i["caps"]})
+    json!({"id":id(i),"turns":i["turns"]})
 }
 fn find<'a>(cases: &'a [Value], key: &str) -> R<&'a Value> {
     cases
@@ -77,18 +90,19 @@ fn find<'a>(cases: &'a [Value], key: &str) -> R<&'a Value> {
         .find(|i| id(i) == key)
         .ok_or_else(|| "Unknown pilot ID".to_owned())
 }
+fn needs(i: &Value) -> u64 {
+    i["nanoInput"].as_u64().unwrap() + reserve(i)
+}
 fn summary(i: &Value) -> Value {
     json!({"id":id(i),"fold":i["fold"],"domain":i["domain"],"topic":i["topic"],"language":i["language"],"controlOf":i["parent"],
- "turns":i["turns"].as_array().unwrap().len(),"caps":i["caps"],"cap":i["cap"],"nanoInput":i["nanoInput"],
- "firstWindow":i["nanoInput"].as_u64().unwrap()+i["caps"][0].as_u64().unwrap()})
+ "turns":i["turns"].as_array().unwrap().len(),"nanoInput":i["nanoInput"],"reserve":reserve(i),"needs":needs(i),"sameAsV3":moenet_pilot::unchanged(i)})
 }
 fn inventory(items: &[Value]) -> Value {
     let cases: Vec<_> = items.iter().filter(|r| main_case(r)).collect();
-    let caps: Vec<u64> = cases
+    let calls: usize = cases
         .iter()
-        .flat_map(|r| r["caps"].as_array().unwrap())
-        .map(|v| v.as_u64().unwrap())
-        .collect();
+        .map(|r| r["turns"].as_array().unwrap().len())
+        .sum();
     let topic = |key: &str| cases.iter().filter(|r| r["topic"] == key).count();
     let code_languages: Value = moenet_pilot::CODE_LANGUAGES
         .iter()
@@ -102,9 +116,10 @@ fn inventory(items: &[Value]) -> Value {
             )
         })
         .collect();
-    json!({"edition":EDITION,"episodes":cases.len(),"calls":caps.len(),"controls":items.len()-cases.len(),
-   "law":topic("law"),"science":topic("science"),"codeLanguages":code_languages,"generatedCeiling":caps.iter().sum::<u64>(),
-   "maxCap":caps.iter().max(),"maxInput":cases.iter().filter_map(|r|r["nanoInput"].as_u64()).max()})
+    json!({"edition":EDITION,"keys":moenet_pilot::KEYS,"episodes":cases.len(),"calls":calls,"controls":items.len()-cases.len(),
+   "law":topic("law"),"science":topic("science"),"codeLanguages":code_languages,"outputLimit":null,
+   "reserve":moenet_pilot::RESERVE,"maxNeeds":cases.iter().map(|r|needs(r)).max(),"maxInput":cases.iter().filter_map(|r|r["nanoInput"].as_u64()).max(),
+   "scope":moenet_pilot::SCOPE,"privateCodeTests":{"cases":held::CASES,"found":held::tests().map(|t|t.is_some()).unwrap_or(false)}})
 }
 fn init(dir: &Path, items: &[Value]) -> R<Value> {
     if let Some(parent) = dir.parent() {
@@ -122,7 +137,7 @@ fn init(dir: &Path, items: &[Value]) -> R<Value> {
         fs::create_dir(dir.join(f)).map_err(|e| e.to_string())?;
     }
     let config = json!({"runId":unique(),"sourceRevision":"","patchDigest":"clean","system":"","policyId":"",
-   "conditions":"","hardware":"","family":"nano","model":"nano","remoteCount":0,"routeUsdPerHour":null,"timeoutMs":172800000});
+   "conditions":"","hardware":"","family":"nano","model":"nano","remoteCount":0,"routeUsdPerHour":null,"timeoutMs":null});
     write_new(dir.join("condition.json"), &config)?;
     let mut rows = vec![];
     let mut controls = vec![];
@@ -189,10 +204,11 @@ fn config_ok(c: &Value) -> R<()> {
     ensure(["runId","hardware","conditions","policyId","system","model"].iter().all(|k|text(k))
     && hex("sourceRevision",40)&&(c["patchDigest"]=="clean"||hex("patchDigest",64))
     && c["routeUsdPerHour"].as_f64().is_some_and(|x|x>0.0&&x.is_finite())
-    && matches!(c["timeoutMs"].as_u64(),Some(1..=2147483647))
+    && (c.get("timeoutMs").is_some_and(Value::is_null)||matches!(c["timeoutMs"].as_u64(),Some(1..=2147483647)))
     && matches!(c["remoteCount"].as_u64(),Some(0..=8))
     && (c["family"]=="nano"||(c["family"]=="flash"&&c["remoteCount"]==0)),
-    "Complete condition.json, including revision, route price, family, remote count and timeout")
+    "Complete condition.json, including revision, route price, family, remote count and timeout")?;
+    engine::declared(c)
 }
 fn intent(c: &Value, i: &Value) -> Value {
     json!({"edition":EDITION,"runId":c["runId"],"conditionSha256":hash(c),"id":id(i),"promptSha256":hash(&prompt(i))})
@@ -226,7 +242,17 @@ fn evidence(row: &Value, d: &Value) -> String {
     ]))
 }
 fn verify(dir: &Path, items: &[Value], c: &Value, book: &Value, main: bool) -> R<()> {
-    ensure(book["edition"] == EDITION, "Wrong study edition")?;
+    verify_as(dir, items, c, book, main, EDITION)
+}
+fn verify_as(
+    dir: &Path,
+    items: &[Value],
+    c: &Value,
+    book: &Value,
+    main: bool,
+    edition: &str,
+) -> R<()> {
+    ensure(book["edition"] == edition, "Wrong study edition")?;
     let rows = book["rows"].as_array().ok_or("Missing rows")?;
     let mut seen = HashSet::new();
     ensure(
@@ -240,13 +266,19 @@ fn verify(dir: &Path, items: &[Value], c: &Value, book: &Value, main: bool) -> R
             seen.insert(key) && main_case(i) == main,
             "Mixed or repeated cases",
         )?;
+        score::ai::refuse(r)?;
         if r["status"].is_null() {
             ensure(r.get("execution").is_none(), "Removed status")?;
             continue;
         }
         let x = &r["execution"];
         let d = &x["diagnostics"];
-        let expected = intent(c, i);
+        let mut expected = intent(c, i);
+        expected["edition"] = json!(edition);
+        // The old text of a changed prompt is not in this program.
+        if edition != EDITION && !moenet_pilot::unchanged(i) {
+            expected.as_object_mut().unwrap().remove("promptSha256");
+        }
         ensure(
             expected
                 .as_object()
@@ -261,26 +293,37 @@ fn verify(dir: &Path, items: &[Value], c: &Value, book: &Value, main: bool) -> R
             evidence(&result, &result["diagnostics"]) == x["responseSha256"],
             "Capture differs from private result",
         )?;
+        carry::verify(dir, c, i, r, &result)?;
     }
     Ok(())
 }
 fn verify_session(study: &Value, controls: &Value) -> R<()> {
-    let mut session = None;
+    // Carried answers come from other sessions, one per source run.
+    let mut sessions = HashMap::new();
     let mut seq = HashSet::new();
+    let mut ids = HashSet::new();
     for book in [study, controls] {
         for r in book["rows"].as_array().ok_or("Missing rows")? {
             if r["status"].is_null() {
                 continue;
             }
-            let t = &r["execution"]["diagnostics"]["telemetry"];
+            let d = &r["execution"]["diagnostics"];
+            let t = &d["telemetry"];
             let s = t["session"].as_str().ok_or("Missing engine session")?;
-            ensure(*session.get_or_insert(s) == s, "Mixed engine sessions")?;
+            let run = r["execution"]["carried"]["runId"].as_str();
+            ensure(
+                *sessions.entry(run).or_insert(s) == s,
+                "Mixed engine sessions",
+            )?;
             for call in t["calls"].as_array().ok_or("Missing calls")? {
                 if !call["id"].is_null() {
-                    ensure(
-                        seq.insert(client::seq(&call["id"])?),
-                        "Repeated answer sequence",
-                    )?;
+                    // Only the native service numbers its answers.
+                    let new = if d["mode"] == "engine" {
+                        ids.insert((run, call["id"].to_string()))
+                    } else {
+                        seq.insert((run, client::seq(&call["id"])?))
+                    };
+                    ensure(new, "Repeated answer sequence")?;
                 }
             }
         }
@@ -293,6 +336,7 @@ fn books(dir: &Path, items: &[Value], c: &Value) -> R<(Value, Value)> {
     verify(dir, items, c, &s, true)?;
     verify(dir, items, c, &a, false)?;
     verify_session(&s, &a)?;
+    carry::one_service(dir, [&s, &a])?;
     if !s["system"].as_str().unwrap_or_default().is_empty() {
         ensure(
             s["system"] == c["system"] && s["policyId"] == c["policyId"],
@@ -305,6 +349,7 @@ fn status(dir: &Path, s: &Value, a: &Value) -> R<Value> {
     let mut pending = vec![];
     let mut summarize = |book: &Value| {
         let (mut done, mut recorded, mut missing, mut cost) = (0, 0, 0, 0.0);
+        let mut carried = 0;
         let mut entries = vec![];
         for row in book["rows"].as_array().unwrap() {
             if row["status"].is_null() {
@@ -314,6 +359,7 @@ fn status(dir: &Path, s: &Value, a: &Value) -> R<Value> {
                 continue;
             }
             recorded += 1;
+            carried += usize::from(!row["execution"]["carried"].is_null());
             if row["status"] == "complete" {
                 done += 1;
             }
@@ -327,7 +373,7 @@ fn status(dir: &Path, s: &Value, a: &Value) -> R<Value> {
             "cost":row["serviceUsd"],"usage":row["usage"]}),
             );
         }
-        json!({"recorded":recorded,"complete":done,"missingBills":missing,"knownUsd":cost,"entries":entries})
+        json!({"recorded":recorded,"carried":carried,"complete":done,"missingBills":missing,"knownUsd":cost,"entries":entries})
     };
     let main = summarize(s);
     let controls = summarize(a);
@@ -343,11 +389,17 @@ fn collect(dir: &Path, c: &Value, item: &Value, book: &mut Value) -> R<Value> {
         "Attempt identity mismatch",
     )?;
     let result = read(where_.join("result.json"))?;
+    let carried = carry::stored(dir, item)?;
+    if !carried.is_null() {
+        record["carried"] = carried;
+        let row = json!({"status":result["status"],"execution":record});
+        carry::verify(dir, c, item, &row, &result)?;
+    }
     ensure(
         result["id"] == id(item)
             && matches!(
                 result["status"].as_str(),
-                Some("complete" | "error" | "timeout" | "truncated" | "unsupported")
+                Some("complete" | "error" | "timeout" | "context-full" | "unsupported")
             )
             && result["responses"].is_array()
             && result["usage"].is_array()
@@ -406,12 +458,50 @@ fn choose<'a>(dir: &Path, items: &'a [Value], name: &str) -> R<Vec<&'a Value>> {
     Ok(selected)
 }
 
+/// What a condition declares about its files. Only the name of a path stays.
+fn weights(path: &Path) -> R<Value> {
+    use sha2::{Digest, Sha256};
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let mut state = Sha256::new();
+    let bytes = std::io::copy(&mut file, &mut state).map_err(|e| e.to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("Invalid file name")?;
+    Ok(json!({"file":name,"bytes":bytes,"sha256":format!("{:x}", state.finalize())}))
+}
+fn side(dir: &Path, items: &[Value]) -> R<Side> {
+    let condition = read(dir.join("condition.json"))?;
+    let (study, controls) = books(dir, items, &condition)?;
+    Ok(Side {
+        condition,
+        books: [study, controls],
+    })
+}
+
 fn execute(args: &[String]) -> R<Value> {
     let op = args.first().ok_or(HELP)?.as_str();
+    if op == "weights" && args.len() > 1 {
+        return args[1..].iter().map(|p| weights(Path::new(p))).collect();
+    }
     if op == "plan" && args.len() == 2 && matches!(args[1].as_str(), "condensed" | "comprehensive")
     {
         let n = if args[1] == "condensed" { 1 } else { 10 };
         return Ok(json!({"suite":args[1],"slots":plan::private(n)}));
+    }
+    if op == "grade" {
+        return grade::execute(&args[1..]);
+    }
+    if matches!(op, "page" | "code") {
+        #[cfg(unix)]
+        return if op == "page" {
+            pages::execute(&args[1..])
+        } else {
+            trial::execute(&args[1..])
+        };
+        #[cfg(not(unix))]
+        return Err("Pages and code are checked on Linux".into());
     }
     let all = items()?;
     if op == "inventory" && args.len() == 1 {
@@ -423,6 +513,12 @@ fn execute(args: &[String]) -> R<Value> {
     let dir = Path::new(args.get(1).ok_or(HELP)?);
     if op == "init" && args.len() == 2 {
         return init(dir, &all);
+    }
+    if op == "compare" && args.len() == 3 {
+        return compare::compare(&all, &side(dir, &all)?, &side(Path::new(&args[2]), &all)?);
+    }
+    if op == "carry" && args.len() == 3 {
+        return carry::carry(dir, Path::new(&args[2]), &all);
     }
     let c = read(dir.join("condition.json"))?;
     let arg = args.get(2).map(String::as_str);
@@ -461,6 +557,9 @@ fn execute(args: &[String]) -> R<Value> {
             write_new(dir.join("requests").join(format!("{key}.json")), &v)?;
             return Ok(json!({"id":key,"requestSha256":hash(&v)}));
         }
+        "analyze" if args.len() == 2 && dir.join(grade::SAVED).exists() => {
+            return grade::analyze(dir, &all, &study, &c);
+        }
         "analyze" | "lengths" if args.len() == 2 => {
             let (name, report) = if op == "analyze" {
                 ("analysis", score::analyze(&all, &study)?)
@@ -469,7 +568,8 @@ fn execute(args: &[String]) -> R<Value> {
             };
             let dest = format!("{name}.json");
             write_new(dir.join(&dest), &report)?;
-            return Ok(json!({"file":dest,"sha256":hash(&report)}));
+            let carried = carry::count(if op == "analyze" { &study } else { &controls });
+            return Ok(json!({"file":dest,"sha256":hash(&report),"carried":carried}));
         }
         "collect" if args.len() == 3 => {
             let i = find(&all, &args[2])?;
@@ -532,45 +632,66 @@ fn execute(args: &[String]) -> R<Value> {
             )?;
         }
     }
-    let origin = env::var("MOENET_RUST_URL")
-        .map_err(|_| "Set MOENET_RUST_URL to the local Rust HTTP listener")?;
-    let service = client::service(&origin, &c)?;
+    let other = engine::external(&c);
+    let name = if other {
+        "MOENET_ENGINE_URL"
+    } else {
+        "MOENET_RUST_URL"
+    };
+    let origin =
+        env::var(name).map_err(|_| format!("Set {name} to the service's local HTTP listener"))?;
+    let service = if other {
+        engine::service(&origin, &c)?
+    } else {
+        client::service(&origin, &c)?
+    };
     let mut out = vec![];
     for i in &selected {
         let folder = if main_case(i) { "prompts" } else { "controls" };
         ensure(
             read(dir.join(folder).join(format!("{}.json", id(i))))? == prompt(i),
-            "Modified exported prompt or cap",
+            "Modified exported prompt",
         )?;
-        ensure(
-            i["cap"].as_u64().unwrap()
-                <= service["output"]
-                    .as_u64()
-                    .ok_or("Missing service output limit")?,
-            "The service cannot reserve a selected output allowance",
-        )?;
-        if c["family"] == "nano" {
-            ensure(
-                summary(i)["firstWindow"].as_u64().unwrap()
-                    <= service["window"].as_u64().ok_or("Missing context limit")?,
-                "The service cannot reserve a selected first turn",
-            )?;
-        }
     }
+    carry::same_service([&study, &controls], &service)?;
     check_binding(dir, &c, &service, &origin, op == "run")?;
     for i in selected {
+        let lacks = if other {
+            None
+        } else {
+            client::lacks(&service, i)?
+        };
         if op == "check" {
-            out.push(client::check(&origin, &c, &service, i)?);
+            out.push(if let Some(lacks) = lacks {
+                json!({"id":id(i),"supported":false,"lacks":lacks})
+            } else if other {
+                engine::check(&c, &service, i, engine::vocabulary()?)?
+            } else {
+                client::check(&origin, &c, &service, i)?
+            });
             continue;
+        }
+        if other {
+            engine::vocabulary()?;
         }
         let path = attempt(dir, i);
         fs::create_dir(&path).map_err(|_| "Existing or unavailable attempt directory")?;
         write_new(path.join("intent.json"), &intent(&c, i))?;
         let mut n = 0;
-        let result = client::run(&origin, &c, &service, i, |record| {
+        let save = |record: &Value| {
             n += 1;
             write_new(path.join(format!("turn-{n}.json")), record)
-        })?;
+        };
+        let mut result = if let Some(lacks) = lacks {
+            client::unsupported(i, &service, "rust", lacks)
+        } else if other {
+            engine::run(&origin, &c, &service, i, engine::vocabulary()?, save)?
+        } else {
+            client::run(&origin, &c, &service, i, save)?
+        };
+        result["diagnostics"]["engine"] = engine::describe(&c);
+        result["diagnostics"]["admission"] =
+            json!({"reserve":reserve(i),"needs":needs(i),"window":service["window"]});
         write_new(path.join("result.json"), &result)?;
         let book = if main_case(i) {
             &mut study
@@ -579,10 +700,7 @@ fn execute(args: &[String]) -> R<Value> {
         };
         let summary = collect(dir, &c, i, book)?;
         let stop = !summary["serviceUsd"].is_number()
-            || matches!(
-                summary["status"].as_str(),
-                Some("error" | "timeout" | "unsupported")
-            );
+            || matches!(summary["status"].as_str(), Some("error" | "timeout"));
         out.push(summary);
         if stop {
             break;

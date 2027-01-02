@@ -1,8 +1,9 @@
-//! Offline calibration. A failed or capped call retains its full cost. No
+//! Offline calibration. A failed or unfinished call retains its full cost. No
 //! model identity, prior verdict or price goes to the frontier reviewer.
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub mod ai;
 mod registers;
 mod report;
 mod review;
@@ -10,6 +11,8 @@ pub use registers::lengths;
 pub use review::judge;
 
 type Checked<T> = Result<T, String>;
+/// The longest context that a service may advertise.
+const WINDOW: u64 = 1 << 20;
 const MAX_INTEGER: u64 = (1 << 53) - 1;
 fn required(v: &Value) -> Checked<&str> {
     v.as_str()
@@ -135,10 +138,13 @@ impl Sample<'_> {
         if self.item["records"].is_number() {
             out["register"] = registers::diagnostics(self.item, self.row);
         }
+        if self.item["archive"].is_object() {
+            out["evidenceParts"] = json!(evidence_part(self.item, self.row));
+        }
         if let Some(x) = self.row.get("execution") {
             let d = &x["diagnostics"];
             out["execution"] = json!({"runId":x["runId"],"conditionSha256":x["conditionSha256"],
-                "runReportId":d["runReportId"],"firstTokenMs":d["firstTokenMs"],"telemetry":d["telemetry"]});
+                "runReportId":d["runReportId"],"firstTokenMs":d["firstTokenMs"],"engine":d["engine"],"telemetry":d["telemetry"]});
         }
         out
     }
@@ -156,23 +162,81 @@ fn exact(item: &Value, text: &str) -> Checked<bool> {
         }
     };
     let actual = normalize(text);
-    let key = required(&item["expected"])?;
-    Ok(actual == normalize(key)
-        || item["alternatives"].as_array().is_some_and(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .any(|s| normalize(s) == actual)
-        }))
+    Ok(actual == normalize(required(&item["expected"])?))
 }
 
-// Use the pinned per-turn allowances even when a caller reports fewer tokens.
-// Unknown reasoning counts stay unknown. No hidden truncation of the prompt.
+/// Whether a direct answer matches its key. None for reviewed work.
+pub fn direct(item: &Value, row: &Value) -> Option<bool> {
+    if row["status"].is_null() || !item["expected"].is_string() {
+        return None;
+    }
+    let text = row["responses"].as_array()?.last().and_then(Value::as_str);
+    Some(row["status"] == "complete" && exact(item, text.unwrap_or_default()).unwrap_or(false))
+}
+
+/// Whether the decision and the set of IDs are right, whatever the order.
+/// This explains a score and never changes one.
+fn evidence_part(item: &Value, row: &Value) -> Option<(bool, bool)> {
+    if !item["archive"].is_object() {
+        return None;
+    }
+    direct(item, row)?;
+    let text = match row["status"] == "complete" {
+        true => row["responses"].as_array()?.last().and_then(Value::as_str),
+        false => None,
+    };
+    let split = |s: &str| {
+        let mut words = s.split_whitespace().map(str::to_owned);
+        let decision = words.next();
+        let mut ids: Vec<_> = words.collect();
+        ids.sort_unstable();
+        (decision, ids)
+    };
+    let (decision, ids) = split(text.unwrap_or_default());
+    let key = split(item["expected"].as_str()?);
+    Some((key.0 == decision, key.1 == ids))
+}
+/// The parts of all evidence answers, next to the strict key.
+fn evidence_parts<'a>(rows: impl Iterator<Item = (&'a Value, &'a Value)>) -> Value {
+    let mut n = [0; 5];
+    for (item, row) in rows {
+        if let Some((decision, ids)) = evidence_part(item, row) {
+            let whole = direct(item, row) == Some(true);
+            for (n, yes) in n
+                .iter_mut()
+                .zip([true, decision, ids, decision && ids, whole])
+            {
+                *n += usize::from(yes);
+            }
+        }
+    }
+    json!({"cases":n[0],"decisionRight":n[1],"idSetRight":n[2],"bothRight":n[3],"wholeAnswerRight":n[4]})
+}
+
+fn handoff(status: &str, accepted: bool, repaired: bool, repair: f64, extra: f64) -> Checked<()> {
+    let spent = repair > 0. || extra > 0.;
+    if accepted && (!repaired || spent || status != "complete") || !accepted && repaired && !spent {
+        return Err("inconsistent handoff or unpriced repair".into());
+    }
+    Ok(())
+}
+
+// Every turn must fit the largest context a service may have. Unknown
+// reasoning counts stay unknown. No hidden truncation of the prompt.
 fn inspect<'a>(item: &'a Value, row: &'a Value, compare_lengths: bool) -> Checked<Sample<'a>> {
+    inspect_by(item, row, compare_lengths, review::evaluate)
+}
+fn inspect_by<'a>(
+    item: &'a Value,
+    row: &'a Value,
+    compare_lengths: bool,
+    reviewer: impl FnOnce(&'a Value, &'a Value) -> Checked<(Grade, Review<'a>)>,
+) -> Checked<Sample<'a>> {
     let status = required(&row["status"])?;
     if item["id"] != row["id"]
         || !matches!(
             status,
-            "complete" | "timeout" | "error" | "truncated" | "unsupported"
+            "complete" | "timeout" | "error" | "context-full" | "unsupported"
         )
     {
         return Err("invalid ID or status".into());
@@ -189,14 +253,13 @@ fn inspect<'a>(item: &'a Value, row: &'a Value, compare_lengths: bool) -> Checke
     {
         return Err("incomplete usage".into());
     }
-    for (i, u) in usage.iter().enumerate() {
-        let cap = if i + 1 == turns {
-            count(&item["cap"])?
-        } else {
-            512
-        };
+    for u in usage {
         let input = count(&u["input"])?;
-        let visible = count(&u["visible"])?;
+        // An engine without token IDs leaves it null. A missing key is an error.
+        let visible = match u.get("visible") {
+            Some(Value::Null) => None,
+            _ => Some(count(&u["visible"])?),
+        };
         let reasoning = match u.get("reasoning") {
             Some(Value::Null) => 0,
             Some(n) => count(n)?,
@@ -207,12 +270,9 @@ fn inspect<'a>(item: &'a Value, row: &'a Value, compare_lengths: bool) -> Checke
         } else {
             count(&u["control"])?
         };
-        if cap == 0
-            || cap > 256000
-            || input == 0
-            || input + cap > 1_000_000
-            || visible + reasoning + control > cap
-            || status == "complete" && visible == 0
+        if input == 0
+            || input + visible.unwrap_or(0) + reasoning + control > WINDOW
+            || status == "complete" && visible == Some(0)
         {
             return Err("invalid per-turn token counts".into());
         }
@@ -239,12 +299,13 @@ fn inspect<'a>(item: &'a Value, row: &'a Value, compare_lengths: bool) -> Checke
         sample.review_time = money(&h["reviewSeconds"])?;
         sample.repair_time = money(&h["repairSeconds"])?;
         sample.extra = money(&h["extraUsd"])?;
-        let spent = sample.repair_time > 0. || sample.extra > 0.;
-        if sample.accepted && (!sample.repaired || spent || status != "complete")
-            || !sample.accepted && sample.repaired && !spent
-        {
-            return Err("inconsistent handoff or unpriced repair".into());
-        }
+        handoff(
+            status,
+            sample.accepted,
+            sample.repaired,
+            sample.repair_time,
+            sample.extra,
+        )?;
     }
     if status == "unsupported"
         && (!usage.is_empty()
@@ -264,7 +325,7 @@ fn inspect<'a>(item: &'a Value, row: &'a Value, compare_lengths: bool) -> Checke
                 premium: passed,
             };
         } else {
-            let (gold, review) = review::evaluate(item, row)?;
+            let (gold, review) = reviewer(item, row)?;
             sample.grade = gold;
             sample.review = Some(review);
         }
@@ -315,7 +376,7 @@ pub fn analyze(items: &[Value], study: &Value) -> Checked<Value> {
     if !high.is_finite() || !(wage * 2.).is_finite() {
         return Err("nonfinite spending".into());
     }
-    let edition = format!("{}/{}", crate::EDITION, json!([policy, model]));
+    let edition = format!("{}/{}", crate::EDITION, json!([policy, model, crate::KEYS]));
     let mut meta = json!({"suite":"pilot","protocol":"moenet-outcomes-1","edition":edition,"policy":"autonomous","hourlyUsd":0});
     let all: Vec<_> = samples.iter().collect();
     let score = report::score(&all, meta.clone())?;
@@ -326,11 +387,11 @@ pub fn analyze(items: &[Value], study: &Value) -> Checked<Value> {
         .collect();
     meta["rows"] = samples.iter().map(Sample::ledger).collect();
     Ok(
-        json!({"system":system,"judgeModel":model,"ledger":meta,"score":score,
+        json!({"system":system,"scope":crate::SCOPE,"keys":crate::KEYS,"judgeModel":model,"ledger":meta,"score":score,
         "economics":report::economics(&all,wage),
         "folds":report::groups(&all,|r|r.tag("fold").to_owned(),|rs|json!({"reviews":report::reviews(rs),"economics":report::economics(rs,wage)})),
-        "byFinalCap":report::groups(&all,|r|r.item["cap"].to_string(),report::by_cap),
-        "byCodeLanguage":report::groups(&code, |r| r.tag("language").to_owned(), report::by_cap),
+        "byShape":report::groups(&all,|r|r.tag("shape").to_owned(),report::slice),
+        "byCodeLanguage":report::groups(&code, |r| r.tag("language").to_owned(), report::slice),
         "outputs":samples.iter().map(Sample::output).collect::<Vec<_>>() }),
     )
 }
