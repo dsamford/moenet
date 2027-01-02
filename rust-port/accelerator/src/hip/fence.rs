@@ -15,7 +15,6 @@ pub(super) struct Queue {
     peers: RefCell<Vec<Rc<Queue>>>,
     failed: Cell<bool>,
     quarantined: Cell<bool>,
-    closed: Cell<bool>,
 }
 
 impl Queue {
@@ -26,7 +25,6 @@ impl Queue {
             peers: RefCell::new(Vec::new()),
             failed: Cell::new(false),
             quarantined: Cell::new(false),
-            closed: Cell::new(false),
         })
     }
 
@@ -40,14 +38,6 @@ impl Queue {
         Ok(())
     }
 
-    /// The stream is about to be destroyed. Nobody may query it again.
-    pub fn close(&self) {
-        self.closed.set(true);
-    }
-    pub fn broken(&self) -> bool {
-        self.failed.get()
-    }
-
     pub fn alone(&self) -> bool {
         self.peers.borrow().is_empty()
     }
@@ -55,7 +45,7 @@ impl Queue {
     // Link BEFORE the first event. Even a failing driver call may already
     // have submitted work. Index by stream identity, never by PCI ordinal.
     pub fn link(self: &Rc<Self>, peer: &Rc<Self>) {
-        if !peer.closed.get() && !self.peers.borrow().iter().any(|p| Rc::ptr_eq(p, peer)) {
+        if !self.peers.borrow().iter().any(|p| Rc::ptr_eq(p, peer)) {
             self.peers.borrow_mut().push(Rc::clone(peer));
             peer.peers.borrow_mut().push(Rc::clone(self));
         }

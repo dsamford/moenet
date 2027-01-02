@@ -293,7 +293,6 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
         carry: Default::default(),
         fed: None,
         pool: None,
-        pool_ahead: None,
         gpu,
         arena,
         dummy,

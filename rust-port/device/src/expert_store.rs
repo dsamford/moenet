@@ -27,28 +27,11 @@ pub(super) fn limit<'de, D: serde::Deserializer<'de>>(
     }
 }
 
-/// Where the store keeps one matrix of an expert.
-#[derive(Clone, Copy)]
-pub(super) struct Place {
-    pub(super) block: u32,
-    pub(super) at: usize,
-    /// In the memory of another card.
-    pub(super) beside: bool,
-}
-
-struct Neighbour {
-    gpu: Gpu,
-    left: u64,
-    used: u64,
-}
-
 pub(super) struct Budget {
     left: u64,
     layers: u64,
     used: u64,
     open: bool,
-    /// Used after system memory, in this order.
-    beside: Vec<Neighbour>,
 }
 
 impl Budget {
@@ -58,83 +41,44 @@ impl Budget {
             layers: layers as u64,
             used: 0,
             open: true,
-            beside: vec![],
         })
-    }
-    /// Another card whose free memory holds up to `bytes` of weights.
-    pub(super) fn add(&mut self, gpu: Gpu, bytes: u64) {
-        self.beside.push(Neighbour {
-            gpu,
-            left: bytes,
-            used: 0,
-        });
-    }
-    fn system(&self) -> u64 {
-        if self.open {
-            self.left.min(crate::host_room::room())
-        } else {
-            0
-        }
     }
     /// Whole experts of `size` bytes for the next layer.
     pub(super) fn share(&mut self, size: u64) -> usize {
-        let cards = self.beside.iter().map(|n| n.left).sum::<u64>();
-        let n = share(self.system().saturating_add(cards), self.layers, size);
+        let room = if self.open { crate::host_room::room() } else { 0 };
+        let n = share(self.left.min(room), self.layers, size);
         self.layers = self.layers.saturating_sub(1);
         n
     }
     /// A block for at most `want` experts, and how many it has. None once
-    /// neither the system nor another card has more. The plan goes on with
-    /// what it has.
+    /// the system locks no more. The plan goes on with what it has.
     pub(super) fn block(
         &mut self,
         gpu: &mut Gpu,
         want: usize,
         size: u64,
-    ) -> Result<Option<(Place, usize)>> {
-        let most = (BLOCK / size).max(1).min(want as u64);
-        let mut n = most.min(self.system() / size);
-        let place = |block, beside| Place {
-            block,
-            at: 0,
-            beside,
-        };
-        while n > 0 {
-            if let Some(id) = gpu.store((n * size) as usize)? {
-                self.left -= n * size;
-                self.used += n * size;
-                return Ok(Some((place(id, false), n as usize)));
+    ) -> Result<Option<(u32, usize)>> {
+        let mut n = (BLOCK / size).max(1).min(want as u64);
+        while self.open && n > 0 {
+            let bytes = n.checked_mul(size).ok_or("expert block overflow")?;
+            if let Some(id) =
+                gpu.store(usize::try_from(bytes).map_err(|_| "expert block overflow")?)?
+            {
+                self.left = self.left.saturating_sub(bytes);
+                self.used += bytes;
+                return Ok(Some((id, n as usize)));
             }
             n /= 2;
-            if n == 0 {
-                self.open = false;
-                eprintln!("expert_store,refused,locked_bytes,{}", self.used);
-            }
         }
-        for other in &mut self.beside {
-            let mut n = most.min(other.left / size);
-            while n > 0 {
-                if let Some(id) = gpu.store_beside(&mut other.gpu, (n * size) as usize)? {
-                    other.left -= n * size;
-                    other.used += n * size;
-                    return Ok(Some((place(id, true), n as usize)));
-                }
-                n /= 2;
-                if n == 0 {
-                    other.left = 0;
-                    eprintln!(
-                        "expert_store,no more room or no direct way,card_bytes,{}",
-                        other.used
-                    );
-                }
-            }
+        if self.open {
+            self.open = false;
+            eprintln!("expert_store,refused,locked_bytes,{}", self.used);
         }
         Ok(None)
     }
     pub(super) fn report(&self, kept: usize, experts: usize) {
-        let cards: Vec<_> = self.beside.iter().map(|n| n.used).collect();
         eprintln!(
-            "expert_store,locked_bytes,{},card_bytes,{cards:?},experts,{kept},of,{experts},the rest comes from the file",
+            "expert_store,locked_bytes,{},experts,{kept},of,{experts},the rest comes from the file",
             self.used
         );
     }

@@ -104,7 +104,6 @@ pub(super) fn engine(max_rows: usize) -> Result<Engine> {
         carry: Default::default(),
         fed: None,
         pool: None,
-        pool_ahead: None,
         fusion: super::graph::Fusion::All,
         matrix: native,
     })

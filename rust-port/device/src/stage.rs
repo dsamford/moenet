@@ -192,20 +192,12 @@ pub struct Stage {
     /// Explicit pools also hold overflow jobs outside of a prompt pass.
     #[serde(default)]
     expert_pool_slots: Option<usize>,
-    /// During a pass, load the next layer's experts from the store while a
-    /// layer still runs. Takes a second pool on the card. HIP only for now.
-    #[serde(default)]
-    pass_ahead: bool,
     /// Page-locked system memory for paged experts, already in the card's
     /// layout: at most this many MiB, or "auto" for what is free. It always
     /// leaves 8 GiB of system memory. Experts beyond it are read from the
     /// checkpoint.
     #[serde(default, deserialize_with = "expert_store::limit")]
     expert_store_mib: Option<u64>,
-    /// Further cards of this machine that only keep experts, each up to its
-    /// budget and after system memory is used up. HIP only for now.
-    #[serde(default)]
-    expert_store_cards: Vec<Card>,
     /// Experts of a block by use, the most used first. The store keeps them
     /// in this order. Blocks without a list keep the lowest numbers.
     #[serde(default)]
@@ -399,19 +391,6 @@ pub(crate) struct Matrix {
     n: u32,
     kind: u32,
     banks: Vec<Bank>,
-}
-impl Matrix {
-    fn bank(&self, slot: u32) -> Result<&Bank> {
-        self.banks
-            .iter()
-            .find(|b| b.first <= slot && slot < b.end)
-            .ok_or("missing physical expert slot".into())
-    }
-    /// Buffer and offset of a slot of `size` bytes.
-    fn slot(&self, slot: u32, size: usize) -> Result<(u32, usize)> {
-        let bank = self.bank(slot)?;
-        Ok((bank.buffer, (slot - bank.first) as usize * size))
-    }
 }
 struct Layer {
     block: Block,
@@ -695,20 +674,6 @@ fn plan_segment(
     {
         return Err("expert_store_mib needs expert_slots on a CUDA, HIP or Intel card".into());
     }
-    if stage.pass_ahead
-        && (stage.pass_rows.is_none()
-            || stage.expert_store_mib.is_none()
-            || stage.device.backend != "hip")
-    {
-        return Err("pass_ahead needs pass_rows and expert_store_mib on a HIP card".into());
-    }
-    if !stage.expert_store_cards.is_empty()
-        && (stage.expert_store_mib.is_none()
-            || stage.device.backend != "hip"
-            || stage.expert_store_cards.iter().any(|c| c.backend != "hip"))
-    {
-        return Err("expert_store_cards needs expert_store_mib and HIP cards".into());
-    }
     if !stage.expert_order.is_empty() {
         if stage.expert_store_mib.is_none() || stage.device.backend == "cuda" {
             return Err("expert_order needs expert_store_mib on a HIP or Intel card".into());
@@ -804,10 +769,7 @@ fn plan_segment(
         // One pool serves every paged layer.
         let pool = upload_bounds::pool_bytes(whole, stage.expert_pool_slots.unwrap_or(512))
             .ok_or("invalid expert pool geometry")?;
-        bytes[0] = pool
-            .checked_mul(1 + u64::from(stage.pass_ahead))
-            .and_then(|n| bytes[0].checked_add(n))
-            .ok_or("expert pool overflow")?;
+        bytes[0] = bytes[0].checked_add(pool).ok_or("expert pool overflow")?;
     }
     for (size, card) in bytes.iter().zip(stage.cards()) {
         if *size > card.budget()? {
@@ -1012,8 +974,6 @@ struct Engine {
     fed: Option<Batch>,
     /// Slots for all experts of one layer, during a pass.
     pool: Option<resident::Pool>,
-    /// The same for the next paged layer, filled beside the launches.
-    pool_ahead: Option<resident::Pool>,
 }
 impl Engine {
     fn open(card: &Card, plan: &Layout, multi: bool, pci: &mut BTreeSet<Pci>) -> Result<Self> {
@@ -1065,7 +1025,6 @@ impl Engine {
             carry: Default::default(),
             fed: None,
             pool: None,
-            pool_ahead: None,
         })
     }
     /// One packed matrix instead of the mixer products that share an input,
@@ -1229,6 +1188,17 @@ pub struct Segment {
     bytes: u64,
     /// Rows of a pass through one layer after the other, or 0.
     pass: usize,
+    /// Tiles from which a pass uses the shared expert pool.
+    pool_tiles: usize,
+}
+/// An empty pool loads about 320 experts of Nano in a pass. A layer's own
+/// slots keep what earlier tiles and prompts used, but load the rest again
+/// for every tile. This is the number of tiles at which the pool loads less.
+fn pool_tiles(slots: usize) -> usize {
+    match 320usize.checked_sub(slots) {
+        None | Some(0) => usize::MAX,
+        Some(again) => (320 / again + 1).max(2),
+    }
 }
 impl Drop for Segment {
     fn drop(&mut self) {
@@ -1344,11 +1314,7 @@ impl Segment {
             Some(mib) if stage.device.backend != "cuda" => {
                 let paged = |l: &&Layer| l.block.ffn == Ffn::Routed && l.split.is_none();
                 let layers = plan.layers.iter().filter(paged).count();
-                let mut budget = expert_store::Budget::new(mib, layers)?;
-                for card in &stage.expert_store_cards {
-                    budget.add(card.open(true, pci)?, card.budget()?);
-                }
-                Some((budget, 0))
+                Some((expert_store::Budget::new(mib, layers)?, 0))
             }
             _ => None,
         };
@@ -1452,10 +1418,6 @@ impl Segment {
                 return Err("pass_rows needs paged layers of one shape".into());
             }
             engines[0].pool = Some(pool);
-            if stage.pass_ahead && engines[0].gpu.loads_ahead() {
-                let pool = first.pool(&mut engines[0], None, paged_count)?;
-                engines[0].pool_ahead = Some(pool);
-            }
         }
         let submitted = std::time::Instant::now();
         for engine in &mut engines {
@@ -1500,6 +1462,11 @@ impl Segment {
             max_rows: limits.max_rows,
             bytes,
             pass: stage.pass_rows.unwrap_or(0),
+            // Measured on HIP. CUDA keeps its own choice.
+            pool_tiles: match &*stage.device.backend {
+                "cuda" => 2,
+                _ => pool_tiles(stage.expert_slots.unwrap_or(1)),
+            },
         })
     }
 
@@ -1968,8 +1935,8 @@ impl Segment {
         Ok((n <= pass - used).then_some(n))
     }
 
-    fn pooled_rows(rows: usize, tiles: usize) -> usize {
-        if tiles > 1 {
+    fn pooled_rows(rows: usize, tiles: usize, least: usize) -> usize {
+        if tiles >= least {
             rows
         } else {
             0
@@ -1985,7 +1952,7 @@ impl Segment {
     /// retired cursor. The caller clears or restores the last saved history.
     ///
     /// Returns rows completed using the shared expert pool, counted once
-    /// across all layers. Single-tile passes use the layer's own slots.
+    /// across all layers. Passes of few tiles use the layer's own slots.
     pub(crate) fn sweep(
         stages: &mut [Self],
         total: usize,
@@ -2037,20 +2004,13 @@ impl Segment {
                 rows += n;
                 held = next(input)?;
             }
-            let pooled = Self::pooled_rows(rows, tiles.len());
-            let last = held.is_none();
-            let whole = stage.pass_layers(&mut tiles, pooled != 0, last, &d, &stopped);
+            let pooled = Self::pooled_rows(rows, tiles.len(), stage.pool_tiles);
+            let whole = stage.pass_layers(&mut tiles, pooled != 0, &d, &stopped);
             // Discard partial captures on failure or cancellation.
             stage.ctx.taps = None;
             stage.ctx.s.residual = base;
-            let ctx = &mut stage.ctx;
-            for pool in ctx.pool.iter_mut().chain(&mut ctx.pool_ahead) {
+            if let Some(pool) = &mut stage.ctx.pool {
                 pool.assign(None);
-            }
-            if ctx.pool_ahead.is_some() {
-                // The next user of either pool comes after all loads.
-                ctx.gpu.ahead_turn()?;
-                ctx.gpu.ahead_join()?;
             }
             if !whole? {
                 eprintln!("prompt_pass_stopped,{},{rows}", stage.window.end);
@@ -2095,7 +2055,6 @@ impl Segment {
         &mut self,
         tiles: &mut [SweepTile],
         pooled: bool,
-        last: bool,
         d: &Config,
         stopped: &impl Fn() -> bool,
     ) -> Result<bool> {
@@ -2107,29 +2066,9 @@ impl Segment {
                 .position(|l| l.resident.is_some());
             let end = paged.map_or(self.layers.len(), |n| first + n + 1);
             let group = &self.layers[first..end];
-            let mut next = None;
             if let (Some(_), Some(pool)) = (paged, &mut self.ctx.pool) {
-                let id = group[group.len() - 1].block.id;
-                let ahead = self.ctx.pool_ahead.as_mut().filter(|_| pooled);
-                if let Some(ahead) = ahead {
-                    if ahead.layer() == Some(id) {
-                        std::mem::swap(pool, ahead);
-                    } else {
-                        pool.assign(Some(id));
-                    }
-                    ahead.assign(None);
-                    next = self.layers[end..]
-                        .iter()
-                        .find_map(|l| l.resident.as_ref().map(|r| (l.block.id, r)));
-                    if let Some((id, r)) = next {
-                        r.plan_ahead(ahead, id);
-                    }
-                    // Loads into `ahead` wait for its last user.
-                    self.ctx.gpu.ahead_turn()?;
-                } else {
-                    // One tile finds more in the layer's own slots.
-                    pool.assign(pooled.then_some(id));
-                }
+                // Few tiles find more in the layer's own slots.
+                pool.assign(pooled.then(|| group[group.len() - 1].block.id));
             }
             for tile in tiles.iter_mut() {
                 let (pos, rows, at) = (tile.pos, tile.rows, tile.offset);
@@ -2153,18 +2092,6 @@ impl Segment {
                     )?;
                 }
                 tile.taps = self.ctx.taps.take();
-                if let (Some((_, r)), Some(mut pool)) = (next, self.ctx.pool_ahead.take()) {
-                    let loaded = r.load_ahead(&mut self.ctx, &mut pool);
-                    self.ctx.pool_ahead = Some(pool);
-                    loaded?;
-                }
-            }
-            let paged = group.last().and_then(|l| l.resident.as_ref());
-            if let (true, true, Some(r)) = (pooled && last, self.ctx.gpu.loads_ahead(), paged) {
-                let mut pool = self.ctx.pool.take().ok_or("missing expert pool")?;
-                let warmed = r.warm(&mut self.ctx, &mut pool);
-                self.ctx.pool = Some(pool);
-                warmed?;
             }
             first = end;
         }
@@ -2558,12 +2485,15 @@ mod tests {
         }
         assert_eq!(tile(512 * 3, 0), Ok(Some(512)));
         assert_eq!(tile(512 * 3, 512), Ok(Some(512)));
-        assert_eq!(Segment::pooled_rows(1024, 2), 1024);
+        assert_eq!(Segment::pooled_rows(1024, 2, 2), 1024);
         assert_eq!(tile(3, 1024), Ok(None));
         assert_eq!(tile(3, 0), Ok(Some(1)));
-        assert_eq!(Segment::pooled_rows(1, 1), 0);
+        assert_eq!(Segment::pooled_rows(1, 1, 2), 0);
         assert_eq!(tile(511 * 3, 514), Ok(None));
-        assert_eq!(Segment::pooled_rows(514, 2), 514);
+        assert_eq!(Segment::pooled_rows(514, 2, 2), 514);
+        assert_eq!(Segment::pooled_rows(2048, 2, 3), 0);
+        assert_eq!([1, 64, 172, 192].map(super::pool_tiles), [2, 2, 3, 3]);
+        assert_eq!(super::pool_tiles(512), usize::MAX);
     }
 
     #[test]
@@ -2645,7 +2575,6 @@ mod tests {
             carry: Default::default(),
             fed: None,
             pool: None,
-            pool_ahead: None,
             matrix: false,
         };
         let x: Vec<_> = (0..16 * 128)

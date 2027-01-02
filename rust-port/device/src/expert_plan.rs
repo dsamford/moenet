@@ -13,7 +13,6 @@ const SLOTS: usize = 64;
 struct Fit {
     slots: usize,
     pass: Option<usize>,
-    ahead: bool,
 }
 
 /// The most slots within the budget, by a price that grows evenly with them.
@@ -28,20 +27,16 @@ fn slots(budget: u64, mut price: impl FnMut(usize) -> Result<u64>) -> Result<usi
     Ok(if price(n)? <= budget { n } else { n - 1 })
 }
 
-/// Layer by layer with the widest pass, loading ahead if there is room for
-/// the second pool, otherwise simpler.
+/// Layer by layer with the widest pass if its pool leaves enough slots.
 fn search(
     budget: u64,
     pass: Option<usize>,
-    ahead: bool,
     mut price: impl FnMut(Fit) -> Result<u64>,
 ) -> Result<Option<Fit>> {
-    let ways = [(pass, ahead), (pass, false), (None, false)];
-    for (i, (pass, ahead)) in ways.into_iter().enumerate() {
-        let n = slots(budget, |slots| price(Fit { slots, pass, ahead }))?;
-        if n >= if i < 2 { SLOTS } else { 1 } {
-            let slots = n;
-            return Ok(Some(Fit { slots, pass, ahead }));
+    for (pass, least) in [(pass, SLOTS), (None, 1)] {
+        let slots = slots(budget, |slots| price(Fit { slots, pass }))?;
+        if slots >= least {
+            return Ok(Some(Fit { slots, pass }));
         }
     }
     Ok(None)
@@ -57,7 +52,7 @@ impl Stage {
     /// Bytes of all paged experts at any number of slots.
     fn expert_bytes(&self, price: &mut impl FnMut(&Self) -> Result<u64>) -> Result<u64> {
         let mut s = self.clone();
-        (s.pass_rows, s.pass_ahead, s.expert_pool_slots) = (None, false, None);
+        (s.pass_rows, s.expert_pool_slots) = (None, None);
         let mut at = |n| {
             s.expert_slots = Some(n);
             price(&s)
@@ -84,7 +79,6 @@ impl Stage {
             || self.expert_store_mib.is_some()
             || self.expert_pool_slots.is_some()
             || !self.expert_order.is_empty()
-            || !self.expert_store_cards.is_empty()
             || !self.helpers.is_empty()
             || !self.offloaded.is_empty()
     }
@@ -105,6 +99,12 @@ impl Stage {
         if !self.stores() {
             return Ok(false);
         }
+        // Without a budget, as pricing refuses whatever exceeds it.
+        let mut price = |s: &Self, tile| {
+            let mut s = s.clone();
+            s.device.budget_mib = 1 << 40;
+            price(&s, tile)
+        };
         if self.expert_slots.is_some() && self.expert_store_mib.is_none() {
             // The price also checks the plan. Its caller reports an error.
             if let Ok(experts) = self.expert_bytes(&mut |s| price(s, least)) {
@@ -120,16 +120,14 @@ impl Stage {
         if whole <= budget {
             return Ok(false);
         }
-        let hip = self.device.backend == "hip";
         // No Intel card has run a prompt layer by layer yet.
         let most = capacity.min(PASS) / tile * tile;
         let pass = Some(most).filter(|n| self.device.backend != "intel" && sweeps && *n > tile);
         let mut paged = self.clone();
         paged.expert_store_mib = Some(room >> 20);
-        let fit = search(budget, pass, hip && pass.is_some(), |fit| {
+        let fit = search(budget, pass, |fit| {
             paged.expert_slots = Some(fit.slots);
             paged.pass_rows = fit.pass;
-            paged.pass_ahead = fit.ahead;
             price(&paged, tile)
         });
         // No paged layer, or not even one slot each. The caller reports what
@@ -144,7 +142,6 @@ impl Stage {
         }
         paged.expert_slots = Some(fit.slots);
         paged.pass_rows = fit.pass;
-        paged.pass_ahead = fit.ahead;
         let why = format!(
             "the blocks need {:.1} GB and the card's budget is {:.1} GB",
             whole as f64 / 1e9,
@@ -152,10 +149,9 @@ impl Stage {
         );
         paged.lock(room, experts, &why);
         eprintln!(
-            "experts_paged,automatic,slots,{},pass_rows,{},ahead,{}",
+            "experts_paged,automatic,slots,{},pass_rows,{}",
             fit.slots,
-            fit.pass.unwrap_or(0),
-            fit.ahead
+            fit.pass.unwrap_or(0)
         );
         *self = paged;
         Ok(true)
@@ -168,7 +164,7 @@ mod tests {
 
     // 28 layers with 3.3 MB per slot, and pools of 512 slots.
     fn nano(fit: Fit) -> Result<u64> {
-        let pools = fit.pass.map_or(0, |_| 1 + u64::from(fit.ahead));
+        let pools = u64::from(fit.pass.is_some());
         let rows = fit.pass.map_or(0, |n| n as u64 * 36_864);
         Ok(7_900_000_000 + (28 * fit.slots as u64 + 512 * pools) * 3_342_336 + rows)
     }
@@ -177,7 +173,7 @@ mod tests {
     fn the_widest_way_that_fits_wins_and_never_exceeds_the_budget() {
         for mib in (7_000..60_000).step_by(500) {
             let budget = mib << 20;
-            let Some(fit) = search(budget, Some(8192), true, nano).unwrap() else {
+            let Some(fit) = search(budget, Some(8192), nano).unwrap() else {
                 assert!(budget < 8_000_000_000);
                 continue;
             };
@@ -188,9 +184,49 @@ mod tests {
             };
             assert!(fit.slots == 512 || nano(more).unwrap() > budget);
         }
-        let on = |mib: u64| search(mib << 20, Some(8192), true, nano).unwrap().unwrap();
-        assert!(on(28_600).ahead && on(28_600).slots >= 160);
-        assert_eq!((on(16_000).pass, on(16_000).ahead), (Some(8192), false));
+        let on = |mib: u64| search(mib << 20, Some(8192), nano).unwrap().unwrap();
+        assert!(on(28_600).pass == Some(8192) && on(28_600).slots >= 180);
+        assert_eq!(on(16_000).pass, Some(8192));
         assert_eq!(on(12_000).pass, None);
+    }
+
+    /// Like the real price, this one refuses what exceeds the budget.
+    fn real(s: &Stage, tile: usize) -> Result<u64> {
+        let fit = Fit {
+            slots: s.expert_slots.unwrap_or(512),
+            pass: s.pass_rows,
+        };
+        let bytes = nano(fit)? + tile as u64;
+        if bytes > s.device.budget()? {
+            return Err("insufficient device budget".into());
+        }
+        Ok(bytes)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn blocks_far_beyond_the_budget_are_paged_unless_the_plan_decides() {
+        let stage = |backend: &str, more: &str| -> Stage {
+            serde_json::from_str(&format!(
+                r#"{{"first":0,"end":40,"device":{{"backend":"{backend}","index":0,"product":"x","budget_mib":28600}}{more}}}"#
+            ))
+            .unwrap()
+        };
+        let go = |s: &mut Stage, room: u64| {
+            let rows = (16, 1024);
+            s.page_if_needed(9216, rows, true, room << 30, real).unwrap()
+        };
+        let mut s = stage("hip", "");
+        assert!(go(&mut s, 60));
+        assert_eq!((s.pass_rows, s.expert_store_mib), (Some(9216), Some(60 << 10)));
+        assert!(real(&s, 1024).is_ok() && s.expert_slots > Some(180));
+        let mut s = stage("intel", "");
+        assert!(go(&mut s, 60) && s.pass_rows.is_none());
+        for (more, room) in [("", 20), (r#","expert_store_mib":0"#, 60)] {
+            let mut s = stage("hip", more);
+            assert!(!go(&mut s, room) && s.expert_slots.is_none());
+        }
+        let mut s = stage("hip", r#","expert_slots":64"#);
+        assert!(!go(&mut s, 60) && s.expert_store_mib == Some(60 << 10));
     }
 }

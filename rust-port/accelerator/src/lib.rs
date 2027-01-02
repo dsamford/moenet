@@ -40,7 +40,7 @@ const RESERVE: usize = 2 << 30;
 pub struct Device {
     driver: Box<dyn Driver>,
     sizes: Vec<usize>,
-    /// Bytes of each block behind `store` and `store_beside`.
+    /// Bytes of each page-locked block behind `store`.
     blocks: Vec<usize>,
     // A partially initialized weight bank has no entry in sizes and
     // therefore cannot pass validation for a read or kernel launch.
@@ -119,11 +119,6 @@ trait Driver: std::any::Any {
     fn store(&mut self, _bytes: usize) -> Result<bool> {
         Ok(false)
     }
-    /// Like `store`, but in the memory of `other`. This driver owns it.
-    /// False if the pair cannot copy directly or `other` has no room.
-    fn store_beside(&mut self, _other: &mut dyn Driver, _bytes: usize) -> Result<bool> {
-        Ok(false)
-    }
     /// Copy finished weights from the card to block bytes `at..`. Waits for
     /// earlier work and until the copy is complete.
     fn store_save(
@@ -146,43 +141,6 @@ trait Driver: std::any::Any {
         _at: usize,
     ) -> Result<()> {
         Err("no weight store on this device".into())
-    }
-    /// Whether the next five calls work.
-    fn loads_ahead(&self) -> bool {
-        false
-    }
-    /// Like `store_load` from system memory, but beside the launches. Runs
-    /// after the last `ahead_turn`. No launch since then may use the region,
-    /// and the first one that does needs a turn and a join before it.
-    fn store_ahead(
-        &mut self,
-        _id: usize,
-        _region: Range<usize>,
-        _block: usize,
-        _at: usize,
-    ) -> Result<()> {
-        Err("no loads beside launches on this device".into())
-    }
-    /// Later loads wait for all launches so far. The next join covers all
-    /// loads so far.
-    fn ahead_turn(&mut self) -> Result<()> {
-        Ok(())
-    }
-    /// Later launches wait for the loads before the last turn.
-    fn ahead_join(&mut self) -> Result<()> {
-        Ok(())
-    }
-    /// Loads that are not complete. Never waits.
-    fn ahead_left(&mut self) -> Result<usize> {
-        Ok(0)
-    }
-    /// Copy finished weights between two buffers, in order with launches.
-    fn copy_within(
-        &mut self,
-        _from: (usize, Range<usize>),
-        _to: (usize, Range<usize>),
-    ) -> Result<()> {
-        Err("no copies on this device".into())
     }
     /// Whether the next four calls work. They let transfers run beside launches.
     fn transfers_beside(&self) -> bool {
@@ -468,24 +426,6 @@ impl Device {
         self.blocks.push(bytes);
         Ok(Some(id))
     }
-    /// A block for the same two calls in the free memory of another card,
-    /// whose own work never uses it. Copies then run from card to card. None
-    /// if this pair has no direct way or the other card has no room. A
-    /// failure of either device during a copy ends both.
-    pub fn store_beside(&mut self, other: &mut Self, bytes: usize) -> Result<Option<u32>> {
-        if self.pending.is_some() || other.pending.is_some() {
-            return Err("incomplete device weight bank".into());
-        }
-        if bytes == 0 || bytes > isize::MAX as usize {
-            return Err("invalid allocation size".into());
-        }
-        let id = u32::try_from(self.blocks.len()).map_err(|_| "too many weight blocks")?;
-        if !self.both(other, |a, b| a.store_beside(b, bytes))? {
-            return Ok(None);
-        }
-        self.blocks.push(bytes);
-        Ok(Some(id))
-    }
     /// Keep finished weights of a buffer in a block. Waits for earlier work.
     pub fn store_save(
         &mut self,
@@ -507,51 +447,6 @@ impl Device {
         let to = region(&self.sizes, buf, offset, len)?;
         let from = region(&self.blocks, block, at, len)?;
         self.execute(|d| d.store_load(buf as usize, to, block as usize, from.start))
-    }
-    /// Whether the next five calls work.
-    pub fn loads_ahead(&self) -> bool {
-        self.driver.loads_ahead()
-    }
-    /// Like `store_load` from a block in system memory, but beside launches.
-    /// Runs after the launches before the last `ahead_turn`. Later launches
-    /// may use the region only after another turn and a join.
-    pub fn store_ahead(
-        &mut self,
-        (buf, offset): (u32, usize),
-        (block, at): (u32, usize),
-        len: usize,
-    ) -> Result<()> {
-        let to = region(&self.sizes, buf, offset, len)?;
-        let from = region(&self.blocks, block, at, len)?;
-        self.execute(|d| d.store_ahead(buf as usize, to, block as usize, from.start))
-    }
-    /// Later loads wait for all launches so far, and the next join covers
-    /// all loads so far. Queues only.
-    pub fn ahead_turn(&mut self) -> Result<()> {
-        self.execute(|d| d.ahead_turn())
-    }
-    /// Later launches wait for the loads before the last turn. Queues only.
-    pub fn ahead_join(&mut self) -> Result<()> {
-        self.execute(|d| d.ahead_join())
-    }
-    /// How many loads are not complete. Never waits.
-    pub fn ahead_left(&mut self) -> Result<usize> {
-        self.execute(|d| d.ahead_left())
-    }
-    /// Copy finished weights between two buffers of this device, in order
-    /// with launches and writes.
-    pub fn copy_within(
-        &mut self,
-        (from, offset): (u32, usize),
-        (to, at): (u32, usize),
-        len: usize,
-    ) -> Result<()> {
-        let source = region(&self.sizes, from, offset, len)?;
-        let target = region(&self.sizes, to, at, len)?;
-        if from == to && source.start < target.end && target.start < source.end {
-            return Err("copy onto itself".into());
-        }
-        self.execute(|d| d.copy_within((from as usize, source), (to as usize, target)))
     }
     /// Let `other`, a second queue of the same physical device, read a
     /// finished weight buffer. Returns its id there. Neither side can write
@@ -759,15 +654,6 @@ mod tests {
         assert_eq!(d.store(16), Ok(None));
         assert!(d.store(0).is_err());
         assert!(d.store_load((0, 0), (0, 0), 8).is_err());
-        assert!(d.store_ahead((0, 0), (0, 0), 8).is_err());
-        assert!(!d.loads_ahead());
-        for (from, to, len) in [
-            ((0, 0), (0, 4), 8),
-            ((0, 0), (0, 2), 4),
-            ((0, 0), (1, 0), 4),
-        ] {
-            assert!(d.copy_within(from, to, len).is_err());
-        }
         // Neither refusal is a device error.
         d.finish().unwrap();
         d.blocks.push(16);
