@@ -116,15 +116,16 @@ impl Case {
         self.gpu.write(plain, 0, raw)?;
         let target = self.gpu.alloc(raw.len())?;
         let tiles = raw.len() / size;
-        let first = tiles.div_ceil(2);
-        for (tile, part) in [(0, &raw[..first * size]), (first, &raw[first * size..])] {
-            if part.is_empty() {
-                continue;
-            }
+        // At least two parts, and each one fits into the arena.
+        let most = tiles
+            .div_ceil(2)
+            .min((self.words as usize * 4 - 64) / size)
+            .max(1);
+        for (i, part) in raw.chunks(most * size).enumerate() {
             // An offset in the arena as the pager has one.
             self.gpu.write(self.arena, 64, part)?;
             let groups = (part.len() / size) as u32 * blocks;
-            let base = tile as u32 * blocks;
+            let base = (i * most) as u32 * blocks;
             let mut p = [0; 32];
             p[..7].copy_from_slice(&[groups, blocks, base, kind, 64, 16, 4]);
             self.gpu
