@@ -47,6 +47,13 @@ pub(super) fn budget(recommended: u64, allocated: u64, available: u64, total: u6
         .min(available.saturating_sub(more))
 }
 
+/// The same for builds with `driver-tests`: 512 MiB stay free, and callers
+/// get back what they leave free by themselves. Never for a model.
+#[cfg(any(target_os = "macos", apple_emulated))]
+pub(super) fn small_test(free: u64, available: u64) -> u64 {
+    free.min(available).saturating_sub(512 << 20) + LEFT_BY_CALLERS
+}
+
 /// Bytes that macOS can give to programs now, without any reserve. None if
 /// the system does not say.
 #[cfg(any(target_os = "macos", apple_emulated))]

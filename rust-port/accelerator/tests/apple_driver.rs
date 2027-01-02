@@ -394,8 +394,15 @@ fn memory_figures_are_used() {
     let gpu = Device::open("metal", 0, SOURCE.as_bytes()).unwrap();
     let free = gpu.free_bytes().unwrap();
     // 64 GiB, of which 48 are the working set and 48 are free. 4 are the
-    // reserve, and the callers keep 2 of those.
-    assert!(free <= 46 << 30 && free > 45 << 30, "{free}");
+    // reserve, and the callers keep 2 of those. Builds with `driver-tests`
+    // keep only half a GiB.
+    let halves = if cfg!(feature = "driver-tests") {
+        99
+    } else {
+        92
+    };
+    let most = halves << 29;
+    assert!(free <= most && free > most - (1 << 30), "{free}");
     assert_eq!(gpu.pci().as_deref(), Some("metal:0"));
 }
 
