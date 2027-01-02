@@ -1,5 +1,20 @@
 use super::*;
 
+#[test]
+fn reach_names_the_head_only_when_it_moves_away_from_the_tail() {
+    for (place, expected) in [
+        (Place::Worker, json!({"front":false, "tail":false})),
+        (Place::Coordinator { front: true, tail: true, head: true }, json!({"front":true, "tail":true})),
+        (Place::Coordinator { front: false, tail: true, head: true }, json!({"front":false, "tail":true})),
+        (Place::Coordinator { front: true, tail: false, head: true }, json!({"front":true, "tail":false, "head":true})),
+        (Place::Coordinator { front: false, tail: true, head: false }, json!({"front":false, "tail":true, "head":false})),
+    ] {
+        let mut q = json!({});
+        place.write(&mut q);
+        assert_eq!(q, expected);
+    }
+}
+
 fn owner(device: Value) -> Result<Allowed> {
     let here = std::env::current_exe().unwrap();
     let file = json!({"file": here, "sha256": "0".repeat(64)});

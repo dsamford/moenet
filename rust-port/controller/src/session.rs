@@ -175,6 +175,7 @@ impl Session {
                 return Err("the first Flash stage has no incoming peer".into());
             }
         }
+        let head_stage = self.head_stage()?;
         let draft = &serve["draft"];
         if !draft.is_null() {
             let card = &draft["device"];
@@ -192,8 +193,7 @@ impl Session {
             {
                 return Err("host_embeddings and target_head need HIP or CUDA".into());
             }
-            // The last card here has the output matrix.
-            let head = self.stages().last().map_or(&Value::Null, |s| &s["device"]);
+            let head = &self.stages()[head_stage]["device"];
             if draft["target_head"] == true && (head["backend"] != card["backend"] || head["index"] != card["index"])
             {
                 return Err("Flash target_head requires the target and MTP on the same card".into());
@@ -211,6 +211,28 @@ impl Session {
         self.decode_rows()?;
         self.local_minimum()?;
         Ok(())
+    }
+
+    /// The engine accepts one named head on an owner without helpers.
+    /// The default quote keeps it on the last local card, as before.
+    fn head_stage(&self) -> Result<usize> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Part { stage: usize }
+        let last = self.stages().len().checked_sub(1).ok_or("missing local card")?;
+        let Some(head) = self.serve["plan"].get("head") else { return Ok(last) };
+        let parts: Vec<Part> = serde_json::from_value(head.clone()).map_err(|_| "invalid serve.plan.head")?;
+        match parts.as_slice() {
+            [] => Ok(last),
+            [part] => {
+                let stage = self.stages().get(part.stage).ok_or("head names no local stage")?;
+                if stage["helpers"].as_array().is_some_and(|helpers| !helpers.is_empty()) {
+                    return Err("head does not support a stage with helpers yet".into());
+                }
+                Ok(part.stage)
+            }
+            _ => Err("head does not support more than one part yet".into()),
+        }
     }
 
     /// Flash only: explicit helper expert lists are bound to the local stage.
@@ -336,8 +358,9 @@ impl Session {
         let mut stages = p["stages"].as_array().cloned().unwrap_or_default();
         self.leave_draft(&mut stages).await?;
         let (last, mut ends) = (stages.len() - 1, vec![]);
+        let head = self.head_stage()?;
         for (i, stage) in stages.into_iter().enumerate() {
-            let place = Place::Coordinator { front: i == 0, tail: i == last };
+            let place = Place::Coordinator { front: i == 0, tail: i == last, head: i == head };
             let mut all = offer::reach(&self.engine.file, family, &shards, stage, &[self.capacity()?], self.rows(), place).await?;
             ends.push(all.pop().ok_or("no answer from the engine")?);
         }

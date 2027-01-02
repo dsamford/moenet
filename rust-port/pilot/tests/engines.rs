@@ -118,6 +118,7 @@ fn answer(vocab: &dyn Vocabulary, path: &str, ask: &Value, n: usize) -> Value {
         "/apply-template" => {
             json!({"prompt":render(ask["messages"].as_array().unwrap()).unwrap().text()})
         }
+        "/v1/completions" => json!({"id":format!("cmpl-123-{n}")}),
         "/v1/chat/completions" => {
             let (input, text) = (ids().len(), "750");
             let mut out = vec![vocab.control("[THINK]").unwrap()];
@@ -660,6 +661,75 @@ fn the_native_runner_records_unsupported_cases() {
     assert_eq!(d["engine"]["kind"], "moenet");
     assert_eq!(cmd(&["status", dir])["main"]["recorded"], 2);
     assert!(log.lock().unwrap().iter().all(|r| !r.0.contains("chat")));
+}
+
+/// Both negotiated routes are legal. A silent change must invalidate a timing
+/// pair even when target tokens and the declared profile stay identical.
+#[test]
+fn replay_requires_the_same_flash_route_within_and_across_starts() {
+    let temp = Temp(env::temp_dir().join(format!("moenet-replay-{}", std::process::id())));
+    fs::create_dir(&temp.0).unwrap();
+    let c = json!({"runId":"replay","hardware":"test","conditions":"test","policyId":"test",
+        "system":"test","model":"flash","family":"flash","remoteCount":2,
+        "sourceRevision":"a".repeat(40),"patchDigest":"clean","timeoutMs":5000,
+        "routeUsdPerHour":1,"replayProfile":"flash-exact-fp32"});
+    fs::write(temp.0.join("condition.json"), c.to_string()).unwrap();
+    let fixture = json!({"shape":"4k","prompt":vec![1;4096]});
+    fs::write(temp.0.join("fixture.json"), fixture.to_string()).unwrap();
+    let run = |out: &str, first: u32, warm: u32, reference: bool| {
+        let session = "a".repeat(32);
+        let (url, _) = serve(
+            Arc::new(Bytes),
+            Arc::new(move |path, v| {
+                if path == "/v1/models" {
+                    *v = json!({"data":[{"id":"flash","family":"flash","remote_count":2,"moenet_session":session,
+                    "moenet_pilot":1,"max_output":8192,"context_length":8192,"body_bytes":1<<24}]});
+                } else if path == "/v1/completions" {
+                    let start = if v["id"] == "cmpl-123-2" { first } else { warm };
+                    let peer = |a: u32, b: u32| {
+                        json!({"first":a,"end":b,"frame_rows":16,"worker_tile_rows":64,
+                    "effective_tile_rows":64,"window_frames":8,"tile_window_frames":8,"link_format":"float32",
+                    "feature_format":"float32","residual_only":true,"attention":"exact"})
+                    };
+                    *v = json!({"id":v["id"],"object":"text_completion","moenet_session":session,"model":"flash",
+                    "choices":[{"index":0,"finish_reason":"stop","token_ids":[12,2]}],
+                    "usage":{"prompt_tokens":4096,"completion_tokens":2,"total_tokens":4098,
+                        "prompt_tokens_details":{"cached_tokens":0}},
+                    "moenet":{"batch_rows":16,"coordinator_rows":64,"pipeline":8,
+                        "remote_prompt":[peer(start,48),peer(48,50)]},
+                    "timings":{"prompt_ms":10,"predicted_ms":1}});
+                }
+                200
+            }),
+        );
+        Command::new(env!("CARGO_BIN_EXE_moenet-pilot"))
+            .args(["replay", "condition.json", "fixture.json", out])
+            .args(reference.then_some("base"))
+            .env("MOENET_RUST_URL", url)
+            .current_dir(&temp.0)
+            .output()
+            .unwrap()
+    };
+    for dir in ["base", "match"] {
+        let result = run(dir, 7, 7, dir == "match");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let summary: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(summary["first"]["remotePrompt"][1]["first"], 48);
+        assert_eq!(
+            summary["referenceSummarySha256"].is_string(),
+            dir == "match"
+        );
+    }
+    for (dir, first, warm) in [("changed-warm", 7, 5), ("changed-base", 5, 5)] {
+        let result = run(dir, first, warm, true);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("changed at remotePrompt"));
+        assert!(!temp.0.join(dir).join("summary.json").exists());
+    }
 }
 
 struct Real(Tokenizer);

@@ -826,11 +826,27 @@ impl Allowed {
     }
 }
 
-/// The coordinator's first card also holds the blocks before the routed
-/// layers, and its last card those after them and the output matrix.
+/// The coordinator's first and last cards keep the dense ends. Only an
+/// explicit head placement can separate the output matrix from the tail.
 pub enum Place {
     Worker,
-    Coordinator { front: bool, tail: bool },
+    Coordinator { front: bool, tail: bool, head: bool },
+}
+
+impl Place {
+    fn write(self, question: &mut Value) {
+        let (front, tail, head) = match self {
+            Self::Worker => (false, false, false),
+            Self::Coordinator { front, tail, head } => (front, tail, head),
+        };
+        question["front"] = front.into();
+        question["tail"] = tail.into();
+        // Keep ordinary requests compatible with engines that don't know
+        // this field. Older engines reject a relocated head before loading.
+        if head != tail {
+            question["head"] = head.into();
+        }
+    }
 }
 
 /// Which layers fit, for each context. The engine reads the model's header
@@ -841,12 +857,9 @@ pub async fn reach(exe: &Path, family: Family, model: &[File], stage: Value, con
         capacity: u32,
         ends: Vec<usize>,
     }
-    let (front, tail) = match place {
-        Place::Worker => (false, false),
-        Place::Coordinator { front, tail } => (front, tail),
-    };
     let shards = model.iter().map(|f| &f.file).collect::<Vec<_>>();
-    let question = json!({"family": family::name(family), "shards": shards, "stage": stage, "capacities": contexts, "rows": [rows], "rollback": 7, "front": front, "tail": tail});
+    let mut question = json!({"family": family::name(family), "shards": shards, "stage": stage, "capacities": contexts, "rows": [rows], "rollback": 7});
+    place.write(&mut question);
     let mut v = ask(exe, &["reach"], &question.to_string())
         .await
         .map_err(|e| format!("the engine can't say which layers fit, maybe because it is an older one. {e}"))?;

@@ -70,7 +70,28 @@ fn measured(bit: u8, rows: u32, capability: (i32, i32)) -> bool {
     capability == (8, 9) && rows >= from
 }
 
+// A replay process owns one resident segment on one thread. Each request
+// starts only after draining its predecessor. Never change the global policy.
+#[cfg(feature = "qualification")]
+thread_local! {
+    static REPLAY: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "qualification")]
+pub(crate) fn replay_policy(value: Option<&str>) -> Result<(), String> {
+    let flags = match value {
+        None | Some("auto") => None,
+        Some(name) => Some(parse(name).ok_or("invalid CUDA replay kernel selection")?),
+    };
+    REPLAY.set(flags);
+    Ok(())
+}
+
 pub(crate) fn selected(bit: u8, rows: u32, capability: (i32, i32)) -> bool {
+    #[cfg(feature = "qualification")]
+    if let Some(flags) = REPLAY.get() {
+        return flags & bit != 0;
+    }
     match SELECTED.get() {
         Some(Ok(Some(flags))) => flags & bit != 0,
         Some(Ok(None)) => measured(bit, rows, capability),
@@ -111,9 +132,117 @@ pub(super) fn large(
     (tiles.checked_mul(rows / 32)? == grid).then_some((kernel, [grid, 1, 1], 64))
 }
 
+/// Only called on the result of large(). Interleaving changes scheduling,
+/// never the bank layout or the arithmetic of a panel.
+pub(super) fn reuse(name: &str, p: &[u32; 32]) -> Option<&'static str> {
+    let (kernel, rows) = match name {
+        "matrix_project_large" => ("matrix_project_reuse", p[13]),
+        "matrix_bundle_large" => ("matrix_bundle_reuse", p[5]),
+        _ => return None,
+    };
+    super::large_product_bounds::full_strips(rows).then_some(kernel)
+}
+
+pub(super) fn short(
+    name: &str,
+    groups: [u32; 3],
+    threads: u32,
+    p: &[u32; 32],
+) -> Option<&'static str> {
+    if name != "matrix_project"
+        || !matches!(threads, 64 | 128 | 256)
+        || p[6] < p[5]
+        || !super::large_product_bounds::short_shape(p[4], p[5], p[13], p[8] != 0)
+    {
+        return None;
+    }
+    let kernel = match (p[7], p[8], p[10], p[11]) {
+        (8, 0, 0, 1) => "matrix_short_q8",
+        (39, 1 | 2, first, end) if first < end && end <= 512 => "matrix_short_mx",
+        _ => return None,
+    };
+    let expected = p[5].div_ceil(threads / 2) * p[13];
+    (groups == [expected, 1, 1]).then_some(kernel)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn strip_schedule_is_a_permutation_even_for_odd_tile_counts() {
+        for rows in [128, 256, 512, 1024, 4096] {
+            for tiles in [47, 48, 50, 88, 4096] {
+                let mut seen = vec![false; tiles * (rows / 32)];
+                for group in 0..seen.len() {
+                    let tile = (group / 4) % tiles;
+                    let batch = (group / 4) / tiles * 4 + group % 4;
+                    assert!(!std::mem::replace(&mut seen[batch * tiles + tile], true));
+                }
+                assert!(seen.into_iter().all(|x| x));
+            }
+        }
+        let mut p = [0; 32];
+        p[5] = 512;
+        p[13] = 160;
+        assert_eq!(
+            reuse("matrix_bundle_large", &p),
+            Some("matrix_bundle_reuse")
+        );
+        assert!(reuse("matrix_project_large", &p).is_none());
+        p[13] = 128;
+        assert_eq!(
+            reuse("matrix_project_large", &p),
+            Some("matrix_project_reuse")
+        );
+        assert!(reuse("matrix_project_sixteen", &p).is_none());
+    }
+
+    #[test]
+    fn small_dispatch_guards_layout_and_complete_grid() {
+        let run = |p: &[u32; 32], threads: u32| {
+            let groups = p[5].div_ceil(threads / 2) * p[13];
+            short("matrix_project", [groups, 1, 1], threads, p)
+        };
+        let mut p = [0; 32];
+        for (k, n) in [(3072, 262144), (5632, 3072)] {
+            p[4..8].copy_from_slice(&[k, n, n, 8]);
+            p[11] = 1;
+            p[13] = 1;
+            assert_eq!(run(&p, 128), Some("matrix_short_q8"));
+            p[13] = 2;
+            assert!(run(&p, 128).is_none());
+        }
+        for (mode, k, n) in [
+            (1, 768, 4096),
+            (1, 768, 2048),
+            (2, 4096, 768),
+            (2, 2048, 768),
+        ] {
+            p[4..9].copy_from_slice(&[k, n, n, 39, mode]);
+            p[10..12].copy_from_slice(&[7, 128]);
+            for threads in [64, 128, 256] {
+                for jobs in [10, 20, 30, 40] {
+                    p[13] = jobs;
+                    assert_eq!(run(&p, threads), Some("matrix_short_mx"));
+                }
+            }
+        }
+        assert!(short("matrix_project", [1, 1, 1], 128, &p).is_none());
+        for (i, value) in [
+            (4, 96),
+            (5, 760),
+            (6, 1),
+            (7, 40),
+            (8, 3),
+            (10, 128),
+            (13, 50),
+        ] {
+            let mut bad = p;
+            bad[i] = value;
+            assert!(run(&bad, 128).is_none());
+        }
+    }
+
     #[test]
     fn large_grids_keep_all_tiles_and_decline_other_layouts() {
         let mut p = [0; 32];

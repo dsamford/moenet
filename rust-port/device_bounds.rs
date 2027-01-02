@@ -5,6 +5,27 @@ use vstd::prelude::*;
 
 verus! {
 
+/// A later start omits the dense prefix. It can never justify placing
+/// both borders by themselves on a Flash coordinator.
+pub fn check_borders(flash:bool, front:bool, first_end:usize, empty:bool) -> (probe:bool)
+    ensures
+        probe == (empty || (flash && front && first_end == 0)),
+        !probe && flash && front ==> first_end > 0,
+{
+    empty || (flash && front && first_end == 0)
+}
+
+/// A stage includes the head on its named owner exactly once. Arithmetic
+/// overflow must decline the quote even with a maximal owner budget.
+pub fn price_head(stage:u64, head:u64) -> (total:Option<u64>)
+    ensures
+        total.is_some() == (stage + head <= u64::MAX),
+        total.is_some() ==> total.unwrap() == stage + head,
+        head == 0 ==> total == Some(stage),
+{
+    stage.checked_add(head)
+}
+
 /// A zero window denotes an all-history drafter (or no draft). A finite
 /// window captures complete tiles overlapping the final window. The first
 /// such tile can reposition the draft before feeding any new rows.
