@@ -1,5 +1,8 @@
 //! Private dispatch surface. Never accept a library or shader path in a plan.
 use moenet_reference::Result;
+#[path = "dot.rs"]
+#[cfg_attr(not(feature = "hip"), allow(dead_code))]
+pub(crate) mod dot;
 #[path = "intel.rs"]
 #[cfg_attr(not(feature = "intel"), allow(dead_code))]
 pub(crate) mod intel;
@@ -174,6 +177,7 @@ impl Gpu {
         #[cfg(feature = "hip")]
         if backend == "hip" {
             r9700::initialize()?;
+            dot::initialize()?;
         }
         #[cfg(feature = "intel")]
         if backend == "intel" {
@@ -365,6 +369,9 @@ fn valid_tile(label: &str, columns: u32, threads: u32) -> bool {
     native_tile(kind, columns, threads)
 }
 
+#[cfg(all(feature = "hip", feature = "qualification"))]
+#[path = "dot_check.rs"]
+pub(crate) mod dot_check;
 #[cfg(all(test, feature = "hip"))]
 #[path = "r9700_dense_tests.rs"]
 mod r9700_dense_tests;

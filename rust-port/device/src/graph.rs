@@ -1,6 +1,6 @@
 //! All attention, convolution, state, routing and reductions stay on device.
 use super::*;
-use crate::driver::r9700;
+use crate::driver::{dot, r9700};
 
 #[path = "../../fusion_bounds.rs"]
 pub(super) mod bounds;
@@ -230,7 +230,7 @@ impl Engine {
         rows >= r9700::MANY_ROWS && self.gpu.gfx1201(r9700::MANY)
     }
     fn group_ids(&mut self, rows: u32, ids: u32) -> Result<()> {
-        if self.matrix {
+        if self.matrix || (!self.ggml && self.gpu.dots(dot::EXPERTS)) {
             let mut p = [0; 19];
             p[9] = ids;
             p[13] = rows * 10;
@@ -436,6 +436,39 @@ impl Engine {
             }
             if m.apple_packed {
                 return Err("invalid packed Apple projection".into());
+            }
+            if m.dot_packed {
+                if self.matrix || self.ggml || src.expert_pack.is_some() {
+                    return Err("invalid packed dot projection".into());
+                }
+                let grid = if mode == 0 {
+                    dot::dense_grid(m.k, m.n, rows)
+                } else {
+                    dot::expert_grid(m.k, m.n, jobs).map(|groups| (groups, 0))
+                };
+                let (groups, batches) = grid.ok_or("invalid packed dot extent")?;
+                let mut params = [0; 17];
+                params[..16].copy_from_slice(&p);
+                params[16] = batches;
+                let name = if mode == 0 { "dot_dense" } else { "dot_expert" };
+                self.launch(name, groups, dot::THREADS, bank.buffer, &params)?;
+                continue;
+            }
+            if m.kind == 0
+                && mode == 0
+                && !self.ggml
+                && (bank.first, bank.end) == (0, 1)
+                && self.gpu.dots(dot::FLOAT)
+            {
+                if let Some((groups, batches)) =
+                    dot::float_grid(m.k, m.n, rows).filter(|_| !activate)
+                {
+                    let mut params = [0; 17];
+                    params[..16].copy_from_slice(&p);
+                    params[16] = batches;
+                    self.launch("dot_float", groups, 256, bank.buffer, &params)?;
+                    continue;
+                }
             }
             if m.intel_packed && int8 {
                 if !self.matrix || self.ggml || mode != 0 || (bank.first, bank.end) != (0, 1) {
