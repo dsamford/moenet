@@ -56,12 +56,21 @@ fn named(line: &str, wanted: &[&str]) -> Option<String> {
         .collect();
     (all.len() == 1).then(|| all.into_iter().next().unwrap().to_owned())
 }
-/// The wanted files among the fenced blocks. The label is in the line that
+/// The name of a helper file that the task did not ask for, if the line holds
+/// nothing else. Only source files whose name is safe in a folder.
+fn helper(line: &str) -> Option<&str> {
+    let name = line.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    let (stem, kind) = name.rsplit_once('.')?;
+    let safe = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    let source = ["mjs", "js", "py", "go", "rs", "java", "json"].contains(&kind);
+    (source && !stem.is_empty() && name.len() < 65 && name.chars().all(safe)).then_some(name)
+}
+/// The wanted files among the fenced blocks, and labelled helper files. The label is in the line that
 /// opens the block, in the line before it or in its first line.
 fn files(answer: &str, wanted: &[&str]) -> (BTreeMap<String, String>, Vec<String>) {
     let (mut found, mut notes) = (BTreeMap::new(), vec![]);
     let (mut before, mut lines) = (String::new(), answer.lines());
-    let mut unnamed = vec![];
+    let mut more = vec![];
     while let Some(line) = lines.next() {
         let open = line.trim_start();
         let ticks = open.len() - open.trim_start_matches('`').len();
@@ -95,7 +104,7 @@ fn files(answer: &str, wanted: &[&str]) -> (BTreeMap<String, String>, Vec<String
         if depth > 0 {
             notes.push("a block has no end".to_owned());
         }
-        before.clear();
+        let above = std::mem::take(&mut before);
         let first = text.lines().find(|l| !l.trim().is_empty());
         let comment = |l: &&str| {
             let l = l.trim();
@@ -110,12 +119,20 @@ fn files(answer: &str, wanted: &[&str]) -> (BTreeMap<String, String>, Vec<String
                     ));
                 }
             }
-            None => unnamed.push(text),
+            None => {
+                let name = [info.as_str(), &above, first].into_iter().find_map(helper);
+                more.push((name.map(str::to_owned), text));
+            }
         }
     }
-    if found.is_empty() && wanted.len() == 1 && unnamed.len() == 1 {
+    if found.is_empty() && wanted.len() == 1 && more.len() == 1 {
         notes.push(format!("{} has no label", wanted[0]));
-        found.insert(wanted[0].to_owned(), unnamed.remove(0));
+        found.insert(wanted[0].to_owned(), more.remove(0).1);
+    }
+    for (name, text) in more {
+        let Some(name) = name else { continue };
+        notes.push(format!("{name} is a helper file of the answer"));
+        found.insert(name, text);
     }
     for w in wanted.iter().filter(|w| !found.contains_key(**w)) {
         notes.push(format!("{w} is missing"));
@@ -861,6 +878,16 @@ mod tests {
         assert!(notes.is_empty(), "{notes:?}");
         let (f, notes) = files("```rust\nfn a() {}\n```", &["lib.rs"]);
         assert_eq!((f.len(), notes.len()), (1, 1));
+        let (f, notes) = files(
+            "```a.mjs\nimport './core.mjs';\n```\n```core.mjs\n4\n```\n**more.mjs**\n```js\n5\n```\nRun it like more.mjs:\n```js\n6\n```\n```js\n7\n```\n```../up.mjs\n8\n```\n```a/b.mjs\n9\n```\n",
+            &["a.mjs"],
+        );
+        assert_eq!(f["core.mjs"], "4\n");
+        assert_eq!(f["more.mjs"], "5\n");
+        assert_eq!(f["up.mjs"], "8\n");
+        assert_eq!((f.len(), notes.len()), (4, 3), "{f:?} {notes:?}");
+        let (f, _) = files("```main.rs\nfn a() {}\n```", &["lib.rs"]);
+        assert!(f.len() == 1 && f.contains_key("lib.rs"));
         let (f, notes) = files("nothing", &["lib.rs"]);
         assert!(f.is_empty() && notes == ["lib.rs is missing"]);
     }
