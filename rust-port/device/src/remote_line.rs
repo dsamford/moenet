@@ -232,6 +232,7 @@ impl Line for Hops<'_> {
         };
         let gpu = &mut self.stages[*stage].ctx.gpu;
         if gpu.idle()? {
+            times::computed(since.elapsed());
             return Ok(true);
         }
         if since.elapsed() < PATIENCE {

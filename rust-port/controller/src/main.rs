@@ -41,6 +41,7 @@ mod speed;
 #[path = "../../session_bounds.rs"]
 mod session_rules;
 mod state;
+mod times;
 mod tls;
 mod wire;
 
