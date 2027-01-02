@@ -1,0 +1,255 @@
+//! Pages a stage's experts without settings when its blocks do not fit on
+//! the card, but system memory can hold most of them. A plan that names any
+//! expert setting itself stays as it is.
+use super::*;
+
+/// Rows per pass at most. Beyond that, nearly every expert is used in every
+/// pass, and the work grows with the rows alone.
+const PASS: usize = 16 << 10;
+/// Fewer own slots than this cost decode more than a pool gains.
+const SLOTS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fit {
+    slots: usize,
+    pass: Option<usize>,
+}
+
+/// The most slots within the budget, by a price that grows evenly with them.
+fn slots(budget: u64, mut price: impl FnMut(usize) -> Result<u64>) -> Result<usize> {
+    let (one, two) = (price(1)?, price(2)?);
+    let step = two.checked_sub(one).filter(|n| *n > 0);
+    let step = step.ok_or("experts without a price")?;
+    let Some(left) = budget.checked_sub(one) else {
+        return Ok(0);
+    };
+    let n = (1 + left / step).min(512) as usize;
+    Ok(if price(n)? <= budget { n } else { n - 1 })
+}
+
+/// Layer by layer with the widest pass if its pool leaves enough slots.
+fn search(
+    budget: u64,
+    pass: Option<usize>,
+    mut price: impl FnMut(Fit) -> Result<u64>,
+) -> Result<Option<Fit>> {
+    for (pass, least) in [(pass, SLOTS), (None, 1)] {
+        let slots = slots(budget, |slots| price(Fit { slots, pass }))?;
+        if slots >= least {
+            return Ok(Some(Fit { slots, pass }));
+        }
+    }
+    Ok(None)
+}
+
+impl Stage {
+    /// Whether the plan itself pages experts.
+    pub(crate) fn pages(&self) -> bool {
+        self.expert_slots.is_some()
+    }
+
+    /// Whether to lock memory unasked. On Windows, CUDA's store also competes
+    /// for commit, so the plan decides. No Intel card has run without
+    /// settings yet.
+    fn stores(&self) -> bool {
+        let backend = self.device.backend.as_str();
+        cfg!(target_os = "linux") && matches!(backend, "cuda" | "hip")
+    }
+    /// Bytes of all paged experts at any number of slots.
+    fn expert_bytes(&self, price: &mut impl FnMut(&Self) -> Result<u64>) -> Result<u64> {
+        let mut s = self.clone();
+        (s.pass_rows, s.expert_pool_slots) = (None, None);
+        let mut at = |n| {
+            s.expert_slots = Some(n);
+            price(&s)
+        };
+        // All slots of every layer are all its experts.
+        let (one, all) = (at(1)?, at(512)?);
+        Ok(all.saturating_sub(one) / 511 * 512)
+    }
+
+    /// Lock up to `room` bytes that the plan did not ask for, and say so.
+    fn lock(&mut self, room: u64, experts: u64, why: &str) {
+        self.expert_store_mib = Some(room >> 20);
+        let gb = |n: u64| n as f64 / 1e9;
+        eprintln!(
+            "Locking up to {:.1} GB of system memory for {:.1} GB of experts, because {why}. \"expert_store_mib\": 0 in the stage turns this off, a number limits it.",
+            gb(room.min(experts)),
+            gb(experts)
+        );
+    }
+
+    fn sets_experts(&self) -> bool {
+        self.expert_slots.is_some()
+            || self.pass_rows.is_some()
+            || self.expert_store_mib.is_some()
+            || self.expert_pool_slots.is_some()
+            || !self.expert_order.is_empty()
+            || !self.helpers.is_empty()
+            || !self.offloaded.is_empty()
+    }
+
+    /// Decides what the plan leaves open about experts that do not fit, and
+    /// returns whether it paged them. `price` gives the bytes on the card at a
+    /// tile width. Blocks that fit at `least` rows stay on the card, otherwise
+    /// tiles get `tile` rows. `sweeps` is whether the session can go layer by
+    /// layer. At most `room` bytes of system memory are locked unasked.
+    pub(crate) fn page_if_needed(
+        &mut self,
+        capacity: usize,
+        (least, tile): (usize, usize),
+        sweeps: bool,
+        room: u64,
+        mut price: impl FnMut(&Self, usize) -> Result<u64>,
+    ) -> Result<bool> {
+        if !self.stores() {
+            return Ok(false);
+        }
+        // Without a budget, as pricing refuses whatever exceeds it.
+        let mut price = |s: &Self, tile| {
+            let mut s = s.clone();
+            s.device.budget_mib = 1 << 40;
+            price(&s, tile)
+        };
+        if self.expert_slots.is_some() && self.expert_store_mib.is_none() {
+            // The price also checks the plan. Its caller reports an error.
+            match self.expert_bytes(&mut |s| price(s, least)) {
+                Ok(0) | Err(_) => {}
+                Ok(n) => self.lock(room, n, "the plan pages them without a store"),
+            }
+            return Ok(false);
+        }
+        let budget = self.device.budget()?;
+        if self.sets_experts() {
+            return Ok(false);
+        }
+        let whole = price(self, least)?;
+        if whole <= budget {
+            return Ok(false);
+        }
+        let most = capacity.min(PASS) / tile * tile;
+        let pass = Some(most).filter(|n| sweeps && *n > tile);
+        let mut paged = self.clone();
+        paged.expert_store_mib = Some(room >> 20);
+        let fit = search(budget, pass, |fit| {
+            paged.expert_slots = Some(fit.slots);
+            paged.pass_rows = fit.pass;
+            price(&paged, tile)
+        });
+        // No paged layer, or not even one slot each. The caller reports what
+        // the plan needs.
+        let Ok(Some(fit)) = fit else {
+            return Ok(false);
+        };
+        let experts = paged.expert_bytes(&mut |s| price(s, tile))?;
+        if room < experts / 2 {
+            eprintln!("experts_paged,no,system_memory,{room},experts,{experts}");
+            return Ok(false);
+        }
+        paged.expert_slots = Some(fit.slots);
+        paged.pass_rows = fit.pass;
+        let why = format!(
+            "the blocks need {:.1} GB and the card's budget is {:.1} GB",
+            whole as f64 / 1e9,
+            budget as f64 / 1e9
+        );
+        paged.lock(room, experts, &why);
+        eprintln!(
+            "experts_paged,automatic,slots,{},pass_rows,{}",
+            fit.slots,
+            fit.pass.unwrap_or(0)
+        );
+        *self = paged;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+impl Stage {
+    pub(crate) fn local_blocks(&self) -> usize {
+        self.end - self.first - self.offloaded.iter().map(|r| r.len()).sum::<usize>()
+    }
+    pub(crate) fn slots_or(&self, all: usize) -> usize {
+        self.expert_slots.unwrap_or(all)
+    }
+    pub(crate) fn stores_experts(&self) -> bool {
+        self.expert_store_mib.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 28 layers with 3.3 MB per slot, and pools of 512 slots.
+    fn nano(fit: Fit) -> Result<u64> {
+        let pools = u64::from(fit.pass.is_some());
+        let rows = fit.pass.map_or(0, |n| n as u64 * 36_864);
+        Ok(7_900_000_000 + (28 * fit.slots as u64 + 512 * pools) * 3_342_336 + rows)
+    }
+
+    #[test]
+    fn the_widest_way_that_fits_wins_and_never_exceeds_the_budget() {
+        for mib in (7_000..60_000).step_by(500) {
+            let budget = mib << 20;
+            let Some(fit) = search(budget, Some(8192), nano).unwrap() else {
+                assert!(budget < 8_000_000_000);
+                continue;
+            };
+            assert!(nano(fit).unwrap() <= budget, "{mib} {fit:?}");
+            let more = Fit {
+                slots: fit.slots + 1,
+                ..fit
+            };
+            assert!(fit.slots == 512 || nano(more).unwrap() > budget);
+        }
+        let on = |mib: u64| search(mib << 20, Some(8192), nano).unwrap().unwrap();
+        assert!(on(28_600).pass == Some(8192) && on(28_600).slots >= 180);
+        assert_eq!(on(16_000).pass, Some(8192));
+        assert_eq!(on(12_000).pass, None);
+    }
+
+    /// Like the real price, this one refuses what exceeds the budget.
+    fn real(s: &Stage, tile: usize) -> Result<u64> {
+        let fit = Fit {
+            slots: s.expert_slots.unwrap_or(512),
+            pass: s.pass_rows,
+        };
+        let bytes = nano(fit)? + tile as u64;
+        if bytes > s.device.budget()? {
+            return Err("insufficient device budget".into());
+        }
+        Ok(bytes)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn blocks_far_beyond_the_budget_are_paged_unless_the_plan_decides() {
+        let stage = |backend: &str, more: &str| -> Stage {
+            serde_json::from_str(&format!(
+                r#"{{"first":0,"end":40,"device":{{"backend":"{backend}","index":0,"product":"x","budget_mib":28600}}{more}}}"#
+            ))
+            .unwrap()
+        };
+        let go = |s: &mut Stage, room: u64| {
+            let rows = (16, 1024);
+            s.page_if_needed(9216, rows, true, room << 30, real)
+                .unwrap()
+        };
+        let mut s = stage("hip", "");
+        assert!(go(&mut s, 60));
+        assert_eq!(
+            (s.pass_rows, s.expert_store_mib),
+            (Some(9216), Some(60 << 10))
+        );
+        assert!(real(&s, 1024).is_ok() && s.expert_slots > Some(180));
+        let mut s = stage("intel", "");
+        assert!(!go(&mut s, 60) && s.expert_slots.is_none());
+        for (more, room) in [("", 20), (r#","expert_store_mib":0"#, 60)] {
+            let mut s = stage("hip", more);
+            assert!(!go(&mut s, room) && s.expert_slots.is_none());
+        }
+        let mut s = stage("hip", r#","expert_slots":64"#);
+        assert!(!go(&mut s, 60) && s.expert_store_mib == Some(60 << 10));
+    }
+}

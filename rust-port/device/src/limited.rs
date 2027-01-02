@@ -11,12 +11,15 @@ use moenet_reference::grammar::{values, Constraint, Rules};
 pub(crate) struct Limited {
     constraint: Constraint,
     sampling: Option<Options>,
+    /// Also guess what the grammar leaves hardly any choice about.
+    drafts: bool,
 }
 impl Limited {
     pub(crate) fn new(rules: &Rules, prompt: &[u32], sampling: Option<Options>) -> Self {
         Self {
             constraint: rules.answer(prompt),
             sampling,
+            drafts: std::env::var_os("MOENET_GRAMMAR_DRAFTS").is_some_and(|v| v == "1"),
         }
     }
     pub(crate) fn constraint(&self) -> &Constraint {
@@ -24,8 +27,12 @@ impl Limited {
     }
 }
 impl Rule for Limited {
-    fn keep(&mut self, guesses: &[u32]) -> Result<usize> {
-        Ok(self.constraint.keep(guesses)?)
+    fn draft(&mut self, guesses: &[u32], most: usize) -> Result<Vec<u32>> {
+        if self.drafts {
+            return Ok(self.constraint.draft(guesses, most)?);
+        }
+        let n = self.constraint.keep(guesses)?;
+        Ok(guesses[..n].to_vec())
     }
     fn choose(
         &mut self,
