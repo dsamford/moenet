@@ -625,7 +625,7 @@ fn page_experts(
             };
             let price = |s: &Stage, tile| price(i, &remote::kept(s, peers), tile);
             let now = stage.page_if_needed(capacity, rows, sweeps, (room, left), price)?;
-            if now != Paged::No || stage.asks_to_favour() {
+            if stage.asks_to_favour() {
                 // Other machines hold the blocks between.
                 let away = |b: &usize| peers.iter().any(|p| p.holds(*b));
                 let early: Vec<usize> = early.iter().filter(|b| !away(b)).copied().collect();

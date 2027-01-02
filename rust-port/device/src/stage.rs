@@ -204,7 +204,7 @@ pub struct Stage {
     #[serde(default)]
     expert_slots: Option<usize>,
     /// Slots of single blocks, for blocks that need more or fewer than
-    /// `expert_slots`, or "auto". An empty map keeps the automatic choice even.
+    /// `expert_slots`, or "auto" for more in the model's first routed blocks.
     #[serde(default)]
     block_slots: Option<expert_plan::BlockSlots>,
     /// A local CUDA stage can lend one bounded pool to every layer.
