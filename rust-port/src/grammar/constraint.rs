@@ -374,8 +374,26 @@ impl Constraint {
         let now = self.now.clone();
         Ok(self.after(&now, token)?.is_some())
     }
-    /// How many of these guesses are worth checking.
+    /// Full work for the next position. What the last one used counts for the
+    /// answer.
+    fn position(&mut self) {
+        let left = &mut self.rules.grammar.matcher.left;
+        self.counts.work += POSITION_WORK - std::mem::replace(left, POSITION_WORK);
+    }
+    /// Look at guesses with work of their own, so that they never take any
+    /// from the answer.
+    fn aside<T>(&mut self, look: impl FnOnce(&mut Self) -> T) -> T {
+        let left = std::mem::replace(&mut self.rules.grammar.matcher.left, POSITION_WORK);
+        let out = look(self);
+        self.rules.grammar.matcher.left = left;
+        out
+    }
+    /// How many of these guesses are worth checking. Those that would take
+    /// too much work are not.
     pub fn keep(&mut self, guesses: &[u32]) -> Result<usize, Error> {
+        self.aside(|c| c.kept(guesses))
+    }
+    fn kept(&mut self, guesses: &[u32]) -> Result<usize, Error> {
         let mut state = self.now.clone();
         let mut n = 0;
         for &t in guesses {
@@ -398,7 +416,7 @@ impl Constraint {
     /// grammar leaves hardly any choice its text goes first, then everything
     /// that fits, then once more the text of the grammar.
     pub fn draft(&mut self, guesses: &[u32], most: usize) -> Result<Vec<u32>, Error> {
-        let mut all = self.forced(&[], most);
+        let mut all = self.aside(|c| c.forced(&[], most));
         self.counts.made += all.len() as u64;
         if guesses.starts_with(&all) {
             self.counts.made -= all.len() as u64;
@@ -409,7 +427,7 @@ impl Constraint {
             all.truncate(n);
             return Ok(all);
         }
-        let more = self.forced(&all, most - n);
+        let more = self.aside(|c| c.forced(&all, most - n));
         self.counts.made += more.len() as u64;
         all.extend(more);
         Ok(all)
@@ -474,6 +492,7 @@ impl Constraint {
     /// `replace`.
     pub fn take(&mut self, picked: u32, position: usize) -> Result<Option<u32>, Error> {
         self.counts.checked += 1;
+        self.position();
         let from = self.at(position);
         let to = self.after(&from, picked)?;
         let fits = to.is_some();
@@ -530,6 +549,7 @@ impl Constraint {
     /// A token became part of the answer.
     pub fn accept(&mut self, token: u32) -> Result<(), Error> {
         self.ahead = None;
+        self.position();
         let now = std::mem::replace(&mut self.now, State::Over);
         let to = self.after(&now, token)?;
         let mut to = to.ok_or(Error::Grammar("the token does not fit".into()))?;
@@ -540,8 +560,7 @@ impl Constraint {
             self.counts.states = self.counts.states.max(m.live(*at));
         }
         self.now = to;
-        self.counts.work += POSITION_WORK - m.left;
-        m.left = POSITION_WORK;
+        self.position();
         self.read += 1;
         if self.counts.work > ANSWER_WORK + self.read * TOKEN_WORK {
             return Err(Error::Limit(super::ANSWER_WORK));
