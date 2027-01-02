@@ -10,12 +10,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 struct Whole<T>(T);
 
 // SAFETY: a stage is not Send because its HIP hosts share queues by `Rc` and
-// hold raw handles. All clones of those Rcs are inside the one stage that
-// moves: queues of different stages are only linked in `Segment::connect`,
-// after every thread here has ended. Exactly one thread uses a stage at any
-// time, with a join or a lock between two of them. HIP handles are valid in
-// the whole process, and every HIP call that depends on the thread's current
-// device selects it first. `load_all` moves only stages with HIP cards.
+// its HIP and OpenCL hosts hold raw handles. All clones of those Rcs are
+// inside the one stage that moves: queues of different stages are only linked
+// in `Segment::connect`, after every thread here has ended. Exactly one thread
+// uses a stage at any time, with a join or a lock between two of them. HIP
+// handles are valid in the whole process, and every HIP call that depends on
+// the thread's current device selects it first. OpenCL has no current device.
+// Each OpenCL host has its own context, queues and kernels, and OpenCL calls
+// are thread-safe except for setting arguments of one kernel in two threads.
+// `load_all` moves only stages with such cards.
 unsafe impl Send for Whole<Opened<'_>> {}
 // SAFETY: as above. A new segment has no remote session.
 unsafe impl Send for Whole<Segment> {}
@@ -53,11 +56,11 @@ fn first<T>(results: Vec<Option<Result<T>>>) -> Result<Vec<T>> {
 }
 
 impl Opened<'_> {
-    fn hip(&self) -> bool {
+    fn moves(&self) -> bool {
         let helpers = self.stage.helpers.iter().map(|h| &h.device);
         std::iter::once(&self.stage.device)
             .chain(helpers)
-            .all(|c| c.backend == "hip")
+            .all(|c| matches!(c.backend.as_str(), "hip" | "intel"))
     }
     /// Bytes of the largest tensor that is read whole.
     fn largest(&self, files: &[Gguf]) -> Result<u64> {
@@ -100,7 +103,7 @@ impl Segment {
         }
         let host = expert_store::Host::new(opened.iter().map(Opened::paged).sum());
         let count = opened.len();
-        let threads = if serial || count < 2 || !opened.iter().all(Opened::hip) {
+        let threads = if serial || count < 2 || !opened.iter().all(Opened::moves) {
             1
         } else {
             let largest = opened.iter().map(|o| o.largest(files));
