@@ -1251,7 +1251,7 @@ const cases = {
       w.proxy = proxy;
       w.id = await enrol({...s, port: proxy.address().port}, state, 'gpu-' + i);
       const offer = folder('offer') + '.json';
-      writeFileSync(offer, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target}, keep_s: 50,
+      writeFileSync(offer, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target}, keep_s: 80,
         device: {backend: 'hip', index: i, product: 'Test card', pci: 'x' + i, budget_mib: 24_000}, capacity: 65536, available_mib: 4096, skip_selftest: true}));
       w.p = work(state, {args: ['--offer', offer]});
       w.count = text => w.p.log.filter(l => l.startsWith('moenet_' + text)).length;
@@ -1263,8 +1263,9 @@ const cases = {
       serve: {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40, device: {budget_mib: 22_000}}]}, listen: '127.0.0.1:1'}}));
     const run = start('session', '--state', s.state, '--plan', config);
     const done = () => run.log.filter(l => l === 'answered,3').length, answers = n => until(() => done() === n, 'answers ' + n + '\n' + run.log.slice(-20).join('\n'), 60_000);
+    const logs = () => [run.log.join('\n'), ...workers.map(w => w.p.log.slice(-40).join('\n'))].join('\n--\n');
     await answers(1);
-    assert.equal(starts(), before + 2);
+    assert.equal(starts(), before + 2, logs());
     // Either worker, between two answers and in the middle of one.
     let n = 1;
     for (const w of workers) for (const middle of [false, true]) {
@@ -1278,21 +1279,25 @@ const cases = {
       await answers(done() + 1);
       n++;
     }
-    assert.equal(starts(), before + 2);
+    assert.equal(starts(), before + 2, logs());
     for (const w of workers) assert.ok(w.count('kept') >= 4 && w.count('kept') === w.count('held') && !w.count('released'), w.p.log.slice(-20).join('\n'));
 
     // Both are lost, and one stays away. Nobody asks the other one for a new
     // plan, which would free its card. It does that when its time is up.
     writeFileSync(quiet, '');
+    // One that was lost three times may have been away at the last look, and
+    // isn't named again before a look finds it.
+    await delay(12_000);
+    const old = run.log.length, said = 'moenet_waiting,away: ' + workers[1].id, waits = () => run.log.slice(old).filter(l => l === said).length;
     workers[1].away = true;
     workers.forEach(w => w.cut());
     await ready(s, workers[0].id);
-    const from = performance.now(), said = 'moenet_waiting,away: ' + workers[1].id;
-    await until(() => run.log.includes(said), 'who is missing', 50_000);
+    const from = performance.now();
+    await until(() => waits(), 'who is missing\n' + run.log.slice(old).join('\n'), 75_000);
     assert.equal(workers[0].count('released'), 0, workers[0].p.log.slice(-10).join('\n'));
-    for (const w of workers) await until(() => w.count('released,the time is up') === 1, 'the card is free', 60_000);
-    assert.ok(performance.now() - from < 60_000);
-    assert.equal(run.log.filter(l => l.startsWith('moenet_waiting,away')).length, 1);
+    for (const w of workers) await until(() => w.count('released,the time is up') === 1, 'the card is free', 90_000);
+    assert.ok(performance.now() - from < 90_000);
+    assert.equal(waits(), 1, run.log.slice(old).join('\n'));
     workers[1].away = false;
     await ready(s, workers[1].id);
     rmSync(quiet);

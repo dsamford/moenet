@@ -866,7 +866,9 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
         // open it again, whether the worker is connected or not.
         // A worker that always comes back and fails again is connected most of
         // the time, so its losses are counted too.
-        let failing: Vec<&str> = chosen.failing(broken).collect();
+        // No chain can do without a required one, and looking for another would
+        // free the cards that wait for its next connection.
+        let failing: Vec<&str> = chosen.failing(broken).filter(|id| !s.required.iter().any(|r| r == id)).collect();
         if failing.is_empty() && broken.lock().unwrap().down.is_empty() {
             since = None;
             (pause, looks) = (LOOK, 0);
@@ -874,7 +876,12 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             continue;
         }
         let blamed: Vec<&str> = chosen.refusing(broken).chain(failing.iter().copied()).collect();
-        match all_here(folder, chosen).await {
+        let here = all_here(folder, chosen).await;
+        // The next absence is news again.
+        if matches!(here, Ok(true)) && said.starts_with("away") {
+            said.clear();
+        }
+        match here {
             // One that fails again and again may be away at each look.
             Ok(here) if here && !blamed.is_empty() || !failing.is_empty() => {
                 since = None;
