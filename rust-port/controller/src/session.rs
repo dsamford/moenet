@@ -541,10 +541,12 @@ impl Chosen {
     }
 
     /// The workers whose own links couldn't be opened again. Others may have
-    /// lost theirs once at the same time, which says nothing about them.
+    /// lost theirs once at the same time, which says nothing about them. One
+    /// that wasn't connected refused nothing, and may be back in a moment.
     fn refusing<'a>(&'a self, broken: &Broken) -> impl Iterator<Item = &'a str> {
-        let broken: Vec<u32> = broken.lock().unwrap().down.iter().filter(|(_, n)| **n > 1).map(|(first, _)| *first).collect();
-        self.workers(broken)
+        let b = broken.lock().unwrap();
+        let (down, away): (Vec<u32>, _) = (b.down.iter().filter(|(_, n)| **n > 1).map(|(first, _)| *first).collect(), b.away.clone());
+        self.workers(down).filter(move |id| !away.contains(*id))
     }
 
     /// The workers that were lost again and again.
@@ -1032,9 +1034,21 @@ struct Troubles {
     down: BTreeMap<u32, u32>,
     /// When links that had worked were lost.
     lost: BTreeMap<u32, Vec<Instant>>,
+    /// The workers that weren't connected at the last try, by their codes.
+    away: HashSet<String>,
 }
 
 impl Troubles {
+    /// Why a part failed: the worker's code and the reason.
+    fn part(&mut self, text: &str) {
+        let (id, why) = text.split_once(',').unwrap_or((text, ""));
+        if why.trim_end() == link::AWAY {
+            self.away.insert(id.into());
+        } else {
+            self.away.remove(id);
+        }
+    }
+
     fn lost(&mut self, first: u32) {
         let n = self.down.entry(first).or_default();
         *n += 1;
@@ -1058,7 +1072,7 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
         sleep(pause).await;
         // The engine opens links only for a request. So the first message
         // says that a link ended. Another one says that for 30 s it couldn't
-        // open it again, whether the worker is connected or not.
+        // open it again. Then the worker refuses, unless it isn't connected.
         // A worker that always comes back and fails again is connected most of
         // the time, so its losses are counted too.
         // No chain can do without a required one, and looking for another would
@@ -1281,9 +1295,10 @@ async fn follow(
             broken.lock().unwrap().lost(first);
         } else if let Some(first) = text.strip_prefix("remote_back,").and_then(first) {
             broken.lock().unwrap().back(first);
-        } else if let Some(id) = text.strip_prefix(link::PART).and_then(|t| t.split(',').next()) {
+        } else if let Some(part) = text.strip_prefix(link::PART) {
+            broken.lock().unwrap().part(part);
             // The engine ends after the first one, and that breaks the others.
-            failed.lock().unwrap().get_or_insert_with(|| id.into());
+            failed.lock().unwrap().get_or_insert_with(|| part.split(',').next().unwrap_or_default().into());
         }
         line.clear();
     }
@@ -1331,6 +1346,11 @@ fn only_a_range_that_failed_twice_counts() {
     let chosen = Chosen { local_ends: vec![], all: vec![worker("a"), worker("b")], plan: plan::Plan { cuts: vec![], ranges, round_ms: 0., batch_ms: 0. }, best: None, doubted: vec![] };
     for (counts, want) in [(vec![], vec![]), (vec![(3, 1), (17, 1)], vec![]), (vec![(3, 1), (17, 2)], vec!["a"]), (vec![(3, 3), (17, 2)], vec!["b", "a"])] {
         let broken = Mutex::new(Troubles { down: counts.into_iter().collect(), ..Default::default() });
+        assert_eq!(chosen.refusing(&broken).collect::<Vec<_>>(), want);
+        // Somebody who isn't connected can't refuse. Each try counts anew.
+        broken.lock().unwrap().part("a,this worker isn't connected\n");
+        assert!(!chosen.refusing(&broken).any(|id| id == "a"));
+        broken.lock().unwrap().part("a,the worker's card is missing or full\n");
         assert_eq!(chosen.refusing(&broken).collect::<Vec<_>>(), want);
     }
     // One that came back each time. Repeated messages about one loss, and
