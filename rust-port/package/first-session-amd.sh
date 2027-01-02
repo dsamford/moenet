@@ -23,7 +23,7 @@
 #   SLOTS         experts per layer on the card in part 4, default 96
 #   LONG_ROWS     rows of the longer block tests, default 401
 #   STOP_ROWS     rows of the run that is stopped, default 4096
-#   STORE_MIB     page-locked memory for paged experts, if this version has it
+#   STORE         page-locked memory for paged experts in MiB, default auto, 0 for none
 set -eu
 umask 077
 # shellcheck disable=SC2046 # one name per line
@@ -33,7 +33,7 @@ export HSA_USE_SVM=0 HSA_USERPTR_FOR_PAGED_MEM=0
 bin=$(cd -- "$1" && pwd) base=$(cd -- "$2" && pwd) part=${3:-1}
 case $part in 1 | 2 | 3 | 4) ;; *) echo "Usage: $0 BIN BASE [1|2|3|4]" >&2; exit 2 ;; esac
 long=${LONG_ROWS:-401}
-device=${DEVICE:-0} most=${MAX_C:-90} slots=${SLOTS:-96}
+device=${DEVICE:-0} most=${MAX_C:-90} slots=${SLOTS:-96} store=${STORE:-auto}
 log=$base/first-session.log
 work=$base/first-session-work
 mark=$work/made-by-first-session-amd
@@ -106,11 +106,19 @@ state() {
 }
 state
 
+# keep STORE: the plan's words for the page-locked store
+keep() {
+    case $1 in
+    0) ;;
+    auto) printf ',"expert_store_mib":"auto"' ;;
+    *) printf ',"expert_store_mib":%s' "$1" ;;
+    esac
+}
 # plan FILE SHA256 FIRST END ROWS TILE INPUT [SLOTS]
 plan() {
     tokens=$(awk -v n="$5" 'BEGIN { for (i = 0; i < n; i++) printf "%s%d", i ? "," : "", 1000 + i }')
     paged=''
-    [ $# -lt 8 ] || paged=",\"expert_slots\":$8${STORE_MIB:+,\"expert_store_mib\":$STORE_MIB}"
+    [ $# -lt 8 ] || paged=",\"expert_slots\":$8$(keep "$store")"
     printf '{"family":"nano","capacity":4096,"tile":%s,"tokens":[%s],"shards":[{"file":"%s","sha256":"%s"}],"stages":[{"first":%s,"end":%s,"device":{"backend":"hip","index":%s,"product":"%s","pci":"%s","path":"direct","budget_mib":%s}%s}],"input":{"file":"%s","sha256":"%s"}}\n' \
         "$6" "$tokens" "$1" "$2" "$3" "$4" "$device" "$product" "$pci" "$budget" "$paged" "$7" "$(hash "$7")"
 }
@@ -188,20 +196,23 @@ part_3() {
     else
         say "skipped, $budget MiB are too few"
     fi
-    say '== paged experts'
+    say '== paged experts, from the file and from page-locked memory'
+    kept=$store
     for tile in 1 16 256; do
         blocks 'blocks 3 and 4, all on the card' 3 5 "$long" "$tile" all
         mv "$work/z" "$work/first"
-        blocks "blocks 3 and 4, $slots experts per layer on the card" 3 5 "$long" "$tile" all "$slots"
-        cmp "$work/first" "$work/z" > /dev/null || fail 'paged experts give different bytes'
-        grep '^expert' "$work/out" | cut -c1-300 | clean | tee -a "$log"
+        for store in 0 $kept; do
+            blocks "blocks 3 and 4, $slots experts per layer on the card, store $store" 3 5 "$long" "$tile" all "$slots"
+            cmp "$work/first" "$work/z" > /dev/null || fail 'paged experts give different bytes'
+            grep '^expert' "$work/out" | cut -c1-300 | clean | tee -a "$log"
+        done
         state
     done
 }
 # ask NAME PROMPT CAP: an answer of the whole model, its report in $work/answer
 ask() {
     printf '{"plan":{"family":"nano","capacity":4096,"tile":64,"tokens":[],"logits":true,"shards":[{"file":"%s","sha256":"%s"}],"stages":[{"first":0,"end":40,"device":{"backend":"hip","index":%s,"product":"%s","pci":"%s","path":"direct","budget_mib":%s},"expert_slots":%s%s}]},%s,"cap":%s,"return_completion":true}\n' \
-        "$file" "$pin" "$device" "$product" "$pci" "$budget" "$slots" "${STORE_MIB:+,\"expert_store_mib\":$STORE_MIB}" "$2" "$3" > "$work/plan.json"
+        "$file" "$pin" "$device" "$product" "$pci" "$budget" "$slots" "$(keep "$store")" "$2" "$3" > "$work/plan.json"
     rm -f "$work/answer"
     say "== whole Nano, $1"
     attempt "$bin/moenet-gpu" generate "$work/plan.json" "$work/answer" || { show 40; fail "whole Nano, $1"; }

@@ -482,6 +482,29 @@ fn memory(gpu: &mut Gpu) -> Result<()> {
         gib / up,
         gib / down
     );
+    let (Some(&first), Some(&last)) = (buffers.first(), buffers.last()) else {
+        return Ok(());
+    };
+    // The same bytes from page-locked memory, where paged experts wait.
+    let Some(block) = gpu.store(PART)? else {
+        println!("memory,locked,refused");
+        return Ok(());
+    };
+    data[..4].copy_from_slice(&0u32.to_le_bytes());
+    gpu.store_save((first, 0), (block, 0), PART)?;
+    gpu.write(last, 0, &vec![0; PART])?;
+    gpu.finish()?;
+    let start = Instant::now();
+    for _ in 0..8 {
+        gpu.store_load((last, 0), (block, 0), PART)?;
+    }
+    gpu.finish()?;
+    let rate = 8.0 * PART as f64 / (1u64 << 30) as f64 / start.elapsed().as_secs_f64();
+    gpu.read_output(last, 0, &mut got)?;
+    if got != data {
+        return Err("page-locked memory came back wrong".into());
+    }
+    println!("memory,locked,write_gib_s,{rate:.2}");
     Ok(())
 }
 
