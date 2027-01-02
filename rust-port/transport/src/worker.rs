@@ -2,14 +2,14 @@
 //! and drains stdout for a bounded grace period so a GPU batch may finish.
 //! On Windows a worker is never ended by force, because that can reset the
 //! display driver. It is left to finish, and no other one starts before.
-use crate::{relay, Result, Worker};
+use crate::{pieces, relay, Result, Worker};
 use std::{
     process::{ExitStatus, Stdio},
     time::Duration,
 };
 use tokio::{
     io::{self, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader},
-    process::{Child, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout, Command},
     time::{sleep_until, timeout, timeout_at, Instant},
 };
 
@@ -41,11 +41,30 @@ pub async fn run(
     grace: Duration,
     line: impl FnMut(&str) + Send + 'static,
 ) -> Result<()> {
+    let (child, log, stop) = spawn(worker, false, line)?;
+    let result = session(child, socket, timing, grace, &stop).await;
+    if let Some(log) = log {
+        // A process that the worker left behind could hold it open.
+        let _ = timeout(DRAIN, log).await;
+    }
+    result
+}
+
+type Log = Option<tokio::task::JoinHandle<()>>;
+
+fn spawn(
+    worker: &Worker,
+    keep: bool,
+    line: impl FnMut(&str) + Send + 'static,
+) -> Result<(Child, Log, Stop)> {
     #[cfg(windows)]
     left::check()?;
     let mut command = Command::new(&worker.exe);
+    command.arg("prefill");
+    if keep {
+        command.arg("--keep");
+    }
     command
-        .arg("prefill")
         .arg(&worker.plan)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -56,12 +75,7 @@ pub async fn run(
     let stop = ();
     let mut child = command.spawn()?;
     let log = child.stderr.take().map(|log| tokio::spawn(follow(log, line)));
-    let result = session(child, socket, timing, grace, &stop).await;
-    if let Some(log) = log {
-        // A process that the worker left behind could hold it open.
-        let _ = timeout(DRAIN, log).await;
-    }
-    result
+    Ok((child, log, stop))
 }
 
 async fn session(
@@ -80,37 +94,7 @@ async fn session(
     let transfer = if let (Some(stdin), Some(stdout)) = (input, output.as_mut()) {
         // The future owns stdin, but only borrows stdout. Dropping it on
         // either error or timeout closes input without breaking final writes.
-        let bridge = relay::run(socket, stdout, stdin, timing, Some(&end));
-        tokio::pin!(bridge);
-        let drain_limit = async {
-            end.notify.notified().await;
-            sleep_until(end.at.get().unwrap() + grace).await;
-        };
-        tokio::pin!(drain_limit);
-        loop {
-            tokio::select! {
-                biased;
-                outcome = child.wait(), if exited.is_none() => {
-                    match outcome {
-                        Ok(status) => {
-                            exited=Some(status);
-                            if !status.success() {
-                                break Err(worker_failure(status));
-                            }
-                            if end.at.get().is_none() {
-                                break Err("prefill worker exited before input EOF".into());
-                            }
-                            end.success.notify_one();
-                            // The operating system may still have a reply
-                            // buffered after a successful worker exit.
-                        }
-                        Err(e) => break Err(format!("prefill worker wait failed: {e}").into()),
-                    }
-                }
-                result = &mut bridge => break result,
-                _ = &mut drain_limit => break Err("prefill worker shutdown timeout".into()),
-            }
-        }
+        bridge(&mut child, socket, stdout, stdin, timing, grace, &end, &mut exited).await
     } else {
         Err("missing prefill worker pipes".into())
     };
@@ -122,6 +106,160 @@ async fn session(
         }
     }
     transfer
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bridge(
+    child: &mut Child,
+    socket: impl AsyncRead + AsyncWrite + Unpin,
+    stdout: impl AsyncRead + Unpin,
+    stdin: impl AsyncWrite + Unpin,
+    timing: relay::Timing,
+    grace: Duration,
+    end: &relay::InputEnd,
+    exited: &mut Option<ExitStatus>,
+) -> Result<()> {
+    let bridge = relay::run(socket, stdout, stdin, timing, Some(end));
+    tokio::pin!(bridge);
+    let drain_limit = async {
+        end.notify.notified().await;
+        sleep_until(end.at.get().unwrap() + grace).await;
+    };
+    tokio::pin!(drain_limit);
+    loop {
+        tokio::select! {
+            biased;
+            outcome = child.wait(), if exited.is_none() => {
+                match outcome {
+                    Ok(status) => {
+                        *exited = Some(status);
+                        if !status.success() {
+                            return Err(worker_failure(status));
+                        }
+                        if end.at.get().is_none() {
+                            return Err("prefill worker exited before input EOF".into());
+                        }
+                        end.success.notify_one();
+                        // The operating system may still have a reply
+                        // buffered after a successful worker exit.
+                    }
+                    Err(e) => return Err(format!("prefill worker wait failed: {e}").into()),
+                }
+            }
+            result = &mut bridge => return result,
+            _ = &mut drain_limit => return Err("prefill worker shutdown timeout".into()),
+        }
+    }
+}
+
+/// What a kept engine prints once nothing of the old link is left.
+const LINK_ENDED: &str = "prefill_link_ended";
+
+/// An engine that can outlive its link. Dropping it closes its input. Call
+/// `close` instead, which waits for its last batch.
+pub struct Kept {
+    child: Child,
+    input: pieces::Input<ChildStdin>,
+    output: pieces::Output<ChildStdout>,
+    log: Log,
+    ended: std::sync::Arc<tokio::sync::Notify>,
+    stop: Stop,
+}
+
+/// How a link of a kept engine ended.
+pub enum Link {
+    /// The engine too.
+    Over(Result<()>),
+    /// The connection broke. `settle` or `close` has to follow.
+    Lost(Box<dyn std::error::Error + Send + Sync>, Box<Kept>),
+}
+
+impl Kept {
+    /// `line` sees every line of its log, over all links.
+    pub fn start(worker: &Worker, mut line: impl FnMut(&str) + Send + 'static) -> Result<Self> {
+        let ended = std::sync::Arc::new(tokio::sync::Notify::new());
+        let tell = ended.clone();
+        let (mut child, log, stop) = spawn(worker, true, move |l| {
+            line(l);
+            if l == LINK_ENDED {
+                tell.notify_one();
+            }
+        })?;
+        // Requested at the start, so both are there.
+        let input = child.stdin.take().ok_or("missing prefill worker pipes")?;
+        let output = child.stdout.take().ok_or("missing prefill worker pipes")?;
+        Ok(Self { child, input: pieces::Input::new(input), output: pieces::Output::new(output), log, ended, stop })
+    }
+
+    pub async fn link(
+        mut self: Box<Self>,
+        socket: impl AsyncRead + AsyncWrite + Unpin,
+        timing: relay::Timing,
+        grace: Duration,
+    ) -> Link {
+        let end = relay::InputEnd::default();
+        let mut exited = None;
+        let result = bridge(&mut self.child, socket, &mut self.output, &mut self.input, timing, grace, &end, &mut exited).await;
+        match result {
+            Err(e) if exited.is_none() && self.input.is_open() => Link::Lost(e, self),
+            r if exited.is_some() => {
+                self.drain().await;
+                Link::Over(r)
+            }
+            // The coordinator ended it in order.
+            r => {
+                let by = end.at.get().unwrap_or_else(Instant::now) + grace;
+                let lost = r.is_err();
+                Link::Over(self.finish(by, lost).await.and(r))
+            }
+        }
+    }
+
+    /// Whether it has loaded and answered. Otherwise there's nothing to keep.
+    pub fn loaded(&self) -> bool {
+        self.output.spoke
+    }
+
+    /// The batch runs to its end, and nothing of the old link is left.
+    /// After an error, and if this is dropped before its end, only `close`.
+    pub async fn settle(&mut self, grace: Duration) -> Result<()> {
+        let all = async {
+            pieces::settle(&mut self.input, &mut self.output).await?;
+            // Its log comes over another pipe. What it did belongs to the old link.
+            let _ = timeout(Duration::from_secs(1), self.ended.notified()).await;
+            Ok(())
+        };
+        timeout(grace, all).await.map_err(|_| "the engine didn't finish its batch in time")?
+    }
+
+    /// Returns when the engine has ended by itself.
+    pub async fn ended(&mut self) -> Result<()> {
+        let status = self.child.wait().await?;
+        Err(worker_failure(status))
+    }
+
+    pub async fn close(self, grace: Duration) -> Result<()> {
+        self.finish(Instant::now() + grace, true).await
+    }
+
+    async fn finish(mut self, by: Instant, lost: bool) -> Result<()> {
+        let Self { child, input, output, stop, .. } = self;
+        drop(input);
+        let status = reap(child, Some(output.from), by, lost, &stop).await;
+        if let Some(log) = self.log.take() {
+            let _ = timeout(DRAIN, log).await;
+        }
+        match status? {
+            s if s.success() => Ok(()),
+            s => Err(worker_failure(s)),
+        }
+    }
+
+    async fn drain(&mut self) {
+        if let Some(log) = self.log.take() {
+            let _ = timeout(DRAIN, log).await;
+        }
+    }
 }
 
 fn worker_failure(status: ExitStatus) -> Box<dyn std::error::Error + Send + Sync> {

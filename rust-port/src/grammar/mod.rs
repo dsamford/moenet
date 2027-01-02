@@ -21,6 +21,13 @@ pub use tools::{Choice, Tool};
 
 pub const MAX_TEXT: usize = 256 << 10;
 
+/// What can end an answer that has begun. A service may show these.
+pub const ENDED: [&str; 3] = [AMBIGUOUS, WORK, ANSWER_WORK];
+const AMBIGUOUS: &str = "the grammar can read this answer in too many ways. \
+    Make clear where each repeated part ends: word (space word){1,99}, not (word space?){2,100}";
+const WORK: &str = "the grammar needs too much work for one token. Use a simpler one";
+const ANSWER_WORK: &str = "the grammar needs too much work for this answer. Use a simpler one";
+
 /// Messages never quote the grammar or the answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {

@@ -8,9 +8,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(super) const MAX_LIVE: usize = 1024;
-/// Steps for one position and for a whole answer. About 10 ns each.
+/// Steps for one position and for a whole answer. About 10 ns each. An answer
+/// gets more with each token, so its length alone never uses them up.
 pub(super) const POSITION_WORK: u64 = 2_000_000;
 pub(super) const ANSWER_WORK: u64 = 200_000_000;
+pub(super) const TOKEN_WORK: u64 = 2_000;
 /// Start again with the live states once this many sets or frames exist.
 const KEEP: usize = 1 << 18;
 
@@ -135,10 +137,7 @@ impl Matcher {
         self.set(fresh.into())
     }
     fn spend(&mut self, n: u64) -> Result<(), Error> {
-        self.left = self
-            .left
-            .checked_sub(n)
-            .ok_or(Error::Limit("the grammar needs too much work"))?;
+        self.left = self.left.checked_sub(n).ok_or(Error::Limit(super::WORK))?;
         Ok(())
     }
 
@@ -155,7 +154,7 @@ impl Matcher {
                 continue;
             }
             if done.len() > 64 * MAX_LIVE {
-                return Err(Error::Limit("the grammar has too many parallel states"));
+                return Err(Error::Limit(super::AMBIGUOUS));
             }
             match &program.nodes[node as usize] {
                 Node::Accept | Node::Bytes(_) | Node::Token { .. } => live.push((node, frame)),
@@ -279,7 +278,7 @@ impl Matcher {
         live.sort_unstable();
         live.dedup();
         if live.len() > MAX_LIVE {
-            return Err(Error::Limit("the grammar has too many parallel states"));
+            return Err(Error::Limit(super::AMBIGUOUS));
         }
         Ok(self.set(live.into()))
     }
