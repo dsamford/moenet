@@ -1113,6 +1113,8 @@ impl Loaded {
         if !sink.tokens(&tokens) && stop.is_none() {
             stop = Some(Stop::Sink);
         }
+        #[cfg(feature = "qualification")]
+        let mut planted = 0;
         while stop.is_none() && tokens.len() < cap {
             if sink.cancelled() {
                 stop = Some(Stop::Cancelled);
@@ -1127,6 +1129,14 @@ impl Loaded {
                 #[cfg(feature = "qualification")]
                 if std::env::var_os("MOENET_TEST_PROPOSALS").is_some() {
                     eprintln!("draft_proposal,{pos},{anchor},{guesses:?}");
+                }
+                // The expected answer in place of the drafter's guesses, with a
+                // wrong last one in every other round. A shortened target
+                // never agrees with its drafter otherwise.
+                #[cfg(feature = "qualification")]
+                if let Ok(known) = std::env::var("MOENET_TEST_GUESSES") {
+                    plant(&known, tokens.len(), planted, &mut guesses)?;
+                    planted += 1;
                 }
                 if let Some(r) = &mut rule {
                     let keep = r.rule.keep(&guesses);
@@ -1204,6 +1214,23 @@ impl Loaded {
         let sha = format!("{:x}", decode_logits.finalize());
         finish!(tokens, stop.unwrap_or(Stop::Cap), prefilled, sha)
     }
+}
+
+/// Guesses from a known answer, for tests without a matching drafter.
+#[cfg(feature = "qualification")]
+fn plant(known: &str, from: usize, round: usize, guesses: &mut [u32]) -> Result<()> {
+    let known = known
+        .split(',')
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<u32>, _>>();
+    let known = known.map_err(|_| "MOENET_TEST_GUESSES needs token numbers")?;
+    for (g, id) in guesses.iter_mut().zip(known.iter().skip(from)) {
+        *g = *id;
+    }
+    if let Some(last) = guesses.last_mut().filter(|_| round % 2 == 1) {
+        *last ^= 1;
+    }
+    Ok(())
 }
 
 /// The attention rows of every stage and of an MTP drafter.
