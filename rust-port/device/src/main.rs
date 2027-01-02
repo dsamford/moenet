@@ -14,6 +14,7 @@ mod arena_map;
 #[path = "../../device_bounds.rs"]
 mod device_bounds;
 mod driver;
+mod host_room;
 #[cfg(feature = "qualification")]
 mod layer_check;
 #[path = "../../native-worker/src/lifetime.rs"]

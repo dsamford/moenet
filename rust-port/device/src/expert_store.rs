@@ -3,8 +3,6 @@
 //! alone. CUDA has its own store.
 use super::*;
 
-/// System memory that stays available beside the store.
-pub(super) const SPARE: u64 = 8 << 30;
 /// One host block. Small enough that a system that locks less than hoped
 /// still gives most of it, and never less than one expert.
 const BLOCK: u64 = 256 << 20;
@@ -47,7 +45,11 @@ impl Budget {
     }
     /// Whole experts of `size` bytes for the next layer.
     pub(super) fn share(&mut self, size: u64) -> usize {
-        let room = if self.open { room() } else { 0 };
+        let room = if self.open {
+            crate::host_room::room()
+        } else {
+            0
+        };
         let n = share(self.left.min(room), self.layers, size);
         self.layers = self.layers.saturating_sub(1);
         n
@@ -106,43 +108,6 @@ pub(super) fn choose(order: Option<&Vec<u16>>, count: usize) -> Result<Vec<usize
     ids.extend((0..512).filter(|&i| !seen[i]));
     ids.truncate(count);
     Ok(ids)
-}
-
-#[cfg(target_os = "linux")]
-fn room() -> u64 {
-    let read = |p: &str| std::fs::read_to_string(p).ok();
-    let number = |p: &str| read(p)?.trim().parse::<u64>().ok();
-    let field = |text: &str, key: &str| -> Option<u64> {
-        let line = text
-            .lines()
-            .find(|l| l.split_whitespace().next() == Some(key))?;
-        line.split_whitespace().nth(1)?.parse().ok()
-    };
-    // No reading means no store, not an unlimited one.
-    let Some(free) = read("/proc/meminfo").and_then(|t| field(&t, "MemAvailable:")) else {
-        return 0;
-    };
-    let mut room = free.saturating_mul(1024);
-    // A container can have less than the machine. Its file cache is free.
-    let group = "/sys/fs/cgroup";
-    if let (Some(max), Some(now), Some(stat)) = (
-        number(&format!("{group}/memory.max")),
-        number(&format!("{group}/memory.current")),
-        read(&format!("{group}/memory.stat")),
-    ) {
-        let cache = ["active_file", "inactive_file"]
-            .iter()
-            .filter_map(|k| field(&stat, k))
-            .sum();
-        room = room.min(max.saturating_sub(now.saturating_sub(cache)));
-    }
-    room.saturating_sub(SPARE)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn room() -> u64 {
-    // Windows admission so far exists only in the CUDA store.
-    0
 }
 
 #[cfg(test)]

@@ -8,8 +8,8 @@ type Allocate = unsafe extern "system" fn(*mut Handle, usize, u32) -> i32;
 type Send = unsafe extern "system" fn(u64, *const std::ffi::c_void, usize, Handle) -> i32;
 type Release = unsafe extern "system" fn(Handle) -> i32;
 
-/// System memory that stays available beside the store.
-const SPARE: u64 = 8 << 30;
+#[cfg(windows)]
+use crate::host_room::SPARE;
 
 struct Block {
     at: Handle,
@@ -27,17 +27,6 @@ pub(super) struct Store {
     timed_out: bool,
     copy: Option<(Send, Release)>,
     pub(super) sent: u64,
-}
-
-#[cfg(not(windows))]
-fn available() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
-    line.split_whitespace()
-        .nth(1)?
-        .parse::<u64>()
-        .ok()?
-        .checked_mul(1024)
 }
 
 /// Hold the admission lock only while sampling and allocating. Neither the
@@ -339,7 +328,7 @@ impl Device {
         #[cfg(windows)]
         let room = admission.room;
         #[cfg(not(windows))]
-        let room = available().map_or(u64::MAX, |v| v.saturating_sub(SPARE));
+        let room = crate::host_room::room();
         let n = (self.store.left.min(room) / size as u64).min(*want as u64) as usize;
         *want = n;
         if n == 0 {
