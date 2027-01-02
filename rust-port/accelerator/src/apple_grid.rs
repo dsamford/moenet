@@ -12,7 +12,8 @@ const EXPERTS: u32 = 512;
 /// many as `matrix_bounds::grouped_limit` allows.
 pub(super) fn valid(p: &[u32; WORDS], columns: u32, groups: u32) -> bool {
     let jobs = p[13];
-    if !matches!(p[7], 8 | 39)
+    // Also the two kinds of int8 with one scale for 128 columns.
+    if !matches!(p[7], 8 | 39 | 40 | 41)
         || p[4] == 0
         || !p[4].is_multiple_of(32)
         || p[5] == 0
@@ -42,6 +43,18 @@ fn launches_of_every_batch_size_are_accepted() {
         (p[11], p[13]) = (512, jobs);
         p
     };
+    for (kind, ok) in [
+        (8, true),
+        (39, true),
+        (40, true),
+        (41, true),
+        (30, false),
+        (42, false),
+    ] {
+        let mut p = params(64, 0, 8);
+        p[7] = kind;
+        assert_eq!(valid(&p, 64, 1), ok, "{kind}");
+    }
     for rows in [1, 7, 8, 16, 17, 64, 160, 161, 256, 512, 1024, 2048, 4096] {
         let dense = params(8192, 0, rows);
         assert!(valid(&dense, 64, 128 * rows.div_ceil(8)), "{rows}");
