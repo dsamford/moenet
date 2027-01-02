@@ -1087,12 +1087,15 @@ mod tests {
 
     #[test]
     fn cubins_are_exact_target_only() {
-        for arch in [(6, 1), (7, 0), (8, 7), (12, 1), (13, 0)] {
+        for arch in [(6, 0), (7, 0), (8, 7), (12, 1), (13, 0)] {
             assert!(cubin(arch).is_none());
         }
         let enabled = cubin((12, 0)).is_some();
-        assert_eq!(IMAGES.len(), if enabled { 6 } else { 0 });
-        for arch in [(7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (12, 0)] {
+        // Only with an older ptxas, see build.rs.
+        let pascal = usize::from(cubin((6, 1)).is_some());
+        assert_eq!(IMAGES.len(), pascal + if enabled { 6 } else { 0 });
+        let old = [(6, 1)].into_iter().filter(|_| pascal == 1);
+        for arch in old.chain([(7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (12, 0)]) {
             if !enabled {
                 assert!(cubin(arch).is_none());
             } else {

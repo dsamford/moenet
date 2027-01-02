@@ -26,11 +26,21 @@ fn cuda_images(toolkit: &Path, out: &Path) {
     let mut entries = String::from("&[\n");
     if enabled {
         println!("cargo:rerun-if-changed={}", assembler.display());
-        // CUDA 13 no longer assembles Pascal. SM61 uses the direct PTX.
-        for sm in [75, 80, 86, 89, 90, 120] {
+        // CUDA 13 no longer assembles Pascal, CUDA 12.9 does. Without an older
+        // ptxas the driver compiles the direct PTX when a worker starts.
+        let older = env::var_os("MOENET_PTXAS_SM61").map(PathBuf::from);
+        if let Some(older) = &older {
+            println!("cargo:rerun-if-changed={}", older.display());
+        }
+        for sm in [61, 75, 80, 86, 89, 90, 120] {
+            let assembler = match (sm, &older) {
+                (61, None) => continue,
+                (61, Some(older)) => older,
+                _ => &assembler,
+            };
             let ptx = match sm {
                 120 => "matrix120a.ptx",
-                75 => "segment.ptx",
+                61 | 75 => "segment.ptx",
                 _ => "matrix.ptx",
             };
             let arch = if sm == 120 {
@@ -39,13 +49,13 @@ fn cuda_images(toolkit: &Path, out: &Path) {
                 format!("sm_{sm}")
             };
             let name = format!("sm_{sm}.cubin");
-            let output = Command::new(&assembler)
+            let output = Command::new(assembler)
                 .arg(format!("--gpu-name={arch}"))
                 .arg(out.join(ptx))
                 .arg("-o")
                 .arg(out.join(&name))
                 .output()
-                .expect("CUDA 13.2 ptxas");
+                .expect("ptxas");
             assert!(
                 output.status.success(),
                 "ptxas {arch}: {} {}",
@@ -221,6 +231,7 @@ fn main() {
     for var in [
         "CUDA_PATH",
         "MOENET_CUDA_AOT",
+        "MOENET_PTXAS_SM61",
         "MOENET_PTX_CACHE",
         "MOENET_FETCH_CORE",
         "ROCM_PATH",

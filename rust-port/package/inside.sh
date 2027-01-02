@@ -2,7 +2,7 @@
 # In the container, without internet. Writes /out/SYSTEM.
 set -euo pipefail
 cd /src/rust-port
-export CUDA_PATH=/opt/cuda MOENET_CUDA_AOT=1 ROCM_PATH=/opt/rocm/core-$ROCM MOENET_PTX_CACHE=/target/nvptx SOURCE_DATE_EPOCH=0
+export CUDA_PATH=/opt/cuda MOENET_CUDA_AOT=1 MOENET_PTXAS_SM61=/opt/cuda-12.9/ptxas ROCM_PATH=/opt/rocm/core-$ROCM MOENET_PTX_CACHE=/target/nvptx SOURCE_DATE_EPOCH=0
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
 maps="--remap-path-prefix=/src=moenet --remap-path-prefix=/target=target --remap-path-prefix=/cargo=cargo --remap-path-prefix=/opt/rustup=rustup -Cstrip=symbols"
 for system in $SYSTEMS; do
