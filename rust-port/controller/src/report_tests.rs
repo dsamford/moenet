@@ -65,7 +65,7 @@ fn the_largest_report_fits_into_a_note() {
         let coordinator = Own {
             product: text.clone(), tested: LONG, kernels: Some(Kernels::Matrix), attention: Some(Attention::Precise), context: u32::MAX, started_s: MOST, ended_s: MOST,
             reason: Reason::Running, totals, ranges: vec![r.clone(); n], answers: vec![a.clone(); lines(n)],
-            moenet_session: Some(ID.into()),
+            moenet_session: Some(ID.into()), times: Default::default(),
         };
         let whole = Report { version: VERSION, session: ID.into(), coordinator, workers: vec![site.clone(); n] };
         whole.check().unwrap();

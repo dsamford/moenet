@@ -228,6 +228,7 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         fault: None,
     };
     let clock = Instant::now();
+    crate::driver::times::start();
     let rules = ask.rules.as_ref();
     let mut limited = rules.map(|r| Limited::new(r, &ask.prompt, ask.sampling));
     let ends = ["[/INST]", "[/TOOL_RESULTS]"].map(|name| tok.control(name));
@@ -284,6 +285,9 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
     );
     if let Some(d) = loaded.draft_report() {
         eprintln!("draft,{},{},{}", d["rounds"], d["guesses"], d["accepted"]);
+    }
+    for l in crate::driver::times::lines() {
+        eprintln!("{l}");
     }
     if let Some(l) = &limited {
         let c = l.constraint().counts();

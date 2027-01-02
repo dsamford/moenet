@@ -12,6 +12,8 @@ pub(crate) mod metal;
 pub(crate) mod r9700;
 #[path = "selection.rs"]
 pub(crate) mod selection;
+#[path = "times.rs"]
+pub(crate) mod times;
 #[cfg(not(any(
     feature = "cuda",
     feature = "hip",
@@ -305,10 +307,10 @@ impl Gpu {
         call!(self, write(b, off, bytes))
     }
     pub fn read(&mut self, b: u32, off: usize, bytes: &mut [u8]) -> Result<()> {
-        call!(self, read(b, off, bytes))
+        times::card(|| call!(self, read(b, off, bytes)))
     }
     pub fn read_output(&mut self, b: u32, off: usize, bytes: &mut [u8]) -> Result<()> {
-        match self {
+        times::card(|| match self {
             // Synchronous cuMemcpyDtoH_v2 completes the prior work on
             // this context's default stream before returning.
             #[cfg(feature = "cuda")]
@@ -318,7 +320,7 @@ impl Gpu {
                 g.read(b, off, bytes)?;
                 g.finish()
             }
-        }
+        })
     }
     pub fn launch(&mut self, k: &str, g: u32, t: u32, a: u32, w: u32, p: &[u32]) -> Result<()> {
         call!(self, launch(k, [g, 1, 1], t, &[a, w], p))
@@ -342,7 +344,7 @@ impl Gpu {
         }
     }
     pub fn finish(&mut self) -> Result<()> {
-        call!(self, finish())
+        times::card(|| call!(self, finish()))
     }
     /// Poll a submitted hop so other cards and network frames can progress.
     /// Backends with independent peer streams may still need a full drain.
