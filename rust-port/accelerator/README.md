@@ -42,6 +42,18 @@ The AMD compiler can introduce hidden OpenCL parameters if an entry uses `get_lo
 
 HIP and Intel OpenCL pass the 128-byte record by value at launch. Both skip the clear of a newly reserved weight bank. Its handle becomes readable only after a successful contiguous upload. Metal uses [setBytes](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setbytes(_:length:index:)) and sends a command buffer after 64 launches, at `flush` and at a mark. Launches run in order, except a pair from `launch_beside`. Reads and writes complete earlier work. Call `finish` before consuming results or closing a queue. A native error invalidates the queue.
 
+## Pauses on Intel GPUs
+
+Arc cards lower their clock in pauses between batches, for example while a worker waits for another computer. `MOENET_GPU_KEEP_AWAKE=10` runs a tiny kernel on its own queue every 10 ms, until 0.9 seconds after the last batch. It is off by default because it needs power. The results stay the same, byte for byte.
+
+Batches of 4 rows through whole Flash layers, median time and average power of the card:
+
+| Card, routed layers | no pause | 200 ms pause | with `=50` | with `=10` |
+|---|---|---|---|---|
+| Arc Pro B70, 4 | 6.8 ms | 12.7 ms, 17 W | 9.2 ms, 31 W | 7.0 ms, 87 W |
+| Arc Pro B60, 2 | 4.9 ms | 8.3 ms, 15 W | 8.0 ms, 23 W | 5.2 ms, 49 W |
+| Arc Pro B50, 2 | 5.4 ms | 8.0 ms, 10 W | 6.9 ms, 18 W | 5.6 ms, 42 W |
+
 ## Apple GPUs
 
 The GPU shares its memory with macOS. `free_bytes` is the smaller of Metal's recommended limit less what the process has allocated, and what macOS can free at once less a reserve of 1/16 of the memory, at least 4 GiB. 2 GiB of that reserve are the ones that every caller leaves free. The device name for plans is `metal:0`.
