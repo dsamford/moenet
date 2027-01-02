@@ -1084,6 +1084,11 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             }
             continue;
         }
+        // The last one came back a moment ago. The next request goes on with
+        // this chain, and another one would only load everything again.
+        if missing.is_empty() && blamed.is_empty() {
+            continue;
+        }
         // Each new request opens all links again. If they come quickly, a
         // healthy worker is hardly ever free to be asked. What it said for
         // this engine still counts then.
@@ -1099,6 +1104,9 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
                     continue;
                 }
             }
+            // It came back while this asked the others. Small differences
+            // between two measurements can move a cut, which is no reason.
+            Ok(_) if blamed.is_empty() && matches!(all_here(folder, chosen).await, Ok(true)) => continue,
             // Loading everything again for the same chain helps nobody.
             Ok(c) if (c.chain(), c.attention().0) != (chosen.chain(), chosen.attention().0) => return c,
             Ok(_) => eprintln!("moenet_waiting,there is no better chain than the present one"),
