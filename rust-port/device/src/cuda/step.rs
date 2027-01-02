@@ -13,20 +13,63 @@ use std::{
     time::Instant,
 };
 
-pub(crate) fn overlap_requested() -> Result<bool> {
-    static VALUE: OnceLock<Result<bool>> = OnceLock::new();
+// Kept distinct from executable graph levels 0..=2.
+const ADAPTIVE: u8 = 3;
+fn parse_overlap(value: Option<&str>, graph: bool) -> Result<u8> {
+    match value {
+        None | Some("0") => Ok(0),
+        Some("1") if graph => Ok(1),
+        Some("2") if graph => Ok(2),
+        Some("adaptive") if graph => Ok(ADAPTIVE),
+        Some(level @ ("1" | "2" | "adaptive")) => Err(format!(
+            "MOENET_CUDA_OVERLAP={level} needs MOENET_CUDA_GRAPH=graph"
+        )),
+        _ => Err("MOENET_CUDA_OVERLAP must be 0, 1, 2 or adaptive".into()),
+    }
+}
+
+fn configured_overlap() -> Result<u8> {
+    static VALUE: OnceLock<Result<u8>> = OnceLock::new();
     VALUE
         .get_or_init(|| {
-            match super::kernels::selection::explicit("MOENET_CUDA_OVERLAP")?.as_deref() {
-                None | Some("0") => Ok(false),
-                Some("1") if std::env::var("MOENET_CUDA_GRAPH").as_deref() == Ok("graph") => {
-                    Ok(true)
-                }
-                Some("1") => Err("MOENET_CUDA_OVERLAP=1 needs MOENET_CUDA_GRAPH=graph".into()),
-                _ => Err("MOENET_CUDA_OVERLAP must be 0 or 1".into()),
-            }
+            parse_overlap(
+                super::kernels::selection::explicit("MOENET_CUDA_OVERLAP")?.as_deref(),
+                std::env::var("MOENET_CUDA_GRAPH").as_deref() == Ok("graph"),
+            )
         })
         .clone()
+}
+
+/// Admission always reserves the configured scratch, even when replaying a
+/// less concurrent control on the same loaded engine.
+pub(crate) fn overlap_requested() -> Result<bool> {
+    Ok(configured_overlap()? != 0)
+}
+
+#[cfg(feature = "qualification")]
+thread_local! {
+    static REPLAY: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "qualification")]
+pub(crate) fn set_overlap_profile(mode: Option<u8>) -> Result<()> {
+    let cap = configured_overlap()?;
+    if mode.is_some_and(|m| m > 2 || m > cap) {
+        return Err("CUDA replay exceeds configured overlap".into());
+    }
+    REPLAY.set(mode);
+    Ok(())
+}
+
+pub(crate) fn active_overlap(qualified: bool, rows: u32) -> Result<u8> {
+    #[cfg(feature = "qualification")]
+    if let Some(mode) = REPLAY.get() {
+        return Ok(mode);
+    }
+    match configured_overlap()? {
+        ADAPTIVE => Ok(overlap::adaptive(qualified, rows)),
+        level => Ok(level),
+    }
 }
 
 /// A cursor is scoped to a tape. Uploads and route reads consume the tape.
@@ -41,11 +84,28 @@ pub(crate) struct Cursor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fork {
     begin: usize,
+    /// Optional inner fork, split at the latent projection, joined before
+    /// the first expert product or its pack. It shares the outer root.
+    route: Option<[usize; 2]>,
     mixer: usize,
     join: usize,
 }
 
 impl super::Device {
+    #[cfg(feature = "qualification")]
+    pub(crate) fn replay_counts(&self) -> [u64; 5] {
+        let Some(s) = self.steps.as_ref().filter(|s| s.mode == Mode::Graph) else {
+            return [0; 5];
+        };
+        [
+            s.counts.steps,
+            s.counts.calls,
+            s.counts.built,
+            s.overlapped,
+            s.router_forks,
+        ]
+    }
+
     pub(crate) fn branch_cursor(&self) -> Option<Cursor> {
         let steps = self.steps.as_ref().filter(|s| s.mode == Mode::Graph)?;
         Some(Cursor {
@@ -54,16 +114,36 @@ impl super::Device {
         })
     }
 
-    pub(crate) fn join_branches(&mut self, from: Cursor, mixer: Cursor) -> Result<()> {
+    pub(crate) fn join_branches(
+        &mut self,
+        from: Cursor,
+        route: Option<[Cursor; 2]>,
+        mixer: Cursor,
+    ) -> Result<()> {
         let steps = self.steps.as_mut().ok_or("missing CUDA graph")?;
         if mixer.submitted != steps.submitted || mixer.len >= steps.tape.len() {
             return Err("unexpected host access inside the CUDA mixer".into());
         }
         let begin = overlap::branch_start(from.submitted, mixer.submitted, from.len, mixer.len)
             .ok_or("empty CUDA expert branch")?;
+        let route = match route {
+            Some([latent, products]) => {
+                if !overlap::same_tape(
+                    from.submitted,
+                    latent.submitted,
+                    products.submitted,
+                    mixer.submitted,
+                ) {
+                    return Err("unexpected host access inside the CUDA router".into());
+                }
+                Some([latent.len, products.len])
+            }
+            None => None,
+        };
         // The following launch is the block's final residual write.
         steps.forks.push(Fork {
             begin,
+            route,
             mixer: mixer.len,
             join: steps.tape.len(),
         });
@@ -71,14 +151,26 @@ impl super::Device {
     }
 }
 
-/// Two special edges per fork. Every other launch follows its predecessor.
+/// Two special edges per fork, including the optional inner pair. Every
+/// other launch follows its predecessor.
 /// One-based indices encode the common root as zero. Validate before any
 /// driver calls, including before reusing a cached graph.
 fn validate(forks: &[Fork], count: usize) -> Result<()> {
     let mut first = 0;
-    for &Fork { begin, mixer, join } in forks {
+    for &Fork {
+        begin,
+        route,
+        mixer,
+        join,
+    } in forks
+    {
         if begin < first || overlap::branch_edges(begin, mixer, join, count).is_none() {
             return Err("invalid or unjoined CUDA graph branches".into());
+        }
+        if let Some([latent, products]) = route {
+            if overlap::route_edges(begin, latent, products, mixer).is_none() {
+                return Err("invalid CUDA router and latent branches".into());
+            }
         }
         first = join + 1;
     }
@@ -87,6 +179,14 @@ fn validate(forks: &[Fork], count: usize) -> Result<()> {
 
 fn predecessors(i: usize, forks: &mut &[Fork]) -> [usize; 2] {
     if let Some(f) = forks.first() {
+        if let Some([latent, products]) = f.route {
+            if i == latent {
+                return [f.begin, 0];
+            }
+            if i == products {
+                return [latent, products];
+            }
+        }
         if i == f.mixer {
             return [f.begin, 0];
         }
@@ -213,6 +313,7 @@ struct Graph {
     /// What the executable graph currently holds.
     calls: Vec<Call>,
     forks: Vec<Fork>,
+    routes: u64,
     used: u64,
 }
 
@@ -244,8 +345,11 @@ pub(super) struct Steps {
     forks: Vec<Fork>,
     submitted: u64,
     overlapped: u64,
+    router_forks: u64,
     graphs: Vec<Graph>,
     counts: Counts,
+    #[cfg(feature = "qualification")]
+    previous_cost: [u64; 3],
     clock: u64,
 }
 
@@ -270,8 +374,11 @@ impl Steps {
             forks: vec![],
             submitted: 0,
             overlapped: 0,
+            router_forks: 0,
             graphs: vec![],
             counts: Counts::default(),
+            #[cfg(feature = "qualification")]
+            previous_cost: [0; 3],
             clock: 0,
         })
     }
@@ -298,8 +405,8 @@ impl Steps {
     /// Submit everything collected so far. The context is current.
     pub(super) fn submit(&mut self, api: &Driver) -> Result<()> {
         // A failed submission aborts the run. Never replay a partial tape.
-        let tape = std::mem::take(&mut self.tape);
-        let forks = std::mem::take(&mut self.forks);
+        let mut tape = std::mem::take(&mut self.tape);
+        let mut forks = std::mem::take(&mut self.forks);
         self.submitted = self
             .submitted
             .checked_add(1)
@@ -325,7 +432,7 @@ impl Steps {
             Some(i) => {
                 let start = Instant::now();
                 let g = &mut self.graphs[i];
-                for ((node, old), new) in g.nodes.iter().zip(&mut g.calls).zip(tape) {
+                for ((node, old), new) in g.nodes.iter().zip(&mut g.calls).zip(tape.drain(..)) {
                     if *old == new {
                         continue;
                     }
@@ -339,6 +446,11 @@ impl Steps {
                     self.counts.updates += 1;
                 }
                 self.counts.update_ns += start.elapsed().as_nanos();
+                // Node parameters now live in the executable and g.calls.
+                // Keep the host-side allocations for the next token.
+                forks.clear();
+                self.tape = tape;
+                self.forks = forks;
                 i
             }
             None => {
@@ -366,6 +478,7 @@ impl Steps {
         // launches of one executable graph and everything else on the stream.
         api.check("launch graph", unsafe { (f.launch)(g.exec, null_mut()) })?;
         self.overlapped += g.forks.len() as u64;
+        self.router_forks += g.routes;
         self.counts.launch_ns += start.elapsed().as_nanos();
         Ok(())
     }
@@ -374,13 +487,18 @@ impl Steps {
     /// starts and submitted steps.
     #[cfg(feature = "qualification")]
     pub(super) fn take_host_cost(&mut self) -> [u64; 3] {
-        let c = std::mem::take(&mut self.counts);
-        [(c.update_ns + c.launch_ns) as u64, c.calls, c.steps]
+        let c = &self.counts;
+        let now = [(c.update_ns + c.launch_ns) as u64, c.calls, c.steps];
+        let old = std::mem::replace(&mut self.previous_cost, now);
+        std::array::from_fn(|i| now[i] - old[i])
     }
 
     pub(super) fn report(&self) {
         if self.overlapped > 0 {
             eprintln!("cuda_overlap,blocks,{}", self.overlapped);
+        }
+        if self.router_forks > 0 {
+            eprintln!("cuda_route_overlap,blocks,{}", self.router_forks);
         }
         let c = &self.counts;
         eprintln!(
@@ -428,6 +546,7 @@ fn build(api: &Driver, f: Symbols, calls: Vec<Call>, forks: Vec<Fork>) -> Result
         exec,
         nodes,
         calls,
+        routes: forks.iter().filter(|fork| fork.route.is_some()).count() as u64,
         forks,
         used: 0,
     })
@@ -438,12 +557,108 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overlap_levels_are_explicit_and_require_graphs() {
+        for graph in [false, true] {
+            assert_eq!(parse_overlap(None, graph), Ok(0));
+            assert_eq!(parse_overlap(Some("0"), graph), Ok(0));
+            assert!(parse_overlap(Some("3"), graph).is_err());
+        }
+        for (s, level) in [("1", 1), ("2", 2), ("adaptive", ADAPTIVE)] {
+            assert!(parse_overlap(Some(s), false).is_err());
+            assert_eq!(parse_overlap(Some(s), true), Ok(level));
+        }
+    }
+
+    #[test]
+    fn adaptive_level_is_bounded_by_board_and_rows() {
+        for (n, level) in [(0, 0), (1, 2), (4, 2), (5, 1), (256, 1), (512, 1), (513, 0)] {
+            assert_eq!(overlap::adaptive(true, n), level);
+            assert_eq!(overlap::adaptive(false, n), 0);
+        }
+    }
+
+    #[test]
+    fn router_latent_and_mixer_join_before_their_consumers() {
+        for count in 5..=12 {
+            for begin in 0..count - 4 {
+                for latent in begin + 1..count - 3 {
+                    for products in latent + 1..count - 2 {
+                        for mixer in products + 1..count - 1 {
+                            for join in mixer + 1..count {
+                                let plan = [Fork {
+                                    begin,
+                                    route: Some([latent, products]),
+                                    mixer,
+                                    join,
+                                }];
+                                validate(&plan, count).unwrap();
+                                let mut rest = &plan[..];
+                                let mut ancestors = vec![0u32];
+                                for i in 0..count {
+                                    let [a, b] = predecessors(i, &mut rest);
+                                    assert!(a <= i && b <= i);
+                                    let actual = ancestors[a] | ancestors[b];
+                                    let mut expected = (1u32 << i) - 1;
+                                    if (latent..products).contains(&i) {
+                                        expected ^= (1u32 << latent) - (1u32 << begin);
+                                    } else if (mixer..join).contains(&i) {
+                                        expected ^= (1u32 << mixer) - (1u32 << begin);
+                                    }
+                                    assert_eq!(actual, expected);
+                                    ancestors.push(actual | (1u32 << i));
+                                }
+                                assert!(rest.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reject_stale_or_empty_router_branches() {
+        assert!(overlap::same_tape(1, 1, 1, 1));
+        assert!(!overlap::same_tape(0, 1, 1, 1));
+        assert!(!overlap::same_tape(0, 0, 1, 1));
+        assert!(!overlap::same_tape(0, 0, 0, 1));
+        let base = Fork {
+            begin: 1,
+            route: None,
+            mixer: 5,
+            join: 6,
+        };
+        for cuts in [[1, 2], [2, 2], [2, 5], [3, 2]] {
+            assert!(validate(
+                &[Fork {
+                    route: Some(cuts),
+                    ..base
+                }],
+                7
+            )
+            .is_err());
+        }
+        assert_ne!(
+            base,
+            Fork {
+                route: Some([2, 3]),
+                ..base
+            }
+        );
+    }
+
+    #[test]
     fn branches_preserve_order_and_wait_for_both_tails() {
         for count in 3..=20 {
             for begin in 0..count - 2 {
                 for mixer in begin + 1..count - 1 {
                     for join in mixer + 1..count {
-                        let plan = [Fork { begin, mixer, join }];
+                        let plan = [Fork {
+                            begin,
+                            route: None,
+                            mixer,
+                            join,
+                        }];
                         validate(&plan, count).unwrap();
                         let mut rest = &plan[..];
                         let mut ancestors = vec![0u32];
@@ -472,11 +687,13 @@ mod tests {
         assert_eq!(overlap::branch_start(1, 1, 4, 4), None);
         let a = Fork {
             begin: 0,
+            route: None,
             mixer: 2,
             join: 5,
         };
         let b = Fork {
             begin: 6,
+            route: None,
             mixer: 7,
             join: 8,
         };

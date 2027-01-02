@@ -18,10 +18,13 @@
 #
 # The log is BASE/first-session.log, without names, addresses, paths or serial
 # numbers. Ctrl-C stops in order. Never use kill -9 while the card computes.
-#   DEVICE        number of the HIP device, default 0
+#   ROCR_VISIBLE_DEVICES   the card, if there are several: GPU- and its unique_id in
+#                 /sys/class/drm/renderD*/device. AMD's runtime opens all others, too
+#   DEVICE        or the number of the HIP device, default 0
 #   MAX_C         stops between two steps above this junction or memory temperature, default 90
 #   SLOTS         experts per layer on the card when the others wait in system
-#                 memory, default what fits, at most 250
+#                 memory. By default part 3 takes what fits, at most 250, and
+#                 in part 4 the program decides
 #   BUDGET_MIB    use no more of the card, to test a larger one like a smaller one
 #   LONG_ROWS     rows of the longer block tests, default 401
 #   STOP_ROWS     rows of the run that is stopped, default 4096
@@ -80,10 +83,31 @@ must() {
 }
 hash() { sha256sum "$1" | cut -c1-64; }
 
+# AMD's runtime has to open every card that the kernel lists for this process,
+# and only then chooses. Docker hides the others, rootless Podman can't.
+listed=0 usable=0 wanted=''
+id=${ROCR_VISIBLE_DEVICES:-}
+for node in /sys/class/kfd/kfd/topology/nodes/*; do
+    gpu=$(cat "$node/gpu_id" 2>/dev/null) || continue
+    [ "${gpu:-0}" != 0 ] || continue
+    listed=$((listed + 1))
+    minor=$(sed -n 's/^drm_render_minor //p' "$node/properties")
+    [ ! -r "/dev/dri/renderD$minor" ] || [ ! -w "/dev/dri/renderD$minor" ] || usable=$((usable + 1))
+    dev=/sys/class/drm/renderD$minor/device
+    [ "$id" != "GPU-$(cat "$dev/unique_id" 2>/dev/null)" ] || wanted=$(basename "$(readlink -f "$dev")")
+done
+[ "$usable" = "$listed" ] || fail "AMD's runtime sees $listed AMD cards but may open only $usable. Pass the render nodes of all AMD cards into the container, with a group that may open them, and choose the card with ROCR_VISIBLE_DEVICES"
+case $id in
+GPU-*) [ -n "$wanted" ] || [ "$listed" = 0 ] || fail 'ROCR_VISIBLE_DEVICES names none of the AMD cards here, or more than one' ;;
+'') [ "$listed" -le 1 ] || [ -n "${DEVICE:-}${HIP_VISIBLE_DEVICES:-}" ] ||
+    fail "$listed AMD cards are visible. Choose one with ROCR_VISIBLE_DEVICES" ;;
+esac
+
 must 'card' 3 "$bin/moenet-gpu" probe hip "$device"
 probe=$(grep '^{' "$work/out")
 field() { printf '%s\n' "$probe" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
 product=$(field product) pci=$(field pci)
+[ -z "$wanted" ] || [ "$wanted" = "$pci" ] || fail 'the opened card is not the one that ROCR_VISIBLE_DEVICES names'
 case $probe in *'"matrix":null'*) ;; *) fail 'this card has matrix units, the script is for cards without' ;; esac
 free=$(printf '%s\n' "$probe" | sed -n 's/.*"free":\([0-9]*\).*/\1/p')
 [ -n "$free" ] || fail 'no figure for the free memory'
@@ -91,15 +115,26 @@ free=$(printf '%s\n' "$probe" | sed -n 's/.*"free":\([0-9]*\).*/\1/p')
 budget=$(((free >> 20) - 2100))
 [ "${BUDGET_MIB:-$budget}" -ge "$budget" ] || budget=$BUDGET_MIB
 # Whole Nano takes 89.25 MiB per slot of all layers. The rest is 6.4 GiB
-# for a prompt that goes through layer by layer, less otherwise.
+# for a prompt that goes through layer by layer, less otherwise. On a card of
+# 16 GB, 182 MiB beside that were too few for AMD's runtime: leave 1 GiB.
 if [ -z "$slots" ]; then
-    slots=$(((budget - 6600) / 90))
+    slots=$(((budget - 7450) / 90))
     [ "$slots" -le 250 ] || slots=250
     [ "$slots" -ge 16 ] || slots=16
 fi
 [ "$budget" -ge 6000 ] || fail 'less than 8 GiB of the card are free. Close other programs on it'
 card=/sys/bus/pci/devices/$pci
+# The slowest link between the card and the processor. The card itself can
+# report the link to the switch on its own board instead of the slot.
+slowest() {
+    at=$(readlink -f "$card") || return 0
+    while [ -r "$at/current_link_speed" ]; do
+        echo "$(cat "$at/current_link_speed") x$(cat "$at/current_link_width")"
+        at=${at%/*}
+    done | awk '{ w = $NF; sub(/x/, "", w); v = $1 * w } NR == 1 || v < least { least = v; line = $0 } END { if (NR) print "slowest link " line }'
+}
 state() {
+    link=$(slowest)
     line="time $(date -u +%H:%M:%S) UTC"
     for t in "$card"/hwmon/hwmon*/temp[123]_input; do
         [ -r "$t" ] || continue
@@ -107,9 +142,7 @@ state() {
         line="$line, $(cat "${t%_input}_label" 2>/dev/null || echo card) $c C"
         case $t in *temp1_input) ;; *) [ "$c" -le "$most" ] || { say "$line"; fail "hotter than $most C. Check the cooling"; } ;; esac
     done
-    for f in current_link_speed current_link_width; do
-        [ ! -r "$card/$f" ] || line="$line, $(cat "$card/$f")"
-    done
+    [ -z "$link" ] || line="$line, $link"
     f=$card/ras/umc_err_count
     [ ! -r "$f" ] || line="$line, memory errors $(tr '\n' ' ' < "$f")"
     say "$line"
@@ -219,14 +252,18 @@ part_3() {
         state
     done
 }
-# ask NAME PROMPT CAP [ROWS]: with ROWS, that many go through a layer at a time.
+# ask NAME PROMPT CAP [SLOTS [ROWS]]: without SLOTS, the program decides how to
+# page the experts. With ROWS, that many go through a layer at a time.
 # an answer of the whole model, its report in $work/answer
 ask() {
-    printf '{"plan":{"family":"nano","capacity":4096,"tile":64,"tokens":[],"logits":true,"shards":[{"file":"%s","sha256":"%s"}],"stages":[{"first":0,"end":40,"device":{"backend":"hip","index":%s,"product":"%s","pci":"%s","path":"direct","budget_mib":%s},"expert_slots":%s%s%s}]},%s,"cap":%s,"return_completion":true}\n' \
-        "$file" "$pin" "$device" "$product" "$pci" "$budget" "$slots" "$(keep "$store")" "${4:+,\"pass_rows\":$4}" "$2" "$3" > "$work/plan.json"
+    paged=
+    [ $# -lt 4 ] || paged=",\"expert_slots\":$4$(keep "$store")${5:+,\"pass_rows\":$5}"
+    printf '{"plan":{"family":"nano","capacity":4096,"tile":64,"tokens":[],"logits":true,"shards":[{"file":"%s","sha256":"%s"}],"stages":[{"first":0,"end":40,"device":{"backend":"hip","index":%s,"product":"%s","pci":"%s","path":"direct","budget_mib":%s}%s}]},%s,"cap":%s,"return_completion":true}\n' \
+        "$file" "$pin" "$device" "$product" "$pci" "$budget" "$paged" "$2" "$3" > "$work/plan.json"
     rm -f "$work/answer"
     say "== whole Nano, $1"
     attempt "$bin/moenet-gpu" generate "$work/plan.json" "$work/answer" || { show 40; fail "whole Nano, $1"; }
+    grep -E '^(experts_paged|stage_memory)' "$work/out" | clean | tee -a "$log"
     grep -E '^(expert_cache|expert_source|expert_store)' "$work/out" | tail -n 3 | cut -c1-300 | clean | tee -a "$log"
     for key in prompt_tokens generated prefill_ms decode_ns token_sha256 text; do
         say "$key $(tr -d '\n' < "$work/answer" | sed -n "s/.*\"$key\": *\(\"[^\"]*\"\|[0-9]*\).*/\1/p")"
@@ -242,13 +279,17 @@ part_4() {
     model NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347
     numbers='"prompt":"Here are the numbers from 1 to 40: 1, 2, 3, 4, 5, 6, 7, 8, 9,"'
     text="\"prompt_ids\":[$(awk 'BEGIN { for (i = 0; i < 1000; i++) printf "%s%d", i ? "," : "", 1000 + i }')]"
-    ask 'numbers, first start' "$numbers" 64
+    # Any setting of the experts turns the automatic choice off.
+    own= rows=
+    if [ -n "${SLOTS:-}${STORE:-}" ]; then own=$slots rows=2048; fi
+    ask 'numbers, first start' "$numbers" 64 $own
     a=$(tokens)
-    ask 'numbers, second start' "$numbers" 64
+    ask 'numbers, second start' "$numbers" 64 $own
     same "$a" 'two starts gave different tokens'
-    ask '1,000 tokens, batch by batch' "$text" 16
+    ask '1,000 tokens, layer by layer' "$text" 16 $own $rows
     a=$(tokens)
-    ask '1,000 tokens, layer by layer' "$text" 16 2048
+    [ -n "$own" ] || own=$(sed -n 's/^experts_paged,automatic,slots,\([0-9]*\),.*/\1/p' "$work/out")
+    ask '1,000 tokens, batch by batch' "$text" 16 "${own:-$slots}"
     same "$a" 'layer by layer gave different tokens'
 }
 "part_$part"

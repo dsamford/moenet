@@ -18,8 +18,7 @@ impl Thread {
         let (s0, s1) = (scales[0] as usize, scales[1] as usize);
         let (s2, s3) = (scales[2] as usize, scales[3] as usize);
         let load = |j: usize| {
-            let lo =
-                self.matrix_read::<8, HALF>(tile + j, other + j, c0 + j * 8, s0 + j, s1 + j);
+            let lo = self.matrix_read::<8, HALF>(tile + j, other + j, c0 + j * 8, s0 + j, s1 + j);
             let hi = Operands {
                 a: lo.a,
                 d: lo.d,
@@ -314,18 +313,47 @@ pub unsafe extern "ptx-kernel" fn matrix_project_large(
     weights: *const u32,
     args: Args,
 ) {
+    project_large::<false>(arena, weights, args);
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn matrix_project_reuse(
+    arena: *mut u32,
+    weights: *const u32,
+    args: Args,
+) {
+    project_large::<true>(arena, weights, args);
+}
+
+impl Thread {
+    // Issue four adjacent blocks on the same weights before moving to
+    // the next 64 columns. Host dispatch admits complete strips only.
+    #[inline(always)]
+    fn large_coordinates<const REUSE: bool>(&self, tiles: u32) -> (u32, u32) {
+        let group = self.group();
+        if REUSE {
+            let ordinal = group >> 2;
+            (ordinal / tiles * 4 + (group & 3), ordinal % tiles)
+        } else {
+            (group / tiles, group % tiles)
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn project_large<const REUSE: bool>(arena: *mut u32, weights: *const u32, args: Args) {
     let t = Thread {
         arena,
         weights,
         args,
     };
     let n = t.param(5);
-    let tiles = (n + 63) / 64;
+    let (batch, tile) = t.large_coordinates::<REUSE>((n + 63) / 64);
     t.matrix_tile_large(
-        t.group() / tiles,
+        batch,
         t.param(13),
         n,
-        t.group() % tiles,
+        tile,
         t.param(1),
         t.param(6),
         t.param(12) != 0,
@@ -338,23 +366,127 @@ pub unsafe extern "ptx-kernel" fn matrix_bundle_large(
     weights: *const u32,
     args: Args,
 ) {
+    bundle_large::<false>(arena, weights, args);
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn matrix_bundle_reuse(
+    arena: *mut u32,
+    weights: *const u32,
+    args: Args,
+) {
+    bundle_large::<true>(arena, weights, args);
+}
+
+#[inline(always)]
+unsafe fn bundle_large<const REUSE: bool>(arena: *mut u32, weights: *const u32, args: Args) {
     let mut t = Thread {
         arena,
         weights,
         args,
     };
-    let Some((n, dst, ptr, tile)) = t.bundle_piece(t.group() % t.param(0)) else {
+    let (batch, index) = t.large_coordinates::<REUSE>(t.param(0));
+    let Some((n, dst, ptr, tile)) = t.bundle_piece(index) else {
         return;
     };
     t.weights = ptr as *const u32;
     let stride = if t.param(1) == 0 { n } else { t.param(1) };
-    t.matrix_tile_large(
-        t.group() / t.param(0),
-        t.param(5),
-        n,
-        tile,
-        dst,
-        stride,
-        false,
-    );
+    t.matrix_tile_large(batch, t.param(5), n, tile, dst, stride, false);
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn matrix_short_q8(
+    arena: *mut u32,
+    weights: *const u32,
+    args: Args,
+) {
+    short_product::<8>(Thread {
+        arena,
+        weights,
+        args,
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn matrix_short_mx(
+    arena: *mut u32,
+    weights: *const u32,
+    args: Args,
+) {
+    short_product::<39>(Thread {
+        arena,
+        weights,
+        args,
+    });
+}
+
+// Decode uses a full 16-column warp tile but often just one distinct B
+// vector. Scalarize the singleton job before entering K, keeping the same
+// signed tensor-core product and ordered FP32 FMA chain for each column.
+#[inline(always)]
+unsafe fn short_product<const KIND: u32>(t: Thread) {
+    let n = t.param(5);
+    let columns = t.threads() >> 1;
+    let tiles = (n + columns - 1) / columns;
+    let (batch, tile_id) = if KIND == 39 {
+        (t.group() / tiles, t.group() % tiles)
+    } else {
+        (0, t.group())
+    };
+    let start = tile_id * columns + (t.id() >> 5) * 16;
+    if start >= n {
+        return;
+    }
+    let (bank_row, count) = if KIND == 39 {
+        let record = t.param(14) + batch * 10;
+        let count = t.bits(record + 1);
+        if count == 0 {
+            return;
+        }
+        let expert = t.bits(record);
+        if expert < t.param(10) || expert >= t.param(11) {
+            return;
+        }
+        ((expert - t.param(10)) * n, count)
+    } else {
+        (0, 1)
+    };
+    let g = (t.id() & 31) >> 2;
+    let part = t.id() & 3;
+    let col = start + g;
+    let blocks = t.param(4) / 32;
+    let tile = (bank_row + start) / 16 * blocks;
+    if count == 1 {
+        let (job, row) = if KIND == 39 {
+            let slot = t.bits(t.param(14) + batch * 10 + 2);
+            (slot, t.matrix_row(slot))
+        } else {
+            (0, 0)
+        };
+        let codes = t.param(2) + row * blocks * 8 + part;
+        let scale = t.param(3) + row * blocks;
+        let [lo, _, hi, _] = t.matrix_run::<KIND, false>(blocks, tile, 0, codes, scale, scale);
+        if part == 0 {
+            t.matrix_write(job, col, lo);
+            t.matrix_write(job, col + 8, hi);
+        }
+    } else {
+        // Several tokens can choose the same expert, even at four rows.
+        // Keep one read of the weights for all jobs in such a record.
+        let src = t.matrix_row(t.matrix_slot(batch, count, g));
+        let dst0 = t.matrix_slot(batch, count, part * 2);
+        let dst1 = t.matrix_slot(batch, count, part * 2 + 1);
+        let s0 = t.param(3) + t.matrix_row(dst0) * blocks;
+        let s1 = t.param(3) + t.matrix_row(dst1) * blocks;
+        let codes = t.param(2) + src * blocks * 8 + part;
+        let [a, b, c, d] = t.matrix_run::<KIND, false>(blocks, tile, 0, codes, s0, s1);
+        if part * 2 < count {
+            t.matrix_write(dst0, col, a);
+            t.matrix_write(dst0, col + 8, c);
+        }
+        if part * 2 + 1 < count {
+            t.matrix_write(dst1, col, b);
+            t.matrix_write(dst1, col + 8, d);
+        }
+    }
 }

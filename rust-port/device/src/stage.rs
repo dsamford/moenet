@@ -32,7 +32,7 @@ mod draft_weights;
 #[path = "../../exchange_bounds.rs"]
 mod exchange_bounds;
 #[path = "expert_plan.rs"]
-mod expert_plan;
+pub(crate) mod expert_plan;
 #[path = "expert_store.rs"]
 mod expert_store;
 #[path = "fold.rs"]
@@ -55,7 +55,7 @@ pub(crate) mod serve;
 mod split;
 #[path = "timing.rs"]
 pub(crate) mod timing;
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "cuda", windows)), allow(dead_code))]
 #[allow(clippy::manual_is_multiple_of, clippy::manual_div_ceil)]
 #[path = "../../upload_bounds.rs"]
 mod upload_bounds;
@@ -71,6 +71,27 @@ const HEADROOM: u64 = 2 << 30;
 /// 8 MB per block, so about 300 MB for 20 blocks of an IQ8R file. Other
 /// drivers have not been measured.
 const HIP_RUNTIME: u64 = 384 << 20;
+/// What the HIP runtime takes beside a plan for each block, as it rounds every
+/// allocation up. Measured on one R9700 with 9, 15 and 21 blocks: 4.9 MiB with
+/// the matrix kernels, and with the kernels of older cards, which keep more
+/// tensors apart, 9.6 MiB.
+const HIP_BLOCK: u64 = 5 << 20;
+const HIP_BLOCK_DOT: u64 = 10 << 20;
+/// The unit of large allocations.
+const HIP_UNIT: u64 = 2 << 20;
+/// Refuse before loading what could only fail after it. `rest` is what the
+/// stage still has to put on the card, with everything its owner loads later.
+fn admit_load(free: u64, rest: u64, runtime: u64) -> Result<()> {
+    let need = rest.saturating_add(runtime).saturating_add(HEADROOM);
+    if need > free {
+        let short = (need - free).div_ceil(1 << 20);
+        return Err(format!(
+            "the plan needs {short} MiB more free memory on the card, with {} MiB for the HIP runtime and 2048 MiB that stay free",
+            runtime >> 20
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -115,19 +136,26 @@ impl Card {
             .try_fold(0u64, |sum, (_, n)| sum.checked_add(n))
             .ok_or("target size overflow")?;
         let budget = self.budget()?;
-        let runtime = if self.backend == "hip" {
-            HIP_RUNTIME
-        } else {
-            0
-        };
-        let room = room.saturating_sub(runtime);
+        let room = room.saturating_sub(self.runtime());
         if !exchange_bounds::shared_target_room(room, budget, used) {
             let left = room.saturating_sub(budget);
             return Err(format!(
-                "the target needs {used} bytes on the draft's card, {left} are left beside the draft budget"
+                "the target needs {used} bytes on the draft's card, {left} are left beside the draft budget. A smaller \"budget_mib\" in \"draft\", another card or leaving out \"draft\" makes room, \"depth\" and \"extend\" do not"
             ));
         }
         Ok(())
+    }
+    fn runtime(&self) -> u64 {
+        if self.backend == "hip" {
+            HIP_RUNTIME
+        } else {
+            0
+        }
+    }
+    /// The most that `admit_beside` lets a target use on the draft's card.
+    fn left_beside(&self, room: u64) -> Result<u64> {
+        let taken = self.runtime().saturating_add(self.budget()?);
+        Ok(room.saturating_sub(taken))
     }
     /// Free bytes that a budget may use now, when the driver reports them.
     fn room(&self) -> Result<Option<u64>> {
@@ -216,7 +244,46 @@ pub(crate) struct Probe {
     index: usize,
     gpu: Gpu,
 }
+/// The target's files and what is left of their check. Automatic parallel
+/// authentication requires a paged Flash target. Other three-file users,
+/// including the standalone native worker, keep their policy.
+pub(crate) fn open_target(
+    shards: &[crate::Artifact],
+    _family: &str,
+    _stages: &[Stage],
+) -> Result<(Vec<Gguf>, crate::Checks)> {
+    #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
+    if _family == "flash"
+        && shards.len() == 3
+        && std::env::var_os("MOENET_CUDA_SHARD_READS").is_none()
+        && _stages
+            .iter()
+            .any(|s| s.device.backend == "cuda" && s.expert_slots.is_some())
+    {
+        for stage in _stages {
+            if stage.flash_defaults()? {
+                let open =
+                    |i: usize, check: &dyn Fn() -> Result<()>| crate::open_shard(&shards[i], check);
+                return crate::checked(crate::shard_triplet(2, open)?, shards);
+            }
+        }
+    }
+    crate::open_checking(shards)
+}
+
 impl Stage {
+    #[cfg(feature = "cuda")]
+    fn flash_defaults(&self) -> Result<bool> {
+        let eligible = self.device.backend == "cuda" && self.helpers.is_empty();
+        Ok(upload_bounds::flash_defaults(
+            eligible,
+            crate::driver::selection::baseline()?,
+            crate::driver::selection::explicit("MOENET_CUDA_PAGING")?.is_some(),
+            self.expert_slots.unwrap_or(0),
+            self.expert_store_mib.unwrap_or(0),
+        ))
+    }
+
     #[cfg(all(feature = "qualification", feature = "cuda"))]
     pub(crate) fn resident_cuda(&self) -> bool {
         self.device.backend == "cuda" && self.helpers.is_empty() && self.expert_slots.is_none()
@@ -1305,6 +1372,20 @@ impl Segment {
             }
         }
         Engine::admit_helpers(&mut engines, &stage.helpers)?;
+        // The budget can't see what the runtime takes during loading.
+        let rest = bytes
+            .saturating_sub(4 * u64::from(plan.words))
+            .saturating_add(stage.later);
+        let free = engines[0].gpu.free_bytes();
+        if let (Some(free), "hip") = (free, stage.device.backend.as_str()) {
+            let each = if engines[0].matrix {
+                HIP_BLOCK
+            } else {
+                HIP_BLOCK_DOT
+            };
+            let runtime = each * plan.layers.len() as u64 + stage.rounds(files, &plan.layers);
+            admit_load(free, rest, runtime)?;
+        }
         let ready = std::time::Instant::now();
         let twin = if half {
             let layers = &mut plan.layers;
@@ -1327,10 +1408,47 @@ impl Segment {
             _ => None,
         };
         let mut paged_count = 0;
+        #[cfg(feature = "cuda")]
+        let automatic_paging = f == Family::Flash
+            && !half
+            && stage.expert_slots.is_some()
+            && matches!(engines[0].gpu, Gpu::Cuda(_))
+            && stage.flash_defaults()?;
+        #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
+        let host_share = if !half
+            && f == Family::Flash
+            && stage.expert_slots.is_some()
+            && matches!(engines[0].gpu, Gpu::Cuda(_))
+        {
+            let layers = plan
+                .layers
+                .iter()
+                .filter(|l| l.block.ffn == Ffn::Routed && l.split.is_none())
+                .count();
+            if layers == 0 {
+                None
+            } else {
+                resident::window::stage_budget(
+                    layers,
+                    stage.expert_store_mib.unwrap_or(0),
+                    automatic_paging,
+                )?
+            }
+        } else {
+            None
+        };
         for layer in plan.layers.iter_mut().filter(|_| !half) {
             if layer.block.ffn == Ffn::Routed && layer.split.is_none() {
                 if let Some(slots) = stage.expert_slots {
                     let mut r = resident::Resident::new(slots)?;
+                    #[cfg(feature = "cuda")]
+                    if f == Family::Flash && matches!(engines[0].gpu, Gpu::Cuda(_)) {
+                        r.flash_policy(paged_count == 0, automatic_paging)?;
+                        #[cfg(all(windows, target_pointer_width = "64"))]
+                        if let Some(limit) = host_share {
+                            r.window_limit(limit);
+                        }
+                    }
                     r.pool_owner = Some(paged_count);
                     paged_count += 1;
                     layer.resident = Some(r);
@@ -1437,6 +1555,10 @@ impl Segment {
             (submitted - ready).as_nanos(),
             submitted.elapsed().as_nanos()
         );
+        if let (Some(free), Some(left)) = (free, engines[0].gpu.free_bytes()) {
+            let taken = free.saturating_sub(left);
+            eprintln!("stage_memory,planned,{},taken,{taken}", rest - stage.later);
+        }
         #[cfg(feature = "cuda")]
         for engine in &mut engines {
             if let Some(device) = engine.gpu.cuda_mut() {
@@ -1516,6 +1638,24 @@ impl Segment {
             .ok_or("expected SM80+ CUDA")?;
         gpu.experiments = profile;
         Ok(self.bytes)
+    }
+
+    #[cfg(all(feature = "qualification", feature = "cuda"))]
+    pub(crate) fn replay_counts(&mut self) -> Result<[u64; 5]> {
+        Ok(self
+            .ctx
+            .gpu
+            .cuda_mut()
+            .ok_or("expected CUDA replay")?
+            .replay_counts())
+    }
+
+    #[cfg(all(feature = "qualification", feature = "cuda"))]
+    pub(crate) fn replay_products(&mut self, short: bool, large: bool, reuse: bool) -> Result<()> {
+        let gpu = self.ctx.gpu.cuda_mut().ok_or("expected CUDA replay")?;
+        gpu.audit_reuse(false)?;
+        gpu.audit_products(short, large)?;
+        gpu.audit_reuse(reuse)
     }
 
     pub(crate) fn dispatch_count(&self) -> u64 {
@@ -2860,6 +3000,19 @@ fn transfer_boxes_never_cost_a_stage_its_place() -> Result<()> {
         assert!(bytes.saturating_add(later) <= budget || used.saturating_add(later) > budget);
     }
     Ok(())
+}
+
+/// A 16 GB card with 182 MiB beside the plan and the reserve: the stage
+/// loaded, then the vocabulary head had no room.
+#[test]
+fn a_plan_that_only_fails_after_loading_is_refused_before() {
+    let (free, mib) = (16_972_251_136u64, 1u64 << 20);
+    let plan = |spare: u64, runtime| admit_load(free, free - HEADROOM - spare * mib, runtime);
+    assert!(plan(382, 40 * HIP_BLOCK_DOT)
+        .unwrap_err()
+        .contains("18 MiB more"));
+    assert!(plan(400, 40 * HIP_BLOCK_DOT).is_ok());
+    assert!(admit_load(free, u64::MAX, 0).is_err());
 }
 
 /// Figures from one R9700. The first plan passed a check without the

@@ -83,6 +83,8 @@ pub use chain::Chain;
 mod math;
 mod mixer;
 mod model;
+mod target_pin;
+pub use target_pin::target_pin;
 mod segment;
 pub use dispatch::{Options, Pool, Selection};
 pub use math::readout;

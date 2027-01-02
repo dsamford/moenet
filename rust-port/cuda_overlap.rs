@@ -4,6 +4,21 @@ use vstd::prelude::*;
 
 verus! {
 
+/// The measured graph policy is opt-in. A one- to four-row decode can
+/// also run the router independently. The regular fork has less overhead
+/// on wider batches. Other boards keep their original graph.
+pub fn adaptive(qualified:bool, rows:u32) -> (level:u8)
+    ensures
+        level <= 2,
+        (level == 0) == (!qualified || rows == 0 || rows > 512),
+        (level == 2) == (qualified && 1 <= rows <= 4),
+        (level == 1) == (qualified && 5 <= rows <= 512),
+{
+    if !qualified || rows == 0 || rows > 512 { 0 }
+    else if rows <= 4 { 2 }
+    else { 1 }
+}
+
 /// Two disjoint, nonempty runs [begin, mixer) and [mixer, join).
 /// Both follow the last common node. The next node must wait for both tails.
 pub fn branch_edges(begin: usize, mixer: usize, join: usize, count: usize)
@@ -27,6 +42,32 @@ pub fn branch_edges(begin: usize, mixer: usize, join: usize, count: usize)
     } else {
         None
     }
+}
+
+/// A resident routed layer may fork the FP32 router and latent projection
+/// from the same read as the mixer. Jobs in [products,mixer) consume both
+/// the router's IDs and latent rows. All tail numbers are one-based.
+pub fn route_edges(begin:usize, latent:usize, products:usize, mixer:usize)
+    -> (r: Option<(usize, usize, usize)>)
+    ensures
+        r.is_some() == (begin < latent && latent < products && products < mixer),
+        r.is_some() ==> ({
+            let (root, ids, projection) = r.unwrap();
+            &&& root == begin && root < latent
+            &&& ids == latent && begin <= ids - 1 < latent
+            &&& projection == products && latent <= projection - 1 < products
+            &&& ids < projection && projection < mixer
+        }),
+{
+    branch_edges(begin, latent, products, mixer)
+}
+
+/// A tape flush between the common read and any cut of a three-way fork
+/// invalidates those marks. A paged route cannot take this path.
+pub fn same_tape(start:u64, latent:u64, products:u64, mixer:u64) -> (valid:bool)
+    ensures valid == (start == latent && start == products && start == mixer),
+{
+    start == latent && latent == products && products == mixer
 }
 
 /// The pager may submit the previous tape more than once while looking up

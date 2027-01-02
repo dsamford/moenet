@@ -459,7 +459,7 @@ impl Engine {
                 && mode == 0
                 && !self.ggml
                 && (bank.first, bank.end) == (0, 1)
-                && rows >= self.shared_from
+                && rows >= self.gpu.shares_from(self.shared_from)
                 && self.gpu.dots(dot::FLOAT)
             {
                 if let Some((groups, batches)) =
@@ -1414,6 +1414,16 @@ impl Engine {
         rows: u32,
         ids: u32,
     ) -> Result<()> {
+        self.project_experts(up, down, rows, ids, false)
+    }
+    fn project_experts(
+        &mut self,
+        up: &Matrix,
+        down: &Matrix,
+        rows: u32,
+        ids: u32,
+        grouped: bool,
+    ) -> Result<()> {
         if self.fold_experts(up, down, rows, ids)? {
             return Ok(());
         }
@@ -1429,7 +1439,7 @@ impl Engine {
             p[14] = s.groups;
             self.op("group_pack", blocks / 8 + 1, &p)?;
             input.packed = Some((rows, up.k, 0));
-        } else {
+        } else if !grouped {
             self.group_ids(rows, ids)?;
         }
         if input.expert_pack.is_some() && self.many(rows) {
@@ -1501,6 +1511,10 @@ impl Engine {
         Ok(())
     }
     pub(super) fn route_experts(&mut self, l: &Layer, d: &Config, rows: u32) -> Result<()> {
+        let q = self.pick_experts(l, d, rows)?;
+        self.project_latent(l, q)
+    }
+    fn pick_experts(&mut self, l: &Layer, d: &Config, rows: u32) -> Result<ProjectionInput> {
         let s = self.s;
         let v = &l.vectors;
         let mut q = ProjectionInput::new(s.q, rows);
@@ -1523,9 +1537,11 @@ impl Engine {
             self.route(l, d, rows)?;
         }
         // Routing writes only ids/probs and does not invalidate q or its pack.
+        Ok(q)
+    }
+    fn project_latent(&mut self, l: &Layer, mut q: ProjectionInput) -> Result<()> {
         let latent = &l.matrices["ffn_latent_down.weight"];
-        self.project_input(latent, &mut q, s.latent, latent.n, 0, false)?;
-        Ok(())
+        self.project_input(latent, &mut q, self.s.latent, latent.n, 0, false)
     }
     /// The ten best experts of every row from all 512 sums.
     fn route(&mut self, l: &Layer, d: &Config, rows: u32) -> Result<()> {
@@ -1631,8 +1647,6 @@ impl Engine {
         helpers: &mut [Engine],
         pending: Option<split::Pending>,
     ) -> Result<()> {
-        let s = self.s;
-        let v = &l.vectors;
         if let Some(split) = &l.split {
             split.collect(self, helpers, pending.ok_or("missing split submission")?)?;
         } else {
@@ -1647,6 +1661,17 @@ impl Engine {
                 )?;
             }
         }
+        self.combine_experts(l, d, rows, helpers)
+    }
+    fn combine_experts(
+        &mut self,
+        l: &Layer,
+        d: &Config,
+        rows: u32,
+        helpers: &mut [Engine],
+    ) -> Result<()> {
+        let s = self.s;
+        let v = &l.vectors;
         if let Some(blocks) = self.pack_for(l, "ffn_latent_up.weight", rows, d.latent as u32) {
             self.op(
                 "combine_pack",
@@ -1692,6 +1717,41 @@ impl Engine {
         )?;
         Ok(())
     }
+    #[cfg(feature = "cuda")]
+    fn cuda_cursor(&mut self) -> Result<crate::cuda::step::Cursor> {
+        self.gpu
+            .cuda_mut()
+            .and_then(|g| g.branch_cursor())
+            .ok_or_else(|| "missing CUDA graph tape".into())
+    }
+
+    /// Only for the resident CUDA graph. Both branches read the same q.
+    /// The FP32 gate writes logits, then route writes IDs and probabilities.
+    /// Only the dense latent projection uses codes/scales, and it never reads
+    /// the groups. A fused group_pack reads latent too and stays after the
+    /// join. Otherwise group the IDs immediately, beside the projection.
+    #[cfg(feature = "cuda")]
+    fn cuda_route_branches(
+        &mut self,
+        l: &Layer,
+        d: &Config,
+        rows: u32,
+    ) -> Result<[crate::cuda::step::Cursor; 2]> {
+        let up = &l.matrices["ffn_up_exps.weight"];
+        let down = &l.matrices["ffn_down_exps.weight"];
+        let q = self.pick_experts(l, d, rows)?;
+        let grouped = self.group_pack_blocks(up, rows).is_none();
+        if grouped {
+            self.group_ids(rows, self.s.ids)?;
+        }
+        let latent = self.cuda_cursor()?;
+        self.project_latent(l, q)?;
+        let products = self.cuda_cursor()?;
+        self.project_experts(up, down, rows, self.s.ids, grouped)?;
+        self.combine_experts(l, d, rows, &mut [])?;
+        Ok([latent, products])
+    }
+
     // The mixer's input and, when fused, the routed branch's too. Returns
     // whether it has read both. `apart`: both chains of this block will run
     // on this card, each with its own codes.
@@ -1799,8 +1859,10 @@ impl Engine {
             && l.parallel.is_none()
             && !self.ggml
             && s.beside.is_some()
-            && crate::cuda::step::overlap_requested()?
         {
+            let qualified = matches!(&self.gpu, Gpu::Cuda(g)
+                if g.capability() == (12, 0) && g.name() == "NVIDIA GeForce RTX 5090");
+            let profile = crate::cuda::step::active_overlap(qualified, rows)?;
             #[cfg(feature = "qualification")]
             let tracing = super::halves::traced();
             #[cfg(not(feature = "qualification"))]
@@ -1808,23 +1870,29 @@ impl Engine {
             self.gpu
                 .cuda_mut()
                 .and_then(|g| g.branch_cursor())
-                .filter(|_| !tracing)
+                .filter(|_| !tracing && profile != 0)
+                .map(|start| (start, profile))
         } else {
             None
         };
         match self.beside() {
             #[cfg(feature = "cuda")]
             _ if cuda.is_some() => {
-                // A paged route read and each mapped-ID write flush the
-                // current tape. This leaves only the last expert wave and
-                // combine on the new tape. In particular, matrix_pack has
-                // finished borrowing the attention partials before the fork.
-                self.routed_part(l, d, rows, &mut [], None)?;
-                let mixer = self
-                    .gpu
-                    .cuda_mut()
-                    .and_then(|g| g.branch_cursor())
-                    .ok_or("missing CUDA expert tape")?;
+                let (start, profile) = cuda.ok_or("missing CUDA fork")?;
+                let route = if profile == 2
+                    && l.resident.is_none()
+                    && l.matrices["ffn_gate_inp.weight"].kind == 0
+                    && l.matrices["ffn_latent_down.weight"].kind == 8
+                {
+                    Some(self.cuda_route_branches(l, d, rows)?)
+                } else {
+                    // A paged route read and each mapped-ID write flush the
+                    // tape. Only the final wave and combine can overlap.
+                    // Repacking has stopped using the attention partials.
+                    self.routed_part(l, d, rows, &mut [], None)?;
+                    None
+                };
+                let mixer = self.cuda_cursor()?;
                 let [hidden, codes, scales] = s.beside.ok_or("missing CUDA mixer scratch")?;
                 self.s = Scratch {
                     hidden,
@@ -1842,7 +1910,7 @@ impl Engine {
                 self.gpu
                     .cuda_mut()
                     .ok_or("missing CUDA mixer tape")?
-                    .join_branches(cuda.ok_or("missing CUDA fork")?, mixer)?;
+                    .join_branches(start, route, mixer)?;
             }
             Some(own) if routed && alone => {
                 self.both_chains(

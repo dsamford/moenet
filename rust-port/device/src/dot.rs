@@ -66,6 +66,16 @@ pub(super) fn initialize() -> Result<()> {
 }
 
 impl super::Gpu {
+    /// From how many rows the router shares weight reads. CUDA has measured it
+    /// on the card, the other makers have a fixed number.
+    pub(crate) fn shares_from(&self, measured: u32) -> u32 {
+        #[cfg(feature = "cuda")]
+        if matches!(self, Self::Cuda(_)) {
+            return measured;
+        }
+        measured.max(FEW_FLOAT_ROWS + 1)
+    }
+
     /// Whether this device uses the dot kernels in `bit` on the path `direct`.
     pub(crate) fn dots(&self, bit: u8) -> bool {
         #[cfg(feature = "cuda")]
@@ -155,6 +165,10 @@ pub(crate) fn dense_grid(k: u32, n: u32, rows: u32) -> Option<(u32, u32)> {
     let groups = crate::matrix_bounds::matrix_grid(n, rows, 0, 64, THREADS)?;
     Some((groups, rows.div_ceil(ROWS)))
 }
+
+/// Up to here `float_project` is faster on an MI50: 0.185 against 0.368 ms at
+/// 16 rows, 0.533 against 0.362 at 64. Interpolated between the two.
+const FEW_FLOAT_ROWS: u32 = 40;
 
 /// Groups of 256 lanes and row batches of one FP32 product. One row gains
 /// nothing.

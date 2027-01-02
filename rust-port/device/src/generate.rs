@@ -2,7 +2,7 @@
 //! tiles and one persistent KV history, with the vocabulary head on the last
 //! device. Stop at EOG, never silently wrap the position or reset a window.
 use super::*;
-use crate::{open_checking, Plan};
+use crate::Plan;
 use answer::{limited::Limited, Checked, Loaded, Quiet, Setup, Stop, Turn};
 use moenet_reference::{grammar::Spec, tokenizer::Tokenizer};
 use serde_json::json;
@@ -74,7 +74,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     }
     answer::check_layout(&p.stages, p.tile, &remote, draft.as_ref())?;
     let start = Instant::now();
-    let (files, checks) = open_checking(&p.shards)?;
+    let (files, checks) = crate::stage::open_target(&p.shards, &p.family, &p.stages)?;
     let tok = Arc::new(Tokenizer::read(checks.first()?)?);
     let rules = match constraint {
         Some(c) => c.rules(tok.clone())?,
@@ -131,6 +131,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         },
         &mut Quiet,
     )?;
+    let negotiated = loaded.remote_rows();
     let exchanges = loaded.close()?;
     let mut sha = Sha256::new();
     for id in &a.tokens {
@@ -144,6 +145,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         "setup_ms":opened,"prefill_ms":prefilled.as_millis()-opened,"decode_ns":(decoded-prefilled).as_nanos(),"ttft_ns":prefilled.as_nanos(),"wall_ms":start.elapsed().as_millis()});
     if !exchanges.is_empty() {
         report["remote"] = json!(exchanges);
+        report["remote_prompt"] = json!(negotiated);
     }
     if let Some(times) = a.tiles {
         report["prefill_tiles_ns"] = json!(times);

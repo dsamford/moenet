@@ -24,9 +24,20 @@ pub(crate) struct Endpoint {
     transport: Artifact,
     link: Artifact,
     timeout_ms: u64,
+    /// Only the first readiness record includes authentication and loading
+    /// the checkpoint. Once open, use the regular operation timeout.
+    startup_timeout_ms: Option<u64>,
 }
 impl Endpoint {
+    pub(super) fn startup(&self) -> Result<Duration> {
+        let ms = self.startup_timeout_ms.unwrap_or(self.timeout_ms);
+        if !(1..=1_800_000).contains(&ms) {
+            return Err("invalid remote startup timeout".into());
+        }
+        Ok(Duration::from_millis(ms))
+    }
     pub fn validate(&self) -> Result<()> {
+        self.startup()?;
         if !(1..=600000).contains(&self.timeout_ms) {
             return Err("invalid remote operation timeout".into());
         }
@@ -55,7 +66,7 @@ impl Endpoint {
             || !hash(&link.plan_sha256)
             || !hash(&link.peer_sha256)
         {
-            return Err("remote DFlash2 requires pinned prefill/2 dialer".into());
+            return Err("remote inference requires pinned prefill/2 dialer".into());
         }
         Ok(())
     }
@@ -163,11 +174,15 @@ impl Pipe {
             .try_send(b)
             .map_err(|_| "dialer unavailable or stalled".into())
     }
-    fn receive(&self, check: impl Fn() -> Result<()>) -> Result<Option<Vec<u8>>> {
+    fn receive(
+        &self,
+        timeout: Duration,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Option<Vec<u8>>> {
         let start = Instant::now();
         loop {
             check()?;
-            let left = self.timeout.saturating_sub(start.elapsed());
+            let left = timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
                 return Err("remote worker response timeout".into());
             }
@@ -182,7 +197,10 @@ impl Pipe {
         }
     }
     pub fn read(&self) -> Result<Vec<u8>> {
-        self.receive(lifetime::boundary)?
+        self.read_within(self.timeout)
+    }
+    pub(super) fn read_within(&self, timeout: Duration) -> Result<Vec<u8>> {
+        self.receive(timeout, lifetime::boundary)?
             .ok_or("premature remote EOF".into())
     }
     /// The next reply, if it is here.
@@ -218,11 +236,20 @@ impl Pipe {
             thread::sleep(Duration::from_millis(10));
         }
     }
+    /// End the link at once and not in order. The worker sees a broken
+    /// connection, so its model may stay loaded for the next one.
+    pub fn interrupt(&mut self) {
+        // Only the local TLS dialer, which holds no rows that count.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.writer.take();
+        self.closed = true;
+    }
     pub fn finish(&mut self) -> Result<()> {
         self.writer.take();
         // No batch is open. A stop signal is the usual reason to be here, so
         // it must not end the wait for the worker's own end.
-        if self.receive(|| Ok(()))?.is_some() {
+        if self.receive(self.timeout, || Ok(()))?.is_some() {
             return Err("extra remote reply".into());
         }
         self.wait(self.timeout)
@@ -238,4 +265,67 @@ impl Drop for Pipe {
             let _ = self.child.wait();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cold_start_deadline_does_not_extend_frame_waits() -> Result<()> {
+    let pin = json!({"file":"test","sha256":"00".repeat(32)});
+    let mut e: Endpoint = serde_json::from_value(json!({
+        "transport":pin, "link":pin, "timeout_ms":15000
+    }))
+    .unwrap();
+    assert_eq!(e.startup()?, Duration::from_secs(15));
+    e.startup_timeout_ms = Some(1_800_000);
+    assert_eq!(e.startup()?, Duration::from_secs(1800));
+    assert_eq!(e.timeout_ms, 15_000);
+    for invalid in [0, 1_800_001, u64::MAX] {
+        e.startup_timeout_ms = Some(invalid);
+        assert!(e.startup().is_err());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn flash_pipe_preserves_replacement_rows_and_rejects_partial_replies() -> Result<()> {
+    for format in [wire::FeatureFormat::Float32, wire::FeatureFormat::Int8] {
+        let c = Contract::for_family(Family::Flash, 3, 50, &"ab".repeat(32))?.with_link(format)?;
+        // The second reply enters the extended position range. The
+        // last replaces two rejected rows from the preceding draft batch.
+        let cases = [
+            (1, 65520, 16, 127.),
+            (2, 65536, 4, -127.),
+            (3, 65538, 4, 254.),
+        ];
+        let mut stream = vec![0; super::READY];
+        for (seq, pos, n, value) in cases {
+            stream.extend(c.header(seq, pos, n)?);
+            c.write_residual(&mut stream, &vec![value; n as usize * c.stride()])?;
+            wire::Batch::capture(c, pos, n, vec![])?.send(&mut stream, seq, pos, n)?;
+        }
+        let (send, rx) = sync_channel(4);
+        replies(&stream[..], c, &send)?;
+        assert_eq!(rx.try_recv().unwrap()?.unwrap().len(), super::READY);
+        for (seq, pos, n, value) in cases {
+            let b = rx.try_recv().unwrap()?.unwrap();
+            let (rows, taps) = c.parse(&b, seq, pos, n)?;
+            assert!(taps.is_empty());
+            assert_eq!(rows.len(), n as usize * c.stride());
+            assert!(rows.iter().all(|&x| x == value));
+        }
+        let end = stream.len();
+        for truncated in [true, false] {
+            let (send, rx) = sync_channel(4);
+            let tail = if truncated {
+                &stream[..end - 1]
+            } else {
+                stream[end - 8] = 1; // Flash cannot announce a Nano readout.
+                &stream[..]
+            };
+            assert!(replies(tail, c, &send).is_err());
+            assert_eq!(rx.try_iter().count(), 3);
+        }
+    }
+    Ok(())
 }

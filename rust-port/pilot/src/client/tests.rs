@@ -64,6 +64,128 @@ fn mock(
     (origin, job)
 }
 
+fn completion(n: usize, ids: Value) -> Value {
+    let len = ids.as_array().unwrap().len();
+    json!({"object":"text_completion","moenet_session":SESSION,"model":"flash",
+        "id":format!("cmpl-123-{n}"),"choices":[{"index":0,"finish_reason":"stop",
+        "token_ids":ids,"text":HIDDEN}],"usage":{"prompt_tokens":4096,
+        "total_tokens":4096+len,"completion_tokens":len,"prompt_tokens_details":{"cached_tokens":0}},
+        "moenet":{"batch_rows":16,"coordinator_rows":128,"pipeline":8},
+        "timings":{"prompt_ms":1000,"predicted_ms":100}})
+}
+
+fn flash_pair() -> Value {
+    // Two workers, one narrowed by the host. Only the public settings survive.
+    let peer = |first, end, tile, frames: usize, format: &str| {
+        json!({"first":first,"end":end,"frame_rows":16,"worker_tile_rows":tile,
+        "effective_tile_rows":64,"window_frames":frames,"tile_window_frames":frames.max(4),
+        "link_format":format,"feature_format":"float32","attention":"exact",
+        "residual_only":true,"address":HIDDEN})
+    };
+    json!([peer(7, 48, 256, 8, "int8"), peer(48, 50, 64, 2, "float32")])
+}
+
+#[test]
+fn linked_flash_replay_pins_session_and_keeps_early_stop_tokens() {
+    let fixture = json!({"shape":"4k","prompt":vec![1;4096]});
+    let c = json!({"model":"flash","family":"flash","remoteCount":2,"timeoutMs":120000});
+    let (url, server) = mock(4, |n, path, bytes| match n {
+        0 => json!({"status":"ok"}),
+        1 => json!({"data":[{"id":"flash","family":"flash","remote_count":2,
+           "moenet_session":SESSION,"moenet_pilot":1,"max_output":8192,
+           "context_length":8192,"body_bytes":16777216}]}),
+        _ => {
+            assert_eq!(path, "/v1/completions");
+            let body: Value = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(
+                body,
+                json!({"prompt":vec![1;4096],"model":"flash",
+                "moenet_session":SESSION,"temperature":0,"stream":false,
+                "return_token_ids":true,"max_tokens":256})
+            );
+            let mut row = completion(n, json!([12, 256, 2]));
+            row["moenet"]["remote_prompt"] = flash_pair();
+            row
+        }
+    });
+    let meta = service(&url, &c).unwrap();
+    for seq in 2..4 {
+        let row = replay::invoke(&url, &c, &meta, &fixture).unwrap();
+        assert_eq!(row["sequence"], seq);
+        assert_eq!(row["ids"], json!([12, 256, 2]));
+        assert_eq!(row["fullLength"], false);
+        assert_eq!(row["decodeTokensPerSecond"], 20.);
+        assert_eq!(row["remotePrompt"][0]["first"], 7);
+        assert_eq!(row["remotePrompt"][0]["link_format"], "int8");
+        assert_eq!(row["remotePrompt"][1]["first"], 48);
+        assert_eq!(row["remotePrompt"][1]["effective_tile_rows"], 64);
+        assert_eq!(row["remotePrompt"][1]["tile_window_frames"], 4);
+        assert!(!row.to_string().contains(HIDDEN));
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn linked_flash_replay_refuses_missing_or_inconsistent_negotiation_even_with_equal_ids() {
+    let meta = json!({"family":"flash","model":"flash","remoteCount":2,"session":SESSION,
+        "window":8192,"bodyBytes":16777216});
+    let fixture = json!({"shape":"4k","prompt":vec![1;4096]});
+    let (url, server) = mock(6, |n, _, _| {
+        let mut row = completion(n, json!([12, 256, 2]));
+        let mut peers = flash_pair();
+        match n {
+            0 => return row,
+            1 => peers = json!([peers[0]]),
+            2 => peers[1]["first"] = json!(45),
+            3 => peers[0]["effective_tile_rows"] = json!(128),
+            4 => peers[1]["attention"] = json!("precise"),
+            _ => peers[1]["tile_window_frames"] = json!(2),
+        }
+        row["moenet"]["remote_prompt"] = peers;
+        row
+    });
+    for _ in 0..6 {
+        assert!(replay::invoke(&url, &config(), &meta, &fixture).is_err());
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn replay_checks_the_declared_window_cap_and_uncached_token_accounting() {
+    let mut meta = target();
+    meta["model"] = json!("flash");
+    meta["family"] = json!("flash");
+    meta["remoteCount"] = json!(0);
+    let fixture = json!({"shape":"4k","prompt":vec![1;4096]});
+    let mut good = completion(0, json!(vec![1; 256]));
+    good["choices"][0]["finish_reason"] = json!("length");
+    good["moenet"]["limited_by"] = json!("max_tokens");
+    let (url, server) = mock(6, move |n, _, _| {
+        let mut row = good.clone();
+        match n {
+            0 => (),
+            1 => row["moenet_session"] = json!("stale"),
+            2 => row["usage"]["prompt_tokens_details"]["cached_tokens"] = json!(1),
+            3 => row["choices"][0]["token_ids"][0] = json!(262144),
+            4 => row["usage"]["completion_tokens"] = json!(255),
+            _ => row["moenet"]["limited_by"] = json!("context"),
+        }
+        row
+    });
+    assert_eq!(
+        replay::invoke(&url, &config(), &meta, &fixture).unwrap()["fullLength"],
+        true
+    );
+    for _ in 1..6 {
+        assert!(replay::invoke(&url, &config(), &meta, &fixture).is_err());
+    }
+    server.join().unwrap();
+    meta["window"] = json!(4351);
+    assert!(replay::invoke(&url, &config(), &meta, &fixture)
+        .unwrap_err()
+        .contains("context"));
+}
+
 #[test]
 fn the_same_prompt_is_counted_and_submitted_and_only_visible_history_survives() {
     let mut last = Vec::new();
@@ -316,6 +438,38 @@ fn a_finished_long_answer_is_saved_once_and_a_write_failure_stops_the_run() {
         assert_eq!(result["status"], "complete");
         assert_eq!(result["usage"][0]["visible"], 181307);
         assert_eq!(result["responses"][0].as_str().unwrap().len(), 4 * 181307);
+    }
+}
+
+#[test]
+fn flash_calls_pin_negotiated_precision_and_omit_private_fields() {
+    let mut service = target();
+    service["family"] = json!("flash");
+    let project_one = |a: &Value| {
+        let mut call = json!({"turn":1,"input":100,"room":512});
+        project(a, &service, &mut call).map(|_| call)
+    };
+    let mut a = answer(1, 100);
+    assert!(project_one(&a).is_err());
+    a["moenet"]["remote_prompt"] = json!([{
+        "first":3,"end":50,"frame_rows":16,"worker_tile_rows":32,"effective_tile_rows":32,
+        "window_frames":1,"tile_window_frames":2,"link_format":"int8","feature_format":"float32",
+        "attention":"exact","residual_only":true,"address":"private"
+    }]);
+    let call = project_one(&a).unwrap();
+    assert_eq!(call["remotePrompt"][0]["effective_tile_rows"], 32);
+    assert!(call["remotePrompt"][0].get("address").is_none());
+    for (field, value) in [
+        ("frame_rows", json!(32)),
+        ("effective_tile_rows", json!(64)),
+        ("attention", json!("precise")),
+        ("tile_window_frames", json!(1)),
+        ("residual_only", json!(false)),
+        ("feature_format", json!("int8")),
+    ] {
+        let mut bad = a.clone();
+        bad["moenet"]["remote_prompt"][0][field] = value;
+        assert!(project_one(&bad).is_err(), "{field}");
     }
 }
 

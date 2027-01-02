@@ -242,6 +242,11 @@ async fn sessions(w: &Work, notes: &mut Option<Notes>, held: &mut Option<Waiting
     if upgrade && older.is_none() {
         return Err("enrol this worker first with `join`".into());
     }
+    if let Plan::Offer(a) = &w.plan {
+        if !a.verify_layers(&stop).await? {
+            return Ok(());
+        }
+    }
     let tested = match &w.plan {
         Plan::Offer(a) => selftest::all(&w.state, a, stop.clone()).await?,
         Plan::Fixed(..) => Some(vec![]),
@@ -441,7 +446,7 @@ async fn prepare(w: &Work, pin: Digest, digest: &str, assignment: Option<&str>) 
             let asked = a.accept(text).map_err(no(NotOpened::Offer))?;
             check_files(&w.plan).await.map_err(no(NotOpened::Files))?;
             // Before the engine opens them, so that no change stays unseen.
-            let seen = Seen::now(a.engine.file.clone()).and_then(|e| Ok(vec![e, Seen::now(a.model.file.clone())?]));
+            let seen = [&a.engine].into_iter().chain(&a.model).map(|f| Seen::now(f.file.clone())).collect::<Result<Vec<_>>>();
             let files = seen.map_err(no(NotOpened::Files))?;
             let (file, keeps) = a.admission(&asked).await.map_err(no(NotOpened::Card))?;
             let keeps = keeps && !a.keep().is_zero();
@@ -636,9 +641,11 @@ async fn inform<R: AsyncRead + Unpin>(
     Ok(r)
 }
 
-fn timing(ms: u64) -> relay::Timing {
+/// All versions of this program give signs of life equally often.
+pub fn timing(ms: u64) -> relay::Timing {
     let idle = Duration::from_millis(ms);
-    relay::Timing { idle, heartbeat: Some(heartbeat(idle)) }
+    let beat = Some(heartbeat(idle));
+    relay::Timing { idle, heartbeat: beat, peer: beat }
 }
 
 pub fn heartbeat(idle: Duration) -> Duration {

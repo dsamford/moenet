@@ -1,7 +1,7 @@
 //! Chain and prefill v1 keep their existing byte streams. Both v2 protocols
 //! keep a tiny framing layer entirely inside mutually authenticated TLS.
 //! Frames do not change worker record boundaries or GPU frame widths.
-use crate::Result;
+use crate::{silence::{self, Heard}, Result};
 use std::{cell::Cell, time::Duration};
 use tokio::{
     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -13,11 +13,17 @@ use tokio::{
 pub struct Timing {
     pub idle: Duration,
     pub heartbeat: Option<Duration>,
+    /// How often the other end gives a sign of life, if that is known. Without
+    /// it, two of them in a row have to show it first.
+    pub peer: Option<Duration>,
 }
 
 const MAX: usize = 64 << 10;
 const HEARTBEAT: u32 = 0;
 const FIN: u32 = u32::MAX;
+/// The usual pause between signs of life. Ends that take longer, or give none,
+/// have until `idle`.
+const BEAT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub struct InputEnd {
@@ -134,11 +140,14 @@ async fn frame(wire: &mut (impl AsyncRead + Unpin), buf: &mut [u8]) -> Result<u3
 }
 
 async fn receive(
-    mut wire: impl AsyncRead + Unpin,
+    wire: impl AsyncRead + Unpin,
     mut destination: impl AsyncWrite + Unpin,
     idle: Duration,
+    peer: Option<Duration>,
 ) -> Result<()> {
+    let mut wire = Heard::new(wire, peer.map(silence::limit));
     let mut buf = vec![0; MAX];
+    let mut beat: Option<Instant> = None;
     loop {
         // Only a complete incoming frame demonstrates peer liveness.
         // Local sends and outbound heartbeats never reset this deadline.
@@ -146,14 +155,23 @@ async fn receive(
             .await
             .map_err(|_| "transport idle timeout")??;
         match header {
-            HEARTBEAT => (),
+            HEARTBEAT => {
+                // Two in a row, so a delayed one can't look like a fast peer.
+                if !wire.limited() && beat.is_some_and(|b| b.elapsed() < 2 * BEAT) {
+                    wire.set(silence::limit(BEAT));
+                }
+                beat = Some(Instant::now());
+            }
             FIN => {
                 timeout(idle, destination.shutdown())
                     .await
                     .map_err(|_| "local output close timeout")??;
                 return Ok(());
             }
-            n => deliver(&mut destination, &buf[..n as usize], idle).await?,
+            n => {
+                beat = None;
+                deliver(&mut destination, &buf[..n as usize], idle).await?
+            }
         }
     }
 }
@@ -170,7 +188,7 @@ pub async fn run(
     let incoming = async {
         match timing.heartbeat {
             None => pump(input, destination, &last, None).await?,
-            Some(_) => receive(input, destination, timing.idle).await?,
+            Some(_) => receive(input, destination, timing.idle, timing.peer).await?,
         }
         // Both pumps own their writer. Child stdin has closed before
         // this notification, even if the final reply is still pending.
@@ -229,6 +247,7 @@ mod tests {
             let timing = Timing {
                 idle: Duration::from_millis(30),
                 heartbeat,
+                peer: None,
             };
             let error = run(socket, source, io::sink(), timing, None)
                 .await
@@ -246,14 +265,14 @@ mod tests {
         wire.extend_from_slice(b"abc");
         wire.extend_from_slice(&FIN.to_be_bytes());
         let mut result = Vec::new();
-        receive(wire.as_slice(), &mut result, idle).await.unwrap();
+        receive(wire.as_slice(), &mut result, idle, None).await.unwrap();
         assert_eq!(result, b"abc");
         for k in 0..wire.len() {
-            assert!(receive(&wire[..k], io::sink(), idle).await.is_err());
+            assert!(receive(&wire[..k], io::sink(), idle, None).await.is_err());
         }
         wire.push(0);
-        assert!(receive(wire.as_slice(), io::sink(), idle).await.is_err());
-        assert!(receive(&65537u32.to_be_bytes()[..], io::sink(), idle)
+        assert!(receive(wire.as_slice(), io::sink(), idle, None).await.is_err());
+        assert!(receive(&65537u32.to_be_bytes()[..], io::sink(), idle, None)
             .await
             .is_err());
     }
@@ -263,6 +282,7 @@ mod tests {
         let timing = Timing {
             idle: Duration::from_secs(5),
             heartbeat: Some(Duration::from_millis(5)),
+            peer: None,
         };
         let (a, b) = io::duplex(4096);
         let mut up = Vec::new();
@@ -286,5 +306,80 @@ mod tests {
         rx.unwrap();
         assert_eq!(data, up);
         assert_eq!(down, b"reply");
+    }
+
+    /// The peer's computer vanishes: no end, no error, just nothing more.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_peer_that_falls_silent_is_lost_long_before_the_idle_limit() {
+        let beat = Duration::from_millis(50);
+        let timing = Timing {
+            idle: Duration::from_secs(600),
+            heartbeat: Some(beat),
+            peer: Some(beat),
+        };
+        let (socket, mut peer) = io::duplex(2048);
+        let (source, _caller) = io::duplex(32);
+        let began = Instant::now();
+        let alive = async {
+            for _ in 0..12 {
+                peer.write_u32(HEARTBEAT).await.unwrap();
+                tokio::time::sleep(beat).await;
+            }
+            Instant::now()
+        };
+        let (error, last) = tokio::join!(run(socket, source, io::sink(), timing, None), alive);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("silent"), "{error}");
+        assert!(began.elapsed() > beat * 12 && last.elapsed() < Duration::from_secs(60));
+    }
+
+    /// The engine doesn't read for much longer than the silence limit.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_busy_consumer_is_not_silence() {
+        let beat = Duration::from_millis(50);
+        let (mut wire, far) = io::duplex(1 << 20);
+        for _ in 0..2 {
+            wire.write_u32(3).await.unwrap();
+            wire.write_all(b"abc").await.unwrap();
+        }
+        let (near, mut engine) = io::duplex(4);
+        let late = async {
+            tokio::time::sleep(beat * 30).await;
+            wire.write_u32(FIN).await.unwrap();
+            wire.shutdown().await.unwrap();
+            let mut got = vec![];
+            engine.read_to_end(&mut got).await.unwrap();
+            got
+        };
+        let (r, got) = tokio::join!(receive(far, near, Duration::from_secs(600), Some(beat)), late);
+        r.unwrap();
+        assert_eq!(got, b"abcabc");
+    }
+
+    /// Time is made up here, so that the real limits can be used.
+    async fn silent_after(beats: &[u64]) -> Duration {
+        let (mut wire, far) = io::duplex(1 << 10);
+        let peer = async {
+            wire.write_u32(1).await.unwrap();
+            wire.write_u8(7).await.unwrap();
+            for s in beats {
+                tokio::time::sleep(Duration::from_secs(*s)).await;
+                wire.write_u32(HEARTBEAT).await.unwrap();
+            }
+            Instant::now()
+        };
+        let all = receive(far, io::sink(), Duration::from_secs(300), None);
+        let end = async { all.await.unwrap_err(); Instant::now() };
+        let (last, end) = tokio::join!(peer, end);
+        end - last
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn only_a_peer_that_shows_its_signs_of_life_gets_the_short_limit() {
+        let within = |d: Duration, a, b| assert!((a..=b).contains(&d.as_secs()), "{d:?}");
+        within(silent_after(&[]).await, 300, 301);
+        within(silent_after(&[5]).await, 300, 301);
+        within(silent_after(&[60, 60]).await, 300, 301);
+        within(silent_after(&[5, 5]).await, 25, 26);
     }
 }

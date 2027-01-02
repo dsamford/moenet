@@ -336,6 +336,8 @@ pub struct Device {
     tuning: Option<Box<Occupancy>>,
     mixer16: bool,
     large_products: bool,
+    reuse_products: bool,
+    short_products: bool,
     pub(crate) experiments: Experiments,
     peer: Box<peer::Endpoint>,
     steps: Option<Box<step::Steps>>,
@@ -427,11 +429,14 @@ impl Device {
     pub fn open(ordinal: usize, direct: &[u8], grouped: &[u8]) -> Result<Self> {
         kernels::initialize()?;
         let (experiments, mixer16) = Experiments::from_env()?;
-        let large_products = Experiments::flag(
-            "MOENET_CUDA_LARGE",
-            std::env::var_os("MOENET_CUDA_LARGE").as_deref(),
-            kernels::selection::baseline()?,
-        )?;
+        let baseline = kernels::selection::baseline()?;
+        let flag = |key| Experiments::flag(key, std::env::var_os(key).as_deref(), baseline);
+        let large_products = flag("MOENET_CUDA_LARGE")?;
+        let reuse_products = flag("MOENET_CUDA_REUSE")?;
+        let short_products = flag("MOENET_CUDA_SHORT")?;
+        if reuse_products && !large_products {
+            return Err("MOENET_CUDA_REUSE requires MOENET_CUDA_LARGE=1".into());
+        }
         let ordinal = i32::try_from(ordinal).map_err(|_| "invalid CUDA ordinal")?;
 
         let api = Driver::get()?;
@@ -490,6 +495,8 @@ impl Device {
             tuning: None,
             mixer16: mixer16 && major >= 8,
             large_products: large_products && (major, minor) == (12, 0),
+            reuse_products: reuse_products && (major, minor) == (12, 0),
+            short_products: short_products && major >= 8,
             experiments: if major >= 8 {
                 experiments
             } else {
@@ -511,6 +518,30 @@ impl Device {
     }
     pub fn capability(&self) -> (i32, i32) {
         self.capability
+    }
+
+    #[cfg(feature = "qualification")]
+    pub(crate) fn audit_products(&mut self, short: bool, large: bool) -> Result<()> {
+        if (short && self.capability.0 < 8) || (large && self.capability != (12, 0)) {
+            return Err("unsupported CUDA product replay on this architecture".into());
+        }
+        self.finish()?;
+        self.short_products = short;
+        self.large_products = large;
+        self.reuse_products = false;
+        Ok(())
+    }
+
+    #[cfg(feature = "qualification")]
+    pub(crate) fn audit_reuse(&mut self, enabled: bool) -> Result<()> {
+        if enabled && !self.large_products {
+            return Err("CUDA reuse replay requires large products".into());
+        }
+        if enabled != self.reuse_products {
+            self.finish()?;
+            self.reuse_products = enabled;
+        }
+        Ok(())
     }
 
     pub fn tune(&mut self) -> Result<()> {
@@ -765,6 +796,11 @@ impl Device {
         } else {
             (name, groups, threads)
         };
+        let name = if self.reuse_products {
+            kernels::reuse(name, &packed).unwrap_or(name)
+        } else {
+            name
+        };
         if matches!(name, "matrix_project" | "matrix_vocab16") {
             let index = match threads {
                 64 => 0,
@@ -779,6 +815,9 @@ impl Device {
         // The same dispatch for weights with BF16 scales has its own entry.
         let name = match name {
             "matrix_project" if packed[7] >= 40 => "matrix_project_bf16",
+            "matrix_project" if self.short_products => {
+                kernels::short(name, groups, threads, &packed).unwrap_or(name)
+            }
             "matrix_bundle" if packed[7] >= 40 => "matrix_bundle_bf16",
             "matrix_vocab16" if packed[7] >= 40 => "matrix_vocab16_bf16",
             _ => name,
@@ -806,6 +845,10 @@ impl Device {
                         | "cuda_rnn_update"
                         | "matrix_project_large"
                         | "matrix_bundle_large"
+                        | "matrix_project_reuse"
+                        | "matrix_bundle_reuse"
+                        | "matrix_short_q8"
+                        | "matrix_short_mx"
                 ) {
                     eprintln!(
                         "cuda_experiment,{name},groups,{},threads,{threads}",
@@ -839,12 +882,16 @@ impl Device {
                 | "matrix_project_bf16"
                 | "matrix_project_sixteen"
                 | "matrix_project_large"
+                | "matrix_project_reuse"
+                | "matrix_short_q8"
+                | "matrix_short_mx"
                 | "matrix_pack"
                 | "matrix_bundle"
                 | "matrix_bundle_bf16"
                 | "matrix_bundle16"
                 | "matrix_bundle_sixteen"
                 | "matrix_bundle_large"
+                | "matrix_bundle_reuse"
                 | "matrix_vocab16"
                 | "matrix_vocab16_bf16"
         ) {

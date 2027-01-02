@@ -4,6 +4,41 @@ use vstd::prelude::*;
 
 verus! {
 
+pub open spec fn supported_tile(r: u32) -> bool {
+    r == 16 || r == 32 || r == 64 || r == 128 || r == 256 || r == 512 || r == 1024
+}
+
+/// Largest named tile that fits both the worker's requested width and
+/// the expanded host queue. A one-frame queue does not require lookahead.
+pub fn remote_ceiling(requested: u32, host_rows: u32) -> (out: Option<u32>)
+    ensures
+        out.is_some() == (supported_tile(requested) && 16 <= host_rows <= 2048 && host_rows % 8 == 0),
+        out.is_some() ==> ({
+            let n = out.unwrap();
+            &&& supported_tile(n)
+            &&& n <= requested && n <= host_rows
+            &&& n == 16 || 2 * n <= host_rows
+            &&& n == requested || 4 * n > host_rows
+        }),
+{
+    if requested != 16 && requested != 32 && requested != 64 && requested != 128
+        && requested != 256 && requested != 512 && requested != 1024 {
+        return None;
+    }
+    if host_rows < 16 || host_rows > 2048 || host_rows % 8 != 0 { return None; }
+    let mut n = requested;
+    while n > 16 && 2 * n > host_rows
+        invariant
+            supported_tile(n),
+            n <= requested,
+            n == requested || 4 * n > host_rows,
+        decreases n,
+    {
+        n /= 2;
+    }
+    Some(n)
+}
+
 /// Credits belong to one prompt and one worker. An unacknowledged
 /// worker, an eight-row frame or a short tail requires an empty queue.
 pub struct Credits {

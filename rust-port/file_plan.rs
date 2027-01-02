@@ -3,6 +3,9 @@
 struct Plan {
     family: String,
     shards: Vec<Artifact>,
+    /// `shards` are single layers of a model, for blocks with given inputs.
+    #[serde(default)]
+    layer_files: bool,
     stages: Vec<Stage>,
     tokens: Vec<u32>,
     /// Zero, or leaving it out, lets local generation choose. Everything else rejects it.
@@ -37,7 +40,11 @@ fn topology(p: &Plan, f: Family) -> Result<()> {
         || p.tokens.iter().any(|&x| x as usize >= VOCAB)
         || !(1..=moenet_reference::Config::SEGMENT_TILE_LIMIT).contains(&p.tile)
         || p.stages.is_empty()
-        || p.shards.len() != if f == Family::Nano { 1 } else { 3 }
+        || if p.layer_files {
+            p.input.is_none() || p.shards.is_empty() || p.shards.len() > f.routed().len()
+        } else {
+            p.shards.len() != if f == Family::Nano { 1 } else { 3 }
+        }
     {
         return Err("invalid rows, vocabulary, shard count or stages".into());
     }

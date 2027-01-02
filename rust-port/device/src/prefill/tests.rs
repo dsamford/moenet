@@ -8,6 +8,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "flash_tests.rs"]
+mod flash;
+
 pub(super) fn settings() -> Settings {
     Settings {
         block: 3,
@@ -160,6 +163,20 @@ fn residual_only_requires_a_pinned_nano_admission() {
         0
     );
     assert!(plan(&v).readout_contract(Family::Flash).is_err());
+    let mut generic = v.clone();
+    generic["target_sha256"] = v["dflash2_target_sha256"].clone();
+    assert!(plan(&generic).negotiate(2048).is_err());
+    generic["dflash2_target_sha256"] = serde_json::Value::Null;
+    let hello = |v| {
+        plan(v)
+            .negotiate(2048)
+            .unwrap()
+            .2
+            .remote
+            .unwrap()
+            .hello(2048, 5)
+    };
+    assert_eq!(hello(&generic), hello(&v));
     v["residual_only"] = false.into();
     assert_eq!(
         plan(&v)
@@ -469,7 +486,7 @@ fn rust_sender_and_resident_worker_drain_before_next_request() {
 #[ignore = "requires disposable pinned TLS plans and the transport binary"]
 fn distributed_dflash2_loopback() {
     use stage::generate::remote::fixture::{self, Case};
-    use stage::remote_wire::{Batch, FLAG, STRIDE};
+    use stage::remote_wire::{Batch, FLAG};
     use std::sync::mpsc::{sync_channel, Receiver};
 
     // At depth two, the first validated reply should release one credit.
@@ -495,6 +512,8 @@ fn distributed_dflash2_loopback() {
         Case::ResidualOnly,
         Case::Int8Taps,
         Case::Int8Both,
+        Case::Flash,
+        Case::FlashInt8,
     ] {
         fixture::exercise(case, move |input, mut output, contract| {
             let offer = control::Offer {
@@ -504,14 +523,14 @@ fn distributed_dflash2_loopback() {
                 precise: false,
             };
             let s = Settings {
-                stride: STRIDE as u32,
+                stride: contract.stride() as u32,
                 flags: FLAG,
                 remote: Some(contract),
                 offer: Some(offer),
                 ..settings()
             };
             output
-                .write_all(&s.ready(Family::Nano, contract.layers(), 123))
+                .write_all(&s.ready(contract.family, contract.layers(), 123))
                 .and_then(|_| output.write_all(&contract.hello(s.prompt, 4)))
                 .and_then(|_| output.write_all(&offer.bytes()))
                 .and_then(|_| output.flush())
@@ -532,7 +551,7 @@ fn distributed_dflash2_loopback() {
                     assert_eq!(f.action, Action::Rewind);
                     rewound = true;
                 }
-                let n = x.len() / STRIDE;
+                let n = x.len() / contract.stride();
                 if (f.pos as usize..f.pos as usize + n).contains(&32) {
                     seen.send(()).unwrap();
                 }

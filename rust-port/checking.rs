@@ -89,7 +89,12 @@ fn open_checking(shards: &[Artifact]) -> Result<(Vec<Gguf>, Checks)> {
 /// Elsewhere the loader and a check can't share one open file.
 #[cfg(not(unix))]
 fn open_checking(shards: &[Artifact]) -> Result<(Vec<Gguf>, Checks)> {
-    let files = open_shards(shards)?;
+    checked(open_shards(shards)?, shards)
+}
+
+/// Files whose digests are already known to be right.
+#[cfg(not(unix))]
+fn checked(files: Vec<Gguf>, shards: &[Artifact]) -> Result<(Vec<Gguf>, Checks)> {
     let open = |s: &Artifact| File::open(&s.file).map_err(|_| "cannot open pinned file");
     let all = shards.iter().map(|s| Ok(Check { file: open(s)? }));
     Ok((files, Checks(all.collect::<Result<_>>()?)))

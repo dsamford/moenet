@@ -11,6 +11,8 @@ use std::{
 
 pub mod engine;
 mod http;
+mod remote;
+pub mod replay;
 mod report;
 pub mod template;
 #[cfg(test)]
@@ -46,10 +48,13 @@ fn nonce(v: &Value) -> bool {
     })
 }
 pub fn seq(id: &Value) -> Result<u32, String> {
+    sequence(id, "chatcmpl-")
+}
+fn sequence(id: &Value, prefix: &str) -> Result<u32, String> {
     let err = "Malformed native response ID";
     let (stamp, n) = id
         .as_str()
-        .and_then(|s| s.strip_prefix("chatcmpl-"))
+        .and_then(|s| s.strip_prefix(prefix))
         .and_then(|s| s.split_once('-'))
         .ok_or(err)?;
     let decimal = |s: &str| {
@@ -271,10 +276,13 @@ fn project(reply: &Value, s: &Value, call: &mut Value) -> Result<(String, Value,
     }
     let times = &reply["timings"];
     let policy = &reply["moenet"];
-    let stats = json!({"id":reply["id"],"finish":finish,"generated":generated,"cached":cached,
+    let mut stats = json!({"id":reply["id"],"finish":finish,"generated":generated,"cached":cached,
         "visible":visible,"reasoning":reasoning,"control":control,"prefillMs":ms(&times["prompt_ms"])?,
         "decodeMs":ms(&times["predicted_ms"])?,"batchRows":positive(&policy["batch_rows"])?,
         "coordinatorRows":positive(&policy["coordinator_rows"])?,"pipeline":positive(&policy["pipeline"])?});
+    if let Some(peers) = remote::check(policy, s)? {
+        stats["remotePrompt"] = peers;
+    }
     call.as_object_mut()
         .unwrap()
         .extend(stats.as_object().unwrap().clone());

@@ -244,6 +244,18 @@ fn automatic(scored: bool) -> &'static str {
 }
 
 #[cfg(feature = "hip")]
+static CHOSEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Name the kernels in the log, once. Other chips don't run them.
+#[cfg(feature = "hip")]
+pub(super) fn announce(architecture: Option<&str>) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if let (Some("gfx1201"), Some(value)) = (architecture, CHOSEN.get()) {
+        ONCE.call_once(|| eprintln!("rust_gfx1201,{value}"));
+    }
+}
+
+#[cfg(feature = "hip")]
 pub(super) fn initialize() -> Result<(), String> {
     PROFILE
         .get_or_init(|| {
@@ -256,7 +268,7 @@ pub(super) fn initialize() -> Result<(), String> {
             };
             let flags = parse_profile(value).ok_or("invalid MOENET_GFX1201 profile")?;
             if flags != 0 {
-                eprintln!("rust_gfx1201,{value}");
+                let _ = CHOSEN.set(value.to_owned());
             }
             Ok(flags)
         })

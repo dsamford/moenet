@@ -8,6 +8,7 @@ use super::*;
 use crate::driver::r9700::{self, Attention};
 use crate::driver::times;
 use crate::private::Private;
+use crate::stage::expert_plan::Paged;
 use crate::stage::remote_wire::control::Control;
 use crate::{topology, HeadPart, Plan, VOCAB};
 use chats::{Cards, Chats};
@@ -262,8 +263,7 @@ fn price(
         let mut bytes = footprint(s, family, files, limits)?;
         for (card, (total, device)) in bytes.iter_mut().zip(s.cards()).enumerate() {
             if let Some(part) = places.iter().position(|p| *p == (i, card)) {
-                *total = total
-                    .checked_add(head[part])
+                *total = crate::device_bounds::price_head(*total, head[part])
                     .ok_or("target head budget overflow")?;
             } else if card > 0 {
                 continue;
@@ -286,16 +286,21 @@ fn head_bytes(files: &[Gguf], family: Family) -> Result<u64> {
     ))
 }
 
-/// Whether this one stage fits beside the output matrix, while the blocks
-/// `away` are on other machines. Returns the bytes on each of its cards.
+/// Price a coordinator stage with its optional head, omitting blocks
+/// assigned to other machines. Only its owner can hold a named head.
 pub(crate) fn fits_without(
     stage: &mut Stage,
     away: std::ops::Range<usize>,
+    head_here: bool,
     family: Family,
     files: &[Gguf],
     limits: Limits,
 ) -> Result<Vec<u64>> {
-    let head = head_bytes(files, family)?;
+    let head = if head_here {
+        head_bytes(files, family)?
+    } else {
+        0
+    };
     stage.later = head;
     stage.keep_helpers(|b| !away.contains(&b));
     stage.offloaded = Some(away).filter(|a| !a.is_empty()).into_iter().collect();
@@ -599,21 +604,32 @@ fn scored(family: Family, head: DType, stages: &[Stage]) -> bool {
 }
 
 /// Move experts that do not fit to system memory, unless the plan says where
-/// they go. Returns whether it did. `price` gets a stage without the blocks
-/// that other machines take. A linked session only pages if the plan asks for
+/// they go. `beside` is what a drafter leaves on a stage's card. `price` gets
+/// a stage without the blocks that other machines take. A linked session only pages if the plan asks for
 /// it: there, another machine can take more blocks instead.
 fn page_experts(
     stages: &mut [Stage],
     peers: &[remote::Peer],
     (capacity, rows, sweeps, room): (usize, (usize, usize), bool, u64),
+    beside: impl Fn(&Stage) -> Result<Option<u64>>,
+    ceiling: impl Fn(&Stage) -> Result<Option<u64>>,
     price: impl Fn(usize, &Stage, usize) -> Result<u64>,
-) -> Result<bool> {
-    let mut paged = false;
+) -> Result<Paged> {
+    let mut paged = Paged::No;
     for (i, stage) in stages.iter_mut().enumerate() {
         if peers.is_empty() || stage.pages() {
-            paged |= stage.page_if_needed(capacity, rows, sweeps, room, |s, tile| {
-                price(i, &remote::kept(s, peers), tile)
-            })?;
+            // A drafter that had to go leaves its memory to the later stages.
+            let left = match paged {
+                Paged::Alone => None,
+                _ => beside(stage)?,
+            };
+            let price = |s: &Stage, tile| price(i, &remote::kept(s, peers), tile);
+            let limits = (room, left, ceiling(stage)?);
+            match stage.page_if_needed(capacity, rows, sweeps, limits, price)? {
+                Paged::No => {}
+                Paged::Yes if paged == Paged::Alone => {}
+                now => paged = now,
+            }
         }
     }
     Ok(paged)
@@ -661,7 +677,8 @@ impl Loaded {
         };
         let head = load::global_kind(&files, "output.weight")?;
         let fits = scored(family, head, &p.stages);
-        match attention {
+        let exact = remote.iter().any(|peer| peer.needs_exact(family));
+        match attention.or_else(|| exact.then_some(Attention::Exact)) {
             None if fits && remote.is_empty() => r9700::scored_session()?,
             None => {}
             Some(Attention::Precise) if !fits => {
@@ -669,7 +686,7 @@ impl Loaded {
                     "precise attention needs Nano in Q8_0 with whole layers on R9700s".into(),
                 );
             }
-            Some(Attention::Precise) if remote.iter().any(remote::Peer::packed) => {
+            Some(Attention::Precise) if exact => {
                 return Err("precise attention needs float32 links".into());
             }
             Some(kind) => r9700::attention(kind)?,
@@ -715,13 +732,28 @@ impl Loaded {
             &mut p.stages,
             &remote,
             (p.capacity, rows, sweeps, room),
+            |s| match &draft {
+                Some(d) => d.leaves(s, shared),
+                None => Ok(None),
+            },
+            Stage::ceiling,
             |i, s, tile| {
                 // The usual places come first. Only Intel has others.
                 let parts = choices.first().into_iter().flatten().zip(&head_bytes);
-                let head: u64 = parts.filter(|(p, _)| **p == (i, 0)).map(|(_, b)| b).sum();
-                Ok(footprint(s, family, &files, limits(tile))?[0] + head)
+                let stage = footprint(s, family, &files, limits(tile))?[0];
+                let total = parts
+                    .filter(|(p, _)| **p == (i, 0))
+                    .try_fold(stage, |sum, (_, &bytes)| {
+                        crate::device_bounds::price_head(sum, bytes)
+                    })
+                    .ok_or("target head budget overflow")?;
+                Ok(total)
             },
         )?;
+        if paged == Paged::Alone {
+            draft = None;
+        }
+        let paged = paged != Paged::No;
         let automatic = automatic && !paged;
         if paged {
             p.tile = tile;
@@ -768,7 +800,10 @@ impl Loaded {
         }
         if shortened() {
             p.logits = false;
-            p.shards.truncate(1);
+            // Flash is identified by all three.
+            if family == Family::Nano {
+                p.shards.truncate(1);
+            }
         }
         topology(&p, family)?;
         remote::place(&mut p, family, &remote)?;
@@ -919,6 +954,9 @@ impl Loaded {
     /// Frame rows, coordinator rows and pipeline depth.
     pub(crate) fn rows(&self) -> [u32; 3] {
         [self.policy.frame, self.policy.width, self.policy.depth]
+    }
+    pub(crate) fn remote_rows(&self) -> Vec<serde_json::Value> {
+        remote::Links::negotiated(&self.stages, self.tile)
     }
     pub(crate) fn draft_report(&self) -> Option<serde_json::Value> {
         self.draft.as_ref().map(|c| c.report())
@@ -1419,6 +1457,8 @@ impl Loaded {
         if !sink.tokens(&tokens) && stop.is_none() {
             stop = Some(Stop::Sink);
         }
+        #[cfg(feature = "qualification")]
+        let mut planted = 0;
         while stop.is_none() && tokens.len() < cap {
             if sink.cancelled() {
                 stop = Some(Stop::Cancelled);
@@ -1433,6 +1473,14 @@ impl Loaded {
                 #[cfg(feature = "qualification")]
                 if std::env::var_os("MOENET_TEST_PROPOSALS").is_some() {
                     eprintln!("draft_proposal,{pos},{anchor},{guesses:?}");
+                }
+                // The expected answer in place of the drafter's guesses, with a
+                // wrong last one in every other round. A shortened target
+                // never agrees with its drafter otherwise.
+                #[cfg(feature = "qualification")]
+                if let Ok(known) = std::env::var("MOENET_TEST_GUESSES") {
+                    plant(&known, tokens.len(), planted, &mut guesses)?;
+                    planted += 1;
                 }
                 // No row may ask for a token behind the cap.
                 let most = ROLLBACK.min(cap - tokens.len() - 1);
@@ -1517,6 +1565,23 @@ impl Loaded {
         let sha = format!("{:x}", decode_logits.finalize());
         finish!(tokens, stop.unwrap_or(Stop::Cap), prefilled, sha)
     }
+}
+
+/// Guesses from a known answer, for tests without a matching drafter.
+#[cfg(feature = "qualification")]
+fn plant(known: &str, from: usize, round: usize, guesses: &mut [u32]) -> Result<()> {
+    let known = known
+        .split(',')
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<u32>, _>>();
+    let known = known.map_err(|_| "MOENET_TEST_GUESSES needs token numbers")?;
+    for (g, id) in guesses.iter_mut().zip(known.iter().skip(from)) {
+        *g = *id;
+    }
+    if let Some(last) = guesses.last_mut().filter(|_| round % 2 == 1) {
+        *last ^= 1;
+    }
+    Ok(())
 }
 
 /// The attention rows of every stage and of an MTP drafter.
@@ -1641,6 +1706,8 @@ mod tests {
                 &mut stages,
                 peers,
                 (4096, (16, 1024), false, 64 << 30),
+                |_| Ok(None),
+                |_| Ok(None),
                 |_, s, _| {
                     let here = s.local_blocks();
                     most.set(here.max(most.get()));
@@ -1648,7 +1715,7 @@ mod tests {
                 },
             )?;
             let [s] = stages;
-            Ok((paged, s, most.get()))
+            Ok((paged != Paged::No, s, most.get()))
         };
         assert!(go(&whole, &[])?.0, "40 blocks do not fit");
         let (paged, s, _) = go(&whole, &peer)?;
@@ -1704,12 +1771,18 @@ mod tests {
                 &[(real.stages.len() - 1, 0)],
             )?;
             let mut asked = plan().stages.remove(0);
-            let planner = fits_without(&mut asked, first..38, Family::Nano, &files, limits)?;
+            let planner = fits_without(&mut asked, first..38, true, Family::Nano, &files, limits)?;
             assert_eq!(
                 engine,
                 std::slice::from_ref(&planner),
                 "blocks {first} to 37 away"
             );
+            // Moving the head to an earlier stage leaves the tail's
+            // dense blocks and remote gaps exactly where they were.
+            let mut tail = plan().stages.remove(0);
+            let moved = fits_without(&mut tail, first..38, false, Family::Nano, &files, limits)?;
+            assert_eq!(&moved[1..], &planner[1..]);
+            assert_eq!(moved[0] + head_bytes(&files, Family::Nano)?, planner[0]);
             seen.push((planner.len(), planner.iter().sum::<u64>()));
         }
         // No block with a helper, one, two, three, four of them.

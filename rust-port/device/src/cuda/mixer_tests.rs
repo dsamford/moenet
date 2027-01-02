@@ -215,13 +215,16 @@ fn cuda_large_products() -> Result<()> {
             ("matrix_project_sixteen", single, n / 64),
             ("matrix_bundle_sixteen", p, p[0]),
         ] {
-            compare(&format!("large {name} K={k}"), |large| {
-                q.write(first, &vec![0xa5; words as usize * 4])?;
-                q.gpu.large_products = large;
-                q.gpu
-                    .launch(name, [tiles * (rows / 16), 1, 1], 128, &q.buffers, &params)?;
-                q.read(first, words)
-            })?;
+            for reuse in [false, true] {
+                compare(&format!("large {name} K={k} reuse={reuse}"), |large| {
+                    q.write(first, &vec![0xa5; words as usize * 4])?;
+                    q.gpu.large_products = large;
+                    q.gpu.reuse_products = large && reuse;
+                    q.gpu
+                        .launch(name, [tiles * (rows / 16), 1, 1], 128, &q.buffers, &params)?;
+                    q.read(first, words)
+                })?;
+            }
         }
     }
     for entry in [
@@ -229,7 +232,96 @@ fn cuda_large_products() -> Result<()> {
         "matrix_bundle_sixteen",
         "matrix_project_large",
         "matrix_bundle_large",
+        "matrix_project_reuse",
+        "matrix_bundle_reuse",
     ] {
+        assert!(q.gpu.kernels.contains_key(entry));
+    }
+    q.gpu.finish()
+}
+
+#[test]
+#[ignore = "requires an available SM80+ CUDA GPU"]
+fn cuda_short_products() -> Result<()> {
+    let ordinal = std::env::var("MOENET_TEST_GPU_0")
+        .map_or(Ok(0), |s| s.parse())
+        .map_err(|_| "invalid ordinal")?;
+    let mut gpu = Device::open(
+        ordinal,
+        include_bytes!(concat!(env!("OUT_DIR"), "/segment.ptx")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/matrix.ptx")),
+    )?;
+    assert!(gpu.capability().0 >= 8);
+    let buffers = [gpu.alloc(8 << 20)?, gpu.alloc(4)?];
+    let mut q = Queue { gpu, buffers };
+    for (mode, k, n, rows) in [
+        (0, 3072u32, 3072u32, 1),
+        (0, 5632, 768, 1),
+        (1, 768, 4096, 1),
+        (1, 768, 2048, 4),
+        (2, 2048, 768, 4),
+        (2, 4096, 768, 1),
+    ] {
+        let blocks = k / 32;
+        let jobs = if mode == 0 { 1 } else { rows * 10 };
+        let inputs_count = if mode == 2 { jobs } else { rows };
+        let scales = inputs_count * blocks * 8;
+        let records = inputs_count * blocks * 9;
+        let first = records + 10 * jobs;
+        let stride = n + 16;
+        let words = jobs * stride;
+        // One Q8 bank or two MX experts in an interior bank.
+        let mut weights = inputs(n * blocks * 17 / 2, 0);
+        let mut p = [0; 32];
+        p[1..9].copy_from_slice(&[first, 0, scales, k, n, stride, 8, mode]);
+        p[11] = 1;
+        p[13] = jobs;
+        q.write(0, &inputs(records, records))?;
+        if mode != 0 {
+            for tile in weights.chunks_exact_mut(272) {
+                tile[256..].fill(123);
+            }
+            p[7] = 39;
+            p[10..13].copy_from_slice(&[7, 9, u32::from(mode == 1)]);
+            p[14] = records;
+            // Padded records, a foreign bank, one singleton, and a
+            // shared expert with jobs in reverse token order.
+            let mut slots = vec![0u32; (10 * jobs) as usize];
+            slots[..3].copy_from_slice(&[6, 1, 0]);
+            slots[10..13].copy_from_slice(&[7, 1, jobs - 1]);
+            if rows == 4 {
+                slots[20..26].copy_from_slice(&[8, 4, 32, 25, 14, 0]);
+            }
+            q.write(
+                records,
+                &slots
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )?;
+        }
+        let bank = q.gpu.alloc(weights.len())?;
+        q.gpu.write(bank, 0, &weights)?;
+        for threads in [64, 128, 256] {
+            let groups = n.div_ceil(threads / 2) * jobs;
+            compare(
+                &format!("short mode={mode} K={k} threads={threads}"),
+                |short| {
+                    q.write(first, &vec![0xa5; words as usize * 4])?;
+                    q.gpu.short_products = short;
+                    q.gpu.launch(
+                        "matrix_project",
+                        [groups, 1, 1],
+                        threads,
+                        &[q.buffers[0], bank],
+                        &p,
+                    )?;
+                    q.read(first, words)
+                },
+            )?;
+        }
+    }
+    for entry in ["matrix_project", "matrix_short_mx", "matrix_short_q8"] {
         assert!(q.gpu.kernels.contains_key(entry));
     }
     q.gpu.finish()

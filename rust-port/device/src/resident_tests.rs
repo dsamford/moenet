@@ -1,6 +1,172 @@
 use super::*;
 
 #[test]
+fn flash_automatic_paging_keeps_full_residency_and_overrides() {
+    for slots in [0, 1, 64, 511, 512, 513] {
+        for selected in [true, false] {
+            for baseline in [true, false] {
+                for explicit in [true, false] {
+                    for store in [0, 1, 65536] {
+                        let want = selected
+                            && !baseline
+                            && !explicit
+                            && (1..512).contains(&slots)
+                            && store == 0;
+                        assert_eq!(
+                            upload_bounds::flash_defaults(
+                                selected, baseline, explicit, slots, store
+                            ),
+                            want
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn heat_is_bounded_decays_and_rejects_bad_routes() -> Result<()> {
+    let mut heat = [0; 512];
+    for _ in 0..120 {
+        observe(&mut heat, &[34; 512], Decay::Fast)?;
+    }
+    assert!((65_000..=65_280).contains(&heat[34]));
+    assert_eq!(heat[33], 0);
+    let before = heat;
+    assert!(observe(&mut heat, &[0, ABSENT], Decay::Fast).is_err());
+    assert_eq!(before, heat);
+    for _ in 0..100 {
+        observe(&mut heat, &[33], Decay::Fast)?;
+    }
+    assert_eq!(heat[34], 0);
+    assert_ne!(heat[33], 0);
+    Ok(())
+}
+
+#[test]
+fn transient_admission_preserves_a_hot_owner_and_rejects_cross_layer_candidates() -> Result<()> {
+    // 42 slots give two layers one persistent slot each and a 40-slot tail.
+    let mut cache = Cache::new(42)?;
+    let mut heat = [0; 512];
+    heat[10] = 90;
+    heat[11] = 15;
+    cache.activate(2, 0)?;
+    cache.submit(&[10], Some(&heat), |_, _| Ok(()))?;
+    cache.activate(2, 1)?;
+    cache.submit(&[11], Some(&heat), |_, _| Ok(()))?;
+    cache.activate(2, 0)?;
+    cache.submit(&[11], Some(&heat), |fills, _| {
+        assert_eq!(fills.len(), 1);
+        assert!(fills[0].1 >= 2);
+        Ok(())
+    })?;
+    assert_eq!(cache.tags[..2], [10, 11]);
+    cache.activate(2, 0)?;
+    cache.submit(&[10], Some(&heat), |fills, _| {
+        assert!(fills.is_empty());
+        Ok(())
+    })?;
+    for (front, back, expected) in [
+        (0, 41, Some(41)),
+        (0, 1, Some(0)),
+        (1, 41, None),
+        (42, 42, None),
+    ] {
+        assert_eq!(
+            upload_bounds::spill_choice(0, 1, 2, 42, front, back, true),
+            expected
+        );
+    }
+    // Saturate and wrap the transient tail, then simulate a failed pair.
+    let ids: Vec<_> = (0..512).collect();
+    cache.submit(&ids, Some(&heat), |fills, _| {
+        assert!(fills.iter().all(|&(_, s)| s != 1));
+        Ok(())
+    })?;
+    assert_eq!(cache.tags[1], 11);
+    assert!(cache
+        .submit(&[10], Some(&heat), |_, _| Err("stop".into()))
+        .is_err());
+    assert!(cache.tags.iter().all(|&id| id == ABSENT));
+    Ok(())
+}
+
+#[test]
+fn hot_sweeps_and_decode_return_every_job_to_its_layer_and_slot() -> Result<()> {
+    let mut pool = Cache::new(128)?;
+    let mut owners = [Cache::new(3)?, Cache::new(3)?];
+    let mut heat = [[0; 512]; 2];
+    let mut private = [vec![None; 3], vec![None; 3]];
+    let mut shared = vec![None; 128];
+    for cycle in 0..4 {
+        for sweep in [true, false] {
+            for owner in 0..2 {
+                if sweep {
+                    pool.window = None;
+                    pool.tags.fill(ABSENT);
+                }
+                for rows in [1, 4, 16, 64, 3, 1] {
+                    let ids: Vec<u32> = (0..rows * 10)
+                        .map(|j| {
+                            if j % 4 == 0 {
+                                7
+                            } else {
+                                (j * 71 + cycle * 13 + owner as u32 * 5) % 512
+                            }
+                        })
+                        .collect();
+                    let retained = if sweep {
+                        &pool.tags[..]
+                    } else {
+                        pool.activate(2, owner)?;
+                        let (a, b, _) = pool.window.unwrap();
+                        &pool.tags[a..b]
+                    };
+                    let scores = &mut heat[owner];
+                    observe(scores, &ids, Decay::Fast)?;
+                    let own = &mut owners[owner];
+                    let [kept, rest] = partition(&ids, &own.tags, retained, Some(scores))?
+                        .unwrap_or_else(|| {
+                            [
+                                Jobs {
+                                    ids: ids.clone(),
+                                    indices: (0..ids.len()).collect(),
+                                },
+                                Jobs::default(),
+                            ]
+                        });
+                    let mut seen = vec![false; ids.len()];
+                    for (cache, mem, jobs) in [
+                        (&mut *own, &mut private[owner], kept),
+                        (&mut pool, &mut shared, rest),
+                    ] {
+                        if jobs.ids.is_empty() {
+                            continue;
+                        }
+                        cache.submit(&jobs.ids, Some(scores), |fills, map| {
+                            for &(id, slot) in fills {
+                                mem[slot as usize] = Some((owner, id as u32));
+                            }
+                            for (&job, bytes) in jobs.indices.iter().zip(map.chunks_exact(4)) {
+                                let slot = u32::from_le_bytes(bytes.try_into().unwrap());
+                                if slot != ABSENT {
+                                    assert!(!std::mem::replace(&mut seen[job], true));
+                                    assert_eq!(mem[slot as usize], Some((owner, ids[job])));
+                                }
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    assert!(seen.into_iter().all(|v| v));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn spill_windows_keep_only_their_own_pairs_across_calls() -> Result<()> {
     for (slots, layers) in [(1, 2), (40, 36), (41, 1), (128, 2), (512, 36)] {
         let mut c = Cache::new(slots)?;
@@ -20,7 +186,7 @@ fn spill_windows_keep_only_their_own_pairs_across_calls() -> Result<()> {
                 let ids: Vec<_> = (0..n).map(|i| (i * 7) % 111).collect();
                 let mut seen = vec![false; ids.len()];
                 let before = c.hits;
-                c.submit(&ids, |fills, map| {
+                c.submit(&ids, None, |fills, map| {
                     for &(id, slot) in fills {
                         memory[slot as usize] = Some((owner, id as u32));
                     }
@@ -50,12 +216,12 @@ fn spill_windows_keep_only_their_own_pairs_across_calls() -> Result<()> {
 
 #[test]
 fn spill_prioritizes_hits_and_preserves_all_job_ordinals() -> Result<()> {
-    assert!(partition(&[512, 1], &[0], &[]).is_err());
-    assert!(partition(&[7, 7, 7], &[ABSENT], &[])?.is_none());
-    let [a, b] = partition(&[7, 7], &[ABSENT, ABSENT], &[7])?.unwrap();
+    assert!(partition(&[512, 1], &[0], &[], None).is_err());
+    assert!(partition(&[7, 7, 7], &[ABSENT], &[], None)?.is_none());
+    let [a, b] = partition(&[7, 7], &[ABSENT, ABSENT], &[7], None)?.unwrap();
     assert!(a.ids.is_empty());
     assert_eq!(b.indices, [0, 1]);
-    let [a, b] = partition(&[3, 2, 2, 3, 1, 4, 2], &[4, ABSENT], &[])?.unwrap();
+    let [a, b] = partition(&[3, 2, 2, 3, 1, 4, 2], &[4, ABSENT], &[], None)?.unwrap();
     assert_eq!(a.ids, [2, 2, 4, 2]);
     assert_eq!(b.ids, [3, 3, 1]);
     for persistent in [1, 3, 64, 128] {
@@ -64,12 +230,12 @@ fn spill_prioritizes_hits_and_preserves_all_job_ordinals() -> Result<()> {
             let mut temporary = Cache::new(extra)?;
             for seed in [2, 67, 2, 197, 0] {
                 let ids: Vec<_> = (0..560).map(|n| (n * 37 + seed + n / 7) % 512).collect();
-                let [kept, spill] = partition(&ids, &local.tags, &[])?.unwrap();
+                let [kept, spill] = partition(&ids, &local.tags, &[], None)?.unwrap();
                 let mut seen = vec![false; ids.len()];
                 temporary.tags.fill(ABSENT);
                 for (jobs, cache) in [(kept, &mut local), (spill, &mut temporary)] {
                     let mut physical = cache.tags.clone();
-                    cache.submit(&jobs.ids, |fills, map| {
+                    cache.submit(&jobs.ids, None, |fills, map| {
                         for &(id, slot) in fills {
                             physical[slot as usize] = id as u32;
                         }
@@ -130,7 +296,7 @@ fn waves_cover_each_job_once_and_reuse_all_active_hits() -> Result<()> {
             let mut filled = BTreeSet::new();
             let mut products = vec![None; ids.len()];
             let before = cache.waves;
-            cache.submit(&ids, |uploads, mapped| {
+            cache.submit(&ids, None, |uploads, mapped| {
                 for &(id, slot) in uploads {
                     assert!(filled.insert(id));
                     pairs[slot as usize] = id as u32;
@@ -156,21 +322,21 @@ fn waves_cover_each_job_once_and_reuse_all_active_hits() -> Result<()> {
 fn invalid_ids_fail_before_upload_and_partial_pairs_are_invalidated() -> Result<()> {
     assert!(Cache::new(0).is_err() && Cache::new(513).is_err());
     let mut cache = Cache::new(2)?;
-    cache.submit(&[0, 1, 0], |_, _| Ok(()))?;
-    cache.submit(&[2], |fills, _| {
+    cache.submit(&[0, 1, 0], None, |_, _| Ok(()))?;
+    cache.submit(&[2], None, |fills, _| {
         assert_eq!(fills.len(), 1);
         Ok(())
     })?;
     assert!(cache.tags.contains(&0) && cache.tags.contains(&2));
     for bad in [&[][..], &[1, 512], &[3, ABSENT]] {
-        assert!(cache.submit(bad, |_, _| panic!()).is_err());
+        assert!(cache.submit(bad, None, |_, _| panic!()).is_err());
     }
     assert_eq!(cache.clock, 4);
     assert!(cache
-        .submit(&[0, 3], |_, _| Err("down upload".into()))
+        .submit(&[0, 3], None, |_, _| Err("down upload".into()))
         .is_err());
     assert_eq!(cache.tags, [ABSENT, ABSENT]);
-    cache.submit(&[0, 3], |fills, _| {
+    cache.submit(&[0, 3], None, |fills, _| {
         assert_eq!(fills.len(), 2);
         Ok(())
     })?;

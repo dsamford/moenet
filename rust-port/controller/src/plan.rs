@@ -61,8 +61,10 @@ pub struct Plan {
 pub const FRAME: u32 = 16;
 
 /// The same input gives the same plan. The engine sends tiles of `rows` prompt
-/// rows and has at most `frames` messages on the way to a worker.
-pub fn choose(local: &[Card], remotes: &[Remote], rows: u32, frames: u32) -> Result<Plan> {
+/// rows and has at most `frames` messages on the way to a worker. An answer
+/// has batches of `decode_rows`. This machine keeps at least the first
+/// `local_minimum` layers.
+pub fn choose(family: Family, local: &[Card], remotes: &[Remote], rows: u32, frames: u32, decode_rows: usize, local_minimum: usize) -> Result<Plan> {
     let cards = |id: u32| if id == 0 { local } else { &remotes[id as usize - 1].cards };
     let most = |c: &Card, first: usize| c.ends.get(first).copied().unwrap_or(0);
     let mut links = vec![];
@@ -90,11 +92,15 @@ pub fn choose(local: &[Card], remotes: &[Remote], rows: u32, frames: u32) -> Res
         fixed: None,
         incumbent: None,
         most: MOST,
-        pipeline: Pipeline { rows: rows as usize, tile: 4, depth, head: false },
+        pipeline: Pipeline { rows: rows as usize, tile: decode_rows, depth, head: false },
     };
     // `speed` is per 16 rows.
     let batches = f64::from(rows) / f64::from(FRAME);
     let quote = |id: u32, at: usize, r: std::ops::Range<usize>| {
+        // The helpers of this machine's first card serve these layers.
+        if id == 0 && at == 0 && r.end < local_minimum {
+            return None;
+        }
         let (c, n) = (&cards(id)[at], r.len() as f64);
         let prefill_ms = n * c.speed.prompt * batches;
         Some(Quote {
@@ -106,8 +112,8 @@ pub fn choose(local: &[Card], remotes: &[Remote], rows: u32, frames: u32) -> Res
         })
     };
     let chain = Topology::new(&links, &[])?
-        .choose_nano(&request, quote, |_| true)
-        .map_err(|_| misfit(local, remotes))?;
+        .choose_family(family, &request, quote, |_| true)
+        .map_err(|_| misfit(family, local, remotes))?;
     let each = std::iter::once(0).chain(chain.route.iter().copied());
     let each: Vec<(u32, &Card)> = each.flat_map(|id| cards(id).iter().map(move |c| (id, c))).collect();
     let mut at = 0;
@@ -116,10 +122,14 @@ pub fn choose(local: &[Card], remotes: &[Remote], rows: u32, frames: u32) -> Res
         parts.push(Part { first: at, end: at + n, most: most(card, at) });
         at += n;
     }
-    if chain.counts.len() != each.len() || !complete(&parts, Family::Nano.routed().len()) {
+    // A coordinator with the borders only still owns the dense ends and the
+    // head. The verified chain then starts at the first worker's layer.
+    let empty = family == Family::Flash && chain.counts.first() == Some(&0);
+    let routed = parts.iter().skip(usize::from(empty)).copied().collect();
+    if chain.counts.len() != each.len() || !complete(&routed, family.routed().len()) {
         return Err("the planner's result is not a complete chain".into());
     }
-    let cut = |l| block(l).ok_or("a cut outside the model");
+    let cut = |l| block(family, l).ok_or("a cut outside the model");
     let (mut cuts, mut ranges) = (vec![], Vec::<Range>::new());
     for (i, ((id, _), p)) in each.iter().zip(&parts).enumerate() {
         let (first, end) = (cut(p.first)?, cut(p.end)?);
@@ -143,16 +153,44 @@ pub fn choose(local: &[Card], remotes: &[Remote], rows: u32, frames: u32) -> Res
     })
 }
 
-/// Why there is no chain, in numbers that the owner can change.
-fn misfit(local: &[Card], remotes: &[Remote]) -> String {
+/// A worker isn't connected, for example because it still tests its card, or
+/// nobody has some blocks. That isn't a failed start: a worker may still come.
+#[derive(Debug)]
+pub struct Absent(pub String);
+
+impl std::fmt::Display for Absent {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Absent {}
+
+/// Why there is no chain, with what the owner can change.
+fn misfit(family: Family, local: &[Card], remotes: &[Remote]) -> crate::Error {
     // One card goes on where the one before ends.
     let end = |cards: &[Card], first: usize| cards.iter().fold(first, |l, c| c.ends.get(l).copied().unwrap_or(l).max(l));
-    let longest = |cards: &[Card]| (0..Family::Nano.routed().len()).map(|l| end(cards, l) - l).max().unwrap_or(0);
+    // This machine is always the first one. A worker may have only some files.
+    let all = family.routed().len();
+    let has = |l: usize| l < end(local, 0) || remotes.iter().flat_map(|r| &r.cards).any(|c| c.ends.get(l).is_some_and(|e| *e > l));
+    let missing: Vec<usize> = (0..all).filter(|l| !has(*l)).collect();
+    if !missing.is_empty() && !remotes.is_empty() {
+        let runs = missing.chunk_by(|a, b| a + 1 == *b).filter_map(|r| {
+            let (first, next) = (block(family, r[0])?, block(family, r[r.len() - 1] + 1)?);
+            Some(if first + 1 == next { first.to_string() } else { format!("{first}-{}", next - 1) })
+        });
+        return Absent(format!(
+            "nobody here can take the blocks {}. This machine can hold the first {} of {all} routed layers, and no connected worker offers these blocks. It may lack their files or the memory",
+            runs.collect::<Vec<_>>().join(", "), end(local, 0)
+        )).into();
+    }
+    let longest = |cards: &[Card]| (0..all).map(|l| end(cards, l) - l).max().unwrap_or(0);
     let others: Vec<_> = remotes.iter().map(|r| longest(&r.cards).to_string()).collect();
     format!(
         "the layers don't fit on the connected cards. This machine can hold the first {} of {} routed layers, the workers at most {}. A higher `budget_mib` or a smaller `tile` in `serve.plan` leaves more room for them",
-        end(local, 0), Family::Nano.routed().len(), others.join(" + ")
+        end(local, 0), all, others.join(" + ")
     )
+    .into()
 }
 
 #[cfg(test)]

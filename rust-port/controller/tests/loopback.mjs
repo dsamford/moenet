@@ -84,6 +84,8 @@ async function enrol(s, state, ...rest) {
 }
 
 // The stand-in from the transport's tests, started as `prefill PLAN`.
+// Extensionless engine commands are CommonJS even if TMP is inside the repository.
+writeFileSync(join(root, 'package.json'), JSON.stringify({type: 'commonjs'}));
 copyFileSync(new URL('../../transport/tests/mock-worker.cjs', import.meta.url), join(root, 'mock.cjs'));
 for (const command of ['prefill', 'probe', 'reach', 'version', 'serve']) copyFileSync(new URL('engine.cjs', import.meta.url), join(root, command));
 const exeSha = sha(readFileSync(process.execPath));
@@ -212,6 +214,24 @@ const member = state => {
 const loginOptions = m => ({ca: m.ca, key: m.key, cert: m.certificate, rejectUnauthorized: true});
 const loginProof = (t, m, who = 'worker', secret = m.secret) =>
   mac(hex(secret), 'moenet-login/2 ' + who, t.secret('EXPORTER-moenet-login/2', hex(t.pin), m.digest));
+
+/** How many Flash engines have started so far, in all cases. */
+const flashStarts = () => existsSync(join(root, 'flash-events')) ? readFileSync(join(root, 'flash-events'), 'utf8').trim().split('\n').map(JSON.parse).filter(e => e.start).length : 0;
+
+/** Made-up Flash files: three shards, and `layer(...blocks)` with one number in each block. */
+function flashFiles() {
+  const file = (name, data) => { const f = join(root, name); writeFileSync(f, data); return {file: f, sha256: sha(data)}; };
+  const shards = [1, 2, 3].map(i => file('shard-' + i, 'synthetic Flash ' + i));
+  const target = createHash('sha256').update(Buffer.concat(shards.map(f => Buffer.from(f.sha256, 'hex')))).digest('hex');
+  // The smallest files with one number in each block.
+  const u32 = n => Buffer.from(Uint32Array.of(n).buffer), u64 = n => Buffer.concat([u32(n), u32(0)]);
+  const layer = (...blocks) => {
+    const tensors = blocks.map((b, i) => { const n = Buffer.from('blk.' + b + '.w'); return Buffer.concat([u64(n.length), n, u32(1), u64(1), u32(0), u64(32 * i)]); });
+    const header = Buffer.concat([Buffer.from('GGUF'), u32(3), u64(blocks.length), u64(0), ...tensors]);
+    return file('layer-' + blocks[0], Buffer.concat([header, Buffer.alloc(-header.length & 31), Buffer.alloc(32 * blocks.length)]));
+  };
+  return {file, shards, target, layer};
+}
 
 const cases = {
   async 'enrolment, two sessions, refusals and a restart'() {
@@ -595,6 +615,246 @@ const cases = {
     await s.stop();
   },
 
+  async 'Flash with two assigned workers and a border-only coordinator'() {
+    const s = await serve(folder('flash-server')), open = new Set();
+    // The first worker's line to the coordinator can break.
+    const proxy = createServer({allowHalfOpen: true}, c => {
+      const d = connect({host, port: s.port, allowHalfOpen: true});
+      for (const [x, y] of [[c, d], [d, c]]) {
+        open.add(x);
+        x.on('error', () => y.destroy()).on('close', () => open.delete(x));
+        x.pipe(y);
+      }
+    }).listen(0, host);
+    await new Promise(r => proxy.once('listening', r));
+    const cut = () => { for (const c of [...open]) c.resetAndDestroy(); };
+    const shards = [1, 2, 3].map(i => {
+      const file = folder('shard'), bytes = 'synthetic Flash ' + i;
+      writeFileSync(file, bytes);
+      return {file, sha256: sha(bytes)};
+    });
+    const cards = ['cuda', 'hip', 'cuda'].map((backend, index) => ({
+      backend, product: 'Test card', pci: '0000:0' + index + ':00.0', free: 40 * 2 ** 30, attention: ['exact']
+    }));
+    writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2, cards}));
+    const device = (index, budget_mib) => {
+      const {backend, product, pci} = cards[index];
+      return {backend, product, pci, index, budget_mib};
+    };
+    const engine = {file: process.execPath, sha256: exeSha};
+    const required = [], workers = [];
+    for (const i of [0, 1]) {
+      const state = folder('flash-worker'), file = folder('offer') + '.json';
+      required.push(await enrol(i ? s : {...s, port: proxy.address().port}, state, 'gpu-' + i));
+      // Each card fits exactly 18 routed units in the synthetic engine.
+      writeFileSync(file, JSON.stringify({engine, family: 'flash', model: shards, device: device(i, 31624),
+        capacity: 65536, available_mib: 8192, expert_slots: 64, tile_rows: 64, skip_selftest: true}));
+      workers.push(work(state, {args: ['--offer', file]}));
+    }
+    for (const [i,id] of required.entries()) {
+      await until(async () => {
+        if (workers[i].p.exitCode !== null) throw Error('early worker exit: ' + workers[i].log.at(-1));
+        return (await s.list()).workers.find(w => w.id === id)?.status === 'ready';
+      }, 'Flash worker not ready');
+    }
+    const file = folder('flash-session') + '.json';
+    writeFileSync(file, JSON.stringify({engine, required, network: 'wan', skip_selftest: true, timeout_ms: 30000,
+      layer_ms: {prompt: 0.8, answer: 0.6},
+      serve: {listen: '127.0.0.1:1', plan: {family: 'flash', capacity: 32768, shards, tokens: [], logits: true,
+        stages: [{first: 0, end: 52, device: device(2, 7024)}]}}}));
+    const session = start('session', '--state', s.state, '--plan', file);
+    await session.line('answered,3', 60000);
+    const events = () => readFileSync(join(root, 'flash-events'), 'utf8').trim().split('\n').map(JSON.parse);
+    const starts = events().filter(e => e.start?.family === 'flash').map(e => e.start);
+    assert.deepEqual(starts.map(a => [a.stage.first, a.stage.end]).sort((a, b) => a[0] - b[0]), [[3,27],[27,50]]);
+    for (const a of starts) {
+      assert.deepEqual(a.shards, shards);
+      assert.equal(a.stage.expert_slots, 64);
+      assert.equal(a.link_format, 'int8');
+      assert.equal(a.network, 'wan');
+    }
+    // Lost between two answers, then in the middle of one: the same engine goes on.
+    const log = text => session.log.filter(l => l.startsWith(text)).length, count = text => workers[0].log.filter(l => l.startsWith(text)).length;
+    for (const n of [1, 2]) {
+      cut();
+      await until(() => count('moenet_kept') === n, 'the engine goes on\n' + workers[0].log.slice(-20).join('\n'), 60000);
+      if (n === 1) await until(() => log('remote_back,') > 0, 'the worker is back');
+    }
+    const before = log('answered,3');
+    await until(() => log('answered,3') > before, 'an answer after the loss', 60000);
+    // If the other worker isn't back yet, the coordinator ends this link in
+    // order, and the engine with it. So there can be more than one start.
+    assert.deepEqual([count('moenet_held'), count('moenet_kept'), count('moenet_released')], [2, 2, 0]);
+    session.kill('SIGTERM');
+    assert.equal((await session.done).code, 0);
+    await until(() => events().at(-1).end && events().filter(e => e.end?.tiles === 4).length >= 2, 'an orderly end');
+    for (const w of workers) { w.kill('SIGTERM'); await w.done; }
+    proxy.close();
+    await s.stop();
+  },
+
+  async 'a worker with the files of the last Flash layers only'() {
+    const s = await serve(folder('server')), GiB = 2 ** 30;
+    const {file, shards, target, layer} = flashFiles();
+    const last = [layer(49), layer(45), layer(48), layer(46, 47)];
+    const cards = [0, 1, 2, 3].map(i => ({backend: 'hip', product: 'Test card', pci: '0000:0' + i + ':00.0', free: 80 * GiB, attention: ['exact']}));
+    // Loading takes longer than `timeout_ms` of the session.
+    writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2, cards, load_ms: 9000}));
+    const device = (index, layers) => ({backend: 'hip', product: 'Test card', pci: cards[index].pci, index, budget_mib: 1024 + 1700 * layers});
+    const engine = {file: process.execPath, sha256: exeSha};
+    const offer = change => {
+      const f = folder('offer') + '.json';
+      writeFileSync(f, JSON.stringify({engine, family: 'flash', capacity: 65536, available_mib: 8192, tile_rows: 64, skip_selftest: true, ...change}));
+      return {args: ['--offer', f]};
+    };
+    const states = [folder('worker'), folder('worker')], required = [];
+    for (const [i, w] of states.entries()) required.push(await enrol(s, w, 'gpu-' + i));
+    const some = {layer_files: true, target_sha256: target};
+    for (const [bad, why] of [
+      [{...some, model: [last[1], last[2]]}, /without a gap/],
+      [{...some, model: [last[0], shards[0]]}, /GGUF/],
+      [{layer_files: true, model: last}, /needs `target_sha256`/],
+      [{...some, family: 'nano', model: last}, /needs the family flash/],
+      [{...some, model: [last[0], {...last[2], sha256: '1'.repeat(64)}]}, /layer-48 is missing, or its digest isn't the one/],
+    ]) {
+      const r = await work(states[0], offer({device: device(0, 2), ...bad})).done;
+      assert.ok(r.code && why.test(r.log), r.log);
+    }
+    const whole = work(states[1], offer({model: shards, device: device(2, 34)}));
+    for (const [model, device0, parts] of [
+      [last.slice(0, 1).concat(last[2]), device(0, 2), [[48, 50]]],
+      [last, [device(0, 2), device(1, 2)], [[45, 48], [48, 50]]],
+    ]) {
+      const from = existsSync(join(root, 'flash-events')) ? readFileSync(join(root, 'flash-events'), 'utf8').trim().split('\n').length : 0;
+      const worker = work(states[0], offer({...some, model, device: device0}));
+      for (const id of required) await ready(s, id);
+      const f = folder('session') + '.json';
+      writeFileSync(f, JSON.stringify({engine, required, network: 'wan', skip_selftest: true, timeout_ms: 4_000, layer_ms: {prompt: 0.8, answer: 0.6},
+        serve: {listen: '127.0.0.1:1', plan: {family: 'flash', capacity: 32768, shards, tokens: [], logits: true, stages: [{first: 0, end: 52, device: device(3, 5)}]}}}));
+      const session = start('session', '--state', s.state, '--plan', f);
+      await session.line('answered,3', 60_000);
+      const starts = readFileSync(join(root, 'flash-events'), 'utf8').trim().split('\n').slice(from).map(JSON.parse).map(e => e.start).filter(Boolean);
+      const mine = starts.filter(a => a.layer_files), other = starts.filter(a => !a.layer_files);
+      assert.deepEqual([mine.length, other.length], [1, 1]);
+      assert.deepEqual([mine[0].stage, ...mine[0].more].map(p => [p.first, p.end]), parts);
+      assert.deepEqual(mine[0].shards, [...model].sort((a, b) => a.file.slice(-2) - b.file.slice(-2)));
+      assert.equal(mine[0].target_sha256, target);
+      assert.equal(other[0].stage.end, parts[0][0]);
+      session.kill('SIGTERM');
+      assert.equal((await session.done).code, 0);
+      worker.kill('SIGTERM');
+      await worker.done;
+    }
+    whole.kill('SIGTERM');
+    await whole.done;
+    await s.stop();
+  },
+
+  async 'a lost Flash worker is replaced by one with its blocks, or they are named'() {
+    const s = await serve(folder('server')), GiB = 2 ** 30, {shards, target, layer} = flashFiles();
+    const FLASH = [3,4,5,7,8,9,11,12,13,15,16,17,19,20,21,23,24,25,27,28,29,30,32,33,34,36,37,38,40,41,42,44,45,46,48,49,50];
+    const files = (from, to) => FLASH.slice(0, -1).map((b, l) => layer(...Array(FLASH[l + 1] - b).keys().map(i => b + i))).slice(from, to);
+    const cards = [0, 1, 2, 3].map(i => ({backend: 'hip', product: 'Test card', pci: '0000:0' + i + ':00.0', free: 80 * GiB, attention: ['exact']}));
+    writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2, cards}));
+    const device = (index, layers) => ({backend: 'hip', product: 'Test card', pci: cards[index].pci, index, budget_mib: 1024 + 1700 * layers});
+    const engine = {file: process.execPath, sha256: exeSha}, some = {layer_files: true, target_sha256: target};
+    const states = [folder('worker'), folder('worker'), folder('worker')], ids = [];
+    for (const [i, w] of states.entries()) ids.push(await enrol(s, w, 'gpu-' + i));
+    const begin = async (i, ms, change) => {
+      const f = folder('offer') + '.json';
+      writeFileSync(f, JSON.stringify({engine, family: 'flash', capacity: 65536, available_mib: 8192, tile_rows: 64, skip_selftest: true, layer_ms: {prompt: ms, answer: ms}, ...change}));
+      const w = work(states[i], {args: ['--offer', f]});
+      await ready(s, ids[i]);
+      return w;
+    };
+    // The fast one only has the files of the last four layers.
+    const late = {...some, model: files(32, 36), device: device(1, 4)};
+    let whole = await begin(0, 5, {model: shards, device: device(0, 35)}), last = await begin(1, 0.1, late);
+    const f = folder('session') + '.json';
+    writeFileSync(f, JSON.stringify({engine, required: [], network: 'lan', skip_selftest: true, timeout_ms: 30_000, layer_ms: {prompt: 0.8, answer: 0.6},
+      serve: {listen: '127.0.0.1:1', plan: {family: 'flash', capacity: 32768, shards, tokens: [], logits: true, stages: [{first: 0, end: 52, device: device(3, 5)}]}}}));
+    const session = start('session', '--state', s.state, '--plan', f);
+    const before = flashStarts();
+    const events = () => readFileSync(join(root, 'flash-events'), 'utf8').trim().split('\n').map(JSON.parse).map(e => e.start).filter(Boolean).slice(before);
+    const range = a => [a.stage.first, a.stage.end], answers = () => session.log.filter(l => l.startsWith('answered,3')).length;
+    const answered = async why => { const n = answers(); await until(() => answers() > n, why, 120_000).catch(e => { throw Error([e.message, ...session.log.slice(-30), ...last.log.slice(-10), ...whole.log.slice(-10)].join('\n')); }); };
+    await answered('the first chain');
+    assert.deepEqual(events().map(range).sort((a, b) => a[0] - b[0]), [[4, 45], [45, 50]]);
+    // Its controller is gone at once. The other worker has these blocks, but never loaded them.
+    last.p.kill('SIGKILL');
+    await until(() => events().length > 2, 'another chain\n' + session.log.slice(-20).join('\n'), 120_000);
+    assert.deepEqual(range(events().at(-1)), [4, 50]);
+    await answered('an answer without the lost worker');
+    // Now the one with the early blocks goes, and the other one can't take them.
+    last = await begin(1, 0.1, late);
+    const from = session.log.length;
+    whole.p.kill('SIGKILL');
+    await until(() => session.log.slice(from).some(l => l.startsWith('moenet_waiting,nobody here can take the blocks 4-44. ')), 'the missing blocks\n' + session.log.slice(-20).join('\n'), 120_000);
+    assert.equal(session.p.exitCode, null);
+    // A third one brings exactly these.
+    const n = events().length, early = await begin(2, 1, {...some, model: files(1, 32), device: device(2, 35)});
+    await until(() => events().length >= n + 2, 'a chain with the new worker\n' + session.log.slice(-20).join('\n'), 120_000);
+    assert.deepEqual(events().slice(-2).map(range).sort((a, b) => a[0] - b[0]), [[4, 45], [45, 50]]);
+    await answered('an answer with the new worker');
+    session.kill('SIGTERM');
+    assert.equal((await session.done).code, 0);
+    for (const w of [last, early]) { w.kill('SIGTERM'); await w.done; }
+    await s.stop();
+  },
+
+  async 'loading may take longer than 25 s, but silence meanwhile may not'() {
+    const s = await serve(folder('server')), GiB = 2 ** 30, {shards} = flashFiles(), all = [];
+    const proxy = createServer({allowHalfOpen: true}, c => {
+      const d = connect({host, port: s.port, allowHalfOpen: true}), pair = {dead: false, c, d};
+      all.push(pair);
+      for (const [x, y] of [[c, d], [d, c]]) {
+        x.on('data', b => { if (!pair.dead) y.write(b); });
+        x.on('end', () => { if (!pair.dead) y.end(); });
+        x.on('error', () => { if (!pair.dead) y.destroy(); });
+      }
+    }).listen(0, host);
+    await new Promise(r => proxy.once('listening', r));
+    const cards = [0, 1].map(i => ({backend: 'hip', product: 'Test card', pci: '0000:0' + i + ':00.0', free: 80 * GiB, attention: ['exact']}));
+    const loads = load_ms => writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2, cards, load_ms}));
+    const device = (index, layers) => ({backend: 'hip', product: 'Test card', pci: cards[index].pci, index, budget_mib: 1024 + 1700 * layers});
+    const engine = {file: process.execPath, sha256: exeSha}, state = folder('worker'), offer = folder('offer') + '.json', f = folder('session') + '.json';
+    const id = await enrol({...s, port: proxy.address().port}, state);
+    loads(35_000);
+    writeFileSync(offer, JSON.stringify({engine, family: 'flash', model: shards, device: device(0, 35), capacity: 65536, available_mib: 8192, tile_rows: 64, skip_selftest: true}));
+    const w = work(state, {args: ['--offer', offer]});
+    await ready(s, id);
+    writeFileSync(f, JSON.stringify({engine, required: [id], network: 'wan', skip_selftest: true, timeout_ms: 30_000, layer_ms: {prompt: 0.8, answer: 0.6},
+      serve: {listen: '127.0.0.1:1', plan: {family: 'flash', capacity: 32768, shards, tokens: [], logits: true, stages: [{first: 0, end: 52, device: device(1, 5)}]}}}));
+    const before = flashStarts(), events = () => flashStarts() - before;
+    const run = () => start('session', '--state', s.state, '--plan', f);
+    let session = run();
+    await session.line('answered,3', 90_000);
+    assert.equal(events(), 1);
+    assert.ok(!session.log.some(l => /^(remote_lost|moenet_session,failed)/.test(l)), session.log.join('\n'));
+    session.kill('SIGTERM');
+    assert.equal((await session.done).code, 0);
+    await ready(s, id);
+    session = run();
+    await until(() => events() === 2, 'the second start', 60_000);
+    await delay(8000);
+    const began = Date.now();
+    all.forEach(p => { p.dead = true; });
+    await session.line('moenet_session,failed,', 90_000);
+    const seconds = (Date.now() - began) / 1000;
+    console.log(`  noticed while loading after ${seconds.toFixed(1)} s`);
+    assert.ok(seconds > 19 && seconds < 33, [seconds + ' s', ...session.log.slice(-20), ...w.log.slice(-20)].join('\n'));
+    // It connects again, and the next start succeeds.
+    loads(0);
+    await session.line('answered,3', 180_000);
+    session.kill('SIGTERM');
+    assert.equal((await session.done).code, 0);
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+    for (const p of all) { p.c.destroy(); p.d.destroy(); }
+    await new Promise(r => proxy.close(r));
+  },
+
   async 'a live plan for two workers, refusals, a lost range and an orderly end'() {
     const s = await serve(folder('server')), GiB = 2 ** 30;
     const model = join(root, 'model.gguf');
@@ -846,7 +1106,7 @@ const cases = {
     running[2].kill('SIGKILL');
     await running[2].done;
     running[2] = work(states[2], {args: allow(2, {capacity: 4096})});
-    await until(() => run.log.filter(l => l === 'moenet_session,changed').length === 2, 'another chain', 180_000);
+    await until(() => run.log.filter(l => l === 'moenet_session,changed').length === 2, 'another chain', 180_000).catch(e => { throw Error(e.message + '\n' + run.log.slice(-40).join('\n') + '\n--\n' + running[0].log.slice(-30).join('\n')); });
     await answers(3);
     rmSync(join(root, 'both'));
     assert.match(run.log.join('\n'), /doesn't allow this assignment/);
@@ -1335,6 +1595,178 @@ const cases = {
     }
     await s.stop();
     for (const c of open) c.destroy();
+    await new Promise(r => proxy.close(r));
+  },
+
+  async 'the other workers keep their models when one is lost'() {
+    const s = await serve(folder('server')), model = join(root, 'both.gguf'), target = sha('the model');
+    writeFileSync(model, 'weights');
+    writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2, cards: [0, 1].map(i => ({backend: 'hip', product: 'Test card', pci: 'x' + i, free: 2 ** 35}))}));
+    const starts = () => events().filter(e => e.start).length, quiet = join(root, 'no-requests');
+    const workers = [];
+    for (const i of [0, 1]) {
+      const open = new Set(), w = {away: false, cut: () => { for (const c of [...open]) c.resetAndDestroy(); }};
+      const proxy = createServer({allowHalfOpen: true}, c => {
+        if (w.away) return c.destroy();
+        const d = connect({host, port: s.port, allowHalfOpen: true});
+        for (const [x, y] of [[c, d], [d, c]]) {
+          open.add(x);
+          x.on('error', () => y.destroy()).on('close', () => open.delete(x));
+          x.pipe(y);
+        }
+      }).listen(0, host);
+      await new Promise(r => proxy.once('listening', r));
+      const state = folder('worker');
+      w.proxy = proxy;
+      w.id = await enrol({...s, port: proxy.address().port}, state, 'gpu-' + i);
+      const offer = folder('offer') + '.json';
+      writeFileSync(offer, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target}, keep_s: 80,
+        device: {backend: 'hip', index: i, product: 'Test card', pci: 'x' + i, budget_mib: 24_000}, capacity: 65536, available_mib: 4096, skip_selftest: true}));
+      w.p = work(state, {args: ['--offer', offer]});
+      w.count = text => w.p.log.filter(l => l.startsWith('moenet_' + text)).length;
+      workers.push(w);
+      await ready(s, w.id);
+    }
+    const config = folder('session') + '.json', before = starts();
+    writeFileSync(config, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, layer_ms: {prompt: 1, answer: 1}, network: 'wan', timeout_ms: 15_000, skip_selftest: true, required: workers.map(w => w.id),
+      serve: {plan: {family: 'nano', tile: 16, capacity: 32768, tokens: [], logits: true, shards: [{file: model, sha256: target}], stages: [{first: 0, end: 40, device: {budget_mib: 22_000}}]}, listen: '127.0.0.1:1'}}));
+    const run = start('session', '--state', s.state, '--plan', config);
+    const done = () => run.log.filter(l => l === 'answered,3').length, answers = n => until(() => done() === n, 'answers ' + n + '\n' + run.log.slice(-20).join('\n'), 60_000);
+    const logs = () => [run.log.join('\n'), ...workers.map(w => w.p.log.slice(-40).join('\n'))].join('\n--\n');
+    await answers(1);
+    assert.equal(starts(), before + 2, logs());
+    // Either worker, between two answers and in the middle of one.
+    let n = 1;
+    for (const w of workers) for (const middle of [false, true]) {
+      if (middle) {
+        const back = () => run.log.filter(l => l.startsWith('remote_back,')).length, seen = back();
+        w.cut();
+        await until(() => back() > seen, 'the worker is back');
+      }
+      w.cut();
+      await until(() => run.log.filter(l => l.startsWith('remote_lost,')).length >= n, 'a loss');
+      await answers(done() + 1);
+      n++;
+    }
+    assert.equal(starts(), before + 2, logs());
+    for (const w of workers) assert.ok(w.count('kept') >= 4 && w.count('kept') === w.count('held') && !w.count('released'), w.p.log.slice(-20).join('\n'));
+
+    // Both are lost, and one stays away. Nobody asks the other one for a new
+    // plan, which would free its card. It does that when its time is up.
+    writeFileSync(quiet, '');
+    // One that was lost three times may have been away at the last look, and
+    // isn't named again before a look finds it.
+    await delay(12_000);
+    const old = run.log.length, said = 'moenet_waiting,away: ' + workers[1].id, waits = () => run.log.slice(old).filter(l => l === said).length;
+    workers[1].away = true;
+    workers.forEach(w => w.cut());
+    await ready(s, workers[0].id);
+    const from = performance.now();
+    await until(() => waits(), 'who is missing\n' + run.log.slice(old).join('\n'), 75_000);
+    assert.equal(workers[0].count('released'), 0, workers[0].p.log.slice(-10).join('\n'));
+    for (const w of workers) await until(() => w.count('released,the time is up') === 1, 'the card is free', 90_000);
+    assert.ok(performance.now() - from < 90_000);
+    assert.equal(waits(), 1, run.log.slice(old).join('\n'));
+    workers[1].away = false;
+    await ready(s, workers[1].id);
+    rmSync(quiet);
+    await answers(done() + 1);
+    assert.equal(starts(), before + 4);
+
+    // A stop in order frees both cards at once.
+    run.kill('SIGTERM');
+    await run.done;
+    for (const w of workers) {
+      await ready(s, w.id);
+      assert.equal(w.count('held'), w.count('kept') + 1);
+      w.p.kill('SIGTERM');
+      assert.equal((await w.p.done).code, 0);
+    }
+    await s.stop();
+    for (const w of workers) w.proxy.close();
+  },
+
+  // The packets just vanish. Nobody closes anything.
+  async 'a silent connection is lost after 25 s, and a long calculation is not silence'() {
+    const s = await serve(folder('server')), all = [];
+    const proxy = createServer({allowHalfOpen: true}, c => {
+      const d = connect({host, port: s.port, allowHalfOpen: true}), pair = {dead: false, c, d};
+      all.push(pair);
+      for (const [x, y] of [[c, d], [d, c]]) {
+        x.on('data', b => { if (!pair.dead) y.write(b); });
+        x.on('end', () => { if (!pair.dead) y.end(); });
+        x.on('error', () => { if (!pair.dead) y.destroy(); });
+      }
+    }).listen(0, host);
+    await new Promise(r => proxy.once('listening', r));
+    const vanish = () => all.forEach(p => { p.dead = true; });
+    const state = folder('worker'), id = await enrol({...s, port: proxy.address().port}, state);
+    const model = join(root, 'silent.gguf'), target = sha('the model'), file = folder('offer') + '.json';
+    writeFileSync(model, 'weights');
+    const cards = slow_ms => writeFileSync(join(root, 'cards.json'),
+      JSON.stringify({session: 2, slow_ms, cards: [{backend: 'hip', product: 'Test card', pci: 'x', free: 2 ** 35}]}));
+    cards();
+    writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
+      device: {backend: 'hip', index: 0, product: 'Test card', pci: 'x', budget_mib: 24_000}, capacity: 65536, available_mib: 4096, skip_selftest: true}));
+    const w = work(state, {args: ['--offer', file]}), count = text => w.log.filter(l => l.startsWith(text)).length;
+    const assignment = JSON.stringify({version: 1, family: 'nano', target_sha256: target, first: 32, end: 38, capacity: 32768, network: 'lan', readouts: false, path: 'auto'});
+    const words = (...v) => Buffer.from(Uint32Array.from(v).buffer), batch = Buffer.concat([words(0x3147534d, 1, 32, 4), Buffer.alloc(4 * 3 * 4 * 3072, 1)]);
+    const open = async () => {
+      await ready(s, id);
+      const l = await link(s, id, {sha: sha(assignment)}, {assignment, timeout_ms: 300_000});
+      let got = Buffer.alloc(0);
+      l.p.stdout.on('data', b => { got = Buffer.concat([got, b]); });
+      await until(() => got.length >= 104, 'the greeting', 90_000);
+      // Nothing else may be on its way before the connection dies.
+      return {...l, answer: async ms => { l.p.stdin.write(batch); await until(() => got.length >= 104 + batch.length, 'an answer', ms); return sha(got.subarray(104)); }};
+    };
+    let l = await open();
+    const expected = await l.answer();
+    for (const when of ['idle', 'while it calculates']) {
+      if (when !== 'idle') {
+        l = await open();
+        cards(35_000);
+        l.p.stdin.write(batch);
+        await delay(1000);
+      }
+      const held = count('moenet_held'), began = Date.now();
+      vanish();
+      assert.notEqual((await l.done).code, 0);
+      const seconds = (Date.now() - began) / 1000;
+      console.log(`  noticed after ${seconds.toFixed(1)} s, ${when}`);
+      assert.ok(seconds > 19 && seconds < 50, seconds + ' s');
+      await until(() => count('moenet_held') === held + 1, 'the engine stays', 60_000);
+      cards();
+    }
+    const clean = async l => { const d = await l.done; assert.equal(d.code, 0, [d.log, ...w.log.slice(-30)].join('\n')); };
+    // The worker comes back at once, and its model is still loaded.
+    l = await open();
+    assert.equal(await l.answer(), expected);
+    assert.equal(count('moenet_kept'), 2);
+    l.p.stdin.end();
+    await clean(l);
+    // One batch takes longer than the limit.
+    l = await open();
+    cards(35_000);
+    assert.equal(await l.answer(70_000), expected);
+    cards();
+    l.p.stdin.end();
+    await clean(l);
+    // So does an interruption of 18 s, with up to 5 s since the last sign of life.
+    l = await open();
+    await delay(6000);
+    const held = count('moenet_held'), now = all.filter(p => !p.dead);
+    for (const p of now) { p.c.pause(); p.d.pause(); }
+    await delay(18_000);
+    for (const p of now) { p.c.resume(); p.d.resume(); }
+    assert.equal(await l.answer(), expected);
+    assert.equal(count('moenet_held'), held);
+    l.p.stdin.end();
+    await clean(l);
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+    for (const p of all) { p.c.destroy(); p.d.destroy(); }
     await new Promise(r => proxy.close(r));
   },
 

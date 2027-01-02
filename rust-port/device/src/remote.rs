@@ -1,7 +1,7 @@
-//! Interleave admitted, remote Nano intervals with the remaining local
+//! Interleave admitted remote intervals with the remaining local
 //! layers. The local target owns the vocabulary, sampler and draft KV.
 use super::super::draft::speculate::Tap;
-use super::super::remote_wire::{self as wire, Contract, STRIDE};
+use super::super::remote_wire::{self as wire, Contract};
 use super::*;
 use crate::driver::{r9700::Attention, times};
 use serde_json::Value;
@@ -31,10 +31,24 @@ pub(crate) struct Peer {
 }
 
 impl Peer {
-    /// Whether rows lose bits on this link.
-    pub(super) fn packed(&self) -> bool {
-        self.link_format.packed(self.network)
+    /// Cover both residuals and independently packed Nano draft features.
+    pub(super) fn needs_exact(&self, family: Family) -> bool {
+        wire::needs_exact(
+            family == Family::Flash,
+            self.link_format.packed(self.network),
+            !self.residual_only && self.feature_format.packed(self.network),
+        )
     }
+    fn contract(&self, family: Family, pin: &str, dflash2: bool) -> Result<Contract> {
+        Contract::for_family(family, self.first, self.end, pin)?
+            .with_mode(self.residual_only, dflash2)?
+            .formats(self.network, self.link_format, self.feature_format)
+    }
+}
+
+fn pin(plan: &Plan, family: Family) -> Result<String> {
+    let pins: Vec<_> = plan.shards.iter().map(|s| s.sha256.as_str()).collect();
+    moenet_reference::target_pin(family, &pins)
 }
 
 /// Bytes before the first frame: readiness, contract and offer.
@@ -136,12 +150,17 @@ fn admit(
     }
     let [magic, count, cap, flags, lo, hi] = pipe::fields(b);
     let [_, _, _, _, _, declared, window, _] = pipe::fields(&b[24..56]);
-    if magic != 0x33474452
+    let expected = match c.family {
+        Family::Nano => 0x33474452,
+        Family::Flash => 0x34474452,
+    };
+    if magic != expected
         || count != c.layers()
         || cap as usize != capacity
         || flags != wire::READY
         || (lo | hi) == 0
         || !(1..=128).contains(&window)
+        || (c.family == Family::Flash && window < 2)
         || !(1..=128).contains(&depth)
         || (declared != 0 && Some(declared as usize) != prompt)
         || c.hello(declared, window) != b[24..88]
@@ -149,6 +168,9 @@ fn admit(
         return Err("remote readiness, checkpoint, prompt or interval mismatch".into());
     }
     let offer = Offer::parse(pipe::fields(&b[88..]))?;
+    if c.needs_exact() && offer.precise {
+        return Err("Flash and INT8 links require exact attention".into());
+    }
     Ok((window.min(depth) as usize, offer))
 }
 
@@ -169,19 +191,20 @@ pub(super) fn place(plan: &mut Plan, family: Family, peers: &[Peer]) -> Result<(
     if peers.is_empty() {
         return Ok(());
     }
-    if family != Family::Nano
+    if super::family(plan)? != family
         || !plan.tile.is_multiple_of(16)
         || !(16..=MAX_TILE as usize).contains(&plan.tile)
         || !plan.capacity.is_power_of_two()
-        || peers.len() > Family::Nano.routed().len()
+        || peers.len() > family.routed().len()
     {
         return Err(
-            "remote generation requires Nano, a tile of 16 to 1024 rows and a power-of-two capacity".into(),
+            "remote generation requires a matching family, a tile of 16 to 1024 rows and a power-of-two capacity".into(),
         );
     }
     let mut last = 0;
+    let pin = pin(plan, family)?;
     for peer in peers {
-        Contract::new(peer.first, peer.end, &plan.shards[0].sha256)?;
+        peer.contract(family, &pin, false)?;
         if peer.first < last {
             return Err("overlapping or out of order remote stages".into());
         }
@@ -218,9 +241,19 @@ struct Link {
 }
 impl Link {
     fn open(&self, capacity: usize, prompt: Option<usize>, depth: u32) -> Result<Session> {
+        self.greet(self.endpoint.open(self.contract)?, capacity, prompt, depth)
+    }
+    /// Wait until the worker has loaded its part.
+    fn greet(
+        &self,
+        io: pipe::Pipe,
+        capacity: usize,
+        prompt: Option<usize>,
+        depth: u32,
+    ) -> Result<Session> {
         let c = self.contract;
-        let io = self.endpoint.open(c)?;
-        let (depth, offer) = admit(&io.read()?, c, capacity, prompt, depth)?;
+        let ready = io.read_within(self.endpoint.startup()?)?;
+        let (depth, offer) = admit(&ready, c, capacity, prompt, depth)?;
         if offer.precise != self.precise {
             let [there, here] = [offer.precise, self.precise].map(Attention::label);
             return Err(format!(
@@ -245,16 +278,25 @@ impl Links {
         depth: u32,
         prompt: Option<usize>,
     ) -> Result<Self> {
+        // Local-only inference also supports other layouts. Only remote
+        // sessions require an externally comparable shard-set identity.
+        if peers.is_empty() {
+            return Ok(Self {
+                links: vec![],
+                capacity: plan.capacity,
+                depth,
+            });
+        }
         let dflash2 = stages.iter().any(|s| s.ctx.taps.is_some());
-        let mut links = vec![];
-        let precise = match peers.is_empty() {
-            true => false,
-            false => one_kind(stages.iter().map(Segment::precise))?,
-        };
+        let mut links = Vec::with_capacity(peers.len());
+        let precise = one_kind(stages.iter().map(Segment::precise))?;
+        let family = super::family(plan)?;
+        let target = pin(plan, family)?;
         for p in peers {
-            let contract = Contract::new(p.first, p.end, &plan.shards[0].sha256)?
-                .with_mode(p.residual_only, dflash2)?
-                .formats(p.network, p.link_format, p.feature_format)?;
+            let contract = p.contract(family, &target, dflash2)?;
+            if precise && contract.needs_exact() {
+                return Err("Flash and INT8 links require exact attention".into());
+            }
             p.endpoint.validate()?;
             links.push(Link {
                 stage: plan
@@ -290,41 +332,62 @@ impl Links {
         cancelled: impl FnMut() -> bool,
     ) -> Result<Option<bool>> {
         let mut lists: Vec<_> = stages.iter_mut().map(|s| &mut s.remote).collect();
-        let open = |l: &Link| l.open(self.capacity, None, self.depth);
-        self.reopen(&mut lists, waiting, open, cancelled, RETURN)
+        let dial = |l: &Link| l.endpoint.open(l.contract);
+        let greet = |l: &Link, io| l.greet(io, self.capacity, None, self.depth);
+        self.reopen(&mut lists, waiting, dial, greet, cancelled, RETURN)
     }
-    fn reopen(
+    fn reopen<T>(
         &self,
         lists: &mut [&mut Vec<Session>],
         waiting: &[u32],
-        open: impl Fn(&Link) -> Result<Session>,
+        dial: impl Fn(&Link) -> Result<T>,
+        greet: impl Fn(&Link, T) -> Result<Session>,
         mut cancelled: impl FnMut() -> bool,
         patience: Duration,
     ) -> Result<Option<bool>> {
         for list in lists.iter_mut() {
             list.retain_mut(|r| r.io.idle());
         }
-        for l in &self.links {
-            let list = &mut *lists[l.stage];
-            let first = l.contract.first;
-            let at = list.partition_point(|r| r.contract.first < first);
-            if list.get(at).is_some_and(|r| r.contract.first == first) {
-                continue;
-            }
-            // A worker needs a moment to connect again after a session.
-            let until = Instant::now() + patience;
-            let session = loop {
-                match open(l) {
-                    Ok(session) => break session,
-                    Err(e) if Instant::now() >= until || lifetime::cancelled() => {
-                        return Err(lost(l.contract, &e));
+        let place = |list: &[Session], l: &Link| {
+            list.binary_search_by_key(&l.contract.first, |r| r.contract.first)
+        };
+        // A worker needs a moment to connect again after a session.
+        let until = Instant::now() + patience;
+        loop {
+            let away = |l: &&Link| place(&*lists[l.stage], l).is_err();
+            // All at once: one that still loads must not use up the time for
+            // which another one keeps its model without a link.
+            let dialed: Vec<_> = self
+                .links
+                .iter()
+                .filter(away)
+                .map(|l| (l, dial(l)))
+                .collect();
+            let mut missing = vec![];
+            for (l, io) in dialed {
+                match io.and_then(|io| greet(l, io)) {
+                    Ok(session) => {
+                        let list = &mut *lists[l.stage];
+                        let (Ok(at) | Err(at)) = place(list, l);
+                        list.insert(at, session);
+                        eprintln!("remote_back,{},{}", l.contract.first, l.contract.end);
                     }
-                    Err(_) if cancelled() => return Ok(None),
-                    Err(_) => std::thread::sleep(Duration::from_secs(1)),
+                    Err(e) => missing.push((l, e)),
                 }
-            };
-            list.insert(at, session);
-            eprintln!("remote_back,{first},{}", l.contract.end);
+            }
+            if missing.is_empty() {
+                break;
+            }
+            if Instant::now() >= until || lifetime::cancelled() {
+                let all: Vec<_> = missing.iter().map(|(l, e)| lost(l.contract, e)).collect();
+                // The others wait without a link too, and only for a time.
+                lists.iter_mut().for_each(|list| interrupt(list));
+                return Err(all.into_iter().next().unwrap_or_default());
+            }
+            if cancelled() {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_secs(1));
         }
         // A link that came back before another one failed is still new.
         let all = lists.iter_mut().flat_map(|list| list.iter_mut());
@@ -339,7 +402,7 @@ impl Links {
         });
         if let Err(e) = told {
             // Nobody knows now what each worker holds.
-            lists.iter_mut().for_each(|list| list.clear());
+            lists.iter_mut().for_each(|list| interrupt(list));
             return Err(e);
         }
         Ok(Some(true))
@@ -351,6 +414,24 @@ impl Links {
         all.map(|r| r.offer.tile as usize)
             .min()
             .unwrap_or(usize::MAX)
+    }
+    /// Snapshot the live negotiation for each turn. After reconnection a
+    /// different worker may set a smaller ceiling. No peer addresses or pins.
+    pub(super) fn negotiated(stages: &[Segment], local_rows: usize) -> Vec<Value> {
+        let tile = local_rows.min(Self::tile(stages));
+        stages
+            .iter()
+            .flat_map(|s| &s.remote)
+            .map(|r| {
+                let c = r.contract;
+                json!({"first":c.first,"end":c.end,"frame_rows":16,
+                       "worker_tile_rows":r.offer.tile,"effective_tile_rows":tile,
+                       "window_frames":r.depth,"tile_window_frames":wire::tile_credits(r.depth as u32, tile as u32),
+                       "attention":Attention::label(r.offer.precise),
+                       "link_format":c.link_format.label(),"residual_only":c.residual_only,
+                       "feature_format":c.feature_format.label()})
+            })
+            .collect()
     }
     /// Most chunks of waiting chats on every worker.
     pub(super) fn chunks(stages: &[Segment]) -> usize {
@@ -372,12 +453,18 @@ impl Links {
         let mut all = stages.iter().flat_map(|s| &s.remote);
         all.all(|r| r.offer.slots > 2)
     }
-    /// After an error a reply may still be on its way, so no link is used again.
+    /// After an error a reply may still be on its way, so no link is used
+    /// again. The coordinator goes on, so the workers should stay loaded.
     pub(super) fn drop_all(stages: &mut [Segment]) {
         for s in stages {
-            s.remote.clear();
+            interrupt(&mut s.remote);
         }
     }
+}
+/// End links like lost ones. Ended in order, a worker would free its card.
+fn interrupt(list: &mut Vec<Session>) {
+    list.iter_mut().for_each(|r| r.io.interrupt());
+    list.clear();
 }
 /// The kind of attention of all local layers.
 pub(crate) fn one_kind(mut all: impl Iterator<Item = Result<bool>>) -> Result<bool> {
@@ -548,8 +635,9 @@ impl Session {
     }
     /// Send the next frame. The pipe takes its own copy and never waits.
     pub(crate) fn push(&mut self, data: &[f32]) -> Result<()> {
-        let n = data.len() / STRIDE;
-        if !data.len().is_multiple_of(STRIDE)
+        let stride = self.contract.stride();
+        let n = data.len() / stride;
+        if !data.len().is_multiple_of(stride)
             || !(1..=16).contains(&n)
             || self.left != 0 && n != self.left.min(16)
             || !all_finite(data)
@@ -584,7 +672,7 @@ impl Session {
         wait: bool,
     ) -> Result<bool> {
         let ask = self.open.front().ok_or("no remote reply is due")?;
-        if out.len() != ask.rows as usize * STRIDE {
+        if out.len() != ask.rows as usize * self.contract.stride() {
             return Err("bad room for a remote reply".into());
         }
         let c = if ask.plain {
@@ -632,12 +720,13 @@ impl Session {
         mut taps: Option<&mut Vec<Tap>>,
         whole: bool,
     ) -> Result<()> {
-        let rows = data.len() / STRIDE;
+        let stride = self.contract.stride();
+        let rows = data.len() / stride;
         // One computation there, like a tile on a local card. Otherwise each
         // frame is one.
         let plain = whole && taps.is_none() && self.contract.mask != 0;
         let whole = plain || whole && rows > 16;
-        if !data.len().is_multiple_of(STRIDE)
+        if !data.len().is_multiple_of(stride)
             || (taps.is_some() && self.contract.residual_only)
             || !(1..=if whole { MAX_TILE } else { 256 } as usize).contains(&rows)
             || !self.open.is_empty()
@@ -653,7 +742,7 @@ impl Session {
         // writer takes an owned frame before its input can be overwritten.
         let count = rows.div_ceil(16) as u32;
         let mut sent = 0;
-        let span = |i: u32| i as usize * 16 * STRIDE..rows.min((i as usize + 1) * 16) * STRIDE;
+        let span = |i: u32| i as usize * 16 * stride..rows.min((i as usize + 1) * 16) * stride;
         for retired in 0..count {
             let limit = if whole {
                 count
@@ -677,11 +766,16 @@ pub(crate) fn run(
     rows: usize,
     batch: Option<&CoordinatorBatch>,
 ) -> Result<()> {
-    if s.family != Family::Nano || s.borders.active() || rows == 0 || rows > s.max_rows {
+    if s.borders.active()
+        || rows == 0
+        || rows > s.max_rows
+        || s.remote.iter().any(|p| p.contract.family != s.family)
+    {
         return Err("unsupported remote execution shape".into());
     }
     let base = s.ctx.s.residual;
     let d = s.family.config();
+    let stride = d.width * d.streams;
     let mut cursor = 0;
     // Rows that a machine returned and the card doesn't have yet.
     let mut away: Option<Vec<f32>> = None;
@@ -706,7 +800,7 @@ pub(crate) fn run(
                 s.ctx.gpu.write(buffer, offset, raw(&x))?;
             }
             let mut run = |range: std::ops::Range<usize>, at: u32, n: u32| {
-                s.ctx.s.residual = base + (at - pos as u32) * STRIDE as u32;
+                s.ctx.s.residual = base + (at - pos as u32) * stride as u32;
                 let layers = &s.layers[start + range.start..start + range.end];
                 for (i, layer) in layers.iter().enumerate() {
                     lifetime::boundary()?;
@@ -725,7 +819,7 @@ pub(crate) fn run(
         if i < s.remote.len() {
             let mut x = match away.take() {
                 Some(x) => x,
-                None => s.download(rows * STRIDE)?,
+                None => s.download(rows * stride)?,
             };
             s.remote[i].exchange(pos, &mut x, s.ctx.taps.as_mut(), batch.is_none())?;
             away = Some(x);
@@ -753,9 +847,9 @@ pub(super) fn close(stages: &mut [Segment]) -> Result<Vec<Value>> {
             output.push(
                 json!({"first":c.first,"end":c.end,"tap_mask":c.mask,"frames":r.frames,
                 "rows":r.rows,"rewound":r.rewinds,"discarded":r.end.saturating_sub(retained),"retained":retained,
-                "feature_bytes":r.featured*u64::from(c.mask.count_ones())*c.feature_format.bytes() as u64,
+                "feature_bytes":r.featured*u64::from(c.mask.count_ones())*c.feature_format.bytes(c.width()) as u64,
                 "feature_format":c.feature_format.label(),"link_format":c.link_format.label(),
-                "residual_bytes_each_way":r.rows*3*c.link_format.bytes() as u64,
+                "residual_bytes_each_way":r.rows*3*c.link_format.bytes(c.width()) as u64,
                 "residual_only":c.residual_only,"depth":r.depth,"tile":r.offer.tile,"states":r.offer.slots}),
             );
         }
@@ -808,29 +902,30 @@ mod tests {
             depth: 2,
         };
         let mut list = vec![];
-        let away = |l: &Link| match l.contract.first {
+        let dial = |_: &Link| Ok(());
+        let away = |l: &Link, ()| match l.contract.first {
             4 => Ok(idle(4)),
             _ => Err("not connected".into()),
         };
         // The second one fails, then a client leaves while it is away.
         let now = Duration::ZERO;
-        let got = links.reopen(&mut [&mut list], &[], away, || false, now);
-        assert!(got.unwrap_err().starts_with(LOST) && list.len() == 1);
+        let got = links.reopen(&mut [&mut list], &[], dial, away, || false, now);
+        assert!(got.unwrap_err().starts_with(LOST) && list.is_empty());
         let long = Duration::from_secs(9);
-        let got = links.reopen(&mut [&mut list], &[], away, || true, long);
+        let got = links.reopen(&mut [&mut list], &[], dial, away, || true, long);
         assert!(got == Ok(None) && list.len() == 1);
         assert!(list[0].ended_at(700), "unused, so its end doesn't matter");
         // Both are here: the next answer must not reuse anything, later ones may.
-        let back = |l: &Link| Ok(idle(l.contract.first));
+        let back = |l: &Link, ()| Ok(idle(l.contract.first));
         for new in [true, false] {
-            let got = links.reopen(&mut [&mut list], &[5], back, || false, now);
+            let got = links.reopen(&mut [&mut list], &[5], dial, back, || false, now);
             assert!(got == Ok(Some(new)) && list.len() == 2);
         }
         // Only a worker that stayed has chats to forget, and only once.
         assert_eq!((list[0].sequence, list[1].sequence), (0, 0));
         list.remove(1);
         for new in [true, false] {
-            let got = links.reopen(&mut [&mut list], &[2, 9], back, || false, now);
+            let got = links.reopen(&mut [&mut list], &[2, 9], dial, back, || false, now);
             assert!(got == Ok(Some(new)));
             assert_eq!((list[0].sequence, list[1].sequence), (2, 0));
         }
@@ -849,6 +944,109 @@ mod tests {
         assert!(kind(&[]).is_err() && kind(&[false, true]).is_err());
         assert!(one_kind([Ok(true), Err("x".into())].into_iter()).is_err());
     }
+    #[test]
+    fn flash_admission_binds_the_complete_checkpoint_and_family() -> Result<()> {
+        let pins = ["a1".repeat(32), "b2".repeat(32), "c3".repeat(32)];
+        let a = json!({"file":"test","sha256":pins[0]});
+        let card = json!({"backend":"cuda","index":0,"product":"test","budget_mib":2048});
+        let mut p: Plan = serde_json::from_value(json!({
+            "family":"flash","tile":256,"shards":[a,
+                {"file":"b","sha256":pins[1]},{"file":"c","sha256":pins[2]}],
+            "tokens":[1,2],"stages":[{"first":0,"end":52,"device":card}]
+        }))
+        .unwrap();
+        let peer = |first: usize, end: usize| -> Peer {
+            serde_json::from_value(json!({"first":first,"end":end,
+                "residual_only":true,"network":"wan",
+                "endpoint":{"transport":a,"link":a,"timeout_ms":1000}}))
+            .unwrap()
+        };
+        let f = Family::Flash;
+        let hash = pin(&p, f)?;
+        assert!(peer(3, 50).contract(f, &hash, true).is_err());
+        let c = peer(3, 50).contract(f, &hash, false)?;
+        assert!(c.packed());
+        assert!(place(&mut p, Family::Nano, &[peer(3, 38)]).is_err());
+        place(&mut p, f, &[peer(3, 50)])?;
+        let limits = Limits {
+            capacity: 4096,
+            max_rows: 256,
+            max_rollback: 7,
+            max_bytes: u64::MAX,
+        };
+        let local = layout_except(
+            0,
+            0..52,
+            f,
+            limits,
+            &Borders::default(),
+            &p.stages[0].offloaded,
+        )?;
+        let worker = layout(3..50, f, limits)?;
+        let ids = |l: &Layout| {
+            l.layers
+                .iter()
+                .map(|layer| layer.block.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&local), [0, 1, 2, 50, 51]);
+        assert_eq!(ids(&worker), (3..50).collect::<Vec<_>>());
+        p.stages[0].offloaded.clear();
+        place(&mut p, f, &[peer(3, 27), peer(27, 48), peer(48, 50)])?;
+        assert_eq!(p.stages[0].offloaded, [3..27, 27..48, 48..50]);
+        let mut bytes = wire::words([0x34474452, 36, 65536, wire::READY, 1, 0]);
+        bytes.extend(c.hello(0, 8));
+        bytes.extend(OFFER.bytes());
+        let check = |b: &[u8]| admit(b, c, 65536, None, 1);
+        assert_eq!(check(&bytes)?, (1, OFFER));
+        let mut insufficient = bytes.clone();
+        insufficient[24..88].copy_from_slice(&c.hello(0, 1));
+        assert!(
+            check(&insufficient).is_err(),
+            "worker queue needs two credits"
+        );
+        for j in [0, 4, 24, 28, 32, 36, 40, 52, 56, 87, 103] {
+            bytes[j] ^= 1;
+            assert!(check(&bytes).is_err(), "bad Flash startup field at {j}");
+            bytes[j] ^= 1;
+        }
+        bytes[103] |= 0x80;
+        assert!(check(&bytes).is_err(), "precise Flash worker");
+        bytes[103] &= 0x7f;
+        p.shards.swap(1, 2);
+        let other = peer(3, 50).contract(f, &pin(&p, f)?, false)?;
+        assert!(admit(&bytes, other, 65536, None, 1).is_err());
+        p.shards.pop();
+        assert!(pin(&p, f).is_err());
+        Ok(())
+    }
+    #[test]
+    fn nano_rejects_precise_if_any_wire_stream_is_int8() -> Result<()> {
+        use wire::{FeatureFormat::*, Network::*};
+        let base = Contract::new(3, 38, &"ab".repeat(32))?;
+        for (network, link, taps, exact) in [
+            (Lan, Unset, Unset, false),
+            (Wan, Unset, Unset, true),
+            (Wan, Float32, Float32, false),
+            (Wan, Float32, Unset, true),
+            (Lan, Int8, Float32, true),
+            (Lan, Float32, Int8, true),
+        ] {
+            let c = base.formats(network, link, taps)?;
+            assert_eq!(c.needs_exact(), exact);
+            for precise in [false, true] {
+                let mut bytes = wire::words([0x33474452, c.layers(), 4096, wire::READY, 1, 0]);
+                bytes.extend(c.hello(64, 4));
+                bytes.extend(Offer { precise, ..OFFER }.bytes());
+                assert_eq!(
+                    admit(&bytes, c, 4096, Some(64), 4).is_ok(),
+                    !precise || !exact
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn feature_suppression_is_pinned_even_for_intervals_without_taps() {
         for (first, end) in [(3, 38), (7, 12)] {

@@ -6,7 +6,7 @@ use super::generate::answer::{
     self, chats, limited::Limited, Answer, Checked, Loaded, Setup, Sink, Stop, Turn,
 };
 use super::{draft, lifetime};
-use crate::{open_checking, Plan};
+use crate::Plan;
 use ask::{Ask, Limits};
 use http::{Connection, Gate, Listener, Refusal};
 use moenet_reference::{tokenizer::Tokenizer, Result};
@@ -113,7 +113,6 @@ enum Event {
     Done { finish: &'static str, usage: Usage },
     Failed(&'static str),
 }
-#[derive(Clone, Copy)]
 struct Usage {
     prompt: usize,
     reused: usize,
@@ -123,22 +122,26 @@ struct Usage {
     prefill: Duration,
     decode: Duration,
     rows: [u32; 3],
+    remote: Vec<Value>,
     /// Only for an answer that reached a limit: which one.
     limited_by: Option<&'static str>,
 }
 impl Usage {
-    fn json(self) -> Value {
+    fn json(&self) -> Value {
         json!({"prompt_tokens":self.prompt,"completion_tokens":self.output,
             "total_tokens":self.prompt+self.output,
             "prompt_tokens_details":{"cached_tokens":self.reused},
             "completion_tokens_details":{"reasoning_tokens":self.reasoning,
                 "visible_tokens":self.visible,"control_tokens":self.output-self.reasoning-self.visible}})
     }
-    fn measure(self, out: &mut Value) {
+    fn measure(&self, out: &mut Value) {
         let [batch, width, depth] = self.rows;
         let ms = |t: Duration| t.as_micros() as f64 / 1000.;
         out["timings"] = json!({"prompt_ms":ms(self.prefill),"predicted_ms":ms(self.decode)});
         out["moenet"] = json!({"batch_rows":batch,"coordinator_rows":width,"pipeline":depth});
+        if !self.remote.is_empty() {
+            out["moenet"]["remote_prompt"] = json!(&self.remote);
+        }
         if let Some(limit) = self.limited_by {
             out["moenet"]["limited_by"] = json!(limit);
         }
@@ -264,6 +267,7 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         prefill: a.prefilled,
         decode: a.decoded - a.prefilled,
         rows: loaded.rows(),
+        remote: loaded.remote_rows(),
         limited_by: matches!(a.stop, Stop::Cap).then_some(ask.limit),
     };
     let (finish, event) = match &a.stop {
@@ -348,7 +352,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
     // the address is in use.
     let listener = Listener::open(&config.listen)?;
     let _name = listener.cleanup();
-    let (files, checks) = open_checking(&plan.shards)?;
+    let (files, checks) = crate::stage::open_target(&plan.shards, &plan.family, &plan.stages)?;
     let tok = Arc::new(Tokenizer::read(checks.first()?)?);
     let (jobs, work_list) = mpsc::sync_channel(config.queue);
     let shared = Arc::new(Shared {
@@ -833,6 +837,29 @@ mod tests {
     use super::*;
     use std::net::TcpStream;
 
+    #[test]
+    fn negotiated_prompt_is_distinct_from_the_local_plan() {
+        let link = json!({"frame_rows":16,"effective_tile_rows":64,
+            "window_frames":2,"tile_window_frames":4,"link_format":"int8"});
+        let usage = Usage {
+            prompt: 65,
+            reused: 0,
+            output: 1,
+            reasoning: 0,
+            visible: 1,
+            prefill: Duration::ZERO,
+            decode: Duration::ZERO,
+            rows: [256, 256, 8],
+            remote: vec![link.clone()],
+            limited_by: None,
+        };
+        let mut out = json!({});
+        usage.measure(&mut out);
+        assert_eq!(out["moenet"]["remote_prompt"][0], link);
+        assert_eq!(out["moenet"]["batch_rows"], 256);
+        assert_eq!(out["moenet"]["pipeline"], 8);
+    }
+
     // Exercise the real non-streaming writer with synthetic events. Neither
     // elapsed time nor the number of events says how fast a card would run.
     #[test]
@@ -882,6 +909,7 @@ mod tests {
             prefill: Duration::from_micros(12_345),
             decode: Duration::from_secs(36_000),
             rows: [16, 64, 8],
+            remote: vec![],
             limited_by: Some("max_output"),
         };
         send.send(Event::Done {

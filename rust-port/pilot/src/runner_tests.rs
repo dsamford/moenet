@@ -1,4 +1,16 @@
 use super::*;
+
+#[test]
+fn native_flash_can_use_the_same_remote_stage_limits_as_nano() {
+    let mut c = json!({"runId":"run","hardware":"test","conditions":"test","policyId":"a",
+        "system":"a","model":"flash","family":"flash","sourceRevision":"0".repeat(40),
+        "patchDigest":"clean","routeUsdPerHour":1,"timeoutMs":null});
+    for n in [0, 1, 8, 9] {
+        c["remoteCount"] = json!(n);
+        assert_eq!(config_ok(&c).is_ok(), n <= 8);
+    }
+}
+
 #[test]
 fn controls_cannot_reuse_an_answer_or_mix_sessions() {
     let book = |s: &str, id: &str| json!({"rows":[{"status":"complete","execution":{"diagnostics":{"telemetry":{"session":s,"calls":[{"id":id}]}}}}]});

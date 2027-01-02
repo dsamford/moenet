@@ -6,6 +6,7 @@
 //! two awaits, so nothing can come between check and use.
 use crate::{
     class::{Ends, Links},
+    client,
     crypto::{self, Channel, Role, Says, Secret},
     door::{self, network, source, Arrival, Go, Noise, Sock},
     former,
@@ -22,6 +23,7 @@ use crate::{
     wire::{self, *},
     Result,
 };
+use moenet_transport::silence::{self, Heard};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -1077,6 +1079,8 @@ fn left(cert: &[u8]) -> Result<Duration> {
 /// carries them. Both sides send signs of life, so silence means a fault.
 async fn bridge(job: Job, r: ReadHalf<TlsStream>, w: Limited<WriteHalf<TlsStream>>) -> Result<()> {
     let idle = Duration::from_millis(job.timeout_ms) + STEP;
+    // A dead connection would also keep this worker from coming back.
+    let r = Heard::new(r, Some(silence::limit(client::heartbeat(idle))));
     let (local_r, local_w) = io::split(job.local);
     tokio::try_join!(carry(local_r, w, idle), carry(r, local_w, idle))?;
     Ok(())

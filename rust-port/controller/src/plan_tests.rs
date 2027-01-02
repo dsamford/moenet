@@ -1,5 +1,9 @@
 use super::*;
 
+fn choose(local: &[Card], remotes: &[Remote], rows: u32, frames: u32) -> Result<Plan> {
+    super::choose(Family::Nano, local, remotes, rows, frames, 4, 0)
+}
+
 const FAST: Speed = Speed { prompt: 0.8, answer: 0.6 };
 const SLOW: Speed = Speed { prompt: 3.2, answer: 2.4 };
 
@@ -28,7 +32,7 @@ fn every_layer_has_one_card() {
         assert_eq!(ends.last(), Some(&38));
         assert!(p.ranges.windows(2).all(|w| w[0].end == w[1].first));
         for r in &p.ranges {
-            let at = |b| (0..=28).find(|&l| block(l) == Some(b)).unwrap();
+            let at = |b| (0..=28).find(|&l| block(Family::Nano, l) == Some(b)).unwrap();
             assert!(at(r.end) <= remotes[r.worker].cards[0].ends[at(r.first)]);
         }
         assert!(p.round_ms > 42.);
@@ -70,7 +74,7 @@ fn two_real_cards_hold_nano() {
     for (local, card, most_here) in [(whole(), worker(), 15), (drafted(), worker(), 12), (small(), real(0, 17, 11), 11), (real(16, 0, 0), smaller(), 16)] {
         let least_here = (0..=28).find(|&l| l == 28 || card.ends[l] == 28).unwrap();
         let got = split(local, card).unwrap();
-        let at = (0..=28).find(|&l| block(l) == Some(got[0].1)).unwrap();
+        let at = (0..=28).find(|&l| block(Family::Nano, l) == Some(got[0].1)).unwrap();
         assert!(got.len() == 1 && got[0].2 == 38 && (least_here..=most_here).contains(&at), "{got:?}");
     }
     // One layer too many, in each direction.
@@ -141,6 +145,89 @@ fn with_several_tiles_on_the_way_the_slowest_part_counts() {
 }
 
 #[test]
+fn flash_covers_the_full_middle_and_costs_its_actual_residual_width() {
+    let card = |n: usize| Card { ends: (0..36).map(|l| (l + n).min(36)).collect(), speed: FAST };
+    let w = |n| Remote { cards: vec![card(n)], required: true, ..remote(10, FAST, 42.) };
+    let run = |workers: &[Remote], decode| super::choose(Family::Flash, &[card(0)], workers, 256, 1, decode, 0);
+    assert!(run(&[w(17),w(18)],1).is_err());
+    let mut workers = [w(18),w(18)];
+    let p = run(&workers,1).unwrap();
+    assert_eq!(p.ranges.len(), 2);
+    assert_eq!((p.ranges[0].first, p.ranges[0].end, p.ranges[1].first, p.ranges[1].end), (3,27,27,50));
+    // One INT8 residual row in each direction, request and reply headers
+    // per worker. Both 200 Mbit/s paths transfer 25,000 bytes per ms.
+    let expected = 36. * FAST.answer + 2. * (42. + (2. * 19008. + 16. + 48.) / 25000.);
+    assert!((p.round_ms - expected).abs() < 1e-9);
+    let mtp = run(&workers,4).unwrap();
+    assert!(mtp.round_ms > p.round_ms);
+    for w in &mut workers {
+        w.way.format = class::Format::Float32;
+    }
+    let float = run(&workers,4).unwrap();
+    assert!(float.round_ms > mtp.round_ms && float.batch_ms > mtp.batch_ms);
+}
+
+#[test]
+fn helper_blocks_cannot_be_assigned_to_a_worker() {
+    let local = [Card { ends: (0..36).map(|l| if l == 0 { 8 } else { l }).collect(), speed: SLOW }];
+    let worker = Remote { cards: vec![Card { ends: vec![36; 36], speed: FAST }], ..remote(10,FAST,42.) };
+    let workers = [worker];
+    let run = |n| super::choose(Family::Flash, &local, &workers, 256, 1, 1, n);
+    assert_eq!(run(0).unwrap().ranges[0].first,3);
+    assert_eq!(run(8).unwrap().ranges[0].first,13);
+    assert!(run(9).is_err());
+}
+
+#[test]
+fn only_one_local_card_may_go_without_flash_layers() {
+    let card = |n: usize| Card { ends: (0..36).map(|l| (l + n).min(36)).collect(), speed: FAST };
+    let workers = [Remote { cards: vec![card(18), card(18)], ..remote(10, FAST, 42.) }];
+    let run = |local: &[Card]| super::choose(Family::Flash, local, &workers, 256, 1, 1, 0);
+    let p = run(&[card(0)]).unwrap();
+    assert_eq!(p.ranges, [Range { worker: 0, first: 3, end: 50, cuts: vec![27] }]);
+    assert!(run(&[card(0), card(0)]).is_err() && run(&[card(4), card(0)]).is_err());
+    let p = run(&[card(4), card(4)]).unwrap();
+    assert!(p.cuts.len() == 1 && p.ranges[0].cuts.len() == 1 && p.ranges[0].end == 50);
+}
+
+/// A worker with all files, and one with those from routed layer `from` on.
+fn some_files(whole: usize, from: usize, most: usize) -> [Remote; 2] {
+    let ends = |from: usize, most: usize| (0..36).map(|l| if l < from { l } else { (l + most).min(36) }).collect();
+    let card = |from, most| vec![Card { ends: ends(from, most), speed: FAST }];
+    [Remote { cards: card(0, whole), ..remote(30, FAST, 30.) }, Remote { cards: card(from, most), ..remote(30, FAST, 60.) }]
+}
+
+#[test]
+fn single_layers_only_go_where_their_files_are() {
+    let local = || [Card { ends: (0..36).map(|l| (l + 5).min(36)).collect(), speed: FAST }];
+    for turned in [false, true] {
+        let mut all = some_files(29, 32, 2);
+        if turned {
+            all.reverse();
+        }
+        let p = super::choose(Family::Flash, &local(), &all, 256, 1, 1, 0).unwrap();
+        let [a, b] = &p.ranges[..] else { panic!("{:?}", p.ranges) };
+        assert_eq!((a.worker, b.worker), if turned { (1, 0) } else { (0, 1) });
+        assert!(a.end == b.first && b.first >= 48 && b.end == 50, "{:?}", p.ranges);
+    }
+}
+
+#[test]
+fn a_refusal_names_the_blocks_that_nobody_has() {
+    let local = [Card { ends: (0..36).map(|l| (l + 5).min(36)).collect(), speed: FAST }];
+    let [whole, some] = some_files(29, 32, 2);
+    let why = |all: &[Remote]| super::choose(Family::Flash, &local, all, 256, 1, 1, 0).err().unwrap();
+    let e = why(&[some]);
+    assert!(e.is::<Absent>() && e.to_string().contains("the blocks 9-44. This machine can hold the first 5 of 36"), "{e}");
+    // Each block is there, but not all at once.
+    let e = why(&[whole]);
+    assert!(!e.is::<Absent>() && e.to_string().contains("don't fit"), "{e}");
+    let hole = Remote { cards: vec![Card { ends: (0..36).map(|l| if [7, 20, 21].contains(&l) { l } else { l + 1 }).collect(), speed: FAST }], ..remote(30, FAST, 1.) };
+    let e = why(&[hole]).to_string();
+    assert!(e.contains("the blocks 12, 29-31. "), "{e}");
+}
+
+#[test]
 fn a_slow_link_leaves_the_layers_evenly_divided() {
     // With 32-bit values, the link is slower than any division of the layers.
     // So many plans take the same time, and the cards should work equally.
@@ -148,6 +235,6 @@ fn a_slow_link_leaves_the_layers_evenly_divided() {
     let two = || vec![card(30, FAST), card(30, FAST)];
     let p = choose(&two(), &[Remote { cards: two(), way, ..remote(30, FAST, 42.) }], 512, 128).unwrap();
     let [r] = &p.ranges[..] else { panic!("{:?}", p.ranges) };
-    let layer = |b: &usize| (0..=28).find(|&l| block(l) == Some(*b)).unwrap();
+    let layer = |b: &usize| (0..=28).find(|&l| block(Family::Nano, l) == Some(*b)).unwrap();
     assert_eq!([&p.cuts[0], &r.first, &r.cuts[0], &r.end].map(layer), [7, 14, 21, 28]);
 }
