@@ -1023,6 +1023,8 @@ impl Resident {
                 // Alternate copies across lanes even at an odd bank or view
                 // boundary. Neither the physical slot nor job number changes.
                 let mut lane = 0;
+                // Only the file views of Windows CUDA need the side.
+                #[allow(clippy::unused_enumerate_index)]
                 for (_side, (source, matrix)) in sources.into_iter().zip([up, down]).enumerate() {
                     let mut visit = |file: &DeviceBank, jobs: &[(usize, u32)]| -> Result<()> {
                         let mut transfer = |id, slot| -> Result<()> {
