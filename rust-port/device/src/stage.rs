@@ -969,6 +969,8 @@ struct Engine {
     s: Scratch,
     ggml: bool,
     dispatches: u64,
+    /// The fewest rows for the router's shared weight reads, see dot.rs.
+    shared_from: u32,
     fusion: graph::Fusion,
     matrix: bool,
     /// Launches go here instead of to the device while a block is planned.
@@ -1023,6 +1025,7 @@ impl Engine {
             taps: None,
             ggml: false,
             dispatches: 0,
+            shared_from: 0,
             fusion,
             matrix,
             chain: None,
@@ -1440,6 +1443,8 @@ impl Segment {
                 device.report_uploads();
             }
         }
+        #[cfg(feature = "cuda")]
+        engines[0].choose_router(&plan.layers, limits.max_rows as u32)?;
         let ctx = engines.remove(0);
         let rollback = limits.max_rollback as u32;
         let sender = if borders.outgoing.is_some() {
@@ -2593,6 +2598,7 @@ mod tests {
             taps: None,
             ggml: false,
             dispatches: 0,
+            shared_from: 0,
             fusion: super::graph::Fusion::All,
             chain: None,
             carry: Default::default(),

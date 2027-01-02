@@ -301,6 +301,7 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
         taps: None,
         ggml: false,
         dispatches: 0,
+        shared_from: 0,
     };
     // The fixture interleaves equally sized up and down records. The
     // production subset uploader gathers even and odd records directly

@@ -602,6 +602,13 @@ fn speed(backend: &str, ordinal: usize) -> Result<()> {
         let shared = time(&mut c, ("dot_float", groups, 256), gate, &p)?;
         println!("speed,router {k}x{n},{rows},{general:.3},{shared:.3}");
     }
+    // What the engine would choose on this card, 0 without a choice.
+    #[cfg(feature = "cuda")]
+    {
+        let (buffers, input) = ((c.arena, gate), GUARD * 2 + 32 * n);
+        let from = c.gpu.shared_from(buffers, (input, GUARD), (k, n), 32)?;
+        println!("speed,router {k}x{n},shared from,{from}");
+    }
     Ok(())
 }
 

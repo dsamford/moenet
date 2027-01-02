@@ -459,6 +459,7 @@ impl Engine {
                 && mode == 0
                 && !self.ggml
                 && (bank.first, bank.end) == (0, 1)
+                && rows >= self.shared_from
                 && self.gpu.dots(dot::FLOAT)
             {
                 if let Some((groups, batches)) =
@@ -1480,6 +1481,24 @@ impl Engine {
             &[s.products, s.probs, s.combined, up.k, rows],
         )?;
         Ok(s.combined)
+    }
+    /// Measures the router's product once, before the first batch.
+    #[cfg(feature = "cuda")]
+    pub(super) fn choose_router(&mut self, layers: &[Layer], rows: u32) -> Result<()> {
+        let routers = layers
+            .iter()
+            .filter_map(|l| l.matrices.get("ffn_gate_inp.weight"));
+        let Some((m, bank)) = routers
+            .filter(|m| m.kind == 0)
+            .find_map(|m| Some((m, m.banks.first()?)))
+        else {
+            return Ok(());
+        };
+        let (s, buffers) = (self.s, (self.arena, bank.buffer));
+        self.shared_from = self
+            .gpu
+            .shared_from(buffers, (s.q, s.logits), (m.k, m.n), rows)?;
+        Ok(())
     }
     pub(super) fn route_experts(&mut self, l: &Layer, d: &Config, rows: u32) -> Result<()> {
         let s = self.s;

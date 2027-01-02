@@ -343,6 +343,7 @@ fn native_resident_experts() -> Result<()> {
         taps: None,
         ggml: false,
         dispatches: 0,
+        shared_from: 0,
         fusion: Default::default(),
         chain: None,
         carry: Default::default(),
