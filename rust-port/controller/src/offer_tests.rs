@@ -54,7 +54,7 @@ fn only_sound_helpers_are_taken() {
         (helped(0, &[(1, json!({"0": [1]}))]), "not a routed block"),
         (helped(0, &[(0, json!({&a: [1]}))]), "helps itself"),
         (json!([helped(0, &[(1, json!({&a: [1]}))]), card(1)]), "an owner as helper"),
-        ((0..5).map(|n| helped(n, &[(n + 5, json!({&a: [1]}))])).collect(), "ten cards"),
+        ((0..9).map(|n| helped(n, &[(n + 9, json!({&a: [1]}))])).collect(), "eighteen cards"),
     ] {
         let e = owner(bad).err().expect(why).to_string();
         assert!(e.contains("card") && !e.contains("damaged"), "{why}: {e}");
@@ -84,14 +84,30 @@ fn block_names_are_plain_numbers() {
 /// Other members wrote these.
 #[test]
 fn an_offer_names_few_helpers() {
-    let c = |helpers: usize| json!({"product": "Card", "budget_mib": 1, "layer_ms": null, "helpers": helpers, "reach": [vec![0; Family::Nano.routed().len()]]});
+    let c = |helpers: usize| json!({"product": "Card", "budget_mib": 1, "layer_ms": null, "helpers": helpers, "reach": [(0..Family::Nano.routed().len()).collect::<Vec<_>>()]});
     let check = |cards: Value| {
         let sha = "0".repeat(64);
         serde_json::from_value::<Offer>(json!({"engine_sha256": sha, "session": 1, "model_sha256": sha, "capacity": 4096, "paths": ["auto"], "cards": cards})).unwrap().check()
     };
-    for bad in [json!([c(8)]), json!([c(4), c(3)]), json!([c(usize::MAX), c(usize::MAX)])] {
+    for bad in [json!([c(16)]), json!([c(8), c(7)]), json!([c(usize::MAX), c(usize::MAX)])] {
         assert!(check(bad).is_err());
     }
+    for good in [json!([c(15)]), json!([c(8), c(6)]), json!(vec![c(0); 16])] {
+        assert!(check(good).is_ok());
+    }
+    assert!(check(json!(vec![c(0); 17])).is_err());
+}
+
+/// Every number as long as it gets, and half a message is enough.
+#[test]
+fn the_largest_offer_fits_into_a_message() {
+    let speed = json!({"prompt": 1.0 / 3.0, "answer": 2.0 / 3.0});
+    let card = json!({"product": "x".repeat(128), "budget_mib": 1 << 24, "layer_ms": speed, "reach": vec![vec![36; 36]; 9]});
+    let sha = "0".repeat(64);
+    let offer = json!({"family": "flash", "engine_sha256": sha, "session": 2, "flash_remote": 1, "model_sha256": sha, "capacity": 1_048_576,
+        "paths": ["auto", "direct", "baseline"], "cards": vec![card; CARDS]});
+    assert_eq!(serde_json::from_value::<Offer>(offer.clone()).unwrap().cards.len(), CARDS);
+    assert!(offer.to_string().len() < crate::wire::MEMBER as usize / 2);
 }
 
 fn flash() -> Allowed {

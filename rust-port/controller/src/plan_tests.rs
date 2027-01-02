@@ -238,3 +238,17 @@ fn a_slow_link_leaves_the_layers_evenly_divided() {
     let layer = |b: &usize| (0..=28).find(|&l| block(Family::Nano, l) == Some(*b)).unwrap();
     assert_eq!([&p.cuts[0], &r.first, &r.cuts[0], &r.end].map(layer), [7, 14, 21, 28]);
 }
+
+/// One or several machines with many cards, for Flash. Each card gets layers.
+#[test]
+fn sixteen_cards_in_one_machine() {
+    let c = |most: usize| Card { ends: (0..36).map(|l| (l + most).min(36)).collect(), speed: FAST };
+    let many = |n: usize, most, rtt_ms| Remote { cards: vec![c(most); n], ..remote(30, FAST, rtt_ms) };
+    let began = std::time::Instant::now();
+    let p = super::choose(Family::Flash, &[c(2)], &[many(16, 3, 1.)], 256, 1, 4, 0).unwrap();
+    assert_eq!((p.ranges.len(), p.ranges[0].cuts.len()), (1, 15));
+    let all: Vec<_> = (0..5).map(|i| many(crate::offer::CARDS, 1, 10. + f64::from(i))).collect();
+    // Two of them are needed here, and then there's work for 32 cards and ours.
+    assert!(super::choose(Family::Flash, &[c(4)], &all, 256, 1, 4, 0).is_ok());
+    println!("planned in {:?}", began.elapsed());
+}

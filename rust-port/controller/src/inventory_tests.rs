@@ -7,14 +7,14 @@ fn card(index: usize, free_gib: u64) -> Found {
 
 #[test]
 fn only_usable_cards_and_the_largest_get_into_the_file() {
-    let mut all: Vec<Found> = (0..10).map(|i| card(i, 10 + i as u64)).collect();
-    all[9].pci = None;
-    all.push(card(10, 5));
-    all.push(Found { free_mib: None, ..card(11, 9) });
+    let mut all: Vec<Found> = (0..18).map(|i| card(i, 10 + i as u64)).collect();
+    all[17].pci = None;
+    all.push(card(18, 5));
+    all.push(Found { free_mib: None, ..card(19, 9) });
     let used: Vec<usize> = chosen(&all).iter().map(|f| f.index).collect();
-    assert_eq!(used, (1..9).collect::<Vec<_>>());
+    assert_eq!(used, (1..17).collect::<Vec<_>>());
     assert_eq!(all[0].budget(), Some(8 << 10));
-    assert!(all[9].line().ends_with("tells no address, which an offer needs"));
+    assert!(all[17].line().ends_with("tells no address, which an offer needs"));
     assert!(chosen(&[]).is_empty());
     assert_eq!(Found::new("hip", 0, &json!({"pci": "x"})), None);
 }
