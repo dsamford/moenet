@@ -1,0 +1,36 @@
+# Builds the Rust engine for Macs and compiles its shaders. Started by hand only, on the branch to be checked.
+name: metal-check
+on: workflow_dispatch
+permissions: {}
+jobs:
+  metal:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - name: System and GPU
+        run: |
+          sw_vers; xcodebuild -version; xcrun --show-sdk-version
+          cat > "$RUNNER_TEMP/gpu.swift" <<'S'
+          import Metal
+          for d in MTLCopyAllDevices() {
+            let n = (1...10).filter { d.supportsFamily(MTLGPUFamily(rawValue: 1000 + $0)!) }
+            print(d.name, "Apple families", n, "working set", d.recommendedMaxWorkingSetSize, "threadgroup memory", d.maxThreadgroupMemoryLength)
+          }
+          S
+          swift "$RUNNER_TEMP/gpu.swift"
+      - name: Rust
+        run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
+      - name: Driver tests
+        run: cargo test --locked --features driver-tests --manifest-path rust-port/accelerator/Cargo.toml
+      - name: Engine
+        run: cargo build --locked --release --features metal --manifest-path rust-port/device/Cargo.toml
+      - name: Shaders, general and both matrix forms
+        run: |
+          f=$(find rust-port -name segment.metal | head -1)
+          m() { xcrun -sdk macosx metal -Wall -fno-fast-math -c "$f" -o "$RUNNER_TEMP/$1.air" "${@:2}"; }
+          m general -std=metal3.1
+          m simd -std=metal3.1 -DMOENET_APPLE_MATRIX=9
+          m tensor8 -std=metal4.0 -DMOENET_APPLE_MATRIX=10 -DMOENET_MPP_ROWS=8
+          m tensor16 -std=metal4.0 -DMOENET_APPLE_MATRIX=10 -DMOENET_MPP_ROWS=16

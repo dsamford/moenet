@@ -535,6 +535,7 @@ async fn session(
                         continue;
                     }
                 };
+                let _awake = platform::awake();
                 let loaded = meanwhile(&mut out, kept(held, pin, &digest, assignment.as_deref())).await?;
                 if let (Some(l), Plan::Offer(a)) = (loaded, &w.plan) {
                     if let Err(e) = put(&mut out, &Opened { open: true, reason: None }).await {

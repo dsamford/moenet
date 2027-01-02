@@ -22,6 +22,9 @@ pub(crate) struct Options {
     /// be complete on the same HIP or CUDA card.
     #[serde(default)]
     target_head: bool,
+    /// Optional local CUDA MTP residency, independent of the target plan.
+    #[serde(default)]
+    expert_slots: Option<usize>,
     device: Card,
     depth: u32,
     /// The authenticated MTP file, from the first check until it is loaded.
@@ -103,6 +106,7 @@ impl Options {
             draft_head: self.draft_head.clone(),
             host_embeddings: self.host_embeddings,
             target_head: self.target_head,
+            expert_slots: self.expert_slots,
             dflash2: self.dflash2.clone().map(|checkpoint| dflash::Model {
                 checkpoint,
                 target: vec![],
@@ -548,6 +552,53 @@ fn assemble_taps_across_stages_and_discard_rejected_rows() {
     assert!(combine(parts.clone().into_iter(), 20, 2, &last).is_err());
     parts.truncate(7);
     assert!(combine(parts.into_iter(), 20, 2, &last).is_err());
+}
+
+#[test]
+fn only_the_native_cuda_mtp_plan_gets_expert_slots() -> Result<()> {
+    let mut o: Options = serde_json::from_value(json!({
+        "device":{"backend":"cuda","index":0,"budget_mib":4096,"product":"test"},
+        "depth":3,"checkpoint":"mtp","target_head":true,"host_embeddings":true
+    }))
+    .unwrap();
+    for (family, pair_bytes) in [(Family::Nano, 3_342_336u64), (Family::Flash, 11_698_176)] {
+        o.expert_slots = None;
+        let full = o.plan(family, &[], 4096, 16)?;
+        assert_eq!(full.expert_slots, None);
+        assert_eq!(full.expert_bank_bytes(pair_bytes * 256)?, pair_bytes * 256);
+        for slots in [0, 1, 96, 128, 512, 513] {
+            o.expert_slots = Some(slots);
+            let plan = o.plan(family, &[], 4096, 16);
+            if !(1..=512).contains(&slots) {
+                assert!(plan.is_err());
+                continue;
+            }
+            let p = plan?;
+            assert_eq!(p.strategy, Strategy::Mtp);
+            assert_eq!(p.expert_slots, Some(slots));
+            let mut bytes = 0;
+            for t in draft_weights::shapes(family)?
+                .iter()
+                .filter(|t| t.linear && t.m == 512)
+            {
+                let full = (t.k * t.n) as u64 * t.m as u64 / 32 * 17;
+                bytes += p.expert_bank_bytes(full)?;
+            }
+            assert_eq!(bytes, pair_bytes * slots as u64);
+        }
+    }
+    o.expert_slots = Some(64);
+    o.dflash2 = Some("dflash2".into());
+    o.host_embeddings = false;
+    o.target_head = false;
+    assert!(o.plan(Family::Nano, &[], 4096, 16).is_err());
+    o.strategy = Strategy::Mtp;
+    o.plan(Family::Nano, &[], 4096, 16)?;
+    for other in ["hip", "intel", "metal"] {
+        o.device.backend = other.into();
+        assert!(o.plan(Family::Flash, &[], 4096, 16).is_err());
+    }
+    Ok(())
 }
 
 #[test]

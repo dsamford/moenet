@@ -15,6 +15,7 @@ mod keep;
 mod framed;
 mod limit;
 mod link;
+mod mac;
 mod modules;
 mod offer;
 mod peer_link;

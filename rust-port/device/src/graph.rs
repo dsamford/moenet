@@ -210,6 +210,22 @@ impl Engine {
     pub(super) fn group(&mut self, rows: u32) -> Result<()> {
         self.group_ids(rows, self.s.ids)
     }
+    /// Kernel, groups and threads of a product on an Apple device.
+    fn apple(&self, m: &Matrix, p: &[u32], rows: u32) -> Option<(&'static str, u32, u32)> {
+        use crate::driver::metal;
+        let bits = self.gpu.apple();
+        if bits == 0 || !self.matrix || self.ggml {
+            return None;
+        }
+        let tensor = bits & metal::TENSOR != 0;
+        let form = metal::choose(rows, p[8] != 0, tensor, tensor, None);
+        if p[8] != 0 {
+            return m.apple_packed.then(|| metal::expert(p, form)).flatten();
+        }
+        // Absent rows of a tensor tile are read from the regions that follow
+        // the codes. `partials` is behind all of them.
+        metal::dense(p, bits, m.apple_packed, form, u64::from(self.s.partials))
+    }
     fn many(&self, rows: u32) -> bool {
         rows >= r9700::MANY_ROWS && self.gpu.gfx1201(r9700::MANY)
     }
@@ -414,6 +430,13 @@ impl Engine {
                 s.groups,
                 0,
             ];
+            if let Some((name, groups, threads)) = self.apple(m, &p, rows) {
+                self.launch(name, groups, threads, bank.buffer, &p)?;
+                continue;
+            }
+            if m.apple_packed {
+                return Err("invalid packed Apple projection".into());
+            }
             if m.intel_packed && int8 {
                 if !self.matrix || self.ggml || mode != 0 || (bank.first, bank.end) != (0, 1) {
                     return Err("invalid packed Intel projection".into());
@@ -1704,7 +1727,60 @@ impl Engine {
             ];
             return self.end_block(next, rows, write, helpers.is_empty());
         }
+        #[cfg(feature = "cuda")]
+        let cuda = if routed
+            && self.matrix
+            && helpers.is_empty()
+            && incoming.is_none()
+            && l.split.is_none()
+            && l.parallel.is_none()
+            && !self.ggml
+            && s.beside.is_some()
+            && crate::cuda::step::overlap_requested()?
+        {
+            #[cfg(feature = "qualification")]
+            let tracing = super::halves::traced();
+            #[cfg(not(feature = "qualification"))]
+            let tracing = false;
+            self.gpu
+                .cuda_mut()
+                .and_then(|g| g.branch_cursor())
+                .filter(|_| !tracing)
+        } else {
+            None
+        };
         match self.beside() {
+            #[cfg(feature = "cuda")]
+            _ if cuda.is_some() => {
+                // A paged route read and each mapped-ID write flush the
+                // current tape. This leaves only the last expert wave and
+                // combine on the new tape. In particular, matrix_pack has
+                // finished borrowing the attention partials before the fork.
+                self.routed_part(l, d, rows, &mut [], None)?;
+                let mixer = self
+                    .gpu
+                    .cuda_mut()
+                    .and_then(|g| g.branch_cursor())
+                    .ok_or("missing CUDA expert tape")?;
+                let [hidden, codes, scales] = s.beside.ok_or("missing CUDA mixer scratch")?;
+                self.s = Scratch {
+                    hidden,
+                    codes,
+                    scales,
+                    ..s
+                };
+                let result = self
+                    .mix_and_read(l, d, pos, rows, &mut [])
+                    .and_then(|packed| self.dense_part(l, rows, &mut [], packed));
+                self.s = s;
+                result?;
+                // The next node reads s.y and s.more. It must follow both
+                // tails, including when this block ends a graph or a tile.
+                self.gpu
+                    .cuda_mut()
+                    .ok_or("missing CUDA mixer tape")?
+                    .join_branches(cuda.ok_or("missing CUDA fork")?, mixer)?;
+            }
             Some(own) if routed && alone => {
                 self.both_chains(
                     own,

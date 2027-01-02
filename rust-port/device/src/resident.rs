@@ -9,6 +9,20 @@ const UP: &str = "ffn_up_exps.weight";
 const DOWN: &str = "ffn_down_exps.weight";
 const ABSENT: u32 = u32::MAX;
 
+#[cfg(feature = "cuda")]
+fn staging_enabled() -> Result<bool> {
+    static SETTING: std::sync::OnceLock<Result<bool>> = std::sync::OnceLock::new();
+    SETTING
+        .get_or_init(|| {
+            match crate::driver::selection::explicit("MOENET_CUDA_STAGING")?.as_deref() {
+                None | Some("0") => Ok(false),
+                Some("1") => Ok(true),
+                _ => Err("MOENET_CUDA_STAGING must be auto, 0 or 1".into()),
+            }
+        })
+        .clone()
+}
+
 #[cfg(test)]
 #[path = "resident_tests.rs"]
 mod tests;
@@ -85,7 +99,13 @@ impl Upload {
             && t.n > 0
             && t.n.is_multiple_of(32);
         let intel = intel_q8 || intel_mx;
-        if !packed && !amd && !intel {
+        // `rough_exact` reads the output matrix in the file's layout.
+        let apple = engine.matrix
+            && t.name != "output.weight"
+            && (kind != 39 || matches!(t.name, UP | DOWN))
+            && (kind == 39 || t.m == 1)
+            && crate::driver::metal::packs(engine.gpu.apple(), kind, t.k, t.n, paging);
+        if !packed && !amd && !intel && !apple {
             return Ok(Self {
                 group: 1,
                 available: 32 << 20,
@@ -125,7 +145,9 @@ impl Upload {
         }
         // One group of amd_pack_q8 takes sixteen tiles. Rows of 768 give 24
         // per panel, so a chunk must hold an even number of panels.
-        let group = if amd_q8 && !t.k.is_multiple_of(512) {
+        let group = if apple {
+            group * 4
+        } else if amd_q8 && !t.k.is_multiple_of(512) {
             group * 2
         } else {
             group
@@ -138,7 +160,13 @@ impl Upload {
         p[3] = kind;
         p[4] = tile_rows as u32;
         p[5] = base;
-        p[6] = if intel { 2 } else { u32::from(amd) };
+        p[6] = if apple {
+            3
+        } else if intel {
+            2
+        } else {
+            u32::from(amd)
+        };
         Ok(Self {
             group,
             available,
@@ -153,6 +181,10 @@ impl Upload {
 
     pub(super) fn intel_packed(&self) -> bool {
         self.pack.as_ref().is_some_and(|p| p[6] == 2)
+    }
+
+    pub(super) fn apple_packed(&self) -> bool {
+        self.pack.as_ref().is_some_and(|p| p[6] == 3)
     }
 
     pub(super) fn write(
@@ -179,7 +211,15 @@ impl Upload {
                 p[2] = base;
                 engine.gpu.write(engine.arena, p[5] as usize * 4, chunk)?;
                 let mut threads = 256;
-                let (name, groups) = if self.intel_packed() {
+                let (name, groups) = if self.apple_packed() {
+                    // Four tiles of 16 outputs are one of 64.
+                    if !tiles.is_multiple_of(4) || !base.is_multiple_of(4) {
+                        return Err("misaligned packed Apple upload".into());
+                    }
+                    (p[0], p[2]) = (tiles / 4, base / 4);
+                    threads = crate::driver::metal::THREADS;
+                    (crate::driver::metal::packer(p[3]), p[0])
+                } else if self.intel_packed() {
                     if !tiles.is_multiple_of(2) {
                         return Err("misaligned packed Intel upload".into());
                     }
@@ -232,7 +272,7 @@ struct Source {
 impl Source {
     #[cfg(feature = "cuda")]
     fn fill(&self, engine: &mut Engine, id: usize, slot: u32, scratch: &mut Vec<u8>) -> Result<()> {
-        self.fill_into(&self.matrix, engine, id, slot, scratch)
+        self.fill_into(&self.matrix, engine, id, slot, scratch, None)
     }
 
     fn fill_into(
@@ -242,6 +282,7 @@ impl Source {
         id: usize,
         slot: u32,
         scratch: &mut Vec<u8>,
+        _staged: Option<(usize, u32)>,
     ) -> Result<()> {
         let bank = matrix
             .banks
@@ -260,6 +301,32 @@ impl Source {
             return Err("wrong encoded expert extent".into());
         }
         let bytes = (bank.end - bank.first) as usize * self.size;
+        #[cfg(feature = "cuda")]
+        if let Some((lane, start)) = _staged {
+            lifetime::boundary()?;
+            let mut p = self.upload.pack.ok_or("missing CUDA repack descriptor")?;
+            let (base, tiles) =
+                upload_bounds::pack_tiles(self.upload.tile_bytes, offset, self.size, bytes)
+                    .ok_or("invalid staged expert extent")?;
+            p[0] = tiles;
+            p[2] = base;
+            p[5] = start;
+            let gpu = engine.gpu.cuda_mut().ok_or("missing CUDA pager")?;
+            gpu.stage_upload(engine.arena, start as usize * 4, data, lane)?;
+            engine.gpu.launch(
+                "matrix_pack",
+                tiles.div_ceil(8),
+                256,
+                bank.buffer,
+                engine.arena,
+                &p,
+            )?;
+            return engine
+                .gpu
+                .cuda_mut()
+                .ok_or("missing CUDA pager")?
+                .stage_packed(lane);
+        }
         self.upload
             .write(engine, bank.buffer, bytes, offset, data)?;
         Ok(())
@@ -298,6 +365,8 @@ impl Source {
 }
 
 struct Cache {
+    /// Only this owner's interval and the transient tail are addressable.
+    window: Option<(usize, usize, usize)>,
     tags: Vec<u32>,
     last: Vec<u64>,
     clock: u64,
@@ -308,6 +377,58 @@ struct Cache {
     spent: [u64; 3],
 }
 
+#[derive(Default)]
+struct Jobs {
+    ids: Vec<u32>,
+    indices: Vec<usize>,
+}
+
+// Route every occurrence of the same expert to the same bank, including
+// duplicates in later rows. Keep active hits, then the most reused misses.
+// This only changes placement. The combine still reads original job order.
+fn partition(ids: &[u32], tags: &[u32], retained: &[u32]) -> Result<Option<[Jobs; 2]>> {
+    if ids.len() <= tags.len() && retained.is_empty() {
+        return Ok(None);
+    }
+    let mut counts = [0usize; 512];
+    let mut unique = vec![];
+    for &id in ids {
+        let n = counts.get_mut(id as usize).ok_or("invalid spill route")?;
+        if *n == 0 {
+            unique.push(id as usize);
+        }
+        *n += 1;
+    }
+    if unique.len() <= tags.len() && retained.is_empty() {
+        return Ok(None);
+    }
+    let mut keep = [false; 512];
+    for &id in tags {
+        if id != ABSENT {
+            *keep.get_mut(id as usize).ok_or("invalid spill tag")? = true;
+        }
+    }
+    // Pool hits already have a physical location. Do not fill a second
+    // copy just to use every dedicated slot.
+    for &id in retained {
+        if id != ABSENT {
+            *counts.get_mut(id as usize).ok_or("invalid retained tag")? = 0;
+        }
+    }
+    unique.retain(|&id| counts[id] != 0 || keep[id]);
+    unique.sort_unstable_by_key(|&id| (!keep[id], std::cmp::Reverse(counts[id]), id));
+    for &id in unique.iter().take(tags.len()) {
+        keep[id] = true;
+    }
+    let mut queues: [Jobs; 2] = Default::default();
+    for (j, &id) in ids.iter().enumerate() {
+        let q = upload_bounds::route_queue(id, &keep).ok_or("invalid spill queue")?;
+        queues[q].ids.push(id);
+        queues[q].indices.push(j);
+    }
+    Ok((!queues[1].ids.is_empty()).then_some(queues))
+}
+
 impl Cache {
     fn new(slots: usize) -> Result<Self> {
         if !(1..=512).contains(&slots) {
@@ -315,6 +436,7 @@ impl Cache {
         }
         Ok(Self {
             tags: vec![ABSENT; slots],
+            window: None,
             last: vec![0; slots],
             clock: 0,
             waves: 0,
@@ -322,6 +444,15 @@ impl Cache {
             misses: 0,
             spent: [0; 3],
         })
+    }
+
+    fn activate(&mut self, layers: usize, owner: usize) -> Result<()> {
+        let bounds = upload_bounds::spill_window(self.tags.len(), layers, owner)
+            .ok_or("invalid spill owner")?;
+        self.tags[bounds.2..].fill(ABSENT);
+        self.last[bounds.2..].fill(0);
+        self.window = Some(bounds);
+        Ok(())
     }
 
     /// First consume all active hits, even if a late job references them.
@@ -345,9 +476,12 @@ impl Cache {
         if unique.is_empty() {
             return Err("empty expert route".into());
         }
+        let (first, end, tail) = self.window.unwrap_or((0, self.tags.len(), self.tags.len()));
+        let visible = |s| (first..end).contains(&s) || s >= tail;
+        let capacity = end - first + (self.tags.len() - tail);
         let mut physical = [ABSENT; 512];
         for (slot, &id) in self.tags.iter().enumerate() {
-            if id != ABSENT {
+            if visible(slot) && id != ABSENT {
                 physical[id as usize] = slot as u32;
             }
         }
@@ -357,7 +491,7 @@ impl Cache {
             .checked_add(ids.len() as u64)
             .ok_or("expert cache clock overflow")?;
         let mut mapped = Vec::with_capacity(ids.len() * 4);
-        for wave in unique.chunks(self.tags.len()) {
+        for wave in unique.chunks(capacity) {
             let mut route = [ABSENT; 512];
             for &id in wave {
                 let slot = physical[id];
@@ -371,10 +505,10 @@ impl Cache {
                 let mut available: Vec<_> = (0..self.tags.len())
                     .filter(|&s| {
                         let id = self.tags[s];
-                        id == ABSENT || route[id as usize] == ABSENT
+                        visible(s) && (id == ABSENT || route[id as usize] == ABSENT)
                     })
                     .collect();
-                available.sort_unstable_by_key(|&s| (self.last[s], s));
+                available.sort_unstable_by_key(|&s| (s >= tail, self.last[s], s));
                 let mut free = available.into_iter();
                 for &id in wave {
                     if route[id] == ABSENT {
@@ -408,26 +542,35 @@ impl Cache {
     }
 }
 
-/// Every expert of one layer at a time. Prompt tiles pass through that layer
-/// before the pool takes the next one.
+/// One layer at a time. An explicit pool is also available for jobs
+/// that overflow a layer's persistent slots outside a prompt pass.
 pub(super) struct Pool {
     matrices: [Matrix; 2],
     cache: RefCell<Cache>,
     layer: Option<usize>,
+    spill: bool,
+    owners: usize,
 }
 
 impl Pool {
     /// Whether the pool's slots have the shape of this layer's experts.
     pub(super) fn serves(&self, r: &Resident) -> bool {
         let same = |(a, b): (&Matrix, &Source)| {
-            (a.k, a.n, a.kind, a.amd_packed, a.intel_packed)
-                == (
-                    b.matrix.k,
-                    b.matrix.n,
-                    b.matrix.kind,
-                    b.matrix.amd_packed,
-                    b.matrix.intel_packed,
-                )
+            (
+                a.k,
+                a.n,
+                a.kind,
+                a.amd_packed,
+                a.intel_packed,
+                a.apple_packed,
+            ) == (
+                b.matrix.k,
+                b.matrix.n,
+                b.matrix.kind,
+                b.matrix.amd_packed,
+                b.matrix.intel_packed,
+                b.matrix.apple_packed,
+            )
         };
         r.pair()
             .is_ok_and(|pair| self.matrices.iter().zip(pair).all(same))
@@ -436,6 +579,7 @@ impl Pool {
     /// Give the pool to a layer, or back. What it held belongs to another.
     pub(super) fn assign(&mut self, layer: Option<usize>) {
         let cache = self.cache.get_mut();
+        cache.window = None;
         cache.tags.fill(ABSENT);
         cache.last.fill(0);
         self.layer = layer;
@@ -473,6 +617,7 @@ fn banks(engine: &mut Engine, size: usize, slots: u32) -> Result<Vec<Bank>> {
 }
 
 pub(super) struct Resident {
+    pub(super) pool_owner: Option<usize>,
     sources: BTreeMap<&'static str, Source>,
     cache: RefCell<Cache>,
 }
@@ -485,6 +630,7 @@ impl Resident {
     pub(super) fn new(slots: usize) -> Result<Self> {
         Ok(Self {
             sources: BTreeMap::new(),
+            pool_owner: None,
             cache: RefCell::new(Cache::new(slots)?),
         })
     }
@@ -496,6 +642,10 @@ impl Resident {
         name: &str,
         t: &Shape,
     ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if matches!(engine.gpu, Gpu::Cuda(_)) {
+            staging_enabled()?;
+        }
         let (kind, k, n, m) = file.tensor_shape(name)?;
         let bytes = file.tensor_bytes(name)?;
         if !matches!(t.name, UP | DOWN)
@@ -516,6 +666,7 @@ impl Resident {
             n: n as u32,
             amd_packed: upload.amd_packed(),
             intel_packed: upload.intel_packed(),
+            apple_packed: upload.apple_packed(),
             kind,
             banks: vec![],
         };
@@ -573,19 +724,27 @@ impl Resident {
         Ok([up, down])
     }
 
-    /// Slots for all experts of a layer like this one.
-    pub(super) fn pool(&self, engine: &mut Engine) -> Result<Pool> {
+    pub(super) fn pool(
+        &self,
+        engine: &mut Engine,
+        requested: Option<usize>,
+        owners: usize,
+    ) -> Result<Pool> {
+        let slots = requested.unwrap_or(512);
+        let cache = Cache::new(slots)?;
         let mut matrices = vec![];
         for s in self.pair()? {
             matrices.push(Matrix {
-                banks: banks(engine, s.size, 512)?,
+                banks: banks(engine, s.size, slots as u32)?,
                 ..s.matrix
             });
         }
         Ok(Pool {
             matrices: matrices.try_into().map_err(|_| "incomplete expert pool")?,
-            cache: RefCell::new(Cache::new(512)?),
+            cache: RefCell::new(cache),
             layer: None,
+            spill: requested.is_some(),
+            owners,
         })
     }
 
@@ -596,21 +755,79 @@ impl Resident {
         ids: &[u32],
         jobs: Option<&[usize]>,
     ) -> Result<()> {
-        // A pass keeps the layer's own slots as they are.
-        let pool = engine.pool.take_if(|p| p.layer.is_some());
-        let result = match &pool {
-            Some(p) => self.run_in(engine, rows, ids, jobs, p.matrices.each_ref(), &p.cache),
-            None => {
-                let own = self.pair()?.map(|s| &s.matrix);
-                self.run_in(engine, rows, ids, jobs, own, &self.cache)
-            }
+        // A route read has drained all prior users of the attention scratch.
+        // Masked border work has no such guarantee.
+        #[cfg(feature = "cuda")]
+        let staged = if jobs.is_none()
+            && engine.matrix
+            && matches!(engine.gpu, Gpu::Cuda(_))
+            && staging_enabled()?
+        {
+            let s = engine.s;
+            let [a, b] = self.pair()?;
+            let address = |source: &Source, lane| {
+                source.upload.pack?;
+                upload_bounds::dma_lane(s.partials, s.partial_words, s.products, source.size, lane)
+            };
+            address(a, 0).zip(address(b, 1)).map(|(a, b)| [a, b])
+        } else {
+            None
         };
-        if pool.is_some() {
-            engine.pool = pool;
-        }
+        #[cfg(not(feature = "cuda"))]
+        let staged = None;
+        let own = self.pair()?.map(|s| &s.matrix);
+        let Some(mut p) = engine
+            .pool
+            .take_if(|p| p.layer.is_some() || (p.spill && jobs.is_none()))
+        else {
+            return self.run_in(engine, rows, ids, jobs, own, &self.cache, staged);
+        };
+        let result = (|| {
+            if p.layer.is_some() {
+                return self.run_in(
+                    engine,
+                    rows,
+                    ids,
+                    jobs,
+                    p.matrices.each_ref(),
+                    &p.cache,
+                    staged,
+                );
+            }
+            let cache = p.cache.get_mut();
+            cache.activate(p.owners, self.pool_owner.ok_or("missing pool owner")?)?;
+            let (first, end, _) = cache.window.ok_or("missing pool window")?;
+            let queues = partition(ids, &self.cache.borrow().tags, &cache.tags[first..end])?;
+            if let Some([hot, rest]) = queues {
+                if !hot.ids.is_empty() {
+                    self.run_in(
+                        engine,
+                        rows,
+                        &hot.ids,
+                        Some(&hot.indices),
+                        own,
+                        &self.cache,
+                        staged,
+                    )?;
+                }
+                self.run_in(
+                    engine,
+                    rows,
+                    &rest.ids,
+                    Some(&rest.indices),
+                    p.matrices.each_ref(),
+                    &p.cache,
+                    staged,
+                )
+            } else {
+                self.run_in(engine, rows, ids, jobs, own, &self.cache, staged)
+            }
+        })();
+        engine.pool = Some(p);
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_in(
         &self,
         engine: &mut Engine,
@@ -619,6 +836,7 @@ impl Resident {
         jobs: Option<&[usize]>,
         [up, down]: [&Matrix; 2],
         cache: &RefCell<Cache>,
+        staged: Option<[u32; 2]>,
     ) -> Result<()> {
         let sources = self.pair()?;
         let mapped_ids = if engine.expert_pack_layout(up, down, rows).is_some() {
@@ -633,12 +851,42 @@ impl Resident {
         let offset = mapped_ids as usize * 4;
         let mut scratch = Vec::new();
         let mut masked = Vec::new();
+        let mut ordered = Vec::new();
         let (mut filling, mut launching) = (0, 0);
         cache.borrow_mut().submit(ids, |fills, mapped| {
             let began = Instant::now();
-            for (source, matrix) in sources.into_iter().zip([up, down]) {
-                for &(id, slot) in fills {
-                    source.fill_into(matrix, engine, id, slot, &mut scratch)?;
+            if let Some(addresses) = staged {
+                // Visit each bank in file order. Slot assignment, map and
+                // reduction order are independent of the transfer order.
+                let schedule = if fills.len() > 1 {
+                    ordered.clear();
+                    ordered.extend_from_slice(fills);
+                    ordered.sort_unstable_by_key(|&(id, _)| id);
+                    ordered.as_slice()
+                } else {
+                    fills
+                };
+                // Both addresses denote equal-size scratch lanes. Alternate
+                // per copy, including across an odd-length bank boundary.
+                let mut lane = 0;
+                for (source, matrix) in sources.into_iter().zip([up, down]) {
+                    for &(id, slot) in schedule {
+                        source.fill_into(
+                            matrix,
+                            engine,
+                            id,
+                            slot,
+                            &mut scratch,
+                            Some((lane, addresses[lane])),
+                        )?;
+                        lane ^= 1;
+                    }
+                }
+            } else {
+                for (source, matrix) in sources.into_iter().zip([up, down]) {
+                    for &(id, slot) in fills {
+                        source.fill_into(matrix, engine, id, slot, &mut scratch, None)?;
+                    }
                 }
             }
             filling += began.elapsed().as_nanos() as u64;
@@ -654,6 +902,17 @@ impl Resident {
             } else {
                 mapped
             };
+            #[cfg(feature = "cuda")]
+            if staged.is_some() {
+                engine
+                    .gpu
+                    .cuda_mut()
+                    .ok_or("missing CUDA pager")?
+                    .stage_map(engine.arena, offset, route)?;
+            } else {
+                engine.gpu.write(engine.arena, offset, route)?;
+            }
+            #[cfg(not(feature = "cuda"))]
             engine.gpu.write(engine.arena, offset, route)?;
             let result = engine.experts_with_ids(up, down, rows, mapped_ids);
             launching += began.elapsed().as_nanos() as u64;
@@ -663,6 +922,13 @@ impl Resident {
         spent[1] += filling;
         spent[2] += launching;
         Ok(())
+    }
+
+    pub(super) fn audit_draft(&self, block: usize) {
+        let x = self.cache.borrow();
+        let bytes: u64 = self.sources.values().map(|s| s.size as u64).sum();
+        eprintln!("draft_expert_residency,block,{block},slots,{},waves,{},hits,{},misses,{},upload_bytes,{}",
+            x.tags.len(), x.waves, x.hits, x.misses, x.misses.saturating_mul(bytes));
     }
 
     pub(super) fn audit(&self, block: usize) {

@@ -73,5 +73,5 @@ fn a_pass_is_for_one_engine_model_card_and_driver() {
         assert_ne!(first, other);
     }
     #[cfg(unix)]
-    assert!(system().iter().any(|s| !s.is_empty()));
+    assert!(system().unwrap().iter().any(|s| !s.is_empty()));
 }

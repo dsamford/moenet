@@ -167,6 +167,74 @@ fn dense(q: &mut Queue, rows: u32, k: u32, n: u32) -> Result<()> {
     })
 }
 
+// The two paths see the same packed bytes. Use a padded row stride and
+// compare the untouched words too. The bundle includes partial warps and
+// recurrent pieces packed eight columns at a time.
+#[test]
+#[ignore = "requires an available SM120 CUDA GPU"]
+fn cuda_large_products() -> Result<()> {
+    let ordinal = std::env::var("MOENET_TEST_GPU_0")
+        .map_or(Ok(0), |s| s.parse())
+        .map_err(|_| "invalid ordinal")?;
+    let mut gpu = Device::open(
+        ordinal,
+        include_bytes!(concat!(env!("OUT_DIR"), "/segment.ptx")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/matrix.ptx")),
+    )?;
+    assert_eq!(gpu.capability(), (12, 0));
+    let buffers = [gpu.alloc(32 << 20)?, gpu.alloc(4)?];
+    let mut q = Queue { gpu, buffers };
+    for (k, tail) in [(3072u32, 24u32), (5632, 40)] {
+        let rows = 512;
+        let blocks = k / 32;
+        let first = rows * blocks * 9;
+        let n = 3072;
+        let stride = n + tail + 48 + 16;
+        let words = rows * stride;
+        q.write(0, &inputs(first, first))?;
+        let mut p = [0; 32];
+        p[1..8].copy_from_slice(&[stride, 0, rows * blocks * 8, k, rows, 0, 8]);
+        let mut col = 0;
+        for (i, width) in [n, tail, 48].into_iter().enumerate() {
+            let bank = inputs(width * blocks * 17 / 2, 0);
+            let buf = q.gpu.alloc(bank.len())?;
+            q.gpu.write(buf, 0, &bank)?;
+            if i == 0 {
+                q.buffers[1] = buf;
+            }
+            let ptr = q.gpu.buffer(buf)?.ptr;
+            let a = 8 + 4 * i;
+            p[a..a + 4].copy_from_slice(&[width, first + col, ptr as u32, (ptr >> 32) as u32]);
+            p[0] += width.div_ceil(64);
+            col += width;
+        }
+        let mut single = [0; 32];
+        single[1..8].copy_from_slice(&[first, 0, p[3], k, n, stride, 8]);
+        single[11..14].copy_from_slice(&[1, 1, rows]);
+        for (name, params, tiles) in [
+            ("matrix_project_sixteen", single, n / 64),
+            ("matrix_bundle_sixteen", p, p[0]),
+        ] {
+            compare(&format!("large {name} K={k}"), |large| {
+                q.write(first, &vec![0xa5; words as usize * 4])?;
+                q.gpu.large_products = large;
+                q.gpu
+                    .launch(name, [tiles * (rows / 16), 1, 1], 128, &q.buffers, &params)?;
+                q.read(first, words)
+            })?;
+        }
+    }
+    for entry in [
+        "matrix_project_sixteen",
+        "matrix_bundle_sixteen",
+        "matrix_project_large",
+        "matrix_bundle_large",
+    ] {
+        assert!(q.gpu.kernels.contains_key(entry));
+    }
+    q.gpu.finish()
+}
+
 fn router(q: &mut Queue, rows: u32, k: u32) -> Result<()> {
     let bank = inputs(512 * k, 512 * k);
     let weights = q.gpu.alloc(bank.len())?;

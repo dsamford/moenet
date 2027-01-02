@@ -1,6 +1,6 @@
 //! What a worker's owner allows, and how a coordinator's request becomes the
 //! engine's start file. Only the owner names programs, files and cards.
-use crate::{crypto, report, selftest::Subject, session_rules, state, wire::LIMITS, Result};
+use crate::{crypto, mac, report, selftest::Subject, session_rules, state, wire::LIMITS, Result};
 use moenet_reference::Family;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -13,7 +13,7 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 /// What the engine keeps free on every card.
-const HEADROOM: u64 = 2 << 30;
+pub const HEADROOM: u64 = 2 << 30;
 const PROBE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -229,6 +229,12 @@ pub struct Allowed {
 }
 
 impl Allowed {
+    /// Host memory in MiB that a session may fill. Automatic waiting chats only
+    /// get a share of what is left once the layers are loaded.
+    fn kept_mib(&self) -> u64 {
+        self.available_mib + self.states_mib.unwrap_or(STATES) + self.chats_mib.unwrap_or(0)
+    }
+
     /// How long the engine waits for its coordinator after a lost connection.
     pub fn keep(&self) -> Duration {
         Duration::from_secs(self.keep_s.unwrap_or(crate::keep::SECONDS).min(3600))
@@ -416,6 +422,7 @@ impl Allowed {
             if d.budget_mib == 0 || d.budget_mib > 1 << 24 || d.product.is_empty() || d.pci.is_empty() || d.backend.starts_with('-') {
                 return Err("invalid device in the offer".into());
             }
+            mac::check(&d.backend, d.index, &d.pci)?;
             if !(1..=3).contains(&d.paths.len()) || !d.paths.iter().all(|p| known_path(p)) {
                 return Err("`paths` may name auto, matrix and direct".into());
             }
@@ -476,14 +483,7 @@ impl Allowed {
         if v["product"] != d.product.as_str() || v["pci"] != d.pci.as_str() {
             return Err("the card isn't the one in the offer".into());
         }
-        let free = match v["free"].as_u64() {
-            Some(n) => n.saturating_sub(HEADROOM) >> 20,
-            None => d.budget_mib,
-        };
-        match d.budget_mib.min(free) {
-            0 => Err("the card has no free memory".into()),
-            n => Ok((n, v)),
-        }
+        Ok((mac::allowance(&d.backend, d.budget_mib, v["free"].as_u64(), HEADROOM, self.kept_mib())?, v))
     }
 
     /// A card and its helpers with what each can use now, for `place`, and what

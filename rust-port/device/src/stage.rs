@@ -49,7 +49,8 @@ mod resident;
 pub(crate) mod serve;
 #[path = "split.rs"]
 mod split;
-#[allow(clippy::manual_is_multiple_of)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[allow(clippy::manual_is_multiple_of, clippy::manual_div_ceil)]
 #[path = "../../upload_bounds.rs"]
 mod upload_bounds;
 use split::Split;
@@ -125,8 +126,9 @@ impl Card {
     /// Free bytes that a budget may use now, when the driver reports them.
     fn room(&self) -> Result<Option<u64>> {
         let free = Gpu::open(&self.backend, self.index)?.free_bytes();
-        if self.backend == "cuda" && free.is_none() {
-            return Err("CUDA free memory unavailable for prefill".into());
+        if matches!(self.backend.as_str(), "cuda" | "metal") && free.is_none() {
+            let name = self.backend.to_uppercase();
+            return Err(format!("{name} free memory unavailable for prefill"));
         }
         Ok(free.map(|n| n.saturating_sub(HEADROOM)))
     }
@@ -134,7 +136,16 @@ impl Card {
         if self.product.is_empty() || self.product != gpu.name() {
             return Err("physical GPU product mismatch".into());
         }
-        if let Some(address) = &self.pci {
+        if self.backend == "metal" {
+            // A Mac has one GPU and no PCI address. The driver names it metal:0.
+            if multi {
+                return Err("a Metal plan has one device".into());
+            }
+            let named = self.pci.is_none() || self.pci == gpu.pci();
+            if self.index != 0 || !named {
+                return Err("mismatched Metal device".into());
+            }
+        } else if let Some(address) = &self.pci {
             let found = Pci::parse(&gpu.pci().ok_or("device has no PCI binding")?)?;
             if Pci::parse(address)? != found || !seen.insert(found) {
                 return Err("duplicate or mismatched PCI address".into());
@@ -173,6 +184,10 @@ pub struct Stage {
     /// GPU slots per unsplit layer or border owner's share. Helpers are static.
     #[serde(default)]
     expert_slots: Option<usize>,
+    /// A local CUDA stage can lend one bounded pool to every layer.
+    /// Explicit pools also hold overflow jobs outside of a prompt pass.
+    #[serde(default)]
+    expert_pool_slots: Option<usize>,
     /// Page-locked system memory for paged experts, already in the card's
     /// layout. Experts beyond it are read from the checkpoint. CUDA only.
     #[serde(default)]
@@ -209,9 +224,14 @@ impl Stage {
     }
     /// Rows per pass, or 0 without passes.
     fn pass(&self, f: Family, edges: &Borders, limits: Limits) -> Result<usize> {
-        let Some(rows) = self.pass_rows else {
+        if self.pass_rows.is_none() && self.expert_pool_slots.is_none() {
             return Ok(0);
-        };
+        }
+        if let Some(n) = self.expert_pool_slots {
+            if self.device.backend != "cuda" || !(1..=512).contains(&n) {
+                return Err("expert_pool_slots needs 1 through 512 slots on CUDA".into());
+            }
+        }
         if self.expert_slots.is_none()
             || !self.helpers.is_empty()
             || !self.offloaded.is_empty()
@@ -223,6 +243,9 @@ impl Stage {
         if !f.routed().iter().any(|id| blocks.contains(id)) {
             return Err("pass_rows needs a paged layer".into());
         }
+        let Some(rows) = self.pass_rows else {
+            return Ok(0);
+        };
         if rows <= limits.max_rows || rows > limits.capacity {
             return Err("pass_rows must exceed the tile and fit the context".into());
         }
@@ -248,6 +271,7 @@ impl Stage {
         let mut live = None;
         if probe {
             let gpu = self.device.open(false, &mut BTreeSet::new())?;
+            // Intel's driver reports nothing. 0 bytes then keep batches at 16 rows.
             budget = budget.min(gpu.free_bytes().unwrap_or(0).saturating_sub(2 << 30));
             live = Some(Probe {
                 backend: self.device.backend.clone(),
@@ -340,6 +364,7 @@ pub(crate) struct Bank {
 pub(crate) struct Matrix {
     amd_packed: bool,
     intel_packed: bool,
+    apple_packed: bool,
     k: u32,
     n: u32,
     kind: u32,
@@ -479,6 +504,19 @@ fn layout_sized(
         j * 10
     };
     let rows = u32::try_from(pass).map_err(|_| "pass too long")?.max(r);
+    // Both memory admission and actual allocation use this layout. The
+    // CUDA branch only runs on routed layers, whose shared FFN is narrower
+    // than a dense layer's. Its largest packed input can be the attention
+    // output projection instead. Do not use residual pass size for scratch.
+    #[cfg(feature = "cuda")]
+    let cuda_mixer = if crate::cuda::step::overlap_requested()? && !span.is_empty() {
+        let k = e.max(a).max(heads * 256).max(h * 64);
+        Some(crate::cuda::overlap::mixer_words(r, a, k).ok_or("CUDA mixer scratch extent")?)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "cuda"))]
+    let cuda_mixer: Option<(u32, u32, u32)> = None;
     let s = Scratch {
         residual: alloc(rows.checked_mul(e * 3).ok_or("pass too long")?)?,
         x: alloc(r * e)?,
@@ -517,6 +555,8 @@ fn layout_sized(
         products: alloc(j * l)?,
         beside: if crate::driver::r9700::requested(crate::driver::r9700::BESIDE) {
             Some([alloc(r * 4 * e)?, alloc(r * e)?, alloc(r * e / 8)?])
+        } else if let Some((hidden, codes, scales)) = cuda_mixer {
+            Some([alloc(hidden)?, alloc(codes)?, alloc(scales)?])
         } else {
             None
         },
@@ -679,9 +719,11 @@ fn plan_segment(
                 }
                 if let Some(n) = stage.expert_slots {
                     bytes[0] = bytes[0]
-                        .checked_add(size / 512 * n as u64)
+                        .checked_add(
+                            upload_bounds::pool_bytes(size, n).ok_or("invalid paged tensor")?,
+                        )
                         .ok_or("paged expert size overflow")?;
-                    paged += size;
+                    paged = u64::checked_add(paged, size).ok_or("paged layer size overflow")?;
                     whole = whole.max(paged);
                     continue;
                 }
@@ -689,9 +731,11 @@ fn plan_segment(
             bytes[0] = bytes[0].checked_add(size).ok_or("segment size overflow")?;
         }
     }
-    if pass > 0 {
+    if pass > 0 || stage.expert_pool_slots.is_some() {
         // One pool serves every paged layer.
-        bytes[0] = bytes[0].checked_add(whole).ok_or("expert pool overflow")?;
+        let pool = upload_bounds::pool_bytes(whole, stage.expert_pool_slots.unwrap_or(512))
+            .ok_or("invalid expert pool geometry")?;
+        bytes[0] = bytes[0].checked_add(pool).ok_or("expert pool overflow")?;
     }
     for (size, card) in bytes.iter().zip(stage.cards()) {
         if *size > card.budget()? {
@@ -1022,6 +1066,7 @@ impl Engine {
         let mut m = Matrix {
             amd_packed: transfer.amd_packed(),
             intel_packed: transfer.intel_packed(),
+            apple_packed: transfer.apple_packed(),
             k: t.k as u32,
             n: t.n as u32,
             kind,
@@ -1036,7 +1081,7 @@ impl Engine {
             // A device repack writes the final allocation by kernel.
             // Use an initialized buffer to preserve the driver's full
             // contiguous host-write rule for ordinary static allocations.
-            let buffer = if m.amd_packed || m.intel_packed {
+            let buffer = if m.amd_packed || m.intel_packed || m.apple_packed {
                 self.gpu.alloc(n as usize)?
             } else {
                 self.gpu.alloc_weight(n as usize)?
@@ -1220,10 +1265,14 @@ impl Segment {
             gpu.reserve_host(stage.pending_host);
             gpu.store_limit(mib.checked_mul(1 << 20).ok_or("expert store overflow")?);
         }
+        let mut paged_count = 0;
         for layer in plan.layers.iter_mut().filter(|_| !half) {
             if layer.block.ffn == Ffn::Routed && layer.split.is_none() {
                 if let Some(slots) = stage.expert_slots {
-                    layer.resident = Some(resident::Resident::new(slots)?);
+                    let mut r = resident::Resident::new(slots)?;
+                    r.pool_owner = Some(paged_count);
+                    paged_count += 1;
+                    layer.resident = Some(r);
                 }
             }
             let shapes = borders.shapes(&d, layer.block)?;
@@ -1301,10 +1350,10 @@ impl Segment {
                     .insert(t.name, engines[0].upload(&t, kind, data, None)?);
             }
         }
-        if stage.pass_rows.is_some() {
+        if stage.pass_rows.is_some() || stage.expert_pool_slots.is_some() {
             let mut paged = plan.layers.iter().filter_map(|l| l.resident.as_ref());
             let first = paged.next().ok_or("pass_rows needs a paged layer")?;
-            let pool = first.pool(&mut engines[0])?;
+            let pool = first.pool(&mut engines[0], stage.expert_pool_slots, paged_count)?;
             if !paged.all(|r| pool.serves(r)) {
                 return Err("pass_rows needs paged layers of one shape".into());
             }
@@ -2271,6 +2320,37 @@ mod graph;
 #[cfg(test)]
 mod tests {
     use super::{all_finite, layout, Family, Limits};
+
+    #[test]
+    fn explicit_expert_pool_requires_one_paged_cuda_stage() {
+        let limits = Limits {
+            capacity: 4096,
+            max_rows: 16,
+            max_rollback: 7,
+            max_bytes: u64::MAX,
+        };
+        for f in [Family::Nano, Family::Flash] {
+            let mut stage: super::Stage = serde_json::from_value(serde_json::json!({
+                "first":0, "end":f.blocks(), "expert_slots":1, "expert_pool_slots":128,
+                "device":{"backend":"cuda","index":0,"product":"GPU","budget_mib":512}
+            }))
+            .unwrap();
+            let pass = |s: &super::Stage| s.pass(f, &super::Borders::default(), limits);
+            assert_eq!(pass(&stage), Ok(0));
+            stage.pass_rows = Some(128);
+            assert_eq!(pass(&stage), Ok(128));
+            for size in [0, 513] {
+                stage.expert_pool_slots = Some(size);
+                assert!(pass(&stage).is_err());
+            }
+            stage.expert_pool_slots = Some(512);
+            stage.device.backend = "hip".into();
+            assert!(pass(&stage).is_err());
+            stage.device.backend = "cuda".into();
+            stage.expert_slots = None;
+            assert!(pass(&stage).is_err());
+        }
+    }
 
     #[test]
     fn pass_needs_local_routed_layers_and_room_beyond_one_tile() {

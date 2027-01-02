@@ -31,6 +31,9 @@ mod ask;
 mod chat;
 #[path = "serve/http.rs"]
 mod http;
+#[cfg(test)]
+#[path = "../../tests/pilot/requests.rs"]
+mod pilot_requests;
 #[path = "serve/text.rs"]
 mod text;
 
@@ -115,16 +118,36 @@ struct Usage {
     prompt: usize,
     reused: usize,
     output: usize,
+    reasoning: usize,
+    visible: usize,
+    prefill: Duration,
+    decode: Duration,
+    rows: [u32; 3],
+    /// Only for an answer that reached a limit: which one.
+    limited_by: Option<&'static str>,
 }
 impl Usage {
     fn json(self) -> Value {
         json!({"prompt_tokens":self.prompt,"completion_tokens":self.output,
             "total_tokens":self.prompt+self.output,
-            "prompt_tokens_details":{"cached_tokens":self.reused}})
+            "prompt_tokens_details":{"cached_tokens":self.reused},
+            "completion_tokens_details":{"reasoning_tokens":self.reasoning,
+                "visible_tokens":self.visible,"control_tokens":self.output-self.reasoning-self.visible}})
+    }
+    fn measure(self, out: &mut Value) {
+        let [batch, width, depth] = self.rows;
+        let ms = |t: Duration| t.as_micros() as f64 / 1000.;
+        out["timings"] = json!({"prompt_ms":ms(self.prefill),"predicted_ms":ms(self.decode)});
+        out["moenet"] = json!({"batch_rows":batch,"coordinator_rows":width,"pipeline":depth});
+        if let Some(limit) = self.limited_by {
+            out["moenet"]["limited_by"] = json!(limit);
+        }
     }
 }
 
 struct Job {
+    id: String,
+    session: String,
     ask: Ask,
     events: Sender<Event>,
     cancel: Arc<AtomicBool>,
@@ -136,6 +159,9 @@ struct Shared {
     gate: Gate,
     limits: Limits,
     model: String,
+    session: String,
+    family: String,
+    remote_count: usize,
     jobs: SyncSender<Job>,
     ready: AtomicBool,
     share: bool,
@@ -227,25 +253,34 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
     let mut rest = Delta::default();
     live.reply.end(&mut rest);
     live.send(rest, &[]);
+    let (reasoning, visible) = live.reply.counts();
     let usage = Usage {
         prompt: ask.prompt.len(),
         reused: a.reused,
         output: a.tokens.len(),
+        reasoning,
+        visible,
+        prefill: a.prefilled,
+        decode: a.decoded - a.prefilled,
+        rows: loaded.rows(),
+        limited_by: matches!(a.stop, Stop::Cap).then_some(ask.limit),
     };
-    let (finish, event) = match a.stop {
+    let (finish, event) = match &a.stop {
         Stop::Eog if live.reply.calls() > 0 => ("tool_calls", None),
         Stop::Eog | Stop::Sink => ("stop", None),
         Stop::Cap => ("length", None),
         Stop::Cancelled => ("cancelled", Some("the answer was cancelled")),
-        Stop::Rule(_) => ("rule", Some("the answer could not follow its rule")),
+        Stop::Rule(e) => ("rule", Some(broken(e))),
     };
     eprintln!(
-        "answer,{},{},{},{},{},{finish}",
+        "answer,{},{},{},{},{},{finish},{},{}",
         usage.prompt,
         usage.reused,
         usage.output,
-        a.prefilled.as_millis(),
-        (a.decoded - a.prefilled).as_millis()
+        usage.prefill.as_millis(),
+        usage.decode.as_millis(),
+        job.id,
+        job.session,
     );
     if let Some(d) = loaded.draft_report() {
         eprintln!("draft,{},{},{}", d["rounds"], d["guesses"], d["accepted"]);
@@ -259,6 +294,14 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         None => Event::Done { finish, usage },
     });
     Ok(())
+}
+
+/// Why an answer could not follow its rule. Only texts that are known to quote
+/// nothing go to the client.
+fn broken(error: &str) -> &'static str {
+    let known = moenet_reference::grammar::ENDED;
+    let known = known.into_iter().find(|&e| error.contains(e));
+    known.unwrap_or("the answer could not follow its rule")
 }
 
 /// Counts an open connection until its thread ends.
@@ -310,6 +353,9 @@ pub(crate) fn run(path: &Path) -> Result<()> {
             output: config.max_output.unwrap_or(plan.capacity),
         },
         model: config.name.unwrap_or_else(|| plan.family.clone()),
+        session: format!("{:016x}{:016x}", random(), random()),
+        family: plan.family.clone(),
+        remote_count: config.remote.len(),
         tok,
         jobs,
         ready: AtomicBool::new(false),
@@ -402,13 +448,13 @@ fn serve(loaded: &mut Loaded, tok: &Tokenizer, jobs: &Receiver<Job>) -> Result<(
             }
             // The cards are fine. The next answer opens the link again.
             Err(e) if e.starts_with(answer::remote::LOST) => {
-                eprintln!("answer_failed,{e}");
+                eprintln!("answer_failed,{},{},{e}", job.id, job.session);
                 let _ = job
                     .events
                     .send(Event::Failed("a remote machine was lost, try again"));
             }
             Err(e) => {
-                eprintln!("answer_failed,{e}");
+                eprintln!("answer_failed,{},{},{e}", job.id, job.session);
                 let _ = job.events.send(Event::Failed("the worker failed"));
                 if failed {
                     return Err(format!("two answers in a row failed: {e}"));
@@ -495,7 +541,8 @@ fn converse(c: &mut Connection, shared: &Shared) {
         }
     };
     let origin = r.origin.as_deref();
-    let chat = r.path == "/v1/chat/completions";
+    let count = r.path == "/v1/chat/count";
+    let chat = count || r.path == "/v1/chat/completions";
     let known = chat || matches!(&*r.path, "/v1/completions" | "/v1/models" | "/health");
     let _ = match (&*r.method, &*r.path) {
         ("OPTIONS", _) if known => whole(c, origin, 204, &Value::Null),
@@ -506,19 +553,34 @@ fn converse(c: &mut Connection, shared: &Shared) {
         }
         ("GET", "/v1/models") => {
             let model = json!({"id":shared.model,"object":"model","created":shared.started,
-                "owned_by":"local","context_length":shared.limits.capacity});
+                "owned_by":"local","context_length":shared.limits.capacity,
+                "max_output":shared.limits.output,"body_bytes":shared.gate.body_bytes,
+                "family":shared.family,"remote_count":shared.remote_count,
+                "moenet_session":shared.session,"moenet_pilot":1});
             whole(c, origin, 200, &json!({"object":"list","data":[model]}))
         }
-        ("POST", "/v1/chat/completions" | "/v1/completions") => {
+        ("POST", "/v1/chat/count" | "/v1/chat/completions" | "/v1/completions") => {
             let ask = ask::parse(
                 &r.body,
                 chat,
                 &shared.tok,
                 &shared.model,
+                &shared.session,
                 &shared.limits,
                 random(),
             );
             match ask {
+                // The same template, tokenizer and limits as a real request.
+                // No queue slot, GPU work, answer ID or cache change.
+                Ok(ask) if count => whole(
+                    c,
+                    origin,
+                    200,
+                    &json!({
+                    "model":shared.model,"moenet_session":shared.session,
+                    "prompt_tokens":ask.prompt.len(),"max_tokens":ask.cap,
+                    "context_length":shared.limits.capacity,"max_output":shared.limits.output}),
+                ),
                 Ok(mut ask) => {
                     ask.key = r.key.filter(|_| !shared.share);
                     submit(c, shared, origin, chat, ask)
@@ -554,9 +616,12 @@ fn submit(
             shared.started
         ),
         model: &shared.model,
+        session: &shared.session,
         created: now(),
     };
     let job = Job {
+        id: out.id.clone(),
+        session: shared.session.clone(),
         ask,
         events,
         cancel: cancel.clone(),
@@ -585,6 +650,7 @@ struct Out<'a> {
     ignored: Vec<String>,
     id: String,
     model: &'a str,
+    session: &'a str,
     created: u64,
 }
 impl Out<'_> {
@@ -600,13 +666,12 @@ impl Out<'_> {
                 Err(RecvTimeoutError::Disconnected) => Event::Failed("the service is stopping"),
             };
             if let Event::Failed(message) = event {
+                let body = json!({"id":self.id,"moenet_session":self.session,
+                    "error":{"message":message,"type":"server_error","code":503}});
                 if !begun {
-                    return error(c, self.origin, 503, message);
+                    return whole(c, self.origin, 503, &body);
                 }
-                return self.data(
-                    c,
-                    &json!({"error":{"message":message,"type":"server_error"}}),
-                );
+                return self.data(c, &body);
             }
             if self.stream && !begun {
                 begun = true;
@@ -634,6 +699,7 @@ impl Out<'_> {
                     let mut last = self.part(&Delta::default(), &[]);
                     last["finish_reason"] = json!(finish);
                     let mut last = self.chunk(last);
+                    usage.measure(&mut last);
                     self.note(&mut last);
                     self.data(c, &last)?;
                     if self.usage {
@@ -679,7 +745,8 @@ impl Out<'_> {
         choice
     }
     fn object(&self, kind: &str) -> Value {
-        json!({"id":self.id,"object":kind,"created":self.created,"model":self.model})
+        json!({"id":self.id,"object":kind,"created":self.created,"model":self.model,
+            "moenet_session":self.session})
     }
     fn chunk(&self, choice: Value) -> Value {
         let kind = if self.chat {
@@ -718,6 +785,7 @@ impl Out<'_> {
         });
         out["choices"] = json!([choice]);
         out["usage"] = usage.json();
+        usage.measure(&mut out);
         self.note(&mut out);
         out
     }
@@ -742,5 +810,95 @@ impl Out<'_> {
         if !self.ignored.is_empty() {
             out["ignored_schema_keywords"] = json!(self.ignored);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpStream;
+
+    // Exercise the real non-streaming writer with synthetic events. Neither
+    // elapsed time nor the number of events says how fast a card would run.
+    #[test]
+    fn a_broken_rule_names_its_reason_and_quotes_nothing() {
+        for reason in moenet_reference::grammar::ENDED {
+            assert_eq!(broken(&format!("grammar: {reason}")), reason);
+        }
+        let other = broken("no token fits after secret");
+        assert_eq!(other, "the answer could not follow its rule");
+    }
+    #[test]
+    fn a_long_reply_keeps_the_last_byte_and_its_usage() {
+        let listener = Listener::open("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.address()).unwrap();
+        let mut c = listener.accept().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            client.read_to_string(&mut text).unwrap();
+            text
+        });
+        let out = Out {
+            origin: None,
+            chat: true,
+            stream: false,
+            usage: true,
+            ids: false,
+            ignored: vec![],
+            id: "chatcmpl-123-9".into(),
+            model: "nano",
+            session: "0123456789abcdef0123456789abcdef",
+            created: 456,
+        };
+        let (send, events) = mpsc::channel();
+        for _ in 0..256 {
+            let d = Delta {
+                content: "word".repeat(1000),
+                ..Delta::default()
+            };
+            send.send(Event::Text(d, vec![])).unwrap();
+        }
+        let usage = Usage {
+            prompt: 247_904,
+            reused: 256,
+            output: 256_000,
+            reasoning: 0,
+            visible: 256_000,
+            prefill: Duration::from_micros(12_345),
+            decode: Duration::from_secs(36_000),
+            rows: [16, 64, 8],
+            limited_by: Some("max_output"),
+        };
+        send.send(Event::Done {
+            finish: "length",
+            usage,
+        })
+        .unwrap();
+        drop(send);
+        out.relay(&mut c, &events).unwrap();
+        drop(c);
+        let sent = reader.join().unwrap();
+        let (_, json) = sent.split_once("\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_str(json).unwrap();
+        assert_eq!(body["id"], out.id);
+        assert_eq!(body["moenet_session"], out.session);
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            "word".repeat(256_000)
+        );
+        assert_eq!(body["choices"][0]["finish_reason"], "length");
+        assert_eq!(
+            body["usage"]["completion_tokens_details"]["visible_tokens"],
+            256_000
+        );
+        assert_eq!(body["usage"]["total_tokens"], 503_904);
+        assert_eq!(
+            body["timings"],
+            json!({"prompt_ms":12.345,"predicted_ms":36_000_000.})
+        );
+        assert_eq!(
+            body["moenet"],
+            json!({"batch_rows":16,"coordinator_rows":64,"pipeline":8,"limited_by":"max_output"})
+        );
     }
 }

@@ -139,3 +139,15 @@ fn with_several_tiles_on_the_way_the_slowest_part_counts() {
     assert_eq!(time(512, 8).batch_ms, one.batch_ms);
     assert!(time(16, u32::MAX).batch_ms.is_finite());
 }
+
+#[test]
+fn a_slow_link_leaves_the_layers_evenly_divided() {
+    // With 32-bit values, the link is slower than any division of the layers.
+    // So many plans take the same time, and the cards should work equally.
+    let way = Way { local: false, format: class::Format::Float32 };
+    let two = || vec![card(30, FAST), card(30, FAST)];
+    let p = choose(&two(), &[Remote { cards: two(), way, ..remote(30, FAST, 42.) }], 512, 128).unwrap();
+    let [r] = &p.ranges[..] else { panic!("{:?}", p.ranges) };
+    let layer = |b: &usize| (0..=28).find(|&l| block(l) == Some(*b)).unwrap();
+    assert_eq!([&p.cuts[0], &r.first, &r.cuts[0], &r.end].map(layer), [7, 14, 21, 28]);
+}

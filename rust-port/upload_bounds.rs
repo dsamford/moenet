@@ -5,6 +5,87 @@ use vstd::prelude::*;
 
 verus! {
 
+/// The pool belongs to one layer during a prompt pass. During decode
+/// each layer retains a private interval, followed by a shared tail
+/// large enough for a four-row speculative round if capacity permits.
+pub fn spill_window(slots:usize, layers:usize, owner:usize)
+    -> (r:Option<(usize,usize,usize)>)
+    ensures
+        r.is_some() == (0 < slots <= 512 && owner < layers <= 512),
+        r.is_some() ==> ({
+            let (first, end, tail) = r.unwrap();
+            &&& first <= end <= tail < slots
+            &&& slots <= 40 ==> tail == 0
+            &&& slots >= 40 ==> tail + 40 <= slots
+            &&& slots > 40 ==> first == owner * ((slots - 40) / (layers as int))
+            &&& slots > 40 ==> end == (owner + 1) * ((slots - 40) / (layers as int))
+            &&& slots > 40 ==> tail == layers * ((slots - 40) / (layers as int))
+        }),
+{
+    if slots == 0 || slots > 512 || owner >= layers || layers > 512 { return None; }
+    if slots <= 40 { return Some((0,0,0)); }
+    let share = (slots - 40) / layers;
+    assert(share * layers <= slots - 40) by(nonlinear_arith)
+        requires share == (slots - 40) / (layers as int), layers > 0, slots > 40;
+    assert(owner * share <= (owner+1) * share <= layers * share == share * layers)
+        by(nonlinear_arith) requires owner < layers, share >= 0;
+    Some((owner * share, (owner+1) * share, layers * share))
+}
+
+pub proof fn distinct_windows(a:int,b:int,share:int)
+    requires 0 <= a < b, 0 <= share,
+    ensures (a + 1) * share <= b * share,
+{
+    assert((a+1)*share <= b*share) by(nonlinear_arith)
+        requires a < b, 0 <= share;
+}
+
+/// Charge both matrices, including every scale. No fractional expert
+/// or zero byte allocation may reach the allocator.
+pub fn pool_bytes(full: u64, slots: usize) -> (r: Option<u64>)
+    ensures
+        r.is_some() ==> 1 <= slots <= 512 && 0 < r.unwrap() <= full,
+        r.is_some() ==> r.unwrap() * 512 == full * slots,
+        r.is_some() == (full > 0 && full % 512 == 0 && 1 <= slots <= 512),
+{
+    if full == 0 || full % 512 != 0 || slots == 0 || slots > 512 { return None; }
+    let one = full / 512;
+    assert(0 < one && one * 512 == full);
+    assert(0 < one * slots <= full && one * slots * 512 == full * slots)
+        by(nonlinear_arith) requires one * 512 == full, one > 0, 1 <= slots <= 512;
+    Some(one * slots as u64)
+}
+
+/// Two disjoint destinations within the expired attention scratch.
+/// Addresses are words. A matrix is copied only if it fits its own half.
+pub fn dma_lane(first:u32, words:u32, end:u32, len:usize, lane:usize)
+    -> (r:Option<u32>)
+    ensures
+        r.is_some() ==> 0 <= lane < 2 && 0 < len <= 8388608,
+        r.is_some() ==> first <= r.unwrap() && r.unwrap() * 4 + len <= end * 4,
+        r.is_some() && lane == 0 ==> r.unwrap() * 4 + len <= (first + words / 2) * 4,
+        r.is_some() && lane == 1 ==> r.unwrap() == first + words / 2,
+{
+    if first >= end || end - first != words || lane > 1 || len == 0
+        || len > 8388608 || (len + 3) / 4 > (words / 2) as usize {
+        return None;
+    }
+    Some(if lane == 0 { first } else { first + words / 2 })
+}
+
+/// Each job goes to one of two queues. Its original index is retained
+/// for scattering the physical mapping back onto the device.
+pub fn route_queue(id:u32, retained:&[bool]) -> (q:Option<usize>)
+    ensures
+        q.is_some() == (retained.len() == 512 && id < 512),
+        q.is_some() ==> q.unwrap() < 2,
+        q.is_some() ==> (q.unwrap() == 0) == retained[id as int],
+        q.is_some() ==> (q.unwrap() == 1) == !retained[id as int],
+{
+    if retained.len() != 512 || id >= 512 { return None; }
+    Some(if retained[id as usize] { 0 } else { 1 })
+}
+
 /// Runtime repacking borrows only the expired attention partials. The
 /// arena allocator places prior live tensors below first and expert
 /// products at end. Even a truncated final chunk cannot cross either.
@@ -197,7 +278,21 @@ pub proof fn packed_byte(wide:bool, mx:bool, b:int)
     ensures tile_written(if wide {2int} else {1int}, if mx {1int} else {2int}, b),
 {
     if wide {
-        if mx { assert(tile_written(2,1,b)); } else { assert(tile_written(2,2,b)); }
+        if mx { assert(tile_written(2,1,b)); } else {
+            if b < 512 {
+                let word = b / 4;
+                assert(0 <= word < 128);
+                assert(word / 4 * 4 + word / 2 % 2 * 2 + word % 2 == word);
+                assert(word * 4 + b % 4 == b);
+                assert(tile_written(2,2,b));
+            } else {
+                let col = (b - 512) / 2;
+                assert(0 <= col < 16);
+                assert(col % 8 + 8 * (col / 8) == col);
+                assert(512 + col * 2 + b % 2 == b);
+                assert(tile_written(2,2,b));
+            }
+        }
     } else {
         if mx { assert(tile_written(1,1,b)); } else { assert(tile_written(1,2,b)); }
     }

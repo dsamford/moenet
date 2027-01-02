@@ -2,7 +2,7 @@
 //! of each kind of the owner's own model from made-up inputs, and the
 //! reference in Rust does the same on the CPU. A pass is kept for exactly this engine, model,
 //! card and driver. A failure isn't kept, and it ends the program.
-use crate::{crypto, offer::{self, Allowed, Attention}, platform, report::{self, Kernels, Tested, Verdict}, state, Final, Result};
+use crate::{crypto, mac, offer::{self, Allowed, Attention}, platform, report::{self, Kernels, Tested, Verdict}, state, Final, Result};
 use moenet_reference::{
     gguf::Gguf,
     load::{load_segment, Limits},
@@ -44,6 +44,8 @@ const CAPACITY: usize = 4096;
 /// routed blocks, these batches).
 const WORST: f64 = 0.03;
 const MIDDLE: f64 = 0.008;
+/// Host memory of the reference.
+const REFERENCE_MIB: u64 = 5 << 10;
 /// Passes that stay on disk.
 const KEPT: usize = 32;
 
@@ -94,7 +96,7 @@ pub async fn each(folder: &Path, cards: Vec<Subject<'_>>, stop: &watch::Receiver
 }
 
 /// None if the owner stops the program meanwhile.
-pub async fn check(folder: &Path, s: Subject<'_>, stop: watch::Receiver<bool>) -> Result<Option<Tested>> {
+pub async fn check(folder: &Path, mut s: Subject<'_>, stop: watch::Receiver<bool>) -> Result<Option<Tested>> {
     if s.skip {
         eprintln!("moenet_warning,the owner switched the card's self-test off. Wrong results stay unnoticed");
         return Ok(Some(Tested::SKIPPED));
@@ -111,11 +113,18 @@ pub async fn check(folder: &Path, s: Subject<'_>, stop: watch::Receiver<bool>) -
     }
     let dir = state::folder(folder).join("selftests");
     std::fs::create_dir_all(&dir)?;
-    let file = dir.join(format!("{}.json", identity(&s, &card, &system())?));
+    let file = dir.join(format!("{}.json", identity(&s, &card, &system()?)?));
     let passed = |p: Pass| Ok(Some(Tested { verdict: Verdict::Passed, kernels: Some(p.kernels) }));
     if let Ok(p) = state::load::<Pass>(&file) {
         return passed(p);
     }
+    if mac::is(text("backend")) {
+        // The owner's limit is for a whole session. This needs less, but the
+        // reference takes its part of the same memory.
+        let limit = s.device["budget_mib"].as_u64().unwrap_or_default();
+        s.device["budget_mib"] = mac::allowance("metal", limit, card["free"].as_u64(), offer::HEADROOM, REFERENCE_MIB)?.into();
+    }
+    let text = |k: &str| s.device[k].as_str().unwrap_or_default();
     let began = Instant::now();
     eprintln!("moenet_selftest,{},first use with this version. It takes up to two minutes, longer with a slow disk, about 2 GiB on the card and 5 GiB of memory. It covers short contexts only, up to {} rows", text("product"), ROWS);
     let pass = match examine(&dir, &s, &kinds(&card, text("path"), s.attention), stop).await {
@@ -144,21 +153,28 @@ fn identity(s: &Subject, card: &Value, system: &[String]) -> Result<String> {
 }
 
 /// The versions of the system and its drivers.
-#[cfg(not(windows))]
-fn system() -> Vec<String> {
+#[cfg(target_os = "macos")]
+fn system() -> Result<Vec<String>> {
+    // Metal's compiler and driver are parts of macOS. The chip's name is the
+    // product. Without the number, an update would go unnoticed.
+    Ok(vec![moenet_macos::build()?])
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn system() -> Result<Vec<String>> {
     let files = ["/proc/version", "/proc/driver/nvidia/version", "/sys/module/amdgpu/srcversion", "/sys/module/xe/srcversion",
-        "/sys/module/i915/srcversion", "/sys/module/nvidia/srcversion", "/System/Library/CoreServices/SystemVersion.plist"];
-    files.iter().map(|f| std::fs::read_to_string(f).unwrap_or_default()).collect()
+        "/sys/module/i915/srcversion", "/sys/module/nvidia/srcversion"];
+    Ok(files.iter().map(|f| std::fs::read_to_string(f).unwrap_or_default()).collect())
 }
 
 #[cfg(windows)]
-fn system() -> Vec<String> {
+fn system() -> Result<Vec<String>> {
     let root = std::env::var_os("SystemRoot").unwrap_or_default();
     let script = "Get-CimInstance Win32_VideoController | Sort-Object PNPDeviceID | ForEach-Object { $_.PNPDeviceID + ' ' + $_.DriverVersion }; [Environment]::OSVersion.Version.ToString()";
     let out = std::process::Command::new(Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output();
-    vec![out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()]
+    Ok(vec![out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()])
 }
 
 /// The oldest passes make room.
@@ -255,6 +271,7 @@ async fn examine(dir: &Path, s: &Subject<'_>, kinds: &[Option<&str>], mut stop: 
             let _ = std::fs::remove_dir_all(old);
         }
     }
+    let _awake = platform::awake();
     let dir = dir.join(format!("run-{}", report::session()?));
     std::fs::create_dir(&dir)?;
     let result = async {
