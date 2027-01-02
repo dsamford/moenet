@@ -223,6 +223,9 @@ ask() {
     state
 }
 part_4() {
+    # 44.6 GiB of experts and 8 GiB that stay free.
+    room=$(awk '$1 == "MemAvailable:" { print int($2 / 1048576) }' /proc/meminfo)
+    [ "$room" -ge 53 ] || fail "part 4 needs 53 GiB of available system memory, this PC has $room"
     model NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347
     question='"prompt":"Here are the numbers from 1 to 40: 1, 2, 3, 4, 5, 6, 7, 8, 9,"'
     ask 'numbers, first start' "$question" 64
