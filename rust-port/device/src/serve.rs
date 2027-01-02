@@ -284,6 +284,9 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
     );
     if let Some(d) = loaded.draft_report() {
         eprintln!("draft,{},{},{}", d["rounds"], d["guesses"], d["accepted"]);
+        if d["added"] != 0 {
+            eprintln!("draft_extend,{},{}", d["added"], d["added_right"]);
+        }
     }
     if let Some(l) = &limited {
         let c = l.constraint().counts();

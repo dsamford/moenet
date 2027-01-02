@@ -13,6 +13,8 @@
 
 `plan` and `draft` are those of a [generation request](NATIVE-ROUND.md), with an empty `tokens` list. `remote` can move layers to [other machines](#layers-on-other-machines). The worker prints `serving,ADDRESS` when it is ready.
 
+`"extend": true` in `draft` also guesses from text that repeats. If the last two tokens and all of the drafter's guesses already stood earlier in the prompt or the answer, the tokens that followed there are added, up to 7 guesses in all. The target checks every guess as before, also when sampling and with a grammar. Batches then vary more in size, which can change the last bits of a result and, at near ties, a greedy answer. Off by default. The log line `draft_extend,ADDED,RIGHT` counts the added guesses of an answer.
+
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `listen` | required | `127.0.0.1:PORT`, `[::1]:PORT` or `unix:/absolute/path` (only its owner can open it) |

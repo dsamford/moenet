@@ -1124,9 +1124,10 @@ impl Loaded {
                 if std::env::var_os("MOENET_TEST_PROPOSALS").is_some() {
                     eprintln!("draft_proposal,{pos},{anchor},{guesses:?}");
                 }
+                // No row may ask for a token behind the cap.
+                let most = ROLLBACK.min(cap - tokens.len() - 1);
+                guesses = c.extend(prompt, &tokens, guesses, most);
                 if let Some(r) = &mut rule {
-                    // No row may ask for a token behind the cap.
-                    let most = ROLLBACK.min(cap - tokens.len() - 1);
                     let better = r.rule.draft(&guesses, most);
                     guesses = r.note(better).unwrap_or_default();
                     if guesses.len() > most {
