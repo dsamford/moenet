@@ -70,7 +70,7 @@ impl super::Gpu {
     /// on the card, the other makers have a fixed number.
     pub(crate) fn shares_from(&self, measured: u32) -> u32 {
         #[cfg(feature = "cuda")]
-        if let Self::Cuda(_) = self {
+        if matches!(self, Self::Cuda(_)) {
             return measured;
         }
         measured.max(FEW_FLOAT_ROWS + 1)
