@@ -473,6 +473,54 @@ pub struct DeviceBank(Bank);
 
 #[cfg(feature = "device-rows")]
 impl DeviceBank {
+    /// Give a wave of GPU uploads its own view of the complete encoded
+    /// bank. Demand reads and hints use the same rebased extent. Dropping
+    /// this bank unmaps only the temporary view, after all borrows end.
+    #[cfg(all(feature = "mapped", windows, target_pointer_width = "64"))]
+    pub fn window(&self) -> Result<Self> {
+        self.try_window()?
+            .ok_or_else(|| "expected mapped expert bank".into())
+    }
+
+    /// An unavailable mapping is optional. Extent and arithmetic errors must
+    /// propagate even when the caller can read from the original bank.
+    #[cfg(all(feature = "mapped", windows, target_pointer_width = "64"))]
+    pub fn try_window(&self) -> Result<Option<Self>> {
+        let bank = &self.0;
+        let Some(owner) = bank.mapping.as_ref() else {
+            return Ok(None);
+        };
+        let (start, stride) = bank.span(0)?;
+        let bytes = stride
+            .checked_mul(bank.shape.2 as u64)
+            .ok_or("oversized expert bank")?;
+        let (lo, hi) = crate::resident::view(start, bytes, owner.bytes().len() as u64)
+            .ok_or("invalid mapped expert bank")?;
+        let Ok(view) = owner.window(lo..hi) else {
+            return Ok(None);
+        };
+        Ok(Some(Self(Bank {
+            mapping: Some(Arc::new(view)),
+            source: Arc::clone(&bank.source),
+            offset: 0,
+            len: bytes,
+            shape: bank.shape,
+            stride,
+            kind: bank.kind,
+        })))
+    }
+
+    /// Advise the OS about upcoming encoded matrices without acquiring a
+    /// file cursor or copying bytes. Only the eventual demand read can
+    /// validate the transfer. Invalid or unmapped ranges receive no hint.
+    #[cfg(feature = "mapped")]
+    pub fn hint_encoded(&self, budget: u64, ids: impl IntoIterator<Item = usize>) {
+        crate::paging::hint(
+            budget,
+            ids.into_iter().filter_map(|id| self.0.mapped_data(id)),
+        );
+    }
+
     /// One encoded matrix in GGUF order. Unix uses positioned reads because
     /// cloned descriptors share a cursor, including with other layer banks.
     pub fn encoded<'a>(&'a self, id: usize, scratch: &'a mut Vec<u8>) -> Result<&'a [u8]> {
@@ -911,6 +959,78 @@ mod tests {
         Gguf::parse(Cursor::new(bytes))
     }
 
+    #[cfg(all(
+        feature = "device-rows",
+        feature = "mapped",
+        windows,
+        target_pointer_width = "64"
+    ))]
+    #[test]
+    fn independent_expert_window_is_bounded_and_holds_the_original_lease() {
+        use std::{fs, io::Write};
+        let mut contents = prefix(1, 0);
+        tensor(&mut contents, "blk.0.weights", &[8192, 1, 2], 0, 0);
+        // A non-page-aligned bank spanning the Windows 64 KiB boundary.
+        let start = contents.len().next_multiple_of(32);
+        contents.resize(start, 0);
+        contents.extend((0..65536u32).map(|i| (i ^ (i >> 9)) as u8));
+        let root = std::env::var_os("MOENET_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = root.join(format!(
+            "moenet-window-{}-{}.gguf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut writer = File::create_new(&path).unwrap();
+        writer.write_all(&contents).unwrap();
+        drop(writer);
+        let plain = Gguf::open(&path).unwrap();
+        assert!(plain
+            .device_bank("blk.0.weights")
+            .unwrap()
+            .window()
+            .is_err());
+        drop(plain);
+        let gguf = Gguf::open_mapped(&path).unwrap();
+        let bank = gguf.device_bank("blk.0.weights").unwrap();
+        let child = bank.window().unwrap();
+        let mut scratch = Vec::new();
+        let original = bank.encoded(0, &mut scratch).unwrap().as_ptr();
+        assert_ne!(original, child.encoded(0, &mut scratch).unwrap().as_ptr());
+        let mapping = child.0.mapping.as_ref().unwrap();
+        assert_eq!(mapping.bytes(), &contents[start..]);
+        assert!(mapping.window(0..0).is_err());
+        assert!(mapping.window(1..usize::MAX).is_err());
+        assert!(mapping.window(65536..65537).is_err());
+        let mut tail = mapping.window(65530..65536).unwrap();
+        tail.renew().unwrap();
+        assert_eq!(tail.bytes(), &contents[start + 65530..]);
+        let next = child.window().unwrap();
+        drop((gguf, bank, child));
+        next.hint_encoded(1 << 20, [1, 2, usize::MAX]);
+        assert_eq!(
+            next.encoded(0, &mut scratch).unwrap(),
+            &contents[start..start + 32768]
+        );
+        assert_eq!(
+            next.encoded(1, &mut scratch).unwrap(),
+            &contents[start + 32768..]
+        );
+        assert!(next.encoded(2, &mut scratch).is_err());
+        assert!(next.encoded(usize::MAX, &mut scratch).is_err());
+        assert!(scratch.is_empty());
+        drop(next);
+        // Only the nested mapping still holds the read lease.
+        assert!(File::options().write(true).open(&path).is_err());
+        drop(tail);
+        drop(File::options().write(true).open(&path).unwrap());
+        fs::remove_file(path).unwrap();
+    }
+
     #[cfg(all(feature = "mapped", windows, target_pointer_width = "64"))]
     #[test]
     fn mapping_protects_clones_and_rejects_writers_and_truncation() {
@@ -971,6 +1091,8 @@ mod tests {
         {
             let device = mapped.device_bank("blk.0.weights").unwrap();
             let mut scratch = Vec::new();
+            device.hint_encoded(0, [0]);
+            device.hint_encoded(1 << 20, [1, 2, usize::MAX]);
             assert_eq!(
                 device.encoded(1, &mut scratch).unwrap(),
                 &contents[start + 8..start + 16]

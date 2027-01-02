@@ -203,6 +203,10 @@ impl Uploads {
             // event might have failed. Never free memory still owned by DMA.
             unsafe {
                 api.check("finish pinned transfers", (api.sync)())?;
+                // Unlike the loader checkpoint, this also includes every
+                // demand fill during prefill and all resident requests.
+                let [bytes, parallel, wait, stage, submit] = ring.stats;
+                eprintln!("cuda_stage_total,{bytes},{parallel},{wait},{stage},{submit}");
                 for &event in &ring.ready {
                     cleanup(api.check("destroy upload event", (ring.destroy)(event)));
                 }

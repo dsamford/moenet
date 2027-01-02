@@ -5,6 +5,157 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Only layers that already page from files participate. No automatic
+/// policy changes a plan's GPU slots or competes with the pinned store.
+#[allow(dead_code)]
+pub fn flash_defaults(flash_cuda:bool, baseline:bool, explicit:bool, slots:usize, store:u64) -> (on:bool)
+    ensures
+        on == (flash_cuda && !baseline && !explicit && 0 < slots < 512 && store == 0),
+{
+    flash_cuda && !baseline && !explicit && slots > 0 && slots < 512 && store == 0
+}
+
+/// Across one model's disjoint stage ranges, at most half physical RAM,
+/// 64 GiB and the available bytes above 8 GiB. Values are logical mapping
+/// charges; applications sharing a machine still check pressure at each wave.
+#[allow(dead_code)]
+pub fn flash_host_cap(total:u64, free:u64) -> (cap:u64)
+    ensures
+        2 * cap <= total,
+        cap <= 68719476736,
+        cap > 0 ==> cap + 8589934592 <= free,
+        free <= 8589934592 ==> cap == 0,
+{
+    if free <= 8589934592 { return 0; }
+    let room = free - 8589934592;
+    let half = total / 2;
+    let limit = if half < room { half } else { room };
+    if limit < 68719476736 { limit } else { 68719476736 }
+}
+
+/// Budget the logical charge of one complete up/down pair, with page
+/// rounding at both ends of both matrices. This is a host view budget,
+/// independent of GPU residency and the Windows standby list.
+pub fn host_pair_charge(up:u64, down:u64, page:u64) -> (r:Option<u64>)
+    ensures
+        r.is_some() == (0 < up <= 4294967296 && 0 < down <= 4294967296 && 0 < page <= 65536),
+        r.is_some() ==> r.unwrap() == up + down + 4 * (page - 1),
+        r.is_some() ==> 0 < r.unwrap() && r.unwrap() >= up + down,
+{
+    if up == 0 || up > 4294967296 || down == 0 || down > 4294967296
+        || page == 0 || page > 65536 { return None; }
+    Some(up + down + 4 * (page - 1))
+}
+
+/// Admission only changes where a miss reads its original bytes. A
+/// repeated ID costs nothing. Never overdraw the layer's committed share.
+pub fn host_admit(left:u64, cost:u64, held:bool, reused:bool) -> (r:(bool,u64))
+    ensures
+        r.1 <= left,
+        held ==> r == (true,left),
+        !r.0 ==> r.1 == left,
+        r.0 && !held ==> reused && 0 < cost <= left && r.1 + cost == left,
+        reused && 0 < cost <= left ==> r.0,
+{
+    if held { (true,left) }
+    else if reused && 0 < cost && cost <= left { (true,left-cost) }
+    else { (false,left) }
+}
+
+/// A large pooled sweep may read existing retained entries, but new
+/// admissions must leave at least two thirds of the layer for later use.
+/// Outside a sweep every remaining byte can serve a complete pair.
+pub fn host_room(limit:u64, left:u64, cost:u64, sweep:bool) -> (ok:bool)
+    ensures
+        ok ==> 0 < cost <= left <= limit,
+        ok && sweep ==> limit - left + cost <= limit / 3,
+        ok && sweep ==> (left - cost) * 3 >= 2 * limit,
+        !sweep ==> ok == (0 < cost <= left <= limit),
+        0 < cost <= left <= limit && limit - left + cost <= limit / 3 ==> ok,
+{
+    if left > limit || cost == 0 || cost > left { return false; }
+    !sweep || limit - (left - cost) <= limit / 3
+}
+
+/// A concurrent hint may address only the leading slice of the other
+/// (streamed) queue. The owner must have useful work to overlap with it.
+pub fn first_stream_group(retained:usize, streamed:usize, width:usize) -> (n:usize)
+    ensures
+        n <= streamed,
+        n > 0 ==> 0 < retained <= 512 && n <= width <= 8 && streamed <= 512,
+        n > 0 ==> n == streamed || n == width,
+        0 < retained <= 512 && 0 < streamed <= 512 && 0 < width <= 8 ==> n > 0,
+{
+    if retained == 0 || retained > 512 || streamed > 512 || width > 8 { return 0; }
+    if streamed < width { streamed } else { width }
+}
+
+/// The limit belongs to a stage, not to each layer independently.
+pub fn host_share(bytes:u64, layers:usize) -> (r:Option<u64>)
+    ensures
+        r.is_some() == (1 <= layers <= 512),
+        r.is_some() ==> r.unwrap() * layers <= bytes,
+        r.is_some() ==> bytes - r.unwrap() * layers < layers,
+{
+    if layers == 0 || layers > 512 { return None; }
+    let share = bytes / layers as u64;
+    proof {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(bytes as int, layers as int);
+        assert(share * layers == layers * share) by(nonlinear_arith);
+    }
+    Some(share)
+}
+
+/// The read-ahead thread can only see the following group of misses.
+/// The demand scheduler retains the current group on the owner thread.
+pub fn following_group(start:usize, count:usize, width:usize) -> (r:Option<(usize,usize)>)
+    ensures
+        r.is_some() == (start < count <= 512 && 1 <= width <= 8 && start + width < count),
+        r.is_some() ==> ({
+            let (lo,hi) = r.unwrap();
+            &&& lo == start + width
+            &&& start < lo < hi <= count
+            &&& hi - lo <= width <= 8
+            &&& hi == count || hi == lo + width
+        }),
+{
+    if start >= count || count > 512 || width == 0 || width > 8 || start + width >= count {
+        return None;
+    }
+    let lo = start + width;
+    Some((lo, if lo + width < count { lo + width } else { count }))
+}
+
+/// Counts are clipped before this update. Age per routing decision, so
+/// speculative rows influence placement only and stale heat drains to zero.
+pub fn expert_heat(previous:u16, count:u8) -> (score:u16)
+    ensures
+        score == (previous as int * 7) / 8 + count as int * 32,
+        count == 0 && previous > 0 ==> score < previous,
+        count > 0 ==> score >= 32,
+{
+    let aged = previous as u32 * 7 / 8;
+    (aged + count as u32 * 32) as u16
+}
+
+/// Candidates have already excluded live hits. Only borrow the transient
+/// end of the queue when it is a distinct, in-bounds shared slot. Never
+/// replace another owner's persistent entry, even for a malformed queue.
+pub fn spill_choice(first:usize, end:usize, tail:usize, slots:usize,
+    front:usize, back:usize, colder:bool) -> (s:Option<usize>)
+    ensures
+        s.is_some() ==> s.unwrap() < slots <= 512,
+        s.is_some() ==> (first <= s.unwrap() < end || tail <= s.unwrap() < slots),
+        s.is_some() ==> (s.unwrap() == front || s.unwrap() == back),
+        s.is_some() && s.unwrap() != front ==> colder && tail <= s.unwrap() && front < end,
+        first <= end <= tail <= slots <= 512 && first <= front < end
+            && tail <= back < slots && colder ==> s == Some(back),
+{
+    if first > end || end > tail || tail > slots || slots > 512 || front >= slots
+        || !(first <= front && front < end || tail <= front) { return None; }
+    Some(if colder && front < end && tail <= back && back < slots { back } else { front })
+}
+
 /// The pool belongs to one layer during a prompt pass. During decode
 /// each layer retains a private interval, followed by a shared tail
 /// large enough for a four-row speculative round if capacity permits.
@@ -272,6 +423,7 @@ pub open spec fn tile_written(halves:int, bytes:int, b:int) -> bool {
     }
 }
 
+#[verifier::rlimit(20)]
 pub proof fn packed_byte(wide:bool, mx:bool, b:int)
     requires 0 <= b < (if wide {if mx {272int} else {544int}}
                             else {if mx {136int} else {272int}}),

@@ -10,22 +10,48 @@ const DOWN: &str = "ffn_down_exps.weight";
 const ABSENT: u32 = u32::MAX;
 
 #[cfg(feature = "cuda")]
-fn staging_enabled() -> Result<bool> {
-    static SETTING: std::sync::OnceLock<Result<bool>> = std::sync::OnceLock::new();
+fn staging_enabled(automatic: bool) -> Result<bool> {
+    static SETTING: std::sync::OnceLock<Result<Option<bool>>> = std::sync::OnceLock::new();
     SETTING
         .get_or_init(|| {
             match crate::driver::selection::explicit("MOENET_CUDA_STAGING")?.as_deref() {
-                None | Some("0") => Ok(false),
-                Some("1") => Ok(true),
+                None => Ok(None),
+                Some("0") => Ok(Some(false)),
+                Some("1") => Ok(Some(true)),
                 _ => Err("MOENET_CUDA_STAGING must be auto, 0 or 1".into()),
             }
         })
         .clone()
+        .map(|choice| choice.unwrap_or(automatic))
 }
 
 #[cfg(test)]
 #[path = "resident_tests.rs"]
 mod tests;
+
+#[cfg(feature = "cuda")]
+#[path = "expert_ahead.rs"]
+mod ahead;
+
+#[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
+#[path = "expert_window.rs"]
+pub(super) mod window;
+
+// One history per routed layer. Never share counts by numeric expert ID
+// between layers. These are replacement hints, not model state.
+type Scores = [u16; 512];
+
+fn observe(scores: &mut Scores, ids: &[u32]) -> Result<()> {
+    let mut counts = [0u8; 512];
+    for &id in ids {
+        let v = counts.get_mut(id as usize).ok_or("invalid GPU route")?;
+        *v = v.saturating_add(1);
+    }
+    for (score, n) in scores.iter_mut().zip(counts) {
+        *score = upload_bounds::expert_heat(*score, n);
+    }
+    Ok(())
+}
 
 /// Both the eager loader and the runtime pager use this exact packer.
 /// Source and destination are byte offsets except for the GPU arena base.
@@ -246,11 +272,13 @@ struct Source {
 impl Source {
     #[cfg(feature = "cuda")]
     fn fill(&self, engine: &mut Engine, id: usize, slot: u32, scratch: &mut Vec<u8>) -> Result<()> {
-        self.fill_into(&self.matrix, engine, id, slot, scratch, None)
+        self.fill_into(&self.file, &self.matrix, engine, id, slot, scratch, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_into(
         &self,
+        file: &DeviceBank,
         matrix: &Matrix,
         engine: &mut Engine,
         id: usize,
@@ -270,7 +298,7 @@ impl Source {
                 return gpu.store_load((bank.buffer, offset), (block, id * self.size), self.size);
             }
         }
-        let data = self.file.encoded(id, scratch)?;
+        let data = file.encoded(id, scratch)?;
         if data.len() != self.size {
             return Err("wrong encoded expert extent".into());
         }
@@ -360,8 +388,13 @@ struct Jobs {
 // Route every occurrence of the same expert to the same bank, including
 // duplicates in later rows. Keep active hits, then the most reused misses.
 // This only changes placement. The combine still reads original job order.
-fn partition(ids: &[u32], tags: &[u32], retained: &[u32]) -> Result<Option<[Jobs; 2]>> {
-    if ids.len() <= tags.len() && retained.is_empty() {
+fn partition(
+    ids: &[u32],
+    tags: &[u32],
+    retained: &[u32],
+    heat: Option<&Scores>,
+) -> Result<Option<[Jobs; 2]>> {
+    if ids.len() <= tags.len() && retained.is_empty() && heat.is_none() {
         return Ok(None);
     }
     let mut counts = [0usize; 512];
@@ -373,13 +406,16 @@ fn partition(ids: &[u32], tags: &[u32], retained: &[u32]) -> Result<Option<[Jobs
         }
         *n += 1;
     }
-    if unique.len() <= tags.len() && retained.is_empty() {
+    if unique.len() <= tags.len() && retained.is_empty() && heat.is_none() {
         return Ok(None);
     }
     let mut keep = [false; 512];
     for &id in tags {
         if id != ABSENT {
             *keep.get_mut(id as usize).ok_or("invalid spill tag")? = true;
+            if heat.is_some() && counts[id as usize] == 0 {
+                unique.push(id as usize);
+            }
         }
     }
     // Pool hits already have a physical location. Do not fill a second
@@ -390,7 +426,16 @@ fn partition(ids: &[u32], tags: &[u32], retained: &[u32]) -> Result<Option<[Jobs
         }
     }
     unique.retain(|&id| counts[id] != 0 || keep[id]);
-    unique.sort_unstable_by_key(|&id| (!keep[id], std::cmp::Reverse(counts[id]), id));
+    // A dedicated hit must run there. An inactive hot entry competes
+    // with new misses without forcing a load just to preserve it.
+    unique.sort_unstable_by_key(|&id| {
+        (
+            !(keep[id] && counts[id] != 0),
+            std::cmp::Reverse(heat.map_or(0, |h| h[id])),
+            std::cmp::Reverse(counts[id]),
+            id,
+        )
+    });
     for &id in unique.iter().take(tags.len()) {
         keep[id] = true;
     }
@@ -423,8 +468,12 @@ impl Cache {
     fn activate(&mut self, layers: usize, owner: usize) -> Result<()> {
         let bounds = upload_bounds::spill_window(self.tags.len(), layers, owner)
             .ok_or("invalid spill owner")?;
-        self.tags[bounds.2..].fill(ABSENT);
-        self.last[bounds.2..].fill(0);
+        // A previous whole-layer sweep may have used any physical slot.
+        // No owner can inherit those tags, even for the same numeric ID.
+        // On subsequent decode calls only the transient tail is shared.
+        let clear = if self.window.is_none() { 0 } else { bounds.2 };
+        self.tags[clear..].fill(ABSENT);
+        self.last[clear..].fill(0);
         self.window = Some(bounds);
         Ok(())
     }
@@ -436,6 +485,7 @@ impl Cache {
     fn submit(
         &mut self,
         ids: &[u32],
+        heat: Option<&Scores>,
         mut launch: impl FnMut(&[(usize, u32)], &[u8]) -> Result<()>,
     ) -> Result<()> {
         let mut touched = [0usize; 512];
@@ -459,7 +509,18 @@ impl Cache {
                 physical[id as usize] = slot as u32;
             }
         }
-        unique.sort_unstable_by_key(|&id| (physical[id] == ABSENT, touched[id]));
+        // Hits must be consumed before any later wave overwrites them.
+        // In a shared window admit hot misses first. In a cycling private
+        // bank, leave them for the last wave so they survive the sweep.
+        let shared = self.window.is_some();
+        unique.sort_unstable_by_key(|&id| {
+            let score = heat.map_or(0, |h| h[id]);
+            (
+                physical[id] == ABSENT,
+                if shared { !score } else { score },
+                touched[id],
+            )
+        });
         let prev = self.clock;
         self.clock = prev
             .checked_add(ids.len() as u64)
@@ -482,11 +543,36 @@ impl Cache {
                         visible(s) && (id == ABSENT || route[id as usize] == ABSENT)
                     })
                     .collect();
-                available.sort_unstable_by_key(|&s| (s >= tail, self.last[s], s));
+                let rank = |tag: u32| heat.and_then(|h| h.get(tag as usize)).copied().unwrap_or(0);
+                available
+                    .sort_unstable_by_key(|&s| (s >= tail, rank(self.tags[s]), self.last[s], s));
                 let mut free = available.into_iter();
                 for &id in wave {
                     if route[id] == ABSENT {
-                        let slot = free.next().ok_or("insufficient unpinned slots")?;
+                        let slot = if shared && heat.is_some() {
+                            let a = free.as_slice();
+                            let front = *a.first().ok_or("insufficient unpinned slots")?;
+                            let back = *a.last().ok_or("insufficient unpinned slots")?;
+                            let colder = rank(id as u32) < rank(self.tags[front]);
+                            let selected = upload_bounds::spill_choice(
+                                first,
+                                end,
+                                tail,
+                                self.tags.len(),
+                                front,
+                                back,
+                                colder,
+                            )
+                            .ok_or("invalid shared expert candidate")?;
+                            if selected == front {
+                                free.next()
+                            } else {
+                                free.next_back()
+                            }
+                        } else {
+                            free.next()
+                        }
+                        .ok_or("insufficient unpinned slots")?;
                         self.tags[slot] = id as u32;
                         self.last[slot] = prev + touched[id] as u64;
                         route[id] = slot as u32;
@@ -585,11 +671,23 @@ fn banks(engine: &mut Engine, size: usize, slots: u32) -> Result<Vec<Bank>> {
 
 pub(super) struct Resident {
     pub(super) pool_owner: Option<usize>,
+    #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
+    windows: Option<Box<RefCell<window::Windows>>>,
+    scores: Option<Box<RefCell<Scores>>>,
+    #[cfg(feature = "cuda")]
+    ahead: bool,
+    #[cfg(feature = "cuda")]
+    auto_stage: bool,
     sources: BTreeMap<&'static str, Source>,
     cache: RefCell<Cache>,
 }
 
 impl Resident {
+    #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
+    pub(super) fn window_limit(&mut self, config: window::Config) {
+        self.windows = Some(Box::new(RefCell::new(window::Windows::new(config))));
+    }
+
     pub(super) fn slots(&self) -> usize {
         self.cache.borrow().tags.len()
     }
@@ -598,8 +696,38 @@ impl Resident {
         Ok(Self {
             sources: BTreeMap::new(),
             pool_owner: None,
+            #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
+            windows: None,
+            scores: None,
+            #[cfg(feature = "cuda")]
+            ahead: false,
+            #[cfg(feature = "cuda")]
+            auto_stage: false,
             cache: RefCell::new(Cache::new(slots)?),
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn flash_policy(&mut self, first: bool, automatic: bool) -> Result<()> {
+        let setting = crate::driver::selection::explicit("MOENET_CUDA_PAGING")?;
+        self.auto_stage = automatic;
+        let (hot, ahead) = match setting.as_deref() {
+            None if automatic => (true, false),
+            None | Some("0") => return Ok(()),
+            Some("hot") => (true, false),
+            Some("ahead") => (false, true),
+            Some("all") => (true, true),
+            _ => return Err("MOENET_CUDA_PAGING must be auto, 0, hot, ahead or all".into()),
+        };
+        if ahead && !staging_enabled(self.auto_stage)? {
+            return Err("CUDA read-ahead needs MOENET_CUDA_STAGING=1".into());
+        }
+        self.scores = hot.then(|| Box::new(RefCell::new([0; 512])));
+        self.ahead = ahead;
+        if first {
+            eprintln!("flash_paging,hot,{hot},ahead,{ahead}");
+        }
+        Ok(())
     }
 
     pub(super) fn add(
@@ -611,7 +739,7 @@ impl Resident {
     ) -> Result<()> {
         #[cfg(feature = "cuda")]
         if matches!(engine.gpu, Gpu::Cuda(_)) {
-            staging_enabled()?;
+            staging_enabled(self.auto_stage)?;
         }
         let (kind, k, n, m) = file.tensor_shape(name)?;
         let bytes = file.tensor_bytes(name)?;
@@ -727,7 +855,7 @@ impl Resident {
         let staged = if jobs.is_none()
             && engine.matrix
             && matches!(engine.gpu, Gpu::Cuda(_))
-            && staging_enabled()?
+            && staging_enabled(self.auto_stage)?
         {
             let s = engine.s;
             let [a, b] = self.pair()?;
@@ -741,15 +869,21 @@ impl Resident {
         };
         #[cfg(not(feature = "cuda"))]
         let staged = None;
+        if let Some(heat) = &self.scores {
+            observe(&mut heat.borrow_mut(), ids)?;
+        }
         let own = self.pair()?.map(|s| &s.matrix);
         let Some(mut p) = engine
             .pool
             .take_if(|p| p.layer.is_some() || (p.spill && jobs.is_none()))
         else {
-            return self.run_in(engine, rows, ids, jobs, own, &self.cache, staged);
+            return self.run_in(engine, rows, ids, jobs, own, &self.cache, staged, false);
         };
         let result = (|| {
-            if p.layer.is_some() {
+            // During a sweep the shared bank will be reassigned on the
+            // next layer. Preserve hot pairs in the layer's own bank.
+            let sweep = p.layer.is_some();
+            if sweep && self.scores.is_none() {
                 return self.run_in(
                     engine,
                     rows,
@@ -758,12 +892,19 @@ impl Resident {
                     p.matrices.each_ref(),
                     &p.cache,
                     staged,
+                    sweep,
                 );
             }
             let cache = p.cache.get_mut();
-            cache.activate(p.owners, self.pool_owner.ok_or("missing pool owner")?)?;
-            let (first, end, _) = cache.window.ok_or("missing pool window")?;
-            let queues = partition(ids, &self.cache.borrow().tags, &cache.tags[first..end])?;
+            let retained = if p.layer.is_some() {
+                &cache.tags[..]
+            } else {
+                cache.activate(p.owners, self.pool_owner.ok_or("missing pool owner")?)?;
+                let (first, end, _) = cache.window.ok_or("missing pool window")?;
+                &cache.tags[first..end]
+            };
+            let heat = self.scores.as_ref().map(|h| h.borrow());
+            let queues = partition(ids, &self.cache.borrow().tags, retained, heat.as_deref())?;
             if let Some([hot, rest]) = queues {
                 if !hot.ids.is_empty() {
                     self.run_in(
@@ -774,6 +915,7 @@ impl Resident {
                         own,
                         &self.cache,
                         staged,
+                        sweep,
                     )?;
                 }
                 self.run_in(
@@ -784,9 +926,10 @@ impl Resident {
                     p.matrices.each_ref(),
                     &p.cache,
                     staged,
+                    sweep,
                 )
             } else {
-                self.run_in(engine, rows, ids, jobs, own, &self.cache, staged)
+                self.run_in(engine, rows, ids, jobs, own, &self.cache, staged, sweep)
             }
         })();
         engine.pool = Some(p);
@@ -803,6 +946,7 @@ impl Resident {
         [up, down]: [&Matrix; 2],
         cache: &RefCell<Cache>,
         staged: Option<[u32; 2]>,
+        _sweep: bool,
     ) -> Result<()> {
         let sources = self.pair()?;
         let mapped_ids = if engine.expert_pack_layout(up, down, rows).is_some() {
@@ -819,12 +963,12 @@ impl Resident {
         let mut masked = Vec::new();
         let mut ordered = Vec::new();
         let (mut filling, mut launching) = (0, 0);
-        cache.borrow_mut().submit(ids, |fills, mapped| {
-            let began = Instant::now();
-            if let Some(addresses) = staged {
-                // Visit each bank in file order. Slot assignment, map and
-                // reduction order are independent of the transfer order.
-                let schedule = if fills.len() > 1 {
+        let heat = self.scores.as_ref().map(|h| h.borrow());
+        cache
+            .borrow_mut()
+            .submit(ids, heat.as_deref(), |fills, mapped| {
+                let began = Instant::now();
+                let schedule = if staged.is_some() && fills.len() > 1 {
                     ordered.clear();
                     ordered.extend_from_slice(fills);
                     ordered.sort_unstable_by_key(|&(id, _)| id);
@@ -832,58 +976,81 @@ impl Resident {
                 } else {
                     fills
                 };
-                // Both addresses denote equal-size scratch lanes. Alternate
-                // per copy, including across an odd-length bank boundary.
+                #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
+                let mut windows = self
+                    .windows
+                    .as_ref()
+                    .filter(|_| !fills.is_empty())
+                    .map(|w| w.borrow_mut());
+                #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
+                if let Some(host) = &mut windows {
+                    host.prepare(sources, schedule, _sweep, heat.as_deref())?;
+                }
+                // Alternate copies across lanes even at an odd bank or view
+                // boundary. Neither the physical slot nor job number changes.
                 let mut lane = 0;
-                for (source, matrix) in sources.into_iter().zip([up, down]) {
-                    for &(id, slot) in schedule {
-                        source.fill_into(
-                            matrix,
-                            engine,
-                            id,
-                            slot,
-                            &mut scratch,
-                            Some((lane, addresses[lane])),
-                        )?;
-                        lane ^= 1;
+                for (_side, (source, matrix)) in sources.into_iter().zip([up, down]).enumerate() {
+                    let mut visit = |file: &DeviceBank, jobs: &[(usize, u32)]| -> Result<()> {
+                        let mut transfer = |id, slot| -> Result<()> {
+                            source.fill_into(
+                                file,
+                                matrix,
+                                engine,
+                                id,
+                                slot,
+                                &mut scratch,
+                                staged.map(|addresses| (lane, addresses[lane])),
+                            )?;
+                            lane ^= 1;
+                            Ok(())
+                        };
+                        #[cfg(feature = "cuda")]
+                        if staged.is_some() && self.ahead {
+                            return ahead::run(
+                                file,
+                                source.kept.map_or(0, |(_, count)| count),
+                                jobs,
+                                transfer,
+                            );
+                        }
+                        jobs.iter().try_for_each(|&(id, slot)| transfer(id, slot))
+                    };
+                    #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
+                    if let Some(ref host) = windows {
+                        host.visit(_side, &source.file, staged.is_some(), visit)?;
+                        continue;
                     }
+                    visit(&source.file, schedule)?;
                 }
-            } else {
-                for (source, matrix) in sources.into_iter().zip([up, down]) {
-                    for &(id, slot) in fills {
-                        source.fill_into(matrix, engine, id, slot, &mut scratch, None)?;
+                filling += began.elapsed().as_nanos() as u64;
+                let began = Instant::now();
+                // Keep the original job ordinal. Every wave writes only its
+                // selected products, followed by a single ordered combine.
+                let route = if let Some(indices) = jobs {
+                    masked.resize(rows as usize * 10 * 4, 0xff);
+                    for (&j, slot) in indices.iter().zip(mapped.chunks_exact(4)) {
+                        masked[4 * j..4 * j + 4].copy_from_slice(slot);
                     }
+                    masked.as_slice()
+                } else {
+                    mapped
+                };
+                #[cfg(feature = "cuda")]
+                if staged.is_some() {
+                    engine
+                        .gpu
+                        .cuda_mut()
+                        .ok_or("missing CUDA pager")?
+                        .stage_map(engine.arena, offset, route)?;
+                } else {
+                    engine.gpu.write(engine.arena, offset, route)?;
                 }
-            }
-            filling += began.elapsed().as_nanos() as u64;
-            let began = Instant::now();
-            // Keep the original job ordinal. Every wave writes only its
-            // selected products, followed by a single ordered combine.
-            let route = if let Some(indices) = jobs {
-                masked.resize(rows as usize * 10 * 4, 0xff);
-                for (&j, slot) in indices.iter().zip(mapped.chunks_exact(4)) {
-                    masked[4 * j..4 * j + 4].copy_from_slice(slot);
-                }
-                masked.as_slice()
-            } else {
-                mapped
-            };
-            #[cfg(feature = "cuda")]
-            if staged.is_some() {
-                engine
-                    .gpu
-                    .cuda_mut()
-                    .ok_or("missing CUDA pager")?
-                    .stage_map(engine.arena, offset, route)?;
-            } else {
+                #[cfg(not(feature = "cuda"))]
                 engine.gpu.write(engine.arena, offset, route)?;
-            }
-            #[cfg(not(feature = "cuda"))]
-            engine.gpu.write(engine.arena, offset, route)?;
-            let result = engine.experts_with_ids(up, down, rows, mapped_ids);
-            launching += began.elapsed().as_nanos() as u64;
-            result
-        })?;
+                let result = engine.experts_with_ids(up, down, rows, mapped_ids);
+                launching += began.elapsed().as_nanos() as u64;
+                result
+            })?;
         let spent = &mut cache.borrow_mut().spent;
         spent[1] += filling;
         spent[2] += launching;
@@ -898,6 +1065,10 @@ impl Resident {
     }
 
     pub(super) fn audit(&self, block: usize) {
+        #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
+        if let Some(windows) = &self.windows {
+            windows.borrow().audit(block);
+        }
         let x = self.cache.borrow();
         let bytes: u64 = self.sources.values().map(|s| s.size as u64).sum();
         eprintln!(

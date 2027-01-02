@@ -1,5 +1,7 @@
 # MoE execution under a VRAM budget
 
+For the CUDA Flash paging defaults, Windows host views and comparisons against 9388424, see [Flash paging on the RTX 5090](FLASH-PAGING-5090.md).
+
 **Use resident weights wherever they fit. When capacity is tight, reserve state and temporary buffers first, then spend the remaining bytes on expert copies.** The Rust target can run an unsplit layer with fewer physical slots than selected experts. That reduces its VRAM requirement. Cold misses still move whole matrices across the host link. A large prefill can touch nearly every expert in a layer, even though each row uses only ten. Decode and prefill need different schedules.
 
 This is a source review and a set of capacity calculations. The baseline is [Moenet b29265e](https://github.com/dsamford/moenet/tree/b29265ecdd7b9a0e8cfca670478910af71622c87). The mainline comparison uses [7b547f2](https://github.com/dsamford/moenet/tree/7b547f22332ec8ef779b49590f06fc39b877195c). The linked Rust files are local work. No external engine was executed for this review.
