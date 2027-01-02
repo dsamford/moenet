@@ -70,6 +70,69 @@ fn stamps(p: &Plan) -> Result<Vec<impl PartialEq + use<>>> {
     p.shards.iter().map(stamp).collect()
 }
 
+fn admit(p: &Plan, f: Family, kind: Option<Attention>) -> Result<()> {
+    topology(p, f)?;
+    if kind == Some(Attention::Precise)
+        && (f != Family::Nano || !p.stages.iter().all(Stage::scored))
+    {
+        return Err("precise attention needs Nano with whole layers on R9700s".into());
+    }
+    Ok(())
+}
+
+fn check_attention(s: &Segment, kind: Option<Attention>) -> Result<()> {
+    match kind {
+        Some(kind) if s.precise()? != (kind == Attention::Precise) => {
+            Err("this card can't run the attention in the plan".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Times of one batch of `tile` rows and of a short one, for the plan's single
+/// stage. Its input has `tile` rows. null: the card was too busy. Only times
+/// leave this run, so it doesn't take the minute for the checkpoint's digest.
+fn speed(plan: &str, out: &str) -> Result<()> {
+    let (p, kind) = read_plan(plan)?;
+    let f = family(&p)?;
+    admit(&p, f, kind)?;
+    let ([stage], Some(input)) = (&p.stages[..], &p.input) else {
+        return Err("speed needs one stage and its input".into());
+    };
+    if p.tokens.len() != p.tile || p.tile < stage::timing::SHORT || !stage.helpers.is_empty() {
+        return Err("speed needs one batch of rows and a single card".into());
+    }
+    if let Some(kind) = kind {
+        r9700::attention(kind)?;
+    }
+    let limits = Limits {
+        capacity: p.capacity,
+        max_rows: p.tile,
+        max_rollback: 7,
+        max_bytes: u64::MAX,
+    };
+    let d = f.config();
+    verify(&input.file, &input.sha256)?;
+    let mut rows = vec![];
+    let file = File::open(&input.file).map_err(|_| "missing residual stream")?;
+    Source::Residual(file).tile(&p.tokens, d.streams, d.width * d.streams, &mut rows)?;
+    let open = |a: &Artifact| match Rad::magic(&a.file)? {
+        true => Gguf::from_rad(Rad::open(&a.file)?, Family::Nano),
+        false => Gguf::open(&a.file),
+    };
+    let mut files = p.shards.iter().map(open).collect::<Result<Vec<_>>>()?;
+    let mut s = Segment::new(stage, f, &mut files, limits, false, &mut BTreeSet::new())?;
+    check_attention(&s, kind)?;
+    let prompt = stage::timing::measure(&mut s, p.tile, &rows, &d)?;
+    s.reset()?;
+    let answer = stage::timing::measure(&mut s, stage::timing::SHORT, &rows, &d)?;
+    s.audit()?;
+    let all = serde_json::json!({"rows": p.tile, "prompt_ns": prompt, "short": stage::timing::SHORT, "answer_ns": answer});
+    let mut file = File::create_new(out).map_err(|_| "expected a fresh output file")?;
+    file.write_all(all.to_string().as_bytes())
+        .map_err(|_| "output write failed".into())
+}
+
 /// Separate runs over the same checkpoint. Its digests are checked once, as at
 /// every start, and the same open files serve all runs.
 fn run(pairs: &[String]) -> Result<()> {
@@ -90,22 +153,12 @@ fn run(pairs: &[String]) -> Result<()> {
         if kind != attention {
             return Err("several runs need the same attention".into());
         }
-        topology(p, f)?;
-        if *kind == Some(Attention::Precise)
-            && (f != Family::Nano || !p.stages.iter().all(Stage::scored))
-        {
-            return Err("precise attention needs Nano with whole layers on R9700s".into());
-        }
+        admit(p, f, *kind)?;
     }
     if let Some(kind) = attention {
         r9700::attention(*kind)?;
     }
-    let loaded = |s: &Segment| match attention {
-        Some(kind) if s.precise()? != (*kind == Attention::Precise) => {
-            Err("this card can't run the attention in the plan".into())
-        }
-        _ => Ok(()),
-    };
+    let loaded = |s: &Segment| check_attention(s, *attention);
     let start = Instant::now();
     let before = stamps(first)?;
     let mut files = checkpoints(first)?;
@@ -184,8 +237,9 @@ fn main() -> Result<()> {
         {
             run(pairs)
         }
+        [cmd, plan, out] if cmd == "speed" => speed(plan, out),
         _ => Err(
-            "expected version, serve CONFIG.json, generate REQUEST.json NEW_OUTPUT.json, prefill PLAN.json, probe BACKEND ORDINAL, check BACKEND ..., draft PLAN.json NEW_OUTPUT.json or run PLAN.json NEW_OUTPUT.f32 [PLAN.json NEW_OUTPUT.f32 ...]"
+            "expected version, serve CONFIG.json, generate REQUEST.json NEW_OUTPUT.json, prefill PLAN.json, probe BACKEND ORDINAL, check BACKEND ..., speed PLAN.json NEW_OUTPUT.json, draft PLAN.json NEW_OUTPUT.json or run PLAN.json NEW_OUTPUT.f32 [PLAN.json NEW_OUTPUT.f32 ...]"
                 .into(),
         ),
     }
