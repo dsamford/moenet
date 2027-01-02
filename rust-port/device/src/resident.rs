@@ -487,7 +487,15 @@ impl Source {
         for (turn, ids) in ids.chunks(slots).enumerate() {
             lifetime::boundary()?;
             for (slot, &id) in ids.iter().enumerate() {
-                self.fill_into(&self.file, &self.matrix, engine, id, slot as u32, scratch, None)?;
+                self.fill_into(
+                    &self.file,
+                    &self.matrix,
+                    engine,
+                    id,
+                    slot as u32,
+                    scratch,
+                    None,
+                )?;
             }
             for bank in &self.matrix.banks {
                 let (a, b) = (bank.first as usize, (bank.end as usize).min(ids.len()));
@@ -1089,7 +1097,11 @@ impl Resident {
         #[cfg(not(feature = "cuda"))]
         let staged = None;
         if let Some(heat) = &self.scores {
-            observe(&mut heat.borrow_mut(), ids, ranking()?.unwrap_or(Decay::Fast))?;
+            observe(
+                &mut heat.borrow_mut(),
+                ids,
+                ranking()?.unwrap_or(Decay::Fast),
+            )?;
         }
         let own = self.pair()?.map(|s| &s.matrix);
         let Some(mut p) = engine

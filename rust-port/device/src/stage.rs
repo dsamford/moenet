@@ -241,9 +241,8 @@ pub(crate) fn open_target(
     {
         for stage in _stages {
             if stage.flash_defaults()? {
-                let open = |i: usize, check: &dyn Fn() -> Result<()>| {
-                    crate::open_shard(&shards[i], check)
-                };
+                let open =
+                    |i: usize, check: &dyn Fn() -> Result<()>| crate::open_shard(&shards[i], check);
                 return crate::checked(crate::shard_triplet(2, open)?, shards);
             }
         }
