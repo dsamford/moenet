@@ -596,7 +596,18 @@ const cases = {
   },
 
   async 'Flash with two assigned workers and a border-only coordinator'() {
-    const s = await serve(folder('flash-server'));
+    const s = await serve(folder('flash-server')), open = new Set();
+    // The first worker's line to the coordinator can break.
+    const proxy = createServer({allowHalfOpen: true}, c => {
+      const d = connect({host, port: s.port, allowHalfOpen: true});
+      for (const [x, y] of [[c, d], [d, c]]) {
+        open.add(x);
+        x.on('error', () => y.destroy()).on('close', () => open.delete(x));
+        x.pipe(y);
+      }
+    }).listen(0, host);
+    await new Promise(r => proxy.once('listening', r));
+    const cut = () => { for (const c of [...open]) c.resetAndDestroy(); };
     const shards = [1, 2, 3].map(i => {
       const file = folder('shard'), bytes = 'synthetic Flash ' + i;
       writeFileSync(file, bytes);
@@ -614,11 +625,11 @@ const cases = {
     const required = [], workers = [];
     for (const i of [0, 1]) {
       const state = folder('flash-worker'), file = folder('offer') + '.json';
-      required.push(await enrol(s, state, 'gpu-' + i));
+      required.push(await enrol(i ? s : {...s, port: proxy.address().port}, state, 'gpu-' + i));
       // Each card fits exactly 18 routed units in the synthetic engine.
       writeFileSync(file, JSON.stringify({engine, family: 'flash', model: shards, device: device(i, 31624),
         capacity: 65536, available_mib: 8192, expert_slots: 64, tile_rows: 64, skip_selftest: true}));
-      workers.push(work(state, {args: ['--offer', file]}, '--once', 'yes'));
+      workers.push(work(state, {args: ['--offer', file]}));
     }
     for (const [i,id] of required.entries()) {
       await until(async () => {
@@ -642,10 +653,22 @@ const cases = {
       assert.equal(a.link_format, 'int8');
       assert.equal(a.network, 'wan');
     }
+    // Lost between two answers, then in the middle of one: the same engine goes on.
+    const log = text => session.log.filter(l => l.startsWith(text)).length, count = text => workers[0].log.filter(l => l.startsWith(text)).length;
+    const first = () => events().filter(e => e.start?.stage.first === 3).length;
+    for (const n of [1, 2]) {
+      cut();
+      await until(() => count('moenet_kept') === n, 'the engine goes on\n' + workers[0].log.slice(-20).join('\n'), 60000);
+      if (n === 1) await until(() => log('remote_back,') > 0, 'the worker is back');
+    }
+    const before = log('answered,3');
+    await until(() => log('answered,3') > before, 'an answer after the loss', 60000);
+    assert.deepEqual([first(), count('moenet_held'), count('moenet_released')], [1, 2, 0]);
     session.kill('SIGTERM');
-    await session.done;
-    for (const w of workers) await w.done;
-    assert.equal(events().filter(e => e.end?.tiles === 4).length, 2);
+    assert.equal((await session.done).code, 0);
+    await until(() => events().at(-1).end && events().filter(e => e.end?.tiles === 4).length >= 2, 'an orderly end');
+    for (const w of workers) { w.kill('SIGTERM'); await w.done; }
+    proxy.close();
     await s.stop();
   },
 

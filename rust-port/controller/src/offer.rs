@@ -708,8 +708,7 @@ impl Allowed {
             place(&mut stage, r[0], r[1]);
             stages.push(stage);
         }
-        // Nobody has tried a kept Flash engine yet.
-        let keeps = self.family == Family::Nano && cards.iter().all(|c| c["keep"] == true);
+        let keeps = cards.iter().all(|c| c["keep"] == true);
         let best = attention(&cards, &a.path, self.attention());
         if a.attention != Attention::Exact && best != Some(a.attention) {
             return Err("the assignment asks for attention kernels that these cards or their owner don't allow".into());
