@@ -1,12 +1,13 @@
-//! Products for AMD GPUs without matrix units: int8 with packed dot
-//! instructions, and the router's FP32 rows. Weights are rearranged once at loading into tiles of 64 columns, and
+//! Products for AMD and NVIDIA GPUs without matrix units: int8 with packed dot
+//! instructions, and the router's FP32 rows. Int8 weights are rearranged once
+//! at loading into tiles of 64 columns, and
 //! up to eight rows share one read of them. Values, integer sums and the order
 //! of the rounded sums are those of `quant_project`, so the bits are the same.
 //! The router keeps the file's layout and the sums of `float_project`.
 //!
 //! The kernels need packed dot instructions and groups of 64 lanes, not a
-//! certain card. `auto` uses them on gfx906 and only there. An explicit list in
-//! `MOENET_DOT` applies to every AMD GPU without matrix units.
+//! certain card. `auto` uses them on gfx906 and on NVIDIA GPUs before sm_80. An
+//! explicit list in `MOENET_DOT` applies to every AMD GPU without matrix units.
 use moenet_reference::Result;
 
 pub(crate) const DENSE: u8 = 1;
@@ -34,7 +35,8 @@ fn parse(value: &str) -> Option<u8> {
     }
 }
 
-/// The kernels for every AMD GPU without matrix units and those for gfx906.
+/// The kernels for every AMD GPU without matrix units, and those for gfx906
+/// and NVIDIA.
 static PROFILE: std::sync::OnceLock<std::result::Result<[u8; 2], String>> =
     std::sync::OnceLock::new();
 
@@ -64,6 +66,10 @@ pub(super) fn initialize() -> Result<()> {
 impl super::Gpu {
     /// Whether this device uses the dot kernels in `bit` on the path `direct`.
     pub(crate) fn dots(&self, bit: u8) -> bool {
+        #[cfg(feature = "cuda")]
+        if let (Some(Ok([_, flags])), Self::Cuda(g)) = (PROFILE.get(), self) {
+            return g.capability().0 < 8 && flags & bit != 0;
+        }
         #[cfg(feature = "hip")]
         if let (Some(Ok([any, gfx906])), Self::Other(d)) = (PROFILE.get(), self) {
             let flags = if d.architecture() == Some("gfx906") {

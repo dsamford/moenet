@@ -8,7 +8,7 @@
 #   SYSTEMS    default: "windows-x64 linux-x64"
 #   FEATURES_WINDOWS, FEATURES_LINUX   of the engine
 #   TARGETS    AMD chips, default: gfx1201
-#   TESTS=1    adds first-session-amd.sh and what it needs
+#   TESTS=1    adds first-session-amd.sh, first-session-nvidia.sh and what they need
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 source=$(cd -- "$here/../.." && pwd)
