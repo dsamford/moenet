@@ -120,6 +120,42 @@ impl Gpu {
             _ => Ok(false),
         }
     }
+    /// A page-locked block for finished weights. None without a store or
+    /// when the system locks no more. CUDA has its own.
+    pub(crate) fn store(&mut self, _bytes: usize) -> Result<Option<u32>> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Ok(None),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.store(_bytes),
+        }
+    }
+    pub(crate) fn store_save(
+        &mut self,
+        _from: (u32, usize),
+        _to: (u32, usize),
+        _len: usize,
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("CUDA keeps its own store".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.store_save(_from, _to, _len),
+        }
+    }
+    pub(crate) fn store_load(
+        &mut self,
+        _to: (u32, usize),
+        _from: (u32, usize),
+        _len: usize,
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("CUDA keeps its own store".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.store_load(_to, _from, _len),
+        }
+    }
     /// One host buffer that kernels use in place. None when this backend
     /// has none.
     pub fn host_buffer(&mut self, bytes: usize) -> Result<Option<u32>> {
