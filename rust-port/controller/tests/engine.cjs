@@ -195,7 +195,9 @@ async function one(a, n, write, {read, over}) {
 async function serve(file) {
   const config = json(file), {plan, remote} = config;
   const flash = plan.family === 'flash';
-  let stopping = false;
+  // Tests without clients name a port that nobody can use.
+  const clients = !config.listen.endsWith(':1');
+  let stopping = false, finished;
   const fail = why => { console.error('stand-in: ' + why); process.exit(1); };
   // The sizes of 'reach'. A drafter's whole budget has to be free beside them.
   const draft = config.draft?.device;
@@ -249,7 +251,7 @@ async function serve(file) {
   if (!await open()) return fail('no worker');
   served = true;
   kernels(config.plan.stages[0].device ?? {});
-  console.error('serving,' + config.listen);
+  if (!clients) console.error('serving,' + config.listen);
   const control = (l, op, slot, value) => l.p.stdin.write(words(CONTROL, ++l.seq, op | slot << 8, value));
   /** Rows of text `text`, in frames that are all on their way together. */
   const frames = async (l, text, from, rows) => {
@@ -271,6 +273,61 @@ async function serve(file) {
         assert.deepEqual(await l.read(32), words(0x31504154, head.readUInt32LE(4), packed >>> 16, packed & 65535, l.first, l.end, 0, 5632));
       }
     }
+  };
+  /** Real requests, one after the other. Every token depends on all rows before it, and not on who computed them. */
+  const service = () => {
+    let last = Promise.resolve(), waiting = 0;
+    const pause = ms => new Promise(r => setTimeout(r, ms));
+    const turn = async (q, r) => {
+      const {prompt, max_tokens: cap} = JSON.parse(q);
+      const failed = () => {
+        const error = {message: stopping ? 'the service is stopping' : 'a remote machine was lost, try again', type: 'server_error', code: 503};
+        if (!r.headersSent) r.writeHead(503, {'content-type': 'application/json'}).end(JSON.stringify({error}));
+        else r.end('data: ' + JSON.stringify({error}) + '\n\n');
+      };
+      if (lost) {
+        const was = lost;
+        for (const since = Date.now(); ; await pause(200)) {
+          if (stopping || r.destroyed) return failed();
+          await interrupt();
+          if (await open()) break;
+          if (Date.now() - since > 30_000) { gone(lost, 'no link'); return failed(); }
+        }
+        console.error(`remote_back,${was.first},${was.end}`);
+        lost = undefined;
+      }
+      for (const l of links) l.state = EMPTY;
+      const step = async (value, pos, rows) => {
+        for (const l of links) if (await frames(l, value, pos, rows) === false) {
+          for (let i = 0; !lost && !stopping && i < 500; i++) await pause(10);
+          lost ??= gone(l, 'the link ended');
+          return false;
+        }
+        return true;
+      };
+      let token = createHash('sha256').update(JSON.stringify(prompt)).digest()[0], pos = prompt.length;
+      if (!await step(token, 0, pos)) return failed();
+      for (let n = 0; n < cap; n++, pos += 4) {
+        if (stopping) return failed();
+        if (r.destroyed) return;
+        token = links.at(-1).state.readUInt16LE(0);
+        if (!r.headersSent) r.writeHead(200, {'content-type': 'text/event-stream'});
+        r.write('data: ' + JSON.stringify({choices: [{index: 0, token_ids: [token]}]}) + '\n\n');
+        if (!await step(token & 255, pos, 4)) return failed();
+      }
+      r.end('data: [DONE]\n\n');
+    };
+    const [host, port] = config.listen.split(':');
+    const server = require('node:http').createServer((q, r) => {
+      let body = '';
+      q.on('data', b => { body += b; }).on('end', () => {
+        if (waiting > (config.queue ?? 8)) return r.writeHead(503).end(JSON.stringify({error: {message: 'the queue is full', code: 503}}));
+        waiting++;
+        last = last.then(() => turn(body, r)).catch(e => fail(e.message)).finally(() => waiting--);
+      });
+    }).listen(port, host, () => console.error('serving,' + config.listen));
+    process.stdin.on('end', () => server.close());
+    finished = () => last;
   };
   const once = async rows => {
     for (const l of links) l.state = EMPTY;
@@ -319,12 +376,15 @@ async function serve(file) {
     for (const n of [64, 32, 16]) console.error('answer,' + n + ',0,8,10,20,length\ndraft,4,8,' + n / 16 + '\nanswer_times,10,20,30,40,50,60,,\nlink_times,18,38,3,46000,61000,7,44500,49900');
     console.error('answered,3');
   };
-  await three();
+  if (!clients) await three();
   // Like the real one: after a signal it can't end its links in order.
   process.on('SIGTERM', () => fail('stopped by a signal'));
   assert.equal(config.stop_with_stdin, true);
   process.stdin.resume().on('end', async () => {
     stopping = true;
+    // No part waits any longer for a worker that is away.
+    if (lost) interrupt();
+    await finished?.();
     const codes = await close();
     // Like the real one after a loss: its counters don't match any more.
     process.exit(lost || codes.some(Boolean) ? 1 : 0);
@@ -332,6 +392,7 @@ async function serve(file) {
   // After a loss: other ranges are ended too, like lost ones, and the next
   // request starts all links again.
   const interrupt = () => { for (const l of links) l.p.kill('SIGKILL'); return close(); };
+  if (clients) return service();
   for (let since, both; ;) {
     await new Promise(r => setTimeout(r, 1000));
     // Nobody asks for an answer while there is such a file.
