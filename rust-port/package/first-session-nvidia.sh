@@ -155,15 +155,17 @@ blocks() {
     # shellcheck disable=SC2086 # nothing or one word
     attempt env "MOENET_DOT=$6" $general "$bin/moenet-gpu" run "$work/plan.json" "$work/z" || { show 30; fail "$what"; }
     say "$what: $(middle) ms per batch, result $(hash "$work/z" | cut -c1-16)"
+    # Which form of the kernels ran, and the times behind the router's choice.
+    grep -E '^(cuda_image|cuda_cubin_rejected|rust_router),' "$work/out" | tee -a "$log"
 }
 # Both kernel sets against the processor, and the same bytes from both.
 compare() {
     rm -f "$work/x" "$work/y"
     attempt "$bin/block_check" reference "$file" "$1" "$2" "$3" "$work/x" "$work/y" || { show 10; fail 'the processor'"'"'s result'; }
     for tile in $4; do
-        for kernels in off all; do
+        for kernels in off auto; do
             # The general kernels read all weights again for every row.
-            [ "$kernels" = all ] || [ "$tile" -le 64 ] || continue
+            [ "$kernels" = auto ] || [ "$tile" -le 64 ] || continue
             blocks "blocks $1 to $(($2 - 1))" "$1" "$2" "$3" "$tile" "$kernels"
             attempt "$bin/block_check" judge "$work/x" "$work/y" "$work/z" || { show 3; fail 'differs from the processor'; }
             show 1
@@ -200,7 +202,7 @@ part_3() {
     if [ "$budget" -ge 12600 ]; then
         for tile in 1 4 16 256; do
             for turn in first second; do
-                blocks "$turn start, blocks 3 to 11" 3 12 "$long" "$tile" all
+                blocks "$turn start, blocks 3 to 11" 3 12 "$long" "$tile" auto
                 [ "$turn" = second ] || mv "$work/z" "$work/first"
             done
             cmp "$work/first" "$work/z" > /dev/null || fail 'the same program gave two different results'
@@ -212,10 +214,10 @@ part_3() {
     say '== paged experts, from the file and from page-locked memory'
     kept=$store
     for tile in 1 16 256; do
-        blocks 'blocks 3 and 4, all on the card' 3 5 "$long" "$tile" all
+        blocks 'blocks 3 and 4, all on the card' 3 5 "$long" "$tile" auto
         mv "$work/z" "$work/first"
         for store in 0 $kept; do
-            blocks "blocks 3 and 4, $slots experts per layer on the card, store $store" 3 5 "$long" "$tile" all "$slots"
+            blocks "blocks 3 and 4, $slots experts per layer on the card, store $store" 3 5 "$long" "$tile" auto "$slots"
             cmp "$work/first" "$work/z" > /dev/null || fail 'paged experts give different bytes'
             grep '^expert' "$work/out" | cut -c1-300 | clean | tee -a "$log"
         done
@@ -239,9 +241,11 @@ ask() {
 tokens() { tr -d ' \n' < "$work/answer" | sed -n 's/.*"token_sha256":"\([0-9a-f]*\)".*/\1/p'; }
 same() { { [ -n "$1" ] && [ "$1" = "$(tokens)" ]; } || fail "$2"; }
 part_4() {
-    # 44.6 GiB of experts and 8 GiB that stay free.
+    # 44.6 GiB of experts and 8 GiB that stay free. With less, the experts of
+    # the later layers come from the file each time.
     room=$(awk '$1 == "MemAvailable:" { print int($2 / 1048576) }' /proc/meminfo)
-    [ "$room" -ge 53 ] || fail "part 4 needs 53 GiB of available system memory, this PC has $room"
+    [ "$room" -ge 16 ] || fail "part 4 needs 16 GiB of available system memory, this PC has $room"
+    [ "$store" -ge 45700 ] || say "$store MiB hold only a part of the experts. The rest is read from the file, so the times depend on the drive"
     model NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347
     numbers='"prompt":"Here are the numbers from 1 to 40: 1, 2, 3, 4, 5, 6, 7, 8, 9,"'
     text="\"prompt_ids\":[$(awk 'BEGIN { for (i = 0; i < 1000; i++) printf "%s%d", i ? "," : "", 1000 + i }')]"
