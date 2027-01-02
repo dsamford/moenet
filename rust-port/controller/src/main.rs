@@ -10,10 +10,12 @@ mod crypto;
 mod door;
 mod farewell;
 mod former;
+mod keep;
 #[cfg(any(windows, test))]
 mod framed;
 mod limit;
 mod link;
+mod mac;
 mod modules;
 mod offer;
 mod peer_link;

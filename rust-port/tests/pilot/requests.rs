@@ -238,6 +238,7 @@ fn dispatcher_receives_256000_ids_from_the_native_answer_sink() {
                 prefill: Duration::from_secs(1),
                 decode: Duration::from_secs(2),
                 rows: [16, 16, 1],
+                limited_by: Some(ask.limit),
                 remote: if family() == "flash" {
                     [(3, 27), (27, 50)].map(|(first, end)| json!({
                     "first":first, "end":end, "frame_rows":16, "worker_tile_rows":256,

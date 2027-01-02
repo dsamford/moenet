@@ -42,6 +42,30 @@ function reader(stream) {
   };
 }
 
+/** With --keep, both pipes carry pieces, and a piece without bytes ends a link. */
+function pieces(stream) {
+  const raw = reader(stream);
+  return () => {
+    let have = Buffer.alloc(0), over = false;
+    const read = async n => {
+      while (have.length < n && !over) {
+        const head = await raw(4);
+        if (!head) break;
+        const size = head.readUInt32LE(0);
+        assert.ok(size <= 2 ** 20);
+        if (!size) over = true;
+        else have = Buffer.concat([have, await raw(size)]);
+      }
+      // What the lost link left unfinished.
+      if (have.length < n) { assert.ok(over || !have.length, 'cut frame'); return null; }
+      const b = have.subarray(0, n);
+      have = have.subarray(n);
+      return b;
+    };
+    return {read, over: () => over};
+  };
+}
+
 /** Like the real one, which takes the slow kernels if nobody asks. */
 function kernels(device) {
   if (device.path === 'auto') console.error('native_policy,auto,test,matrix');
@@ -54,7 +78,7 @@ const attention = (plan, device) => {
   return plan.attention === 'precise' ? 2 ** 31 : 0;
 };
 
-async function prefill(file) {
+async function prefill(file, keep) {
   const a = json(file);
   if (a.mode) return require('./mock.cjs');
   const events = a.family === 'flash' ? 'flash-events' : 'events';
@@ -82,14 +106,28 @@ async function prefill(file) {
     assert.equal(a.attention, 'exact');
     assert.equal(a.rollback, 7);
   }
-  process.stdout.write(Buffer.concat([words(flash ? 0x34474452 : 0x33474452, count(first, end, flash), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
+  const write = b => process.stdout.write(keep ? Buffer.concat([words(b.length), b]) : b);
+  const link = keep && pieces(process.stdin);
+  for (let n = 1; ; n++) {
+    if (!await one(a, n, write, link ? link() : {read: reader(process.stdin), over: () => false})) return;
+    console.error('prefill_link_ended');
+    process.stdout.write(words(0));
+  }
+}
+
+/** One link, with the state of a new process. True: another one may follow. */
+async function one(a, n, write, {read, over}) {
+  const {first, device} = a.stage, {end} = [a.stage, ...a.more].at(-1);
+  const flash = a.family === 'flash', events = flash ? 'flash-events' : 'events';
+  write(Buffer.concat([words(flash ? 0x34474452 : 0x33474452, count(first, end, flash), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
     flash ? words(0x32524644, first, end, 0, 5632, 0, 128, a.link_format === 'int8' ? 5 : 1)
           : words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0),
     Buffer.from(flash ? a.target_sha256 : a.dflash2_target_sha256, 'hex'),
     words(OFFER, a.tile_rows, a.states_mib === 64 ? 4 : 64, (a.chats_mib === 0 ? 0 : 1024) + attention(a, device))]));
-  kernels(device);
-  console.error('admission_and_load_ns,5000000');
-  const read = reader(process.stdin);
+  if (n === 1) {
+    kernels(device);
+    console.error('admission_and_load_ns,5000000');
+  }
   let last = 0, batches = 0, all = 0, resets = 0, tiles = 0, left = 0, state = EMPTY, last_row = 0, loaded;
   const states = new Map(), chats = new Map(), controls = {};
   for (let h; (h = await read(16));) {
@@ -123,13 +161,15 @@ async function prefill(file) {
     last_row = pos + rows;
     // Fails in the middle of its second answer, each time.
     if (json('cards.json').flaky === device.index && resets > 1) throw Error('a card fell over');
-    const body = Buffer.from(await read(size(a, rows) - 16));
-    state = history(state, body);
+    const body = await read(size(a, rows) - 16);
+    if (!body) break;
+    state = history(state, Buffer.from(body));
     const tail = flash ? words(0x31504154, seq, pos, rows, first, end, 0, 5632) : Buffer.alloc(0);
-    process.stdout.write(Buffer.concat([h, answer(state, body), tail]));
+    write(Buffer.concat([h, answer(state, Buffer.from(body)), tail]));
   }
   console.error('segment_total,' + [batches, all, 1000 * batches, 0]);
-  appendFileSync(events, JSON.stringify({end: {first, batches, resets, tiles, controls}}) + '\n');
+  appendFileSync(events, JSON.stringify(over() ? {lost: {first, n, batches}} : {end: {first, batches, resets, tiles, controls}}) + '\n');
+  return over();
 }
 
 async function serve(file) {
@@ -298,7 +338,7 @@ const bad = e => { console.error(e.message.split('\n')[0]); process.exit(1); };
 if (command === 'probe') {
   const card = json('cards.json').cards[args[1]];
   if (!card || card.backend !== args[0]) process.exit(1);
-  console.log(JSON.stringify({...card, architecture: 'none'}));
+  console.log(JSON.stringify({keep: true, ...card, architecture: 'none'}));
 } else if (command === 'reach') {
   const q = JSON.parse(readFileSync(0, 'utf8'));
   assert.ok(q.shards.every(isAbsolute) && q.rollback === 7);
@@ -313,5 +353,5 @@ if (command === 'probe') {
   const {session} = json('cards.json');
   if (!session) process.exit(1);
   console.log(JSON.stringify({session, flash_remote: 1}));
-} else if (command === 'prefill') prefill(args[0]).catch(bad);
+} else if (command === 'prefill') prefill(args.at(-1), args[0] === '--keep').catch(bad);
 else if (command === 'serve') serve(args[0]).catch(bad);

@@ -189,3 +189,15 @@ fn only_one_local_card_may_go_without_flash_layers() {
     let p = run(&[card(4), card(4)]).unwrap();
     assert!(p.cuts.len() == 1 && p.ranges[0].cuts.len() == 1 && p.ranges[0].end == 50);
 }
+
+#[test]
+fn a_slow_link_leaves_the_layers_evenly_divided() {
+    // With 32-bit values, the link is slower than any division of the layers.
+    // So many plans take the same time, and the cards should work equally.
+    let way = Way { local: false, format: class::Format::Float32 };
+    let two = || vec![card(30, FAST), card(30, FAST)];
+    let p = choose(&two(), &[Remote { cards: two(), way, ..remote(30, FAST, 42.) }], 512, 128).unwrap();
+    let [r] = &p.ranges[..] else { panic!("{:?}", p.ranges) };
+    let layer = |b: &usize| (0..=28).find(|&l| block(Family::Nano, l) == Some(*b)).unwrap();
+    assert_eq!([&p.cuts[0], &r.first, &r.cuts[0], &r.end].map(layer), [7, 14, 21, 28]);
+}

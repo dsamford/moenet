@@ -893,6 +893,8 @@ pub struct Chain {
     pub counts: Vec<usize>,
     pub fetch: usize,
     pub timing: Estimate,
+    /// The busiest GPU's time for a prompt batch.
+    pub peak_ms: f64,
     pub bounded: bool,
 }
 
@@ -1008,6 +1010,42 @@ fn retain_prefix(list: &mut Vec<Prefix>, item: &Prefix, progress: bool) {
     let at = list.iter().position(better).unwrap_or(list.len());
     list.insert(at, item.clone());
     list.truncate(width);
+}
+
+/// A chain with more machines needs at most this share of the time of the
+/// shorter one, for a round or for a prompt batch.
+const FASTER: f64 = 0.9;
+
+/// The fastest prompts among the chains with about the shortest round. Of
+/// about equal ones, the chain that loads least, and then the one that
+/// divides the work most evenly: behind a slow link, the times don't show it.
+fn fastest<'a>(found: &[&'a Chain]) -> Option<&'a Chain> {
+    let rounds = found.iter().map(|p| p.timing.round_ms);
+    let best = rounds.min_by(f64::total_cmp)?;
+    let near = || {
+        let all = found.iter().copied();
+        all.filter(|p| p.timing.round_ms <= 1.1 * best)
+    };
+    let chosen = near().reduce(|a, b| {
+        let speed = a.timing.batch_ms / b.timing.batch_ms;
+        if speed > 1.001 || (speed - 1.).abs() <= 0.001 && b.timing.round_ms < a.timing.round_ms {
+            b
+        } else {
+            a
+        }
+    })?;
+    let equal = near().filter(|p| {
+        p.timing.round_ms <= chosen.timing.round_ms * 1.02
+            && p.timing.batch_ms * 0.98 <= chosen.timing.batch_ms
+    });
+    Some(equal.fold(chosen, |a, b| {
+        let less = b.fetch < a.fetch || b.fetch == a.fetch && b.peak_ms < a.peak_ms;
+        if less {
+            b
+        } else {
+            a
+        }
+    }))
 }
 
 impl Topology {
@@ -1206,6 +1244,7 @@ impl Topology {
                                         counts: cut.counts,
                                         fetch: cut.fetch,
                                         timing,
+                                        peak_ms: cut.peak,
                                         bounded,
                                     };
                                     if feasible(&plan) {
@@ -1245,30 +1284,25 @@ impl Topology {
                 }
             }
         }
-        let best = found
-            .iter()
-            .map(|p| p.timing.round_ms)
-            .min_by(f64::total_cmp)
-            .ok_or("no admitted chain in search")?;
-        let near = || found.iter().filter(|p| p.timing.round_ms <= 1.1 * best);
-        let mut chosen = near()
-            .reduce(|a, b| {
-                let speed = a.timing.batch_ms / b.timing.batch_ms;
-                if speed > 1.001
-                    || (speed - 1.).abs() <= 0.001 && b.timing.round_ms < a.timing.round_ms
-                {
-                    b
-                } else {
-                    a
-                }
-            })
-            .unwrap();
-        chosen = near()
-            .filter(|p| {
-                p.timing.round_ms <= chosen.timing.round_ms * 1.02
-                    && p.timing.batch_ms * 0.98 <= chosen.timing.batch_ms
-            })
-            .fold(chosen, |a, b| if b.fetch < a.fetch { b } else { a });
+        // Each further machine can fail too, so a longer chain has to be worth it.
+        let longest = found.iter().map(|p| p.route.len()).max();
+        let mut chosen: Option<&Chain> = None;
+        for machines in 1..=longest.unwrap_or(0) {
+            let worth = |p: &&Chain| {
+                chosen.is_none_or(|c| {
+                    p.timing.round_ms <= FASTER * c.timing.round_ms
+                        || p.timing.batch_ms <= FASTER * c.timing.batch_ms
+                })
+            };
+            let same = found.iter().filter(|p| p.route.len() == machines);
+            chosen = fastest(
+                &chosen
+                    .into_iter()
+                    .chain(same.filter(worth))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let mut chosen = chosen.ok_or("no admitted chain in search")?;
         if let Some(keep) = r.incumbent {
             if let Some(loaded) = found
                 .iter()
@@ -1618,6 +1652,68 @@ mod tests {
         assert_eq!(choose(&r).unwrap().route, [65]);
         r.required = &[65, 99];
         assert!(choose(&r).is_err());
+    }
+
+    #[test]
+    fn another_machine_joins_only_if_it_saves_a_tenth() {
+        let machines = [1, 2, 3].map(machine);
+        let of = |case: usize, id: u32, values: [f64; 3]| values[case / 3usize.pow(id) % 3];
+        let (mut kept, mut joined, mut needed) = (0, 0, 0);
+        // Three speeds for each of four machines, two links, two depths and
+        // two sizes of memory.
+        for case in 0..81 * 8 {
+            let [near, single, roomy] = [1, 2, 4].map(|bit| case / 81 & bit == 0);
+            let links = [1, 2, 3].map(|id| Endpoint {
+                rtt_ms: if near { 0.2 } else { 15. * f64::from(id) },
+                up_mbps: if near { 9000. } else { 200. },
+                down_mbps: if near { 9000. } else { 200. },
+                ..endpoint(id)
+            });
+            let mesh = Topology::new(&links, &[]).unwrap();
+            let choose = |most| {
+                let mut r = request(&machines);
+                r.most = most;
+                r.pipeline.depth = if single { 1 } else { 12 };
+                let quote = |id: u32, _, span: Range<usize>| {
+                    let ms = span.len() as f64 * of(case, id, [0.4, 0.8, 2.4]);
+                    Some(Quote {
+                        budget: if roomy { 28 } else { 11 },
+                        cost: Cost {
+                            decode_ms: ms,
+                            prefill_ms: ms,
+                            service_ms: ms,
+                        },
+                        ..quote(span.len())
+                    })
+                };
+                mesh.choose_nano(&r, quote, |_| true).ok()
+            };
+            let mut before = choose(1);
+            for most in 2..=3 {
+                let now = choose(most);
+                match (&before, &now) {
+                    (Some(b), Some(n)) if n.route.len() == most => {
+                        let (b, n) = (&b.timing, &n.timing);
+                        assert!(
+                            n.round_ms <= 0.9 * b.round_ms || n.batch_ms <= 0.9 * b.batch_ms,
+                            "case {case}, {most} machines"
+                        );
+                        joined += 1;
+                    }
+                    (Some(b), Some(n)) => {
+                        assert_eq!((&b.route, &b.counts), (&n.route, &n.counts));
+                        kept += 1;
+                    }
+                    (None, n) => needed += usize::from(n.is_some()),
+                    (Some(_), None) => panic!("case {case}: the shorter chain is gone"),
+                }
+                before = now;
+            }
+        }
+        assert!(
+            kept > 50 && joined > 50 && needed > 50,
+            "{kept} {joined} {needed}"
+        );
     }
 
     #[test]

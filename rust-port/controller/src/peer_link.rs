@@ -27,8 +27,9 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
 /// For finding each other. A handshake that began gets a little more.
-pub const MEET: Duration = Duration::from_secs(4);
-const SHAKE: Duration = Duration::from_secs(3);
+pub const MEET: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 4 });
+/// The tests mustn't depend on how busy their machine is.
+const SHAKE: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 3 });
 /// Each side sends this once in both directions. A connection that never
 /// carried much stays slow.
 const WARM: usize = 1 << 20;

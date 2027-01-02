@@ -319,8 +319,7 @@ impl Session {
 
     /// Which layers fit beside the rest on each of this machine's cards.
     async fn ends(&self, resident: Option<&Chosen>) -> Result<Vec<Vec<usize>>> {
-        // A live engine already owns the target and draft allocations. Its
-        // observed free VRAM cannot price a replacement until it has stopped.
+        // The free memory says nothing while an engine holds its part of it.
         if let Some(chosen) = resident {
             return Ok(chosen.local_ends.clone());
         }
@@ -328,13 +327,13 @@ impl Session {
         let (family, shards) = (self.family()?, self.shards()?);
         let mut stages = p["stages"].as_array().cloned().unwrap_or_default();
         self.leave_draft(&mut stages).await?;
-        let (last, mut cards) = (stages.len() - 1, vec![]);
+        let (last, mut ends) = (stages.len() - 1, vec![]);
         for (i, stage) in stages.into_iter().enumerate() {
             let place = Place::Coordinator { front: i == 0, tail: i == last };
             let mut all = offer::reach(&self.engine.file, family, &shards, stage, &[self.capacity()?], self.rows(), place).await?;
-            cards.push(all.pop().ok_or("no answer from the engine")?);
+            ends.push(all.pop().ok_or("no answer from the engine")?);
         }
-        Ok(cards)
+        Ok(ends)
     }
 
     /// Takes the drafter's budget off the quotes for its card.
@@ -369,8 +368,8 @@ fn devices(stage: &Value) -> impl Iterator<Item = &Value> {
     std::iter::once(&stage["device"]).chain(helpers.map(|h| &h["device"]))
 }
 
-/// Only limit the quote. The engine checks the actual allocation and its
-/// owner's original budget again before starting. Mirror Card::admit_beside.
+/// Only limits the quote. The engine checks the real sizes against the owner's
+/// own budgets before it loads. The same rule as its Card::admit_beside.
 fn reserve_draft(card: &mut Value, draft: &Value, free: u64) -> Result<()> {
     if card["backend"] != draft["backend"] || card["index"] != draft["index"] {
         return Ok(());
@@ -712,6 +711,7 @@ pub async fn run(folder: PathBuf, path: &Path, stop: watch::Receiver<bool>) -> R
         s.engine.verify().await?;
         offer::version(&s.engine.file, Family::Flash).await?;
     }
+    let _awake = platform::awake();
     // The engine's own default may be the portable kernels.
     for stage in s.serve["plan"]["stages"].as_array_mut().into_iter().flatten() {
         let auto = |d: &mut Value| {
@@ -864,10 +864,10 @@ async fn once(
     starts.serving = None;
     let chosen = match next {
         Some(c) => tokio::select! {
-            // Recheck with the old engine unloaded, before starting a new one.
+            // The last engine has ended, so its memory counts again.
             r = s.ends(None) => {
                 let ends = r?;
-                if ends == c.local_ends { c } else { select(s,c.all,ends,c.best,doubts)? }
+                if ends == c.local_ends { c } else { select(s, c.all, ends, c.best, doubts)? }
             },
             _ = stop.wait_for(|s| *s) => return Ok(None),
         },
@@ -1258,6 +1258,27 @@ fn only_a_range_that_failed_twice_counts() {
         broken.lock().unwrap().lost.get_mut(&17).unwrap()[0] = old;
         assert_eq!(chosen.failing(&broken).count(), 0);
     }
+}
+
+#[test]
+fn quotes_leave_the_drafter_its_budget_on_the_same_card_only() {
+    for (backend, expect) in [("cuda", 18432), ("hip", 18048)] {
+        let mut card = json!({"backend":backend,"index":0,"budget_mib":20000});
+        let mut draft = json!({"backend":backend,"index":1,"budget_mib":4096});
+        reserve_draft(&mut card, &draft, 24576 << 20).unwrap();
+        assert_eq!(card["budget_mib"], 20000);
+        draft["index"] = 0.into();
+        reserve_draft(&mut card, &draft, 32768 << 20).unwrap();
+        assert_eq!(card["budget_mib"], 20000);
+        reserve_draft(&mut card, &draft, 24576 << 20).unwrap();
+        assert_eq!(card["budget_mib"], expect);
+        draft["budget_mib"] = 22528.into();
+        assert!(reserve_draft(&mut card, &draft, 24576 << 20).is_err());
+    }
+    // Seen with the real engine: 26567702184 bytes of layers for the first budget, refused beside this drafter.
+    let (mut card, draft) = (json!({"backend":"hip","index":0,"budget_mib":27000}), json!({"backend":"hip","index":0,"budget_mib":5000}));
+    reserve_draft(&mut card, &draft, 33_500_954_624).unwrap();
+    assert_eq!(card["budget_mib"], 24517);
 }
 
 #[test]

@@ -9,11 +9,25 @@ use std::ops::Range;
 #[macro_use]
 #[path = "../../log_line.rs"]
 mod log_line;
+#[cfg(any(target_os = "macos", apple_emulated, test))]
+mod apple_awake;
+#[cfg(any(target_os = "macos", apple_emulated, test))]
+mod apple_grid;
+#[cfg(any(target_os = "macos", apple_emulated, test))]
+mod apple_memory;
+#[cfg(any(target_os = "macos", apple_emulated, test))]
+mod apple_passes;
+#[cfg(any(target_os = "macos", apple_emulated, test))]
+mod apple_queue;
+#[cfg(any(target_os = "macos", apple_emulated, test))]
+mod apple_text;
 mod hip;
 pub use hip::watch::{enable_hip_worker_watchdog, set_hip_cancel_check};
 mod intel;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", apple_emulated))]
 mod metal;
+#[cfg(any(target_os = "macos", apple_emulated))]
+pub use apple_memory::{system_available, system_reserve};
 
 type Result<T> = std::result::Result<T, String>;
 const WORDS: usize = 32;
@@ -56,6 +70,10 @@ trait Driver: std::any::Any {
     // Native instruction family, output columns per group and work items.
     fn matrix_info(&self) -> Option<(&'static str, u32, u32)> {
         None
+    }
+    /// Whether kernels with Metal's tensor operations can run.
+    fn tensors(&self) -> bool {
+        false
     }
     fn name(&self) -> &str;
     fn pci(&self) -> Option<String> {
@@ -201,9 +219,9 @@ impl Device {
         let driver: Box<dyn Driver> = match backend {
             "hip" => Box::new(hip::Host::open(ordinal, source)?),
             "intel" => Box::new(intel::Host::open(ordinal, source)?),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", apple_emulated))]
             "metal" => Box::new(metal::Host::open(ordinal, source)?),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", apple_emulated)))]
             "metal" => return Err("requires a real Apple GPU on macOS".into()),
             _ => return Err("expected hip, intel or metal".into()),
         };
@@ -216,6 +234,10 @@ impl Device {
     }
     pub fn matrix_info(&self) -> Option<(&'static str, u32, u32)> {
         self.driver.matrix_info()
+    }
+    /// Whether kernels named `*_tensor` can run. Metal only.
+    pub fn tensors(&self) -> bool {
+        self.driver.tensors()
     }
     pub fn name(&self) -> &str {
         self.driver.name()

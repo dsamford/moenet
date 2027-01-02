@@ -1,6 +1,6 @@
 //! What a worker's owner allows, and how a coordinator's request becomes the
 //! engine's start file. Only the owner names programs, files and cards.
-use crate::{class::Format, crypto, report, selftest::Subject, session_rules, state, wire::LIMITS, Result};
+use crate::{class::Format, crypto, mac, report, selftest::Subject, session_rules, state, wire::LIMITS, Result};
 use moenet_reference::{prefill, Family};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -280,9 +280,24 @@ pub struct Allowed {
     /// "exact" keeps the faster attention kernels out.
     #[serde(default)]
     pub attention: Option<Attention>,
+    /// How many seconds the model stays on the card after a lost connection.
+    /// 0: not at all.
+    #[serde(default)]
+    pub keep_s: Option<u64>,
 }
 
 impl Allowed {
+    /// Host memory in MiB that a session may fill. Automatic waiting chats only
+    /// get a share of what is left once the layers are loaded.
+    fn kept_mib(&self) -> u64 {
+        self.available_mib + self.states_mib.unwrap_or(STATES) + self.chats_mib.unwrap_or(0)
+    }
+
+    /// How long the engine waits for its coordinator after a lost connection.
+    pub fn keep(&self) -> Duration {
+        Duration::from_secs(self.keep_s.unwrap_or(crate::keep::SECONDS).min(3600))
+    }
+
     /// What an assignment may cost apart from the card, for the owner's log.
     /// The engine sets the last two itself if they are missing.
     pub fn memory(&self) -> String {
@@ -489,6 +504,7 @@ impl Allowed {
             if d.budget_mib == 0 || d.budget_mib > 1 << 24 || d.product.is_empty() || d.pci.is_empty() || d.backend.starts_with('-') {
                 return Err("invalid device in the offer".into());
             }
+            mac::check(&d.backend, d.index, &d.pci)?;
             if !(1..=3).contains(&d.paths.len()) || !d.paths.iter().all(|p| known_path(p)) {
                 return Err("`paths` may name auto, matrix and direct".into());
             }
@@ -574,14 +590,7 @@ impl Allowed {
         if v["product"] != d.product.as_str() || v["pci"] != d.pci.as_str() {
             return Err("the card isn't the one in the offer".into());
         }
-        let free = match v["free"].as_u64() {
-            Some(n) => n.saturating_sub(HEADROOM) >> 20,
-            None => d.budget_mib,
-        };
-        match d.budget_mib.min(free) {
-            0 => Err("the card has no free memory".into()),
-            n => Ok((n, v)),
-        }
+        Ok((mac::allowance(&d.backend, d.budget_mib, v["free"].as_u64(), HEADROOM, self.kept_mib())?, v))
     }
 
     /// One card's stage, before `place`.
@@ -683,7 +692,8 @@ impl Allowed {
     }
 
     /// The engine's start file, or a refusal before it reads the whole model.
-    pub async fn admission(&self, a: &Assignment) -> Result<Value> {
+    /// Also whether the engine can outlive a lost connection.
+    pub async fn admission(&self, a: &Assignment) -> Result<(Value, bool)> {
         let bounds: Vec<usize> = [a.first].into_iter().chain(a.cuts.iter().copied()).chain([a.end]).collect();
         let mut stages = vec![];
         let mut cards = vec![];
@@ -698,12 +708,14 @@ impl Allowed {
             place(&mut stage, r[0], r[1]);
             stages.push(stage);
         }
+        // Nobody has tried a kept Flash engine yet.
+        let keeps = self.family == Family::Nano && cards.iter().all(|c| c["keep"] == true);
         let best = attention(&cards, &a.path, self.attention());
         if a.attention != Attention::Exact && best != Some(a.attention) {
             return Err("the assignment asks for attention kernels that these cards or their owner don't allow".into());
         }
         let attention = best.is_some() || self.family == Family::Flash;
-        Ok(self.start_plan(a, stages, attention, self.quoted_rows()?))
+        Ok((self.start_plan(a, stages, attention, self.quoted_rows()?), keeps))
     }
 
     /// All file names and resource limits come from the local offer.
