@@ -459,6 +459,7 @@ impl Engine {
                 && mode == 0
                 && !self.ggml
                 && (bank.first, bank.end) == (0, 1)
+                && rows > dot::FEW_FLOAT_ROWS
                 && self.gpu.dots(dot::FLOAT)
             {
                 if let Some((groups, batches)) =

@@ -92,6 +92,10 @@ pub(crate) fn dense_grid(k: u32, n: u32, rows: u32) -> Option<(u32, u32)> {
     Some((groups, rows.div_ceil(ROWS)))
 }
 
+/// Up to here `float_project` is faster on an MI50: 0.185 against 0.368 ms at
+/// 16 rows, 0.533 against 0.362 at 64. Interpolated between the two.
+pub(crate) const FEW_FLOAT_ROWS: u32 = 40;
+
 /// Groups of 256 lanes and row batches of one FP32 product. One row gains
 /// nothing.
 pub(crate) fn float_grid(k: u32, n: u32, rows: u32) -> Option<(u32, u32)> {

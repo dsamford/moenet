@@ -12,6 +12,8 @@ sha256sum -c SHA256SUMS
 ./moenet-gpu probe hip 0     # or: cuda 0
 ```
 
+In a container on a computer with several AMD cards: AMD's runtime opens every AMD card that the kernel lists before it chooses one. Docker hides the cards that you don't pass in. Rootless Podman can't, and the probe then says `hipErrorNoDevice`. Pass in the render nodes of all AMD cards and choose one with `ROCR_VISIBLE_DEVICES=GPU-` followed by the content of `/sys/class/drm/renderD128/device/unique_id` (your card's number). `moenet-gpu` calculates only on that card.
+
 Compare the hash of `SHA256SUMS` with the one that the sender gives you elsewhere. The check takes about a minute and ends with `ALL PASSED`.
 
 ## 2. Join a coordinator
