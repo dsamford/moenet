@@ -82,7 +82,7 @@ fn the_largest_report_fits_into_a_note() {
     assert!(answer <= LINE, "{answer}");
     // Upper bound even if the three token counts could each fill the context.
     let linked = Answer { prompt: 1 << 20, reused: 1 << 20, output: 1 << 20, seq: Some(u32::MAX), ..a };
-    assert!(size(&|| json!(linked).to_string()) + 1 <= LINE);
+    assert!(size(&|| json!(linked).to_string()) < LINE);
     let mut empty = Report { version: VERSION, session: ID.into(), coordinator: own(&text, Tested::UNKNOWN, u32::MAX, vec![]), workers: vec![] };
     empty.coordinator.moenet_session = Some(ID.into());
     assert!(size(&|| json!(empty).to_string()) + 10 * 16 + 2 * 16 <= HEAD);

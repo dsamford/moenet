@@ -1,6 +1,10 @@
 // A stand-in for the GPU engine, without model or card. It follows the
 // interface in README.md: probe, reach, version, prefill and serve.
 'use strict';
+// Optimizing in a second thread can lock up Node 24 when it ends: that thread
+// waits for a garbage collection, and the main thread for that thread.
+require('node:v8').setFlagsFromString('--no-concurrent-recompilation');
+require('node:v8').setFlagsFromString('--no-maglev');
 const {createHash} = require('node:crypto');
 const {spawn} = require('node:child_process');
 const {appendFileSync, existsSync, readFileSync} = require('node:fs');
@@ -27,15 +31,15 @@ const EMPTY = Buffer.alloc(32);
 const answer = (state, body) => { const b = Buffer.from(body.map(x => x ^ 255)); state.copy(b); return b; };
 const size = (link, rows) => 16 + rows * (link.link_format ? (link.link_format === 'int8' ? 19008 : 67584) : 3 * (link.network === 'wan' ? 3072 + 384 : 4 * 3072));
 
-/** Reads exactly n bytes, or null at a clean end. */
-function reader(stream) {
+/** Reads exactly n bytes, or null at a clean end. With `lossy` also in the middle of a frame, where a link may end. */
+function reader(stream, lossy) {
   let have = Buffer.alloc(0), ended = false, wake = () => {};
   stream.on('data', b => { have = Buffer.concat([have, b]); wake(); });
   stream.on('end', () => { ended = true; wake(); });
   stream.on('error', () => { ended = true; wake(); });
   return async n => {
     while (have.length < n) {
-      if (ended) { assert.equal(have.length, 0, 'cut frame'); return null; }
+      if (ended) { assert.ok(lossy || !have.length, 'cut frame'); return null; }
       await new Promise(r => { wake = r; });
     }
     const b = have.subarray(0, n);
@@ -220,7 +224,7 @@ async function serve(file) {
       if (!stopping && !lost && up) lost = gone(r, 'the link ended');
       done(code);
     }));
-    return {...r, p, ended, read: reader(p.stdout), seq: 0};
+    return {...r, p, ended, read: reader(p.stdout, true), seq: 0};
   });
   /** False if a worker isn't there. Nothing is sent twice. */
   let up = false, served = false;
@@ -270,7 +274,9 @@ async function serve(file) {
       assert.ok(reply.subarray(16).equals(answer(l.state, body)), 'another history');
       if (flash) {
         const packed = head.readUInt32LE(12);
-        assert.deepEqual(await l.read(32), words(0x31504154, head.readUInt32LE(4), packed >>> 16, packed & 65535, l.first, l.end, 0, 5632));
+        const end = await l.read(32);
+        if (!end) return false;
+        assert.deepEqual(end, words(0x31504154, head.readUInt32LE(4), packed >>> 16, packed & 65535, l.first, l.end, 0, 5632));
       }
     }
   };

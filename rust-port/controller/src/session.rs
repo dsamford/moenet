@@ -594,12 +594,26 @@ impl Doubts {
     }
 }
 
+/// A worker of the chain is connected again, so there is nothing to replace.
+#[derive(Debug)]
+struct Back;
+
+impl std::fmt::Display for Back {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a worker is back")
+    }
+}
+impl std::error::Error for Back {}
+
 /// Connected workers with a fitting offer. The others are named with a reason,
 /// but only the first time. Workers that the running engine still uses can't
 /// answer now, so their last offer counts.
 /// The second list has the workers that are there, but can't take part.
-async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Candidate], still: &HashSet<String>) -> Result<(Vec<Candidate>, Vec<String>)> {
+async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Candidate], still: &HashSet<String>, away: &[String]) -> Result<(Vec<Candidate>, Vec<String>)> {
     let (_, list) = call(folder, json!({"command": "list"})).await?;
+    if list["workers"].as_array().into_iter().flatten().any(|w| w["status"] == "ready" && away.iter().any(|id| w["id"] == **id)) {
+        return Err(Back.into());
+    }
     let quiet = !old.is_empty();
     let kernels = s.kernels()?;
     let (mut all, mut refused) = (vec![], vec![]);
@@ -879,7 +893,7 @@ async fn start(folder: &Path, s: &Session, doubts: &Doubts, starts: &Starts) -> 
     s.room().await?;
     let began = Instant::now();
     loop {
-        let chosen = prepare(folder, s, None, &HashSet::new(), doubts).await?;
+        let chosen = prepare(folder, s, None, &HashSet::new(), &[], doubts).await?;
         // `prepare` has left it out if it could.
         let Some(id) = chosen.all.iter().map(|c| &c.id).find(|id| chosen.uses(id) && starts.hopeless(Some(id))) else {
             return Ok(chosen);
@@ -1125,7 +1139,8 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
         // healthy worker is hardly ever free to be asked. What it said for
         // this engine still counts then.
         let still: HashSet<String> = seen.into_iter().filter(|id| !blamed.contains(&id.as_str())).collect();
-        match prepare(folder, s, Some(chosen), &still, doubts).await {
+        let away = if blamed.is_empty() { &missing[..] } else { &[] };
+        match prepare(folder, s, Some(chosen), &still, away, doubts).await {
             // With fewer layers, a worker that refuses its part may take it.
             // One that fails again and again wouldn't get better. Another
             // worker may only be connecting again, so this looks a few times.
@@ -1147,10 +1162,14 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             // Loading everything again for the same chain helps nobody.
             Ok(c) if (c.chain(), c.attention().0) != (chosen.chain(), chosen.attention().0) => return c,
             Ok(_) => eprintln!("moenet_waiting,there is no better chain than the present one"),
+            Err(e) if e.is::<Back>() => {
+                since = None;
+                continue;
+            }
             // Each look measures the links, so later the pauses grow.
             Err(e) => {
                 // The plan alone would only complain about too little memory.
-                let e = if missing.is_empty() { e.to_string() } else { format!("worker {} is away, and without it {e}", missing.join(" and ")) };
+                let e = if missing.is_empty() { e.to_string() } else { without(&missing, &e.to_string()) };
                 if e != said {
                     eprintln!("moenet_waiting,{e}");
                     said = e;
@@ -1167,6 +1186,11 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
         b.down.values_mut().for_each(|n| *n = 1);
         b.lost.clear();
     }
+}
+
+fn without(missing: &[String], why: &str) -> String {
+    let ids = missing.join(" and ");
+    if missing.len() > 1 { format!("workers {ids} are away, and without them {why}") } else { format!("worker {ids} is away, and without it {why}") }
 }
 
 /// The workers of the chain that are connected.
@@ -1203,12 +1227,13 @@ async fn settled(folder: &Path, chosen: &Chosen, failing: &[&str]) -> HashSet<St
 }
 
 /// The best chain now. `resident` is the one whose engine still runs, and its
-/// workers in `still` were connected a moment ago.
-async fn prepare(folder: &Path, s: &Session, resident: Option<&Chosen>, still: &HashSet<String>, doubts: &Doubts) -> Result<Chosen> {
+/// workers in `still` were connected a moment ago. Those in `away` weren't. If
+/// one is back, this asks nobody: a question frees the card that it kept loaded.
+async fn prepare(folder: &Path, s: &Session, resident: Option<&Chosen>, still: &HashSet<String>, away: &[String], doubts: &Doubts) -> Result<Chosen> {
     s.engine.verify().await.map_err(|_| Final("the engine is missing or changed".into()))?;
     let version = offer::version(&s.engine.file, s.family()?).await?;
     let old = resident.map_or(&[][..], |c| c.all.as_slice());
-    let (all, refused) = candidates(folder, s, version, old, still).await?;
+    let (all, refused) = candidates(folder, s, version, old, still, away).await?;
     if let Some(id) = s.required.iter().find(|id| !all.iter().any(|c| c.id == **id)) {
         let why = format!("the required worker {id} isn't ready");
         return Err(if refused.contains(id) { why.into() } else { Absent(why).into() });

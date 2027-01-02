@@ -20,7 +20,7 @@ const workExe = resolve(process.env.WORK ?? exe);
 const sha = b => createHash('sha256').update(b).digest('hex');
 const json = f => JSON.parse(readFileSync(f, 'utf8'));
 const root = mkdtempSync(join(tmpdir(), 'moenet-net-'));
-const children = new Set();
+const children = new Set(), running = new Map();
 let count = 0;
 /** What the stand-in of the engine noted, in all cases so far. */
 const events = () => existsSync(join(root, 'events')) ? readFileSync(join(root, 'events'), 'utf8').trim().split('\n').map(JSON.parse) : [];
@@ -31,10 +31,12 @@ function start(...args) {
   const p = spawn(args[0] === 'work' ? workExe : exe, args, {cwd: root});
   children.add(p);
   const log = [], out = [];
+  running.set(p, {name: args[0], log});
   createInterface({input: p.stderr}).on('line', l => log.push(l));
   p.stdout.on('data', b => out.push(b));
   p.stdin.on('error', () => {});
   const done = new Promise(r => p.on('close', (code, signal) => {
+    running.delete(p);
     children.delete(p);
     r({code, signal, out: Buffer.concat(out), log: log.join('\n')});
   }));
@@ -2311,7 +2313,11 @@ try {
     if (!name.includes(process.env.ONLY ?? '')) continue;
     const t = performance.now();
     const end = new AbortController();
-    const late = delay(500_000, null, {signal: end.signal}).then(() => assert.fail(name + ' takes too long'));
+    const late = delay(900_000, null, {signal: end.signal}).then(() => {
+      // Under load, the longest case once took 530 s. A case that stands still shows here where.
+      const logs = [...running.values()].map(r => r.name + '\n' + r.log.slice(-15).join('\n'));
+      assert.fail(name + ' takes too long. Still running:\n' + logs.join('\n\n'));
+    });
     late.catch(() => {});
     await Promise.race([test(), late]);
     end.abort();
