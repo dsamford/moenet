@@ -26,8 +26,6 @@ const folder = mkdtempSync(join(tmpdir(), 'moenet-serve-'));
 const path = name => join(folder, name);
 const [, host, port] = /^(127\.0\.0\.1|\[::1\]):(\d+)$/.exec(config.listen ?? '') ?? [];
 if (!port) throw new Error('"listen" must be 127.0.0.1:PORT or [::1]:PORT');
-writeFileSync(path('serve.json'), JSON.stringify({...config, stop_with_stdin: true,
-  ...edges && {share_beginnings: false}}), {mode: 0o600});
 
 let failed = 0;
 function check(name, ok, detail = '') {
@@ -78,8 +76,10 @@ const shelves = n => Array.from({length: n}, (_, i) =>
   `Shelf ${i + 1} holds ${(i + 1) * 37 % 91} red and ${(i + 1) * 53 % 87} blue boxes.`).join(' ');
 
 let child, log = '';
-async function start() {
+async function start(more) {
   log = '';
+  writeFileSync(path('serve.json'), JSON.stringify({...config, stop_with_stdin: true,
+    ...edges && {share_beginnings: false}, ...more}), {mode: 0o600});
   child = spawn(program, ['serve', path('serve.json')], {stdio: ['pipe', 'ignore', 'pipe']});
   child.ended = new Promise(r => child.on('close', (code, signal) => r(code ?? signal)));
   child.on('exit', () => { child.over = true; });
@@ -188,9 +188,10 @@ async function ordinary() {
   const two = await chat(next);
   check('second turn continues', kept(two) > 0, facts(two));
   await complete('Another conversation. '.repeat(40), {max_tokens: 1});
-  const full = await chat(next);
-  check('read in full, same tokens', kept(full) === 0 && same(ids(two), ids(full)),
-    `${difference(ids(two), ids(full))}, ${facts(full)}`);
+  const back = await chat(next);
+  // Without memory for waiting conversations, the prompt is read again.
+  check('back after another conversation, same tokens', kept(back) > 0 === (config.chats_mib !== 0) &&
+    same(ids(two), ids(back)), `${difference(ids(two), ids(back))}, ${facts(back)}`);
 
   const schema = {type: 'object', additionalProperties: false, required: ['item', 'count'],
     properties: {item: {type: 'string'}, count: {type: 'integer', minimum: 1}}};
@@ -224,10 +225,18 @@ async function ordinary() {
   check('same tokens after a client left', same(ids(first), ids(after)), `${difference(ids(first), ids(after))}, ${facts(after)}`);
   check('clean end', ...await stop());
 
-  await start();
+  // Nothing waits in host memory now, so each of these prompts is read in full.
+  await start({chats_mib: 0});
   const fresh = await complete(prompt);
   check('new process, same tokens', kept(fresh) === 0 && same(ids(first), ids(fresh)),
     `${difference(ids(first), ids(fresh))}, ${facts(fresh)}`);
+  const full = await chat(next);
+  check('read in full, same tokens', kept(full) === 0 && same(ids(two), ids(full)),
+    `${difference(ids(two), ids(full))}, ${facts(full)}`);
+  await complete('Another conversation. '.repeat(40), {max_tokens: 1});
+  const dropped = await chat(next);
+  check('dropped and read in full again, same tokens', kept(dropped) === 0 && same(ids(two), ids(dropped)),
+    `${difference(ids(two), ids(dropped))}, ${facts(dropped)}`);
   check('clean end', ...await stop());
 
   if (!flags.length) {
