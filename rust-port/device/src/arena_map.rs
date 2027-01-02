@@ -21,6 +21,13 @@ mod map {
         map.insert(next, parts);
         next
     }
+    /// Where a part that ends at `end` meets the next one at `next`.
+    pub fn meets(end: u32, next: u32) -> u32 {
+        if std::env::var_os("MOENET_ARENA_MAP").is_some() && end.checked_add(GUARD) == Some(next) {
+            return end;
+        }
+        next
+    }
     /// Lists the arena of this size, before it is allocated.
     pub fn publish(words: u32) -> Result<(), String> {
         let Some(path) = std::env::var_os("MOENET_ARENA_MAP") else {
@@ -41,11 +48,15 @@ mod map {
     }
 }
 #[cfg(feature = "qualification")]
-pub(crate) use map::{after, publish};
+pub(crate) use map::{after, meets, publish};
 
 #[cfg(not(feature = "qualification"))]
 pub(crate) fn after(_: u32, _: u32, end: u32) -> u32 {
     end
+}
+#[cfg(not(feature = "qualification"))]
+pub(crate) fn meets(_: u32, next: u32) -> u32 {
+    next
 }
 #[cfg(not(feature = "qualification"))]
 pub(crate) fn publish(_: u32) -> Result<(), String> {

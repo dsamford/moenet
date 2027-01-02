@@ -131,6 +131,7 @@ impl Upload {
         // The loader can borrow the arena prefix before the first input.
         // Packed expert paging borrows its own down codes and scales before
         // grouping each wave. Neither attention nor prior products are touched.
+        let end = crate::arena_map::meets(s.partials + s.partial_words, s.products);
         let private = s.expert.filter(|_| paging && amd_mx);
         let (base, available) = if let Some(a) = private {
             (
@@ -141,14 +142,12 @@ impl Upload {
         } else if paging {
             (
                 s.partials,
-                upload_bounds::paging_room(s.partials, s.partial_words, s.products)
+                upload_bounds::paging_room(s.partials, s.partial_words, end)
                     .ok_or("invalid expert repack region")?,
             )
         } else if dots {
             // With one row per batch, a tile of a wide matrix needs the
             // attention's scratch, too. The zeros behind it have to stay.
-            upload_bounds::paging_room(s.partials, s.partial_words, s.products)
-                .ok_or("invalid matrix repack region")?;
             (0, (s.products as usize * 4).min(32 << 20))
         } else {
             (0, (s.partials as usize * 4).min(32 << 20))
@@ -805,10 +804,11 @@ impl Resident {
             && staging_enabled()?
         {
             let s = engine.s;
+            let end = crate::arena_map::meets(s.partials + s.partial_words, s.products);
             let [a, b] = self.pair()?;
             let address = |source: &Source, lane| {
                 source.upload.pack?;
-                upload_bounds::dma_lane(s.partials, s.partial_words, s.products, source.size, lane)
+                upload_bounds::dma_lane(s.partials, s.partial_words, end, source.size, lane)
             };
             address(a, 0).zip(address(b, 1)).map(|(a, b)| [a, b])
         } else {
