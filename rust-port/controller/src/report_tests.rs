@@ -282,7 +282,9 @@ fn a_worker_keeps_its_part_until_the_right_report_comes() {
     bad = Report { version: 2, ..good.clone() };
     assert!(refused(&bad, None).contains("invalid report"));
 
-    let file = o.accept(&digest(&good).unwrap(), &good).unwrap();
+    let file = o.accept(&digest(&good).unwrap(), &good).unwrap().unwrap();
+    // Parts sent again bring it again.
+    assert!(o.accept(&digest(&good).unwrap(), &good).unwrap().is_none());
     assert!(o.waiting().is_empty());
     assert_eq!(digest(&state::load::<Report>(&file).unwrap()).unwrap(), digest(&good).unwrap());
     // A session with a report doesn't get a new part.

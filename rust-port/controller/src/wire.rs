@@ -13,7 +13,11 @@ pub const ENROL: &[u8] = b"moenet-enrol/2";
 pub const PEER: &[u8] = b"moenet-peer/1";
 /// Takes a member of an older enrolment over, see former.rs.
 pub const UPGRADE: &[u8] = b"moenet-upgrade/1";
-pub const TUNNEL: &[u8] = b"moenet-tunnel/3";
+/// Messages refuse fields they don't know, so new ones are only sent after
+/// this was agreed. A coordinator with the newer one ignores what it doesn't
+/// know in an offer.
+pub const TUNNEL: &[u8] = b"moenet-tunnel/4";
+pub const TUNNEL_3: &[u8] = b"moenet-tunnel/3";
 
 /// Version of messages and files. The algorithms are `crypto::SUITE`.
 pub const VERSION: u32 = 2;

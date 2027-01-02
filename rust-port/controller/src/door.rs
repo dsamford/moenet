@@ -6,7 +6,7 @@ use crate::{
     rules::{Digest, Gate, Rate},
     state::Identity,
     tls::{self, Configs},
-    wire::{get, put, Answer, Enrol, Hello, Request, ENROL, STEP, STRANGER, TUNNEL, UPGRADE},
+    wire::{get, put, Answer, Enrol, Hello, Request, ENROL, STEP, STRANGER, TUNNEL, TUNNEL_3, UPGRADE},
     Result,
 };
 use rustls::{server::Acceptor, ServerConfig};
@@ -379,7 +379,7 @@ async fn greet(door: &Here, tcp: TcpStream, ip: IpAddr, member: bool) -> Result<
                 crypto::check_request(&spki, tls.get_ref().1, pin, digest, &signature)?;
                 Greeted::Enrol { request: asked.request, spki, tls }
             }
-            Some(TUNNEL) => {
+            Some(TUNNEL | TUNNEL_3) => {
                 let leaf = c.peer_certificates().and_then(|c| c.first()).ok_or("no certificate")?;
                 crypto::has_role(leaf, Role::Worker)?;
                 let identity = crypto::identity(leaf)?;
