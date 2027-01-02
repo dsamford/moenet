@@ -27,13 +27,14 @@ jobs:
       - name: Engine
         run: cargo build --locked --release --features metal --manifest-path rust-port/device/Cargo.toml
       # Real kernels with made-up weights, on a virtual GPU without matrix units.
-      # mxfp4 may differ in the last bits, because its scale is an exp2.
+      # mxfp4 may have other bytes, because makers round exp2 differently.
+      # Then the processor judges the error.
       - name: Expert products on the GPU, general kernels
         run: |
           cargo build --locked --release --features metal,qualification,moenet-accelerator/driver-tests --target-dir "$RUNNER_TEMP/engine" --manifest-path rust-port/device/Cargo.toml --bin moenet-gpu
           cargo build --locked --release --target-dir "$RUNNER_TEMP/tools" --manifest-path rust-port/Cargo.toml --example expert_fixture
           "$RUNNER_TEMP/engine/release/moenet-gpu" probe metal 0
-          good=0 other=0 skipped=0 bad=0
+          good=0 other=0 skipped=0 bad=0; : > "$RUNNER_TEMP/judge"
           for family in nano flash; do for type in q8_0 f16 mxfp4; do for shape in '8 8 15' '16 10 10' '16 1 1'; do
             rm -f "$RUNNER_TEMP"/in.bin "$RUNNER_TEMP"/out.f32
             "$RUNNER_TEMP/tools/release/examples/expert_fixture" $family $type $shape "$RUNNER_TEMP/in.bin"
@@ -41,10 +42,11 @@ jobs:
               good=$((good + 1)); echo "$family $type $shape: the pinned bytes"
             elif grep -q 'insufficient GPU memory headroom' "$RUNNER_TEMP/log"; then
               skipped=$((skipped + 1)); echo "$family $type $shape: skipped, too little memory"
-            elif [ $type = mxfp4 ] && grep -q 'differs from the pinned fork' "$RUNNER_TEMP/log"; then
-              other=$((other + 1)); echo "$family $type $shape: other bytes, $(shasum -a 256 "$RUNNER_TEMP/out.f32" | cut -c1-64)"
+            elif [ $type = mxfp4 ] && grep -q 'differs from the pinned fork' "$RUNNER_TEMP/log" &&
+              "$RUNNER_TEMP/tools/release/examples/expert_fixture" judge $family $type $shape "$RUNNER_TEMP/out.f32" > "$RUNNER_TEMP/judge" 2>&1; then
+              other=$((other + 1)); echo "$family $type $shape: other bytes, right within the limits. $(cat "$RUNNER_TEMP/judge")"
             else
-              bad=$((bad + 1)); echo "$family $type $shape: FAILED"; cat "$RUNNER_TEMP/log"
+              bad=$((bad + 1)); echo "$family $type $shape: FAILED"; cat "$RUNNER_TEMP/log" "$RUNNER_TEMP/judge"
             fi
           done; done; done
           echo "$good of 18 with the pinned bytes, $other mxfp4 with other bytes, $skipped skipped, $bad failed"
@@ -65,6 +67,33 @@ jobs:
           grep -E '^apple_|^test result|^Error|panicked' "$RUNNER_TEMP/apple.log" || true
           if grep -q 'not supported' "$RUNNER_TEMP/apple.log"; then echo "::warning::some kernels don't run on this virtual GPU"; fi
           [ $failed = 0 ] || { tail -60 "$RUNNER_TEMP/apple.log"; exit 1; }
+      # Small steps with made-up weights, each compared with the processor or
+      # with the one-vector kernels.
+      - name: Single steps on the GPU
+        if: ${{ !cancelled() }}
+        run: |
+          export MOENET_TEST_BACKEND=metal MOENET_TEST_DEVICE=0
+          bad=0
+          for test in native_resident_experts native_fusion_exact native_rough_head native_grouped_products native_min_p_candidates; do
+            if cargo test --locked --release --features metal,qualification,moenet-accelerator/driver-tests --target-dir "$RUNNER_TEMP/engine" --manifest-path rust-port/device/Cargo.toml --bin moenet-gpu -- --ignored --nocapture $test > "$RUNNER_TEMP/log" 2>&1 && grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/log"; then
+              echo "$test: passed"
+            else
+              bad=$((bad + 1)); echo "$test: FAILED"; tail -n 30 "$RUNNER_TEMP/log"
+            fi
+          done
+          [ $bad = 0 ]
+      # Real weights: blocks 1 and 2 of Nano from the public model file, compared
+      # with the processor. The matrix path runs only if the GPU takes it.
+      - name: Two real blocks on the GPU
+        if: ${{ !cancelled() }}
+        run: |
+          cd "$RUNNER_TEMP"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/tools"
+          cargo build --locked --release --manifest-path "$GITHUB_WORKSPACE/rust-port/Cargo.toml" --example block_check
+          sum=1f5b1087a38a7139bd85948dc1ac61262482dc343913855effdb3635eb94f7bc
+          curl -fsSL --retry 3 -o spine.gguf https://huggingface.co/NeuralNotwerk/NemoChonk-Nano-95B-A7B-MXFP4-Calibrated-Q8-moenet/resolve/main/spine.gguf
+          echo "$sum  spine.gguf" | shasum -a 256 -c
+          ROWS=80 sh "$GITHUB_WORKSPACE/rust-port/tests/apple/blocks.sh" engine/release/moenet-gpu tools/release/examples/block_check spine.gguf $sum
       # Programs for a Mac without Rust. They aren't kept.
       - name: First-session programs and their signatures
         if: ${{ !cancelled() }}

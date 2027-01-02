@@ -142,7 +142,9 @@ fn main() -> Result<()> {
         }
         #[cfg(all(feature="cuda",feature="qualification"))]
         [cmd, plan] if cmd=="cuda-replay" => cuda_replay::run(Path::new(plan)),
-        [cmd, plan] if cmd=="prefill" => prefill::serve(Path::new(plan)),
+        [cmd, plan] if cmd=="prefill" => prefill::serve(Path::new(plan), false),
+        // For moenet-net: the engine outlives a lost link. See transport/src/pieces.rs.
+        [cmd, keep, plan] if cmd == "prefill" && keep == "--keep" => prefill::serve(Path::new(plan), true),
         #[cfg(feature = "qualification")]
         [cmd,eager,paged,dir] if cmd=="resident-check"=>resident_check::run(Path::new(eager),Path::new(paged),Path::new(dir)),
         // Grows with every change of the messages between two engines.
@@ -170,7 +172,7 @@ fn main() -> Result<()> {
             };
             println!(
                 "{}",
-                serde_json::json!({"backend":backend,"product":dev.name(),"pci":dev.pci(),"free":dev.free_bytes(),"max_allocation":dev.max_allocation(),"matrix":dev.matrix_info(),"architecture":dev.architecture(),"automatic":if matrix {"matrix"}else{"direct"},"attention":attention})
+                serde_json::json!({"backend":backend,"product":dev.name(),"pci":dev.pci(),"free":dev.free_bytes(),"max_allocation":dev.max_allocation(),"matrix":dev.matrix_info(),"keep":true,"architecture":dev.architecture(),"automatic":if matrix {"matrix"}else{"direct"},"attention":attention})
             );
             Ok(())
         }

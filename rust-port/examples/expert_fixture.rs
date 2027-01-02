@@ -2,21 +2,25 @@
 //! expert_fixture nano|flash mxfp4|q8_0|f16 ROWS USED EXPERTS NEW_FILE
 //! The bytes are those of `cuda_experts fixture`. `moenet-gpu check` compares
 //! their SHA-256 with tests/native/vectors.json before it uses them.
+//! expert_fixture judge nano|flash mxfp4|q8_0|f16 ROWS USED EXPERTS PRODUCTS_FILE
+//! Compares the products of any GPU with the processor. Makers round `exp2`
+//! differently, so the bytes of mxfp4 differ between them.
 use moenet_reference::{
-    weights::{row_bytes, DType},
+    weights::{row_bytes, DType, Weight},
     Family,
 };
-use std::{
-    fs::File,
-    io::{BufWriter, Write},
-};
+use std::{fs::File, io::Write};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+    let judged = args.first() == Some(&"judge");
+    if judged {
+        args.remove(0);
+    }
     let [family, dtype, rows, used, experts, file] = args[..] else {
-        return Err("expert_fixture FAMILY TYPE ROWS USED EXPERTS NEW_FILE".into());
+        return Err("expert_fixture [judge] FAMILY TYPE ROWS USED EXPERTS FILE".into());
     };
     let family = match family {
         "nano" => Family::Nano,
@@ -35,7 +39,7 @@ fn main() -> Result<()> {
         return Err("numbers out of range".into());
     }
     let d = family.config();
-    let mut out = BufWriter::new(File::create_new(file)?);
+    let mut out = Vec::new();
     let mut state = 0x6a09_e667_u32 ^ d.latent as u32;
     let mut next = || {
         state ^= state << 13;
@@ -90,5 +94,62 @@ fn main() -> Result<()> {
             out.write_all(&(((row + slot) % experts) as u32).to_le_bytes())?;
         }
     }
-    Ok(out.flush()?)
+    if !judged {
+        return Ok(File::create_new(file)?.write_all(&out)?);
+    }
+    let size = matrix.len();
+    let (weights, inputs) = out.split_at(2 * experts * size);
+    let inputs = floats(&inputs[..rows * d.latent * 4]);
+    let actual = floats(&std::fs::read(file)?);
+    if actual.len() != rows * used * d.latent {
+        return Err("wrong number of products".into());
+    }
+    let product = |job: usize| -> Result<Vec<f32>> {
+        let (row, expert) = (job / used, (job / used + job % used) % experts);
+        let weight =
+            |i: usize, k, n| Weight::new(dtype, k, n, 1, weights[i * size..][..size].into());
+        let x = &inputs[row * d.latent..][..d.latent];
+        let mut x = weight(2 * expert, d.latent, d.expert_width)?.linear(x, 0, false)?;
+        for v in &mut x {
+            *v = (16. * (f64::from(*v) / 16.).tanh()).max(0.).powi(2) as f32;
+        }
+        Ok(weight(2 * expert + 1, d.expert_width, d.latent)?.linear(&x, 0, false)?)
+    };
+    let (mut worst, mut largest, mut edges) = (0f64, 0f64, 0);
+    for (job, actual) in actual.chunks_exact(d.latent).enumerate() {
+        let expected = product(job)?;
+        let (mut error, mut norm) = (0., 0.);
+        for (&x, &y) in actual.iter().zip(&expected) {
+            error += (f64::from(x) - f64::from(y)).powi(2);
+            norm += f64::from(y).powi(2);
+            largest = largest.max((f64::from(x) - f64::from(y)).abs());
+        }
+        let error = (error / norm).sqrt();
+        // Also true for NaN.
+        if error.is_nan() || error > EDGE {
+            return Err(
+                format!("product {job}: relative error {error:.2e}, limit {EDGE:e}").into(),
+            );
+        }
+        edges += usize::from(error > LIMIT);
+        worst = worst.max(error);
+    }
+    println!("worst relative error {worst:.2e}, largest difference {largest:.2e}, {edges} of {} products above {LIMIT:e}", rows * used);
+    if edges > EDGES {
+        return Err(format!("more than {EDGES} products above {LIMIT:e}").into());
+    }
+    Ok(())
+}
+
+/// Relative error of one product that only comes from rounding sums.
+const LIMIT: f64 = 1e-5;
+/// A value on the edge between two 8-bit steps may take the other one, as the
+/// GPUs approximate `tanh`. An RTX 4090 and an R9700 had up to 3 such products
+/// in one file, with up to 7e-4.
+const EDGE: f64 = 1e-3;
+const EDGES: usize = 4;
+
+fn floats(bytes: &[u8]) -> Vec<f32> {
+    let value = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
+    bytes.chunks_exact(4).map(value).collect()
 }

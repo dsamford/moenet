@@ -128,6 +128,10 @@ impl Upload {
                 upload_bounds::paging_room(s.partials, s.partial_words, s.products)
                     .ok_or("invalid expert repack region")?,
             )
+        } else if apple {
+            // Four tiles at once. With one row per batch that needs the
+            // attention's scratch, too. The zeros behind it have to stay.
+            (0, (s.products as usize * 4).min(32 << 20))
         } else {
             (0, (s.partials as usize * 4).min(32 << 20))
         };
