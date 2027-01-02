@@ -1,6 +1,6 @@
 //! What a worker's owner allows, and how a coordinator's request becomes the
 //! engine's start file. Only the owner names programs, files and cards.
-use crate::{class::Format, crypto, mac, report, selftest::Subject, session_rules, speed, state, wire::LIMITS, Result};
+use crate::{class::Format, crypto, mac, report, selftest::{self, Subject}, session_rules, speed, state, wire::LIMITS, Result};
 use moenet_reference::{prefill, Family};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -254,6 +254,15 @@ pub struct Allowed {
     /// One Nano file or all three Flash shards in order. The engine checks each digest at start.
     #[serde(deserialize_with = "files")]
     pub model: Vec<File>,
+    /// True: `model` has one file for each layer that this worker offers, and
+    /// the owner names the whole model with `target_sha256`. Flash only.
+    #[serde(default)]
+    pub layer_files: bool,
+    #[serde(default)]
+    pub target_sha256: Option<String>,
+    /// The first routed layer in these files.
+    #[serde(skip)]
+    pub base: usize,
     /// Optional expert residency limit per routed layer on each card, set only by the owner.
     #[serde(default)]
     pub expert_slots: Option<usize>,
@@ -494,11 +503,15 @@ impl Allowed {
     }
 
     pub fn check(self) -> Result<Self> {
-        let a = self;
+        let mut a = self;
         a.engine.check()?;
-        pin(a.family, &a.model)?;
+        a.target()?;
         for shard in &a.model {
             shard.check()?;
+        }
+        if a.layer_files {
+            let files = selftest::open(a.family, &a.model)?;
+            a.arrange(files.iter().map(|f| f.blocks().collect()).collect())?;
         }
         if a.family == Family::Flash && a.attention == Some(Attention::Precise) {
             return Err("Flash requires exact attention".into());
@@ -541,11 +554,50 @@ impl Allowed {
         Ok(a)
     }
 
+    /// What names the whole model to the other machines. With single layers,
+    /// that is the owner's word. Each file still has its own digest.
+    fn target(&self) -> Result<String> {
+        match (self.layer_files, &self.target_sha256) {
+            (false, None) => pin(self.family, &self.model),
+            (false, Some(_)) => Err("`target_sha256` in the offer is only for `layer_files`".into()),
+            (true, _) if self.family != Family::Flash => Err("`layer_files` in the offer needs the family flash".into()),
+            (true, None) => Err("`layer_files` in the offer needs `target_sha256` of the whole model".into()),
+            (true, Some(sha)) => {
+                crypto::digest(sha)?;
+                Ok(sha.to_ascii_lowercase())
+            }
+        }
+    }
+
+    /// Puts the files of single layers in order, from the blocks in each.
+    fn arrange(&mut self, blocks: Vec<BTreeSet<usize>>) -> Result<()> {
+        let cut = |l| block(self.family, l).unwrap_or_default();
+        let of = |ids: &BTreeSet<usize>| (0..self.family.routed().len()).find(|&l| ids.iter().copied().eq(cut(l)..cut(l + 1)));
+        let layers: Option<Vec<usize>> = blocks.iter().map(of).collect();
+        let layers = layers.ok_or("with `layer_files`, each file in `model` needs all blocks of exactly one routed layer")?;
+        let mut files: Vec<_> = layers.into_iter().zip(std::mem::take(&mut self.model)).collect();
+        files.sort_by_key(|(l, _)| *l);
+        if files.is_empty() || files.windows(2).any(|w| w[0].0 + 1 != w[1].0) {
+            return Err("with `layer_files`, `model` needs one file for each layer, without a gap".into());
+        }
+        self.base = files[0].0;
+        self.model = files.into_iter().map(|(_, f)| f).collect();
+        Ok(())
+    }
+
+    /// The files that the engine needs for the routed layers [first, end).
+    fn files(&self, first: usize, end: usize) -> Option<&[File]> {
+        if !self.layer_files {
+            return Some(&self.model);
+        }
+        self.model.get(first.checked_sub(self.base)?..end.checked_sub(self.base)?)
+    }
+
     /// Every card for the test before the first use, with one of `paths`.
     pub fn subjects(&self, path: &str) -> Vec<Subject<'_>> {
         let subject = |d: Device| {
             let device = d.engine(d.budget_mib, path);
-            Subject { engine: &self.engine, family: self.family, shards: &self.model, expert_slots: self.expert_slots, device, attention: self.attention(), skip: self.skip_selftest }
+            Subject { engine: &self.engine, family: self.family, shards: &self.model, layer_files: self.layer_files, expert_slots: self.expert_slots, device, attention: self.attention(), skip: self.skip_selftest }
         };
         self.cards().map(subject).collect()
     }
@@ -662,7 +714,7 @@ impl Allowed {
             session,
             flash_remote: (self.family == Family::Flash).then_some(FLASH_REMOTE),
             family: self.family,
-            model_sha256: pin(self.family, &self.model)?,
+            model_sha256: self.target()?,
             capacity: self.capacity,
             attention,
             paths,
@@ -690,7 +742,7 @@ impl Allowed {
         if !a.attention.fits(&a.network) {
             return Err("the assignment asks for attention kernels that don't fit its link".into());
         }
-        if a.target_sha256 != pin(self.family, &self.model)? {
+        if a.target_sha256 != self.target()? {
             return Err("the assignment is for another model".into());
         }
         if !self.paths().contains(&a.path) {
@@ -702,6 +754,9 @@ impl Allowed {
         };
         if !allowed(first, end, n, a.capacity, self.capacity) {
             return Err("the assignment is outside of what the owner allows".into());
+        }
+        if self.files(first, end).is_none() {
+            return Err("the assignment has layers without a file here".into());
         }
         if a.cuts.len() + 1 != self.device.len() || !session_rules::rising(&a.cuts, a.first, a.end) || a.cuts.iter().any(|b| layer(self.family, *b).is_none()) {
             return Err("the assignment doesn't fit the worker's cards".into());
@@ -741,13 +796,17 @@ impl Allowed {
         let more = stages.split_off(1);
         let mut v = json!({
             "family": family::name(self.family),
-            "shards": self.model,
+            // `accept` has checked the range.
+            "shards": layer(self.family, a.first).zip(layer(self.family, a.end)).and_then(|(first, end)| self.files(first, end)),
             "stage": stages.pop(), "more": more, "tile_rows": tile,
             "capacity": a.capacity, "rows": 16, "rollback": 7, "prompt_tokens": 0,
             "depth": "auto", "prefillWindowRows": 2048, "peers": [{"v": 1, "rows": 2048}],
             "host_cards": cards, "available_bytes": self.available_mib << 20,
             "network": a.network, "residual_only": !a.readouts,
         });
+        if self.layer_files {
+            v["layer_files"] = true.into();
+        }
         match self.family {
             Family::Nano => v["dflash2_target_sha256"] = json!(a.target_sha256),
             Family::Flash => {

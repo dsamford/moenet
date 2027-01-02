@@ -8,6 +8,7 @@ use crate::{
 use moenet_reference::{gguf::Gguf, load::Limits, rad::Rad, Family, Result};
 use serde::Deserialize;
 use std::{
+    collections::BTreeSet,
     io::{self, Read},
     path::PathBuf,
 };
@@ -74,6 +75,11 @@ pub(super) fn run() -> Result<()> {
     let files = files.collect::<Result<Vec<_>>>()?;
     let routed = family.routed();
     let cut = |l: usize| routed.get(l).copied().unwrap_or(family.blocks() - 2);
+    let present: BTreeSet<_> = files.iter().flat_map(Gguf::blocks).collect();
+    let here = |first: usize, end: usize| (cut(first)..cut(end)).all(|b| present.contains(&b));
+    // A worker may have the files of some layers only. The others aren't a
+    // question of memory, and no reason to refuse those that are here.
+    let some = !q.front && !q.tail && (0..routed.len()).any(|l| here(l, l + 1));
     let mut all = vec![];
     for &capacity in &q.capacities {
         for &max_rows in &q.rows {
@@ -85,6 +91,9 @@ pub(super) fn run() -> Result<()> {
             };
             let mut why = String::new();
             let mut fits = |first: usize, end: usize| {
+                if some && !here(first, end) {
+                    return false;
+                }
                 let begin = if q.front && first == 0 { 0 } else { cut(first) };
                 let mut part = q.stage.clone();
                 part.first = begin;

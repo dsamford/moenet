@@ -56,6 +56,8 @@ pub struct Subject<'a> {
     pub engine: &'a offer::File,
     pub family: Family,
     pub shards: &'a [offer::File],
+    /// The files of single layers instead of the whole model.
+    pub layer_files: bool,
     pub expert_slots: Option<usize>,
     /// As in the session's plan for the engine, also with the same path.
     pub device: Value,
@@ -153,7 +155,12 @@ pub(crate) fn identity(s: &Subject, card: &Value, system: &[String]) -> Result<S
         .filter(|(k, _)| ["MOENET_", "HSA_", "HIP_", "CUDA_", "SYCL_", "UR_", "ZE_"].iter().any(|p| k.starts_with(p)))
         .collect();
     names.sort();
-    let all = json!([VERSION, s.engine.sha256, offer::family::name(s.family), offer::pin(s.family,s.shards)?, s.expert_slots, s.device, s.attention, card, names, system]);
+    let model = if s.layer_files {
+        json!(s.shards.iter().map(|f| &f.sha256).collect::<Vec<_>>())
+    } else {
+        json!(offer::pin(s.family, s.shards)?)
+    };
+    let all = json!([VERSION, s.engine.sha256, offer::family::name(s.family), model, s.expert_slots, s.device, s.attention, card, names, system]);
     Ok(crypto::text(crypto::sha(all.to_string().as_bytes())))
 }
 
@@ -382,6 +389,9 @@ async fn run<'a>(
                 "stages": [{"first": block, "end": block + 1, "device": s.device}],
                 "input": {"file": path("in"), "sha256": crypto::text(crypto::sha(&x))},
             });
+            if s.layer_files {
+                plan["layer_files"] = true.into();
+            }
             if let Some(n) = s.expert_slots {
                 plan["stages"][0]["expert_slots"] = n.into();
             }

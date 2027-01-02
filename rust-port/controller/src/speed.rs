@@ -238,7 +238,7 @@ struct Own<'a> {
 fn same(s: &Subject<'_>, card: &Value) -> Result<String> {
     let mut device = s.device.clone();
     device.as_object_mut().ok_or("expected a device")?.remove("budget_mib");
-    selftest::identity(&Subject { engine: s.engine, family: s.family, shards: s.shards, expert_slots: s.expert_slots, device, attention: s.attention, skip: s.skip }, card, &selftest::system()?)
+    selftest::identity(&Subject { engine: s.engine, family: s.family, shards: s.shards, layer_files: s.layer_files, expert_slots: s.expert_slots, device, attention: s.attention, skip: s.skip }, card, &selftest::system()?)
 }
 
 /// Measures every card that has no number yet, with each kind of attention

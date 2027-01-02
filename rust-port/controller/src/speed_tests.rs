@@ -155,7 +155,7 @@ async fn an_engine_measures_and_a_stop_or_a_busy_card_keeps_nothing() {
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
         let (dir, model, engine) = (dir.clone(), model.clone(), File { file: exe.clone(), sha256: "0".repeat(64) });
         async move {
-            let s = Subject { engine: &engine, family: Family::Nano, shards: std::slice::from_ref(&model), expert_slots: None, device: json!({"backend": "hip"}), attention: None, skip: false };
+            let s = Subject { engine: &engine, family: Family::Nano, shards: std::slice::from_ref(&model), layer_files: false, expert_slots: None, device: json!({"backend": "hip"}), attention: None, skip: false };
             let blocks: Vec<usize> = (3..38).collect();
             measure(&dir, &s, &blocks, Some("precise"), stop).await
         }
@@ -187,7 +187,7 @@ fn another_memory_limit_keeps_the_numbers() {
     let id = |change: Value| {
         let mut device = json!({"backend": "hip", "index": 0, "product": "Card", "pci": "a", "budget_mib": 9000});
         device.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-        same(&Subject { engine: &none, family: Family::Nano, shards: std::slice::from_ref(&none), expert_slots: None, device, attention: None, skip: false }, &json!({"product": "Card", "free": 1})).unwrap()
+        same(&Subject { engine: &none, family: Family::Nano, shards: std::slice::from_ref(&none), layer_files: false, expert_slots: None, device, attention: None, skip: false }, &json!({"product": "Card", "free": 1})).unwrap()
     };
     assert_eq!(id(json!({})), id(json!({"budget_mib": 5000})));
     assert_ne!(id(json!({})), id(json!({"path": "direct"})));

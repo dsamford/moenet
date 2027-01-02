@@ -14,6 +14,8 @@ const words = (...v) => { const b = Buffer.alloc(4 * v.length); v.forEach((x, i)
 const ROUTED = [3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37];
 const FLASH = [3,4,5,7,8,9,11,12,13,15,16,17,19,20,21,23,24,25,27,28,29,30,32,33,34,36,37,38,40,41,42,44,45,46,48,49];
 const count = (first, end, flash) => (flash ? FLASH : ROUTED).filter(b => b >= first && b < end).length;
+/** The model blocks with tensors in a file. */
+const blocks = f => [...readFileSync(f, 'latin1').matchAll(/blk\.(\d+)\./g)].map(m => Number(m[1]));
 const pin = shards => createHash('sha256').update(Buffer.concat(shards.map(s => Buffer.from(s.sha256, 'hex')))).digest('hex');
 // Session version 2, see remote_control.rs of the engine.
 const OFFER = 0x32534553, CONTROL = 0x314c5443;
@@ -102,7 +104,13 @@ async function prefill(file, keep) {
   const flash = a.family === 'flash';
   if (flash) {
     assert.equal(a.residual_only, true);
-    assert.equal(a.target_sha256, pin(a.shards));
+    if (a.layer_files) {
+      // One file for each layer of the range, and no others.
+      const end = [a.stage, ...a.more].at(-1).end;
+      assert.deepEqual(a.shards.map(s => blocks(s.file)[0]), FLASH.filter(b => b >= a.stage.first && b < end));
+    } else {
+      assert.equal(a.target_sha256, pin(a.shards));
+    }
     assert.equal(a.attention, 'exact');
     assert.equal(a.rollback, 7);
   }
@@ -356,8 +364,14 @@ if (command === 'probe') {
   const room = q.stage.device.budget_mib - (q.tail ? 7024 : 1024);
   if (q.tail && room < 0) bad(Error('insufficient device budget'));
   const most = Math.max(Math.floor(room / 1700), 0);
-  const blocks = q.family === 'flash' ? FLASH : ROUTED;
-  const ends = blocks.map((_, l) => Math.min(l + most, blocks.length));
+  const layers = q.family === 'flash' ? FLASH : ROUTED;
+  // A worker can have the files of some layers only.
+  const some = q.family === 'flash' && !q.front && !q.tail ? q.shards.flatMap(blocks) : [];
+  const ends = layers.map((_, l) => {
+    let end = l;
+    while (end < layers.length && end < l + most && (!some.length || some.includes(layers[end]))) end++;
+    return end;
+  });
   console.log(JSON.stringify({reach: q.capacities.flatMap(capacity => q.rows.map(rows => ({capacity, rows, ends})))}));
 } else if (command === 'version') {
   const {session} = json('cards.json');

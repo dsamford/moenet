@@ -135,6 +135,45 @@ fn flash_admission_binds_all_three_local_files_and_the_format() {
     }
 }
 
+/// Only the last layers, in files of their own.
+#[test]
+fn single_layers_are_offered_and_opened_alone() {
+    let parent = "AB".repeat(32);
+    let with = |layers: &[usize]| {
+        let mut w = flash();
+        w.model = layers.iter().map(|l| File { file: format!("layer-{l}").into(), sha256: format!("{l:064}") }).collect();
+        (w.layer_files, w.target_sha256) = (true, Some(parent.clone()));
+        let blocks = layers.iter().map(|&l| (block(w.family, l).unwrap()..block(w.family, l + 1).unwrap()).collect()).collect();
+        w.arrange(blocks).map(|()| w)
+    };
+    for bad in [&[][..], &[33, 35], &[34, 34]] {
+        assert!(with(bad).is_err(), "{bad:?}");
+    }
+    let (mut w, all) = (with(&[35, 32, 34, 33]).unwrap(), flash());
+    assert_eq!(w.base, 32);
+    let names = |a: &Value| a["shards"].as_array().unwrap().iter().map(|f| f["file"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let mut a = assignment(&all);
+    a["target_sha256"] = parent.to_lowercase().into();
+    let mut part = |first, end| { (a["first"], a["end"]) = (json!(block(w.family, first)), json!(block(w.family, end))); a.to_string() };
+    for (first, end) in [(32, 36), (33, 34), (34, 36)] {
+        let plan = plan(&w, &w.accept(&part(first, end)).unwrap(), 21000, true, 64);
+        assert_eq!(names(&plan), (first..end).map(|l| format!("layer-{l}")).collect::<Vec<_>>());
+        assert_eq!((&plan["layer_files"], &plan["target_sha256"]), (&json!(true), &json!(parent.to_lowercase())));
+    }
+    for (first, end) in [(31, 36), (0, 32), (0, 36)] {
+        assert!(w.accept(&part(first, end)).is_err());
+    }
+    let text = part(33, 35);
+    assert!(with(&[33, 34]).unwrap().accept(&text).is_ok() && all.accept(&text).is_err());
+    // A file with the wrong blocks, and an owner who doesn't name the model.
+    assert!(w.arrange(vec![(45..46).collect(), (46..47).collect(), (48..49).collect(), (49..50).collect()]).is_err());
+    assert!(w.target().is_ok());
+    w.target_sha256 = None;
+    assert!(w.target().is_err());
+    (w.layer_files, w.target_sha256) = (false, Some(parent));
+    assert!(w.target().is_err());
+}
+
 #[test]
 fn flash_rejects_mixed_targets_and_non_routed_cuts() {
     let mut w = flash();

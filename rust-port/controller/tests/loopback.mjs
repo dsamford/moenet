@@ -675,6 +675,70 @@ const cases = {
     await s.stop();
   },
 
+  async 'a worker with the files of the last Flash layers only'() {
+    const s = await serve(folder('server')), GiB = 2 ** 30;
+    const file = (name, data) => { const f = join(root, name); writeFileSync(f, data); return {file: f, sha256: sha(data)}; };
+    const shards = [1, 2, 3].map(i => file('shard-' + i, 'synthetic Flash ' + i));
+    const target = createHash('sha256').update(Buffer.concat(shards.map(f => Buffer.from(f.sha256, 'hex')))).digest('hex');
+    // The smallest files with one number in each block.
+    const u32 = n => Buffer.from(Uint32Array.of(n).buffer), u64 = n => Buffer.concat([u32(n), u32(0)]);
+    const layer = (...blocks) => {
+      const tensors = blocks.map((b, i) => { const n = Buffer.from('blk.' + b + '.w'); return Buffer.concat([u64(n.length), n, u32(1), u64(1), u32(0), u64(32 * i)]); });
+      const header = Buffer.concat([Buffer.from('GGUF'), u32(3), u64(blocks.length), u64(0), ...tensors]);
+      return file('layer-' + blocks[0], Buffer.concat([header, Buffer.alloc(-header.length & 31), Buffer.alloc(32 * blocks.length)]));
+    };
+    const last = [layer(49), layer(45), layer(48), layer(46, 47)];
+    const cards = [0, 1, 2, 3].map(i => ({backend: 'hip', product: 'Test card', pci: '0000:0' + i + ':00.0', free: 80 * GiB, attention: ['exact']}));
+    writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2, cards}));
+    const device = (index, layers) => ({backend: 'hip', product: 'Test card', pci: cards[index].pci, index, budget_mib: 1024 + 1700 * layers});
+    const engine = {file: process.execPath, sha256: exeSha};
+    const offer = change => {
+      const f = folder('offer') + '.json';
+      writeFileSync(f, JSON.stringify({engine, family: 'flash', capacity: 65536, available_mib: 8192, tile_rows: 64, skip_selftest: true, ...change}));
+      return {args: ['--offer', f]};
+    };
+    const states = [folder('worker'), folder('worker')], required = [];
+    for (const [i, w] of states.entries()) required.push(await enrol(s, w, 'gpu-' + i));
+    const some = {layer_files: true, target_sha256: target};
+    for (const [bad, why] of [
+      [{...some, model: [last[1], last[2]]}, /without a gap/],
+      [{...some, model: [last[0], shards[0]]}, /GGUF/],
+      [{layer_files: true, model: last}, /needs `target_sha256`/],
+      [{...some, family: 'nano', model: last}, /needs the family flash/],
+    ]) {
+      const r = await work(states[0], offer({device: device(0, 2), ...bad})).done;
+      assert.ok(r.code && why.test(r.log), r.log);
+    }
+    const whole = work(states[1], offer({model: shards, device: device(2, 34)}));
+    for (const [model, device0, parts] of [
+      [last.slice(0, 1).concat(last[2]), device(0, 2), [[48, 50]]],
+      [last, [device(0, 2), device(1, 2)], [[45, 48], [48, 50]]],
+    ]) {
+      const from = existsSync(join(root, 'flash-events')) ? readFileSync(join(root, 'flash-events'), 'utf8').trim().split('\n').length : 0;
+      const worker = work(states[0], offer({...some, model, device: device0}));
+      for (const id of required) await ready(s, id);
+      const f = folder('session') + '.json';
+      writeFileSync(f, JSON.stringify({engine, required, network: 'wan', skip_selftest: true, timeout_ms: 30_000, layer_ms: {prompt: 0.8, answer: 0.6},
+        serve: {listen: '127.0.0.1:1', plan: {family: 'flash', capacity: 32768, shards, tokens: [], logits: true, stages: [{first: 0, end: 52, device: device(3, 5)}]}}}));
+      const session = start('session', '--state', s.state, '--plan', f);
+      await session.line('answered,3', 60_000);
+      const starts = readFileSync(join(root, 'flash-events'), 'utf8').trim().split('\n').slice(from).map(JSON.parse).map(e => e.start).filter(Boolean);
+      const mine = starts.filter(a => a.layer_files), other = starts.filter(a => !a.layer_files);
+      assert.deepEqual([mine.length, other.length], [1, 1]);
+      assert.deepEqual([mine[0].stage, ...mine[0].more].map(p => [p.first, p.end]), parts);
+      assert.deepEqual(mine[0].shards, [...model].sort((a, b) => a.file.slice(-2) - b.file.slice(-2)));
+      assert.equal(mine[0].target_sha256, target);
+      assert.equal(other[0].stage.end, parts[0][0]);
+      session.kill('SIGTERM');
+      assert.equal((await session.done).code, 0);
+      worker.kill('SIGTERM');
+      await worker.done;
+    }
+    whole.kill('SIGTERM');
+    await whole.done;
+    await s.stop();
+  },
+
   async 'a live plan for two workers, refusals, a lost range and an orderly end'() {
     const s = await serve(folder('server')), GiB = 2 ** 30;
     const model = join(root, 'model.gguf');

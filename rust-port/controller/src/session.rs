@@ -735,7 +735,7 @@ pub async fn run(folder: PathBuf, path: &Path, stop: watch::Receiver<bool>) -> R
     let shards = s.shards()?;
     let card = |(stage, device): (&Value, &Value)| {
         let expert_slots = serde_json::from_value(stage["expert_slots"].clone())?;
-        Ok(Subject { engine: &s.engine, family: s.family()?, shards: &shards, expert_slots, device: device.clone(), attention: s.attention, skip: s.skip_selftest })
+        Ok(Subject { engine: &s.engine, family: s.family()?, shards: &shards, layer_files: false, expert_slots, device: device.clone(), attention: s.attention, skip: s.skip_selftest })
     };
     let own = s.stages().iter().map(|stage| Ok((card((stage, &stage["device"]))?, stage["helpers"].as_array().is_some_and(|h| !h.is_empty())))).collect::<Result<_>>()?;
     let cards = s.stages().iter().flat_map(|stage| devices(stage).map(move |d| (stage, d))).map(card).collect::<Result<_>>()?;
