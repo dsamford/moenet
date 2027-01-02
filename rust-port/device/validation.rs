@@ -17,10 +17,11 @@ use oracle::TensorRef;
 #[path = "src/arena_map.rs"]
 mod arena_map;
 #[cfg(feature = "cuda")]
+#[allow(dead_code)]
 #[path = "src/cuda.rs"]
 mod cuda;
 #[path = "../device_bounds.rs"]
-#[allow(clippy::manual_is_multiple_of)]
+#[allow(clippy::manual_is_multiple_of, dead_code)]
 mod device_bounds;
 #[path = "src/driver.rs"]
 mod driver;

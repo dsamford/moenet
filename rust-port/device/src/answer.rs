@@ -740,7 +740,9 @@ impl Loaded {
                 let stage = footprint(s, family, &files, limits(tile))?[0];
                 let total = parts
                     .filter(|(p, _)| **p == (i, 0))
-                    .try_fold(stage, |sum, (_, &bytes)| crate::device_bounds::price_head(sum, bytes))
+                    .try_fold(stage, |sum, (_, &bytes)| {
+                        crate::device_bounds::price_head(sum, bytes)
+                    })
                     .ok_or("target head budget overflow")?;
                 Ok(total)
             },
