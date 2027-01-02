@@ -579,7 +579,7 @@ impl Doubts {
 /// but only the first time. Workers that the running engine still uses can't
 /// answer now, so their last offer counts.
 /// The second list has the workers that are there, but can't take part.
-async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Candidate]) -> Result<(Vec<Candidate>, Vec<String>)> {
+async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Candidate], still: &HashSet<String>) -> Result<(Vec<Candidate>, Vec<String>)> {
     let (_, list) = call(folder, json!({"command": "list"})).await?;
     let quiet = !old.is_empty();
     let kernels = s.kernels()?;
@@ -587,17 +587,22 @@ async fn candidates(folder: &Path, s: &Session, engine: Option<u32>, old: &[Cand
     for w in list["workers"].as_array().into_iter().flatten() {
         let text = |k: &str| w[k].as_str().unwrap_or_default().to_string();
         let (id, fingerprint) = (text("id"), text("fingerprint"));
-        if text("status") == "running" {
-            all.extend(old.iter().find(|c| c.id == id && c.fingerprint == fingerprint).cloned());
-        }
-        if text("status") != "ready" {
+        let known = || old.iter().find(|c| c.id == id && c.fingerprint == fingerprint).cloned();
+        let status = text("status");
+        if status != "ready" {
+            if status == "running" || still.contains(&id) {
+                all.extend(known());
+            }
             continue;
         }
         let asked = json!({"command": "inspect", "id": id, "peer_sha256": fingerprint});
         let answer = match call(folder, asked).await {
             Ok((_, v)) => v,
             Err(e) => {
-                skipped(quiet, &id, &e.to_string(), &mut refused);
+                match known().filter(|_| still.contains(&id)) {
+                    Some(c) => all.push(c),
+                    None => skipped(quiet, &id, &e.to_string(), &mut refused),
+                }
                 continue;
             }
         };
@@ -854,7 +859,7 @@ impl Starts {
 async fn start(folder: &Path, s: &Session, doubts: &Doubts, starts: &Starts) -> Result<Chosen> {
     let began = Instant::now();
     loop {
-        let chosen = prepare(folder, s, None, doubts).await?;
+        let chosen = prepare(folder, s, None, &HashSet::new(), doubts).await?;
         // `prepare` has left it out if it could.
         let Some(id) = chosen.all.iter().map(|c| &c.id).find(|id| chosen.uses(id) && starts.hopeless(Some(id))) else {
             return Ok(chosen);
@@ -1079,7 +1084,11 @@ async fn replacement(folder: &Path, s: &Session, chosen: &Chosen, broken: &Broke
             }
             continue;
         }
-        match prepare(folder, s, Some(chosen), doubts).await {
+        // Each new request opens all links again. If they come quickly, a
+        // healthy worker is hardly ever free to be asked. What it said for
+        // this engine still counts then.
+        let still: HashSet<String> = seen.into_iter().filter(|id| !blamed.contains(&id.as_str())).collect();
+        match prepare(folder, s, Some(chosen), &still, doubts).await {
             // With fewer layers, a worker that refuses its part may take it.
             // One that fails again and again wouldn't get better. Another
             // worker may only be connecting again, so this looks a few times.
@@ -1147,11 +1156,13 @@ async fn settled(folder: &Path, chosen: &Chosen, failing: &[&str]) -> HashSet<St
     all
 }
 
-async fn prepare(folder: &Path, s: &Session, resident: Option<&Chosen>, doubts: &Doubts) -> Result<Chosen> {
+/// The best chain now. `resident` is the one whose engine still runs, and its
+/// workers in `still` were connected a moment ago.
+async fn prepare(folder: &Path, s: &Session, resident: Option<&Chosen>, still: &HashSet<String>, doubts: &Doubts) -> Result<Chosen> {
     s.engine.verify().await.map_err(|_| Final("the engine is missing or changed".into()))?;
     let version = offer::version(&s.engine.file, s.family()?).await?;
     let old = resident.map_or(&[][..], |c| c.all.as_slice());
-    let (all, refused) = candidates(folder, s, version, old).await?;
+    let (all, refused) = candidates(folder, s, version, old, still).await?;
     if let Some(id) = s.required.iter().find(|id| !all.iter().any(|c| c.id == **id)) {
         let why = format!("the required worker {id} isn't ready");
         return Err(if refused.contains(id) { why.into() } else { Absent(why).into() });

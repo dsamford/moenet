@@ -1106,7 +1106,7 @@ const cases = {
     running[2].kill('SIGKILL');
     await running[2].done;
     running[2] = work(states[2], {args: allow(2, {capacity: 4096})});
-    await until(() => run.log.filter(l => l === 'moenet_session,changed').length === 2, 'another chain', 180_000).catch(e => { throw Error(e.message + '\n' + run.log.slice(-40).join('\n') + '\n--\n' + running[0].log.slice(-30).join('\n')); });
+    await until(() => run.log.filter(l => l === 'moenet_session,changed').length === 2, 'another chain', 90_000).catch(e => { throw Error(e.message + '\n' + run.log.slice(-40).join('\n') + '\n--\n' + running[0].log.slice(-30).join('\n')); });
     await answers(3);
     rmSync(join(root, 'both'));
     assert.match(run.log.join('\n'), /doesn't allow this assignment/);
