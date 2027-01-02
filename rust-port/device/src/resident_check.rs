@@ -21,11 +21,14 @@ fn pair(a: Value, mut b: Value) -> Result<(Family, Plan, Plan)> {
         .and_then(Value::as_object_mut)
         .and_then(|stage| {
             stage.remove("expert_store_mib");
+            stage.remove("block_slots");
             stage.remove("expert_slots")
         })
         .and_then(|n| n.as_u64());
     if slot_count.is_none_or(|n| !(1..512).contains(&n)) || a != b {
-        return Err("plans must differ only by 1..511 expert_slots and their store".into());
+        return Err(
+            "plans must differ only by 1..511 expert_slots, block_slots and their store".into(),
+        );
     }
     let eager: Plan = serde_json::from_value(a).map_err(|e| e.to_string())?;
     let f = match eager.family.as_str() {
@@ -91,6 +94,8 @@ fn only_slot_count_may_change() {
     }
     b["stages"][0]["expert_slots"] = 7.into();
     b["stages"][0]["expert_store_mib"] = 64.into();
+    assert!(pair(a.clone(), b.clone()).is_ok());
+    b["stages"][0]["block_slots"] = serde_json::json!({"3":9});
     assert!(pair(a.clone(), b.clone()).is_ok());
     b["tokens"][0] = 3.into();
     assert!(pair(a, b).is_err());

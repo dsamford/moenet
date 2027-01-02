@@ -8,7 +8,7 @@ use super::*;
 use crate::driver::r9700::{self, Attention};
 use crate::driver::times;
 use crate::private::Private;
-use crate::stage::expert_plan::Paged;
+use crate::stage::expert_plan::{Paged, EARLY};
 use crate::stage::remote_wire::control::Control;
 use crate::{topology, HeadPart, Plan, VOCAB};
 use chats::{Cards, Chats};
@@ -610,6 +610,7 @@ fn scored(family: Family, head: DType, stages: &[Stage]) -> bool {
 fn page_experts(
     stages: &mut [Stage],
     peers: &[remote::Peer],
+    early: &[usize],
     (capacity, rows, sweeps, room): (usize, (usize, usize), bool, u64),
     beside: impl Fn(&Stage) -> Result<Option<u64>>,
     price: impl Fn(usize, &Stage, usize) -> Result<u64>,
@@ -623,7 +624,18 @@ fn page_experts(
                 _ => beside(stage)?,
             };
             let price = |s: &Stage, tile| price(i, &remote::kept(s, peers), tile);
-            match stage.page_if_needed(capacity, rows, sweeps, (room, left), price)? {
+            let now = stage.page_if_needed(capacity, rows, sweeps, (room, left), price)?;
+            if now != Paged::No || stage.asks_to_favour() {
+                // Other machines hold the blocks between.
+                let away = |b: &usize| peers.iter().any(|p| p.holds(*b));
+                let early: Vec<usize> = early.iter().filter(|b| !away(b)).copied().collect();
+                stage.favour(&early, |s| {
+                    let mut s = s.clone();
+                    s.unlimited();
+                    price(&s, rows.1)
+                })?;
+            }
+            match now {
                 Paged::No => {}
                 Paged::Yes if paged == Paged::Alone => {}
                 now => paged = now,
@@ -729,6 +741,7 @@ impl Loaded {
         let paged = page_experts(
             &mut p.stages,
             &remote,
+            &family.routed()[..EARLY],
             (p.capacity, rows, sweeps, room),
             |s| match &draft {
                 Some(d) => d.leaves(s, shared),
@@ -1684,7 +1697,7 @@ mod tests {
         let whole: Stage = read(json!({"first":0,"end":40,"device":card}))?;
         let file = json!({"file":"test","sha256":"ab".repeat(32)});
         let link = json!({"transport":file,"link":file,"timeout_ms":1000});
-        let peer = json!([{"first":18,"end":38,"endpoint":link}]);
+        let peer = json!([{"first":18,"end":38,"endpoint":link.clone()}]);
         let peer: Vec<remote::Peer> = serde_json::from_value(peer).map_err(|e| e.to_string())?;
         // 3 MiB per expert slot of each block that stays here.
         let go = |stage: &Stage, peers: &[remote::Peer]| -> Result<(bool, Stage, usize)> {
@@ -1693,6 +1706,7 @@ mod tests {
             let paged = page_experts(
                 &mut stages,
                 peers,
+                &Family::Nano.routed()[..EARLY],
                 (4096, (16, 1024), false, 64 << 30),
                 |_| Ok(None),
                 |_, s, _| {
@@ -1712,6 +1726,16 @@ mod tests {
         let (paged, s, counted) = go(&asked, &peer)?;
         assert!(!paged && s.stores_experts());
         assert_eq!(counted, 20);
+        assert_eq!(s.slots_of(3), Some(64));
+        // Uneven only if the plan asks, and only for blocks that stay here.
+        let asked: Stage =
+            read(json!({"first":0,"end":40,"device":card,"expert_slots":64,"block_slots":"auto"}))?;
+        let (_, s, _) = go(&asked, &peer)?;
+        assert!(s.slots_of(3) > s.slots_of(7));
+        let peer = json!([{"first":3,"end":38,"endpoint":link}]);
+        let peer: Vec<remote::Peer> = serde_json::from_value(peer).map_err(|e| e.to_string())?;
+        let (_, s, _) = go(&asked, &peer)?;
+        assert_eq!(s.slots_of(3), Some(64));
         Ok(())
     }
 

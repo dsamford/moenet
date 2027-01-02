@@ -8,6 +8,31 @@ use super::*;
 const PASS: usize = 16 << 10;
 /// Fewer own slots than this cost decode more than a pool gains.
 const SLOTS: usize = 64;
+/// The first routed blocks of a model use its experts more evenly than the
+/// later ones, so they gain most from slots. This many get twice as many.
+pub(crate) const EARLY: usize = 3;
+
+#[derive(Clone)]
+pub(crate) enum BlockSlots {
+    Auto,
+    Blocks(std::collections::BTreeMap<usize, usize>),
+}
+
+/// By hand, as serde's untagged enums can't read numbers as keys.
+impl<'de> serde::Deserialize<'de> for BlockSlots {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        if v == "auto" {
+            return Ok(Self::Auto);
+        }
+        let blocks = serde_json::from_value(v).map_err(|_| {
+            serde::de::Error::custom(
+                "`block_slots` must be \"auto\" or a number of slots per block",
+            )
+        })?;
+        Ok(Self::Blocks(blocks))
+    }
+}
 
 /// What `page_if_needed` did.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,6 +77,70 @@ fn search(
 }
 
 impl Stage {
+    /// GPU slots of one block, if its experts are paged.
+    pub(crate) fn slots_of(&self, block: usize) -> Option<usize> {
+        let own = match &self.block_slots {
+            Some(BlockSlots::Blocks(slots)) => slots.get(&block),
+            _ => None,
+        };
+        self.expert_slots.map(|n| own.copied().unwrap_or(n))
+    }
+
+    /// Whether the plan asks for the automatic split.
+    pub(crate) fn asks_to_favour(&self) -> bool {
+        matches!(self.block_slots, Some(BlockSlots::Auto))
+    }
+
+    /// Give the model's first routed blocks up to twice the slots of the
+    /// others, within the memory that the even split takes.
+    pub(crate) fn favour(
+        &mut self,
+        early: &[usize],
+        price: impl Fn(&Self) -> Result<u64>,
+    ) -> Result<()> {
+        let here = |b: &&usize| (self.first..self.end).contains(*b);
+        let early: Vec<usize> = early.iter().filter(here).copied().collect();
+        let Some(even) = self.expert_slots.filter(|n| (SLOTS..512).contains(n)) else {
+            return Ok(());
+        };
+        if early.is_empty() || matches!(self.block_slots, Some(BlockSlots::Blocks(_))) {
+            return Ok(());
+        }
+        let most = price(self)?;
+        let at = |n: usize| {
+            let mut s = self.clone();
+            let twice = (2 * n).min(512);
+            s.expert_slots = Some(n);
+            let slots = early.iter().map(|b| (*b, twice)).collect();
+            s.block_slots = Some(BlockSlots::Blocks(slots));
+            s
+        };
+        // The price grows with n, so halve what is open.
+        let (mut low, mut high) = (0, even);
+        while low < high {
+            let n = (low + high).div_ceil(2);
+            if price(&at(n))? <= most {
+                low = n;
+            } else {
+                high = n - 1;
+            }
+        }
+        // Nothing to gain if the stage has hardly any other blocks.
+        if 2 * low > even {
+            *self = at(low);
+            eprintln!(
+                "expert_slots,blocks,{early:?},each,{},others,{low},even,{even}",
+                (2 * low).min(512)
+            );
+        }
+        Ok(())
+    }
+
+    /// For a price of its own. Pricing refuses whatever exceeds the budget.
+    pub(crate) fn unlimited(&mut self) {
+        self.device.budget_mib = 1 << 40;
+    }
+
     /// Whether the plan itself pages experts.
     pub(crate) fn pages(&self) -> bool {
         self.expert_slots.is_some()
@@ -90,6 +179,7 @@ impl Stage {
 
     fn sets_experts(&self) -> bool {
         self.expert_slots.is_some()
+            || matches!(&self.block_slots, Some(BlockSlots::Blocks(m)) if !m.is_empty())
             || self.pass_rows.is_some()
             || self.expert_store_mib.is_some()
             || self.expert_pool_slots.is_some()
@@ -116,10 +206,9 @@ impl Stage {
         if !self.stores() {
             return Ok(Paged::No);
         }
-        // Without a budget, as pricing refuses whatever exceeds it.
         let mut price = |s: &Self, tile| {
             let mut s = s.clone();
-            s.device.budget_mib = 1 << 40;
+            s.unlimited();
             price(&s, tile)
         };
         if self.expert_slots.is_some() && self.expert_store_mib.is_none() {
@@ -290,5 +379,45 @@ mod tests {
         assert!(pair(40).0 == Paged::Yes && pair(40).1 == pair(0).1);
         let mut s = stage("hip", r#","expert_slots":64"#);
         assert!(!go(&mut s, 60) && s.expert_store_mib == Some(60 << 10));
+    }
+
+    #[test]
+    fn early_blocks_get_more_slots_within_the_same_memory() {
+        let routed = Family::Nano.routed();
+        let price = |s: &Stage| {
+            let here = routed.iter().filter(|b| (s.first..s.end).contains(*b));
+            Ok(here.map(|b| s.slots_of(*b).unwrap() as u64).sum::<u64>())
+        };
+        let run = |first: usize, slots: usize, more: &str| {
+            let mut s: Stage = serde_json::from_str(&format!(
+                r#"{{"first":{first},"end":40,"expert_slots":{slots},"device":{{"backend":"hip","index":0,"product":"x","budget_mib":1}}{more}}}"#
+            ))
+            .unwrap();
+            let before = price(&s).unwrap();
+            s.favour(&routed[..EARLY], price).unwrap();
+            let after = price(&s).unwrap();
+            // Less than one slot per block may be left over.
+            assert!(after <= before && before - after < 33 + 2, "{slots}");
+            s
+        };
+        for slots in [64, 110, 172, 213, 300, 400, 511] {
+            let s = run(0, slots, "");
+            let (early, late) = (s.slots_of(3).unwrap(), s.slots_of(30).unwrap());
+            assert_eq!(early, (2 * late).min(512));
+            assert!(early > slots && late <= slots);
+        }
+        // Too few slots, all experts, none of these blocks, or the plan's own word.
+        for (first, slots, more) in [
+            (0, 63, ""),
+            (0, 512, ""),
+            (20, 200, ""),
+            (0, 200, r#","block_slots":{}"#),
+        ] {
+            assert_eq!(run(first, slots, more).slots_of(30), Some(slots));
+        }
+        assert_eq!(
+            run(0, 200, r#","block_slots":{"3":300}"#).slots_of(3),
+            Some(300)
+        );
     }
 }
