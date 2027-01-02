@@ -8,9 +8,12 @@ A device picks its kernels by family, operation and row count. No setting is nee
 |---|---|---|
 | R9700 (gfx1201) | `all,joined,beside,wide,ahead,many,near,scan,times,gate`, residual and decode fusion at every row count | `MOENET_GFX1201`, `MOENET_FUSION` |
 | RTX 40 series (SM89) | Packing from 1 row, attention and recurrence from 4, dense products above 16 rows and from 256 groups, router from 32 | `MOENET_CUDA_KERNELS`, [CUDA experiments](CUDA-MIXERS.md) |
+| Radeon Instinct MI50 and other gfx906 cards | `dense,experts`: packed products with dot instructions | `MOENET_DOT` |
 | Battlemage (Xe2) | Packed dense, expert and mixer products, attention, recurrence | `MOENET_INTEL` |
 | RTX 5090 (SM120) | Earlier kernels, fusion at one row | `MOENET_CUDA_KERNELS`, `MOENET_CUDA_MIXER16`, `MOENET_FUSION`, [CUDA experiments](CUDA-MIXERS.md) |
 | Other cards | Earlier kernels | The same variables |
+
+The packed products of `MOENET_DOT` need dot instructions and 64 lanes per group, but no matrix units. Up to eight rows, or eight jobs of one expert, share one read of the weights. Results have the same bits as those of `quant_project`. gfx906 uses them by default. `MOENET_DOT=all` selects them on the other AMD cards without matrix units (gfx101x, gfx103x), where they have only been compiled. They have not run on a gfx906 card yet: the evidence so far is a CPU model of the device with 64 lanes per wave.
 
 On gfx1201, `wide` starts above 64 rows (router: above 32) and `ahead` ends at 16. `many` starts at 64 rows. `near` scores every index key and picks the best 2,048. From 32,768 to 262,144 keys a sample narrows the cutoff, so the picks need two passes over the scores instead of six. Longer contexts use the six passes again: the sample is then too thin for the candidates that fit in local memory. **Contexts of 1M tokens therefore need a larger sample before this saves time there.** `scan` starts at 128. It does the convolution, normalization and update of a recurrent mixer in one launch. At 2,048 rows that takes 1.9 ms instead of 3.6 ms. `times` chooses which launches run at the same time with measured times that grow with the rows. `gate` chooses the experts from rounded sums with an error bound from 256 rows, and keeps a router in BF16 tiles below that. Any list in `MOENET_GFX1201` keeps fusion on, like the default, unless `MOENET_FUSION` says otherwise. `MOENET_GFX1201=off` and `MOENET_KERNELS=baseline` also turn fusion off. Before this rule a list without `MOENET_FUSION` ran without fusion: check `kernel_fusion` in older logs.
 

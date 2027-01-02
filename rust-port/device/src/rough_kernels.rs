@@ -195,7 +195,13 @@ fn rough_exact() {
         let mut d: f32 = 0.0;
         if b < blocks {
             let mut a: u32 = 0;
-            if param(5) != 0 {
+            if param(5) == 3 {
+                // Tiles of 64 columns, dot_pack.
+                let col: u32 = column & 63;
+                let at: u32 = ((column >> 6) * blocks + b) * 544;
+                a = weight(at + (word >> 2) * 256 + col * 4 + (word & 3));
+                d = proj_scale(weight(at + 512 + (col >> 1)) >> ((col & 1) * 16));
+            } else if param(5) != 0 {
                 // Panels of 16 columns, amd_pack_q8 (1) or intel_pack_q8 (2).
                 let col: u32 = column & 15;
                 let at: u32 = ((column >> 4) * blocks + b) * 136;
