@@ -7,6 +7,9 @@ mod cuda;
 #[allow(dead_code)]
 #[path = "../../device_bounds.rs"]
 mod device_bounds;
+#[allow(dead_code)]
+#[path = "../src/host_room.rs"]
+mod host_room;
 #[path = "../../tests/native/peer_roundtrip.rs"]
 mod peer_roundtrip;
 use cuda::Device;
