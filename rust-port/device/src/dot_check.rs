@@ -135,7 +135,7 @@ impl Case {
             let mut got = vec![0; raw.len()];
             self.gpu.read_output(target, 0, &mut got)?;
             if got != packed(raw, blocks as usize, mx) {
-                return Err(format!("dot_pack wrote a wrong layout for kind {kind}").into());
+                return Err(format!("dot_pack wrote a wrong layout for kind {kind}"));
             }
         }
         Ok((plain, target))
@@ -219,11 +219,13 @@ fn half(v: u16) -> f32 {
 fn same(want: &[u32], got: &[u32], label: &str) -> Result<()> {
     if let Some(at) = want.iter().zip(got).position(|(a, b)| a != b) {
         let (a, b) = (f32::from_bits(want[at]), f32::from_bits(got[at]));
-        return Err(format!("{label}: word {at} is {b:e} instead of {a:e}").into());
+        return Err(format!("{label}: word {at} is {b:e} instead of {a:e}"));
     }
     let (guard, body) = want.split_at(GUARD as usize);
     if guard.iter().any(|v| *v != NOTHING) || body.iter().all(|v| *v << 1 == 0) {
-        return Err(format!("{label}: the general kernel wrote nothing or out of bounds").into());
+        return Err(format!(
+            "{label}: the general kernel wrote nothing or out of bounds"
+        ));
     }
     Ok(())
 }
@@ -474,7 +476,7 @@ fn memory(gpu: &mut Gpu) -> Result<()> {
         down += start.elapsed().as_secs_f64();
         if got != data {
             let wrong = got.iter().zip(&data).filter(|(a, b)| a != b).count();
-            return Err(format!("memory part {i}: {wrong} bytes came back wrong").into());
+            return Err(format!("memory part {i}: {wrong} bytes came back wrong"));
         }
     }
     let gib = (parts * PART) as f64 / (1u64 << 30) as f64;
