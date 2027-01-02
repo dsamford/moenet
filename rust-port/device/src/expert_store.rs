@@ -77,6 +77,8 @@ pub(super) struct Budget<'a> {
     /// the card, and for copying them back.
     locking: u64,
     pub(super) filling: u64,
+    /// The part of `filling` that waited for the file.
+    pub(super) reading: u64,
     pub(super) saving: u64,
 }
 
@@ -97,6 +99,7 @@ impl<'a> Budget<'a> {
             open: true,
             locking: 0,
             filling: 0,
+            reading: 0,
             saving: 0,
         })
     }
@@ -152,8 +155,8 @@ impl<'a> Budget<'a> {
             self.used
         );
         eprintln!(
-            "expert_store_ns,card,{card},lock,{},fill,{},save,{}",
-            self.locking, self.filling, self.saving
+            "expert_store_ns,card,{card},lock,{},fill,{},of_it_reading,{},save,{}",
+            self.locking, self.filling, self.reading, self.saving
         );
     }
 }

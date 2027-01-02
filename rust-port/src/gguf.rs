@@ -234,6 +234,10 @@ impl<R: Read> Header<R> {
     }
 }
 
+/// From this size on `load_large` reads on several threads.
+#[cfg(unix)]
+const LARGE: u64 = 32 << 20;
+
 /// Directory and open source for one GGUF. A shard may contain a partial block.
 pub struct Gguf<R = File> {
     // Directory-only estimates discard the source before returning. Even an
@@ -452,6 +456,28 @@ impl Gguf {
             self.source()?.try_clone().map_err(|e| e.to_string())?,
         )))
     }
+    /// `load_tensor`, with several threads for a large one.
+    pub fn load_large(&mut self, name: &str, limit_bytes: u64) -> Result<Weight> {
+        #[cfg(feature = "mapped")]
+        if self.mapping.is_some() {
+            return self.load_tensor(name, limit_bytes);
+        }
+        #[cfg(unix)]
+        if self.rad.is_none() {
+            let t = self.tensor(name)?;
+            if (LARGE..=limit_bytes).contains(&t.bytes) {
+                let size =
+                    usize::try_from(t.bytes).map_err(|_| "GGUF tensor exceeds address space")?;
+                let mut data = Vec::new();
+                data.try_reserve_exact(size)
+                    .map_err(|_| "cannot allocate GGUF tensor")?;
+                data.resize(size, 0);
+                crate::readers::whole(self.source()?, t.offset, &mut data)?;
+                return Weight::new(t.kind, t.k, t.n, t.m, data);
+            }
+        }
+        self.load_tensor(name, limit_bytes)
+    }
     /// Keep a checked tensor view alive after the GPU loader drops its GGUF
     /// directory. No path is re-opened and no whole expert bank is copied.
     #[cfg(feature = "device-rows")]
@@ -529,6 +555,41 @@ impl DeviceBank {
 
     /// One encoded matrix in GGUF order. Unix uses positioned reads because
     /// cloned descriptors share a cursor, including with other layer banks.
+    /// Several encoded matrices at once into `out`, on more than one thread.
+    /// False if this bank has no such way, and `encoded` has to serve.
+    pub fn encoded_many(&self, ids: &[usize], out: &mut [Vec<u8>]) -> Result<bool> {
+        #[cfg(feature = "mapped")]
+        if self.0.mapping.is_some() {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        {
+            if out.len() < ids.len() {
+                return Err("too few buffers for expert matrices".into());
+            }
+            let source = self.0.source.lock().map_err(|_| "failed expert bank")?;
+            let file = source.try_clone().map_err(|e| e.to_string())?;
+            drop(source);
+            let mut jobs = Vec::with_capacity(ids.len());
+            for (&id, data) in ids.iter().zip(out) {
+                let (offset, bytes) = self.0.span(id)?;
+                let len = usize::try_from(bytes).map_err(|_| "oversized expert matrix")?;
+                let more = len.saturating_sub(data.len());
+                data.try_reserve_exact(more)
+                    .map_err(|_| "cannot allocate expert matrix")?;
+                data.resize(len, 0);
+                jobs.push((offset, &mut data[..]));
+            }
+            crate::readers::fill(&file, jobs)?;
+            Ok(true)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (ids, out);
+            Ok(false)
+        }
+    }
+
     pub fn encoded<'a>(&'a self, id: usize, scratch: &'a mut Vec<u8>) -> Result<&'a [u8]> {
         #[cfg(feature = "mapped")]
         if let Some(bytes) = self.0.mapped_data(id) {

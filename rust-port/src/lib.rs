@@ -23,6 +23,8 @@ mod private_integration;
 pub mod private_price;
 pub mod private_quotes;
 pub mod private_search;
+#[cfg(unix)]
+mod readers;
 pub mod roster;
 
 #[path = "../bpe.rs"]

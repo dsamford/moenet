@@ -352,6 +352,16 @@ impl Upload {
     }
 }
 
+/// Experts that are read together, and two groups of buffers for them: one on
+/// its way to the card, one being read. About 100 MB for Flash.
+const GROUP: usize = 8;
+#[derive(Default)]
+struct Ahead {
+    groups: [[Vec<u8>; GROUP]; 2],
+    /// Nanoseconds in which the card waited for the file.
+    reading: u64,
+}
+
 struct Source {
     file: DeviceBank,
     size: usize,
@@ -475,29 +485,84 @@ impl Source {
         Ok(())
     }
 
+    /// Put experts into the slots from 0 on. While one group goes to the card,
+    /// other threads read the next one.
+    fn fill_ahead(&self, engine: &mut Engine, ids: &[usize], scratch: &mut Ahead) -> Result<()> {
+        let began = Instant::now();
+        let mut reading = 0;
+        let [now, next] = &mut scratch.groups;
+        let groups: Vec<_> = ids.chunks(GROUP).collect();
+        for (g, ids) in groups.iter().enumerate() {
+            if g == 0 {
+                let began = Instant::now();
+                if !self.file.encoded_many(ids, now)? {
+                    for (slot, &id) in groups.concat().iter().enumerate() {
+                        let (file, matrix) = (&self.file, &self.matrix);
+                        self.fill_into(file, matrix, engine, id, slot as u32, &mut now[0], None)?;
+                    }
+                    return Ok(());
+                }
+                reading += began.elapsed().as_nanos() as u64;
+            }
+            let after = groups.get(g + 1);
+            std::thread::scope(|s| {
+                let file = &self.file;
+                let read = after.map(|ids| s.spawn(|| file.encoded_many(ids, next)));
+                let placed = ids
+                    .iter()
+                    .enumerate()
+                    .try_for_each(|(i, _)| self.place(engine, g * GROUP + i, &now[i]));
+                let waited = Instant::now();
+                let read = read.map_or(Ok(Ok(true)), |r| r.join());
+                reading += waited.elapsed().as_nanos() as u64;
+                placed?;
+                match read.map_err(|_| "a file reader panicked")?? {
+                    true => Ok(()),
+                    false => Err("the expert bank changed its source"),
+                }
+                .map_err(String::from)
+            })?;
+            std::mem::swap(now, next);
+        }
+        scratch.reading += reading;
+        let mut came = self.came.get();
+        came[1][0] += ids.len() as u64;
+        came[1][1] += began.elapsed().as_nanos() as u64;
+        self.came.set(came);
+        Ok(())
+    }
+
+    /// One encoded expert into a slot.
+    fn place(&self, engine: &mut Engine, slot: usize, data: &[u8]) -> Result<()> {
+        if data.len() != self.size {
+            return Err("wrong encoded expert extent".into());
+        }
+        let bank = self
+            .matrix
+            .banks
+            .iter()
+            .find(|b| (b.first as usize..b.end as usize).contains(&slot))
+            .ok_or("missing physical expert slot")?;
+        let bytes = (bank.end - bank.first) as usize * self.size;
+        let offset = (slot - bank.first as usize) * self.size;
+        self.upload
+            .write(engine, bank.buffer, bytes, offset, data)?;
+        Ok(())
+    }
+
     fn hold(
         &mut self,
         engine: &mut Engine,
         ids: &[usize],
         (block, base): (u32, usize),
-        scratch: &mut Vec<u8>,
+        scratch: &mut Ahead,
     ) -> Result<u64> {
         let mut saving = 0;
         self.held.resize(512, None);
         let slots = self.matrix.banks.last().ok_or("missing expert slots")?.end as usize;
         for (turn, ids) in ids.chunks(slots).enumerate() {
             lifetime::boundary()?;
-            for (slot, &id) in ids.iter().enumerate() {
-                self.fill_into(
-                    &self.file,
-                    &self.matrix,
-                    engine,
-                    id,
-                    slot as u32,
-                    scratch,
-                    None,
-                )?;
-            }
+            self.fill_ahead(engine, ids, scratch)?;
             for bank in &self.matrix.banks {
                 let (a, b) = (bank.first as usize, (bank.end as usize).min(ids.len()));
                 if a < b {
@@ -989,7 +1054,7 @@ impl Resident {
     ) -> Result<usize> {
         let size = self.pair()?.iter().map(|s| s.size).sum::<usize>();
         let ids = expert_store::choose(order, budget.share(size as u64))?;
-        let mut scratch = Vec::new();
+        let mut scratch = Ahead::default();
         let mut done = 0;
         while done < ids.len() {
             go_on()?;
@@ -1011,6 +1076,7 @@ impl Resident {
             let came = s.came.take();
             budget.filling += came.iter().map(|c| c[1]).sum::<u64>();
         }
+        budget.reading += scratch.reading;
         Ok(done)
     }
 

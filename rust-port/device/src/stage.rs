@@ -951,7 +951,7 @@ fn gather(
         if !wanted(next) || (count > 0 && next != kind) {
             break;
         }
-        let weight = file.load_tensor(&name, limits.max_bytes)?;
+        let weight = file.load_large(&name, limits.max_bytes)?;
         if weight.shape() != (t.k, t.n, 1) || (n > 0 && t.k != k) {
             return Err(format!("invalid shape for {name}"));
         }
@@ -1433,7 +1433,7 @@ impl<'a> Opened<'a> {
                         }
                     }
                 }
-                let weight = file.load_tensor(&name, limits.max_bytes)?;
+                let weight = file.load_large(&name, limits.max_bytes)?;
                 // Other stages read while this one fills its card.
                 drop(all);
                 if weight.shape() != (t.k, t.n, t.m) {

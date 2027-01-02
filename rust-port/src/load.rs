@@ -444,7 +444,7 @@ pub fn global_kind(files: &[Gguf], name: &str) -> Result<DType> {
 
 pub fn global(files: &mut [Gguf], name: &str, limit_bytes: u64) -> Result<Weight> {
     let source = global_source(files, name)?;
-    files[source].load_tensor(name, limit_bytes)
+    files[source].load_large(name, limit_bytes)
 }
 
 #[cfg(test)]

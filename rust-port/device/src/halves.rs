@@ -255,7 +255,7 @@ impl Twin {
                     .iter_mut()
                     .find(|file| file.tensor_bytes(&name).is_ok())
                     .ok_or("missing planned tensor")?;
-                let weight = file.load_tensor(&name, limits.max_bytes)?;
+                let weight = file.load_large(&name, limits.max_bytes)?;
                 if weight.shape() != (full.k, full.n, full.m) {
                     return Err(format!("invalid shape for {name}"));
                 }
