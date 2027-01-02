@@ -802,6 +802,34 @@ const cases = {
     await s.stop();
   },
 
+  async 'nothing loads while another program fills a card of the coordinator'() {
+    const s = await serve(folder('server')), GiB = 2 ** 30, {shards} = flashFiles();
+    const cards = [0, 1].map(i => ({backend: 'hip', product: 'Test card', pci: '0000:0' + i + ':00.0', free: 80 * GiB, attention: ['exact']}));
+    const free = gib => { cards[1].free = gib * GiB; writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2, cards})); };
+    const device = (index, layers) => ({backend: 'hip', product: 'Test card', pci: cards[index].pci, index, budget_mib: 1024 + 1700 * layers});
+    const engine = {file: process.execPath, sha256: exeSha}, state = folder('worker'), offer = folder('offer') + '.json', f = folder('session') + '.json';
+    const id = await enrol(s, state), before = flashStarts();
+    free(11);
+    writeFileSync(offer, JSON.stringify({engine, family: 'flash', model: shards, device: device(0, 35), capacity: 65536, available_mib: 8192, tile_rows: 64, skip_selftest: true}));
+    const w = work(state, {args: ['--offer', offer]});
+    await ready(s, id);
+    writeFileSync(f, JSON.stringify({engine, required: [], network: 'wan', skip_selftest: true, timeout_ms: 30_000, layer_ms: {prompt: 0.8, answer: 0.6},
+      serve: {listen: '127.0.0.1:1', plan: {family: 'flash', capacity: 32768, shards, tokens: [], logits: true, stages: [{first: 0, end: 52, device: device(1, 5)}]}}}));
+    const session = start('session', '--state', s.state, '--plan', f);
+    await session.line("moenet_waiting,this machine's Test card (hip 1) has room for 9216 MiB now, and its `budget_mib` is 9524. ");
+    await delay(12_000);
+    assert.equal(flashStarts(), before);
+    assert.equal(session.log.filter(l => /^moenet_(waiting|session)/.test(l)).length, 1, session.log.join('\n'));
+    free(12);
+    await session.line('answered,3', 60_000);
+    assert.equal(flashStarts(), before + 1);
+    session.kill('SIGTERM');
+    assert.equal((await session.done).code, 0);
+    w.kill('SIGTERM');
+    await w.done;
+    await s.stop();
+  },
+
   async 'loading may take longer than 25 s, but silence meanwhile may not'() {
     const s = await serve(folder('server')), GiB = 2 ** 30, {shards} = flashFiles(), all = [];
     const proxy = createServer({allowHalfOpen: true}, c => {

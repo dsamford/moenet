@@ -367,6 +367,23 @@ impl Session {
         Ok(ends)
     }
 
+    /// Waits while a card lacks the free memory for its budget. The engine
+    /// would refuse that too, but only after the workers have loaded.
+    async fn room(&self) -> Result<()> {
+        for d in self.devices() {
+            let (Some(backend), Some(index), Some(budget)) = (d["backend"].as_str(), d["index"].as_u64(), d["budget_mib"].as_u64()) else { continue };
+            let v = offer::probe(&self.engine.file, backend, index.try_into()?).await?;
+            let Some(free) = v["free"].as_u64().map(|n| n.saturating_sub(offer::HEADROOM) >> 20) else { continue };
+            if budget > free {
+                let name = d["product"].as_str().unwrap_or("card");
+                return Err(Absent(format!(
+                    "this machine's {name} ({backend} {index}) has room for {free} MiB now, and its `budget_mib` is {budget}. Close other programs that use it, or start again with a smaller budget"
+                )).into());
+            }
+        }
+        Ok(())
+    }
+
     /// Takes the drafter's budget off the quotes for its card.
     async fn leave_draft(&self, stages: &mut [Value]) -> Result<()> {
         let draft = &self.serve["draft"]["device"];
@@ -857,6 +874,7 @@ impl Starts {
 
 /// The first chain of an engine, without a worker whose part never loads.
 async fn start(folder: &Path, s: &Session, doubts: &Doubts, starts: &Starts) -> Result<Chosen> {
+    s.room().await?;
     let began = Instant::now();
     loop {
         let chosen = prepare(folder, s, None, &HashSet::new(), doubts).await?;
