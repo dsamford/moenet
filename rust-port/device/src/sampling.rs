@@ -188,6 +188,24 @@ impl Options {
         });
         hit.unwrap_or(&kept[kept.len() - 1]).0
     }
+    /// Draws from the 32 best scores of up to eight complete rows at `dst`.
+    fn choose(self, ctx: &mut Engine, dst: u32, rows: u32, position: usize) -> Result<()> {
+        let s = ctx.s;
+        ctx.op("df_top32", rows * 256, &[dst, s.mid])?;
+        ctx.op("df_candidates", rows, &[s.mid, s.f])?;
+        let mut args = [0; 13];
+        args[..5].copy_from_slice(&[
+            s.f,
+            s.ids,
+            self.top_k,
+            self.temperature.to_bits(),
+            self.top_p.to_bits(),
+        ]);
+        for i in 0..rows as usize {
+            args[5 + i] = self.draw(position + i).to_bits();
+        }
+        ctx.op("df_sample", rows, &args)
+    }
     fn draw(self, position: usize) -> f32 {
         // The SplitMix64 output permutation indexed directly by position.
         // The top 24 bits form a binary32 fraction in [0,1).
@@ -206,8 +224,8 @@ impl Options {
 // vocabulary rows. A short allocation still has the preflight-checked
 // single-row hidden scratch. In either case the shortlist uses s.mid,
 // with 24*704 (Nano) or 40*704 (Flash) words per row, exceeding 256*64.
-fn layout(words: u32) -> (bool, usize) {
-    let n = (words as usize / VOCAB).min(8);
+fn layout(words: u32, tokens: usize) -> (bool, usize) {
+    let n = (words as usize / tokens).min(8);
     (n > 0, n.max(1))
 }
 
@@ -240,26 +258,43 @@ type Near = Option<(f32, Vec<(u32, f32)>)>;
 /// scratch: 256 * 34 words per row of at least 24 * 704.
 fn near(ctx: &mut Engine, o: Options, min_p: f32, dst: u32, rows: u32) -> Result<Vec<Near>> {
     let s = ctx.s;
-    for (name, groups, p) in passes(o, min_p, [dst, s.mid, s.out, s.ids], rows) {
+    for (name, groups, p) in passes(o, min_p, [dst, s.mid, s.out, s.ids], rows, WHOLE) {
         ctx.op(name, groups, &p)?;
     }
-    lists(&mut ctx.gpu, ctx.arena, s.mid, rows)
+    lists(&mut ctx.gpu, ctx.arena, s.mid, rows, WHOLE)
 }
-/// Launches of 256 threads. `at`: scores, scratch, best record and its token.
-fn passes(o: Options, min_p: f32, at: [u32; 4], rows: u32) -> [(&'static str, u32, [u32; 4]); 3] {
+/// A card's blocks of 1024 tokens: how many, and the first one.
+type Blocks = [u32; 2];
+const WHOLE: Blocks = [256, 0];
+/// The two launches that find the best token of each row.
+fn picks(at: [u32; 4], rows: u32, [n, first]: Blocks) -> [(&'static str, u32, [u32; 6]); 2] {
     let [dst, mid, best, ids] = at;
-    let reach = ((min_p as f64).ln() * o.temperature as f64) as f32;
-    let keep = [dst, best, reach.to_bits(), mid + rows * 256 * 3];
     [
-        ("draft_pick", rows * 256, [dst, mid, 0, 0]),
-        ("draft_pick", rows, [mid, best, 1, ids]),
-        ("draft_keep", rows * 256, keep),
+        ("draft_pick", rows * n, [dst, mid, 0, 0, n, first]),
+        ("draft_pick", rows, [mid, best, 1, ids, n, first]),
     ]
 }
-fn lists(gpu: &mut Gpu, arena: u32, mid: u32, rows: u32) -> Result<Vec<Near>> {
-    let mut data = vec![0u8; rows as usize * 256 * LIST * 4];
-    gpu.read_output(arena, (mid + rows * 256 * 3) as usize * 4, &mut data)?;
-    Ok(data.chunks_exact(256 * LIST * 4).map(unpack).collect())
+/// Launches of 256 threads. `at`: scores, scratch, best record and its token.
+fn passes(
+    o: Options,
+    min_p: f32,
+    at: [u32; 4],
+    rows: u32,
+    blocks: Blocks,
+) -> [(&'static str, u32, [u32; 6]); 3] {
+    let ([dst, mid, best, _], [n, first]) = (at, blocks);
+    let reach = ((min_p as f64).ln() * o.temperature as f64) as f32;
+    let keep = [dst, best, reach.to_bits(), mid + rows * n * 3, n, first];
+    let [a, b] = picks(at, rows, blocks);
+    [a, b, ("draft_keep", rows * n, keep)]
+}
+fn lists(gpu: &mut Gpu, arena: u32, mid: u32, rows: u32, [n, _]: Blocks) -> Result<Vec<Near>> {
+    let mut data = vec![0u8; (rows * n) as usize * LIST * 4];
+    gpu.read_output(arena, (mid + rows * n * 3) as usize * 4, &mut data)?;
+    Ok(data
+        .chunks_exact(n as usize * LIST * 4)
+        .map(unpack)
+        .collect())
 }
 fn unpack(row: &[u8]) -> Near {
     let (words, _) = row.as_chunks::<4>();
@@ -277,10 +312,76 @@ fn unpack(row: &[u8]) -> Near {
     Some((best, list))
 }
 
+/// Tokens on each card, if two cards share the vocabulary.
+const HALF: usize = VOCAB / 2;
+
+/// A pick from one half of the vocabulary and its score. The lower half
+/// comes first and wins a tie, as the smaller ID does on one card.
+fn better(low: (u32, f32), high: (u32, f32)) -> Result<u32> {
+    let half = HALF as u32;
+    if low.0 >= half || !(half..2 * half).contains(&high.0) {
+        return Err("invalid target GPU decision".into());
+    }
+    if !low.1.is_finite() || !high.1.is_finite() {
+        return Err("nonfinite target score".into());
+    }
+    Ok(if high.1 > low.1 { high.0 } else { low.0 })
+}
+
+/// The candidates of both halves as one list, in ID order. A half without a
+/// list only counts if its best score, read by `best`, may be kept: its own
+/// bound follows its own best score, and can lie far below the row's.
+fn join(
+    o: Options,
+    min_p: f32,
+    halves: [Near; 2],
+    mut best: impl FnMut(usize) -> Result<(u32, f32)>,
+) -> Result<Near> {
+    Ok(match halves {
+        [Some((a, mut list)), Some((b, more))] => {
+            list.extend(more);
+            Some((a.max(b), list))
+        }
+        [None, None] => None,
+        [a, b] => {
+            let side = usize::from(a.is_some());
+            let (id, top) = best(side)?;
+            a.or(b)
+                .filter(|(n, _)| (id as usize) < VOCAB && top < o.low(min_p, *n))
+        }
+    })
+}
+
+/// `n` records of `draft_pick`: token and score.
+fn records(ctx: &mut Engine, n: usize) -> Result<Vec<(u32, f32)>> {
+    let mut data = vec![0u8; n * 12];
+    ctx.gpu
+        .read_output(ctx.arena, ctx.s.out as usize * 4, &mut data)?;
+    let (words, _) = data.as_chunks::<4>();
+    let record = |r: &[[u8; 4]]| (u32::from_le_bytes(r[0]), f32::from_le_bytes(r[1]));
+    Ok(words.chunks_exact(3).map(record).collect())
+}
+
+/// One complete row of scores from the halves at `places`.
+fn complete(cards: &mut [&mut Engine], places: &[u32], row: usize) -> Result<Vec<u8>> {
+    let mut all = vec![0u8; VOCAB * 4];
+    for ((ctx, &dst), part) in cards
+        .iter_mut()
+        .zip(places)
+        .zip(all.chunks_exact_mut(HALF * 4))
+    {
+        let from = (dst as usize + row * HALF) * 4;
+        ctx.gpu.read_output(ctx.arena, from, part)?;
+    }
+    Ok(all)
+}
+
+/// `project` with one half of the vocabulary on each of two cards. Every
+/// score has the same bits, because each comes from its own matrix row.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn project(
-    ctx: &mut Engine,
-    matrix: &Matrix,
+fn project_halves(
+    cards: &mut [&mut Engine],
+    halves: &[Matrix],
     normalized: &[f32],
     position: usize,
     options: Option<Options>,
@@ -288,6 +389,156 @@ pub(super) fn project(
     logits: &mut Vec<u8>,
     mut check: Option<(&mut Checked, &[u32])>,
 ) -> Result<Vec<u32>> {
+    let width = halves[0].k as usize;
+    if !matches!(width, 3072 | 5632)
+        || halves
+            .iter()
+            .any(|m| (m.k as usize, m.n as usize) != (width, HALF))
+        || !normalized.len().is_multiple_of(width)
+        || !(1..=8).contains(&(normalized.len() / width))
+    {
+        return Err("invalid target verification shape".into());
+    }
+    let near = options.and_then(|o| Some((o, o.min_p?)));
+    // `df_top32` needs complete rows, which the first card then collects.
+    let top = options.filter(|o| o.min_p.is_none());
+    let mut slice = 8;
+    let mut places = vec![];
+    for ctx in cards.iter() {
+        let (partials, rows) = layout(ctx.s.partial_words, HALF);
+        places.push(if partials {
+            ctx.s.partials
+        } else {
+            ctx.s.hidden
+        });
+        slice = slice.min(rows);
+    }
+    let (partials, rows) = layout(cards[0].s.partial_words, VOCAB);
+    if top.is_some() {
+        slice = slice.min(rows);
+    }
+    logits.clear();
+    let mut ids = Vec::with_capacity(normalized.len() / width);
+    for x in normalized.chunks(slice * width) {
+        let rows = x.len() / width;
+        let n = rows as u32;
+        // Start both cards before waiting for either one.
+        for (side, (ctx, m)) in cards.iter_mut().zip(halves).enumerate() {
+            let (s, dst) = (ctx.s, places[side]);
+            let blocks = [HALF as u32 / 1024, (side * HALF) as u32 / 1024];
+            let at = [dst, s.mid, s.out, s.ids];
+            ctx.gpu.write(ctx.arena, s.x as usize * 4, raw(x))?;
+            ctx.project(m, s.x, dst, HALF as u32, n, 0, false)?;
+            if let Some((o, min_p)) = near {
+                for (name, groups, p) in passes(o, min_p, at, n, blocks) {
+                    ctx.op(name, groups, &p)?;
+                }
+            } else if top.is_none() {
+                for (name, groups, p) in picks(at, n, blocks) {
+                    ctx.op(name, groups, &p)?;
+                }
+            }
+            ctx.gpu.flush()?;
+        }
+        let mut picked = vec![];
+        if let Some((o, min_p)) = near {
+            let mut sides = vec![];
+            for (side, ctx) in cards.iter_mut().enumerate() {
+                let blocks = [HALF as u32 / 1024, (side * HALF) as u32 / 1024];
+                sides.push(lists(&mut ctx.gpu, ctx.arena, ctx.s.mid, n, blocks)?);
+            }
+            let high = sides.pop().ok_or("missing card")?;
+            let low = sides.pop().ok_or("missing card")?;
+            for (row, both) in low.into_iter().zip(high).enumerate() {
+                let at = position + ids.len() + row;
+                let list = join(o, min_p, both.into(), |side| {
+                    Ok(records(cards[side], rows)?[row])
+                })?;
+                picked.push(match &list {
+                    Some((best, list)) => o.among(min_p, *best, list, at)?,
+                    None => o.pick(min_p, &complete(cards, &places, row)?, at)?,
+                });
+            }
+        } else if top.is_none() {
+            let low = records(cards[0], rows)?;
+            let high = records(cards[1], rows)?;
+            for (a, b) in low.into_iter().zip(high) {
+                picked.push(better(a, b)?);
+            }
+        }
+        // `df_top32` overwrites the first card's half.
+        let mut scores = vec![];
+        if audit || top.is_some() {
+            for row in 0..rows {
+                scores.push(complete(cards, &places, row)?);
+            }
+        }
+        if let Some(o) = top {
+            let ctx = &mut *cards[0];
+            let dst = if partials {
+                ctx.s.partials
+            } else {
+                ctx.s.hidden
+            };
+            for (row, scores) in scores.iter().enumerate() {
+                let to = (dst as usize + row * VOCAB) * 4;
+                ctx.gpu.write(ctx.arena, to, scores)?;
+            }
+            o.choose(ctx, dst, n, position + ids.len())?;
+            let mut bytes = vec![0u8; rows * 4];
+            let from = ctx.s.ids as usize * 4;
+            ctx.gpu.read_output(ctx.arena, from, &mut bytes)?;
+            let (words, _) = bytes.as_chunks::<4>();
+            picked.extend(words.iter().map(|w| u32::from_le_bytes(*w)));
+        }
+        for (row, token) in picked.into_iter().enumerate() {
+            if token as usize >= VOCAB {
+                return Err("invalid target GPU decision".into());
+            }
+            if audit {
+                let want = match (near, top) {
+                    (Some((o, min_p)), _) => o.pick(min_p, &scores[row], position + ids.len())?,
+                    (None, None) => greedy(&scores[row])?,
+                    _ => token,
+                };
+                if want != token {
+                    return Err("GPU choice disagrees with audited logits".into());
+                }
+                logits.extend_from_slice(&scores[row]);
+            }
+            let id = confirm(&mut check, ids.len(), token, position, || {
+                match scores.get(row) {
+                    Some(scores) => Ok(scores.clone()),
+                    None => complete(cards, &places, row),
+                }
+            })?;
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// `matrices` holds the vocabulary in order, on as many cards.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project(
+    cards: &mut [&mut Engine],
+    matrices: &[Matrix],
+    normalized: &[f32],
+    position: usize,
+    options: Option<Options>,
+    audit: bool,
+    logits: &mut Vec<u8>,
+    mut check: Option<(&mut Checked, &[u32])>,
+) -> Result<Vec<u32>> {
+    let (ctx, matrix) = match (&mut *cards, matrices) {
+        ([ctx], [matrix]) => (&mut **ctx, matrix),
+        ([_, _], [_, _]) => {
+            return project_halves(
+                cards, matrices, normalized, position, options, audit, logits, check,
+            )
+        }
+        _ => return Err("inconsistent vocabulary cards".into()),
+    };
     let s = ctx.s;
     let width = matrix.k as usize;
     if !matches!(width, 3072 | 5632)
@@ -297,7 +548,7 @@ pub(super) fn project(
     {
         return Err("invalid target verification shape".into());
     }
-    let (partials, slice) = layout(s.partial_words);
+    let (partials, slice) = layout(s.partial_words, VOCAB);
     let dst = if partials { s.partials } else { s.hidden };
     logits.clear();
     let mut ids = Vec::with_capacity(normalized.len() / width);
@@ -334,30 +585,11 @@ pub(super) fn project(
             continue;
         }
         if let Some(o) = options {
-            ctx.op("df_top32", rows * 256, &[dst, s.mid])?;
-            ctx.op("df_candidates", rows, &[s.mid, s.f])?;
-            let mut args = [
-                s.f,
-                s.ids,
-                o.top_k,
-                o.temperature.to_bits(),
-                o.top_p.to_bits(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ];
-            for i in 0..rows as usize {
-                args[5 + i] = o.draw(position + ids.len() + i).to_bits();
-            }
-            ctx.op("df_sample", rows, &args)?;
+            o.choose(ctx, dst, rows, position + ids.len())?;
         } else {
-            ctx.op("draft_pick", rows * 256, &[dst, s.mid, 0, 0])?;
-            ctx.op("draft_pick", rows, &[s.mid, s.out, 1, s.ids])?;
+            for (name, groups, p) in picks([dst, s.mid, s.out, s.ids], rows, WHOLE) {
+                ctx.op(name, groups, &p)?;
+            }
         }
         let mut picked = [0u8; 8 * 4];
         let bytes = &mut picked[..rows as usize * 4];
@@ -518,12 +750,12 @@ mod tests {
             gpu.write(arena, 0, raw(&all))?;
             let limit = o.min_p.unwrap();
             for rows in [1, 4, ROWS] {
-                for (name, groups, p) in passes(o, limit, at, rows) {
+                for (name, groups, p) in passes(o, limit, at, rows, WHOLE) {
                     let mut args = [0; 32];
-                    args[..4].copy_from_slice(&p);
+                    args[..6].copy_from_slice(&p);
                     gpu.launch(name, groups, 256, arena, dummy, &args)?;
                 }
-                let got = lists(&mut gpu, arena, at[1], rows)?;
+                let got = lists(&mut gpu, arena, at[1], rows, WHOLE)?;
                 for (row, near) in got.iter().enumerate() {
                     let scores = raw(&all[row * VOCAB..(row + 1) * VOCAB]);
                     let Some((best, list)) = near else {
@@ -555,12 +787,12 @@ mod tests {
                 }
                 time[1].push(t.elapsed());
                 let t = Instant::now();
-                for (name, groups, p) in passes(o, 0.005, at, rows) {
+                for (name, groups, p) in passes(o, 0.005, at, rows, WHOLE) {
                     let mut args = [0; 32];
-                    args[..4].copy_from_slice(&p);
+                    args[..6].copy_from_slice(&p);
                     gpu.launch(name, groups, 256, arena, dummy, &args)?;
                 }
-                for (best, list) in lists(&mut gpu, arena, at[1], rows)?.iter().flatten() {
+                for (best, list) in lists(&mut gpu, arena, at[1], rows, WHOLE)?.iter().flatten() {
                     sink ^= o.among(0.005, *best, list, 1)?;
                 }
                 time[2].push(t.elapsed());
@@ -689,13 +921,54 @@ mod tests {
         assert_eq!(serde_json::to_string(&read(old)).unwrap(), old);
     }
     #[test]
+    fn the_lower_half_wins_a_tie() {
+        let half = VOCAB as u32 / 2;
+        assert_eq!(better((7, 1.), (half, 1.)), Ok(7));
+        assert_eq!(better((7, 1.), (half + 3, 1.5)), Ok(half + 3));
+        assert_eq!(better((7, -0.), (half, 0.)), Ok(7));
+        assert!(better((half, 1.), (half, 1.)).is_err());
+        assert!(better((7, 1.), (VOCAB as u32, 1.)).is_err());
+        assert!(better((7, f32::NAN), (half, 1.)).is_err());
+    }
+    /// A half without a list only matters if the row could keep its best.
+    #[test]
+    fn a_long_list_far_below_the_best_is_left_out() {
+        let o = min_p(1., 0.005);
+        let good = || Some((9f32, vec![(4u32, 9f32), (9, 7.)]));
+        let high = |v| Some((v, vec![(VOCAB as u32 - 1, v)]));
+        let none = |_: usize| -> Result<(u32, f32)> { panic!("nothing to read") };
+        let both = join(o, 0.005, [good(), high(9.5)], none).unwrap().unwrap();
+        assert_eq!(both.0, 9.5);
+        assert_eq!(both.1, [(4, 9.), (9, 7.), (VOCAB as u32 - 1, 9.5)]);
+        let at = |side, id, top| {
+            move |s: usize| {
+                assert_eq!(s, side);
+                Ok((id, top))
+            }
+        };
+        let low = 9. + 0.005f32.ln();
+        let (id, out) = (140_000, VOCAB as u32);
+        assert_eq!(
+            join(o, 0.005, [good(), None], at(1, id, low - 0.1)),
+            Ok(good())
+        );
+        assert_eq!(join(o, 0.005, [good(), None], at(1, id, low)), Ok(None));
+        assert_eq!(join(o, 0.005, [good(), None], at(1, out, -50.)), Ok(None));
+        assert_eq!(
+            join(o, 0.005, [good(), None], at(1, id, f32::NAN)),
+            Ok(None)
+        );
+        assert_eq!(join(o, 0.005, [None, good()], at(0, 7, -50.)), Ok(good()));
+        assert_eq!(join(o, 0.005, [None, None], none), Ok(None));
+    }
+    #[test]
     fn target_projection_reuses_complete_rows_only() {
-        assert_eq!(layout(0), (false, 1));
-        assert_eq!(layout(VOCAB as u32 - 1), (false, 1));
+        assert_eq!(layout(0, VOCAB), (false, 1));
+        assert_eq!(layout(VOCAB as u32 - 1, VOCAB), (false, 1));
         for i in 1..=10 {
             let n = i * VOCAB as u32;
-            assert_eq!(layout(n), (true, (i as usize).min(8)));
-            assert_eq!(layout(n + VOCAB as u32 - 1), layout(n));
+            assert_eq!(layout(n, VOCAB), (true, (i as usize).min(8)));
+            assert_eq!(layout(n + VOCAB as u32 - 1, VOCAB), layout(n, VOCAB));
         }
         for f in [Family::Nano, Family::Flash] {
             assert!(f.config().rnn_heads * 704 >= 256 * 64);
@@ -742,5 +1015,98 @@ mod tests {
         }
         .validate()
         .is_ok());
+    }
+    /// The complete head on one card against half of it on each of two
+    /// (on one GPU, two engines): same scores, choices and ties.
+    #[test]
+    #[ignore = "requires idle native GPU"]
+    fn native_half_heads_match_the_complete_one() -> Result<()> {
+        const K: usize = 3072;
+        const ROW: usize = K / 32 * 34;
+        let mut seed = 11u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        let mut data = vec![0u8; ROW * VOCAB];
+        for block in data.chunks_exact_mut(34) {
+            block[..2].copy_from_slice(&(0x1400 + (next() % 512) as u16).to_le_bytes());
+            for codes in block[2..].chunks_exact_mut(4) {
+                codes.copy_from_slice(&(next().wrapping_mul(2_654_435_761)).to_le_bytes());
+            }
+        }
+        let rows = if std::env::var_os("MOENET_TEST_QUICK").is_some() {
+            3
+        } else {
+            8
+        };
+        let x: Vec<f32> = (0..rows * K)
+            .map(|_| next() as f32 / 8_388_608. - 1.)
+            .collect();
+        // The best token of an input is the row with its signs. Equal rows in
+        // both halves, at the border, and only in the upper half.
+        let best = [vec![70_000, 200_000], vec![131_071, 131_072], vec![262_143]];
+        for (ids, x) in best.iter().zip(x.chunks_exact(K)) {
+            for id in ids {
+                let row = &mut data[id * ROW..][..ROW];
+                for (block, x) in row.chunks_exact_mut(34).zip(x.chunks_exact(32)) {
+                    block[..2].copy_from_slice(&0x1600u16.to_le_bytes());
+                    for (code, v) in block[2..].iter_mut().zip(x) {
+                        *code = if *v < 0. { 129 } else { 127 };
+                    }
+                }
+            }
+        }
+        let engine = || crate::stage::grouped_tests::engine(16);
+        let (mut one, mut low, mut high) = (engine()?, engine()?, engine()?);
+        let shape = |n| Shape {
+            name: "output.weight",
+            k: K,
+            n,
+            m: 1,
+            linear: true,
+        };
+        let whole = [one.upload(&shape(VOCAB), 8, &data, None)?];
+        let (a, b) = data.split_at(data.len() / 2);
+        let halves = [
+            low.upload(&shape(VOCAB / 2), 8, a, None)?,
+            high.upload(&shape(VOCAB / 2), 8, b, None)?,
+        ];
+        for count in [1, rows] {
+            let x = &x[..count * K];
+            for (options, audit) in [
+                (None, true),
+                (None, false),
+                (Some(options()), true),
+                (Some(options()), false),
+                (Some(min_p(1., 0.005)), false),
+                (Some(min_p(1., 0.005)), true),
+                // Long lists: the complete row decides.
+                (Some(min_p(90., 0.005)), false),
+            ] {
+                let (mut want, mut got) = (vec![], vec![]);
+                let ids = project(
+                    &mut [&mut one],
+                    &whole,
+                    x,
+                    9,
+                    options,
+                    audit,
+                    &mut want,
+                    None,
+                )?;
+                let cards = &mut [&mut low, &mut high];
+                let same = project(cards, &halves, x, 9, options, audit, &mut got, None)?;
+                assert_eq!(ids, same);
+                assert_eq!(want.len(), if audit { count * VOCAB * 4 } else { 0 });
+                assert!(want == got, "the scores differ");
+                if options.is_none() {
+                    for (id, best) in ids.iter().zip(&best) {
+                        assert_eq!(*id as usize, best[0]);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

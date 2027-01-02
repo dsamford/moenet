@@ -52,6 +52,11 @@ fn search(
 }
 
 impl Stage {
+    /// Whether the plan itself pages experts.
+    pub(crate) fn pages(&self) -> bool {
+        self.expert_slots.is_some()
+    }
+
     /// Whether to lock memory unasked. On Windows, CUDA's store also competes
     /// for commit, so the plan decides. No Intel card has run without
     /// settings yet.
@@ -119,8 +124,9 @@ impl Stage {
         };
         if self.expert_slots.is_some() && self.expert_store_mib.is_none() {
             // The price also checks the plan. Its caller reports an error.
-            if let Ok(experts) = self.expert_bytes(&mut |s| price(s, least)) {
-                self.lock(room, experts, "the plan pages them without a store");
+            match self.expert_bytes(&mut |s| price(s, least)) {
+                Ok(0) | Err(_) => {}
+                Ok(n) => self.lock(room, n, "the plan pages them without a store"),
             }
             return Ok(Paged::No);
         }
@@ -181,6 +187,19 @@ impl Stage {
             return Ok(Paged::Alone);
         }
         Ok(Paged::Yes)
+    }
+}
+
+#[cfg(test)]
+impl Stage {
+    pub(crate) fn local_blocks(&self) -> usize {
+        self.end - self.first - self.offloaded.iter().map(|r| r.len()).sum::<usize>()
+    }
+    pub(crate) fn slots_or(&self, all: usize) -> usize {
+        self.expert_slots.unwrap_or(all)
+    }
+    pub(crate) fn stores_experts(&self) -> bool {
+        self.expert_store_mib.is_some()
     }
 }
 

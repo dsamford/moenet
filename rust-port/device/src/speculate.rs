@@ -2,6 +2,10 @@
 //! target owns every emitted decision, including corrections and EOG.
 use super::*;
 use crate::private::Private;
+use crate::stage::generate::answer::Place;
+#[path = "repeat.rs"]
+mod repeat;
+use repeat::Repeat;
 pub(crate) type Tap = (usize, usize, Vec<f32>);
 pub(crate) const BLOCKS: [usize; 4] = [3, 12, 22, 32];
 
@@ -26,7 +30,12 @@ pub(crate) struct Options {
     #[serde(default)]
     expert_slots: Option<usize>,
     device: Card,
+    /// Guesses the drafter makes per round.
+    #[serde(default = "three")]
     depth: u32,
+    /// Also guess what followed these tokens earlier in the conversation.
+    #[serde(default)]
+    extend: Option<bool>,
     /// The authenticated MTP file, from the first check until it is loaded.
     #[serde(skip)]
     mtp: Option<Gguf>,
@@ -34,6 +43,8 @@ pub(crate) struct Options {
 
 pub(crate) struct Coordinator {
     active: Active,
+    /// The cards of the target's output matrix.
+    places: Vec<Place>,
     width: usize,
     /// Prompt rows of one target tile.
     tile: usize,
@@ -43,6 +54,13 @@ pub(crate) struct Coordinator {
     rounds: usize,
     rollback: usize,
     nanos: u64,
+    extend: bool,
+    /// The text of the answer under way, if `extend` is on.
+    repeat: Option<Repeat>,
+    /// The newest guesses with added ones, and how many the drafter made.
+    last: (Vec<u32>, usize),
+    added: usize,
+    added_right: usize,
     /// First prompt row that the drafter holds, after `skip`.
     since: usize,
 }
@@ -88,6 +106,15 @@ impl Options {
         }
     }
 
+    /// Bytes on the second card if it ranks half of the guesses' tokens.
+    pub(crate) fn far_bytes(&self, width: usize) -> u64 {
+        if self.target_head {
+            rough_head::bytes(VOCAB as usize / 2, width)
+        } else {
+            0
+        }
+    }
+
     fn plan(&self, family: Family, files: &[Gguf], capacity: usize, tile: u32) -> Result<Plan> {
         let named = self.dflash2.is_some() || !self.checkpoint.as_os_str().is_empty();
         // The generator also checks the target placement. Validate the draft
@@ -106,6 +133,7 @@ impl Options {
             draft_head: self.draft_head.clone(),
             host_embeddings: self.host_embeddings,
             target_head: self.target_head,
+            split_head: self.target_head && generate::answer::head_split()?,
             expert_slots: self.expert_slots,
             dflash2: self.dflash2.clone().map(|checkpoint| dflash::Model {
                 checkpoint,
@@ -174,6 +202,18 @@ impl Options {
         }
     }
 
+    /// Bytes that the draft will take on this card.
+    pub(crate) fn budget_on(&self, card: &Card) -> Result<u64> {
+        if self.device.same(card) {
+            self.device.budget()
+        } else {
+            Ok(0)
+        }
+    }
+    pub(crate) fn borrows_head(&self) -> bool {
+        self.target_head
+    }
+
     /// What the draft's budget leaves on a stage's own card, if it uses it.
     pub(crate) fn leaves(&self, stage: &Stage, room: Option<u64>) -> Result<Option<u64>> {
         match stage.cards().next() {
@@ -201,6 +241,15 @@ fn once<T>(slot: &mut Option<T>, open: impl FnOnce() -> Result<T>) -> Result<&mu
     slot.as_mut().ok_or("missing checkpoint".into())
 }
 
+fn three() -> u32 {
+    3
+}
+
+/// Without a setting, only where it was measured to be faster.
+fn extends(asked: Option<bool>, family: Family, chosen: Strategy) -> bool {
+    asked.unwrap_or(family == Family::Nano && chosen == Strategy::Mtp)
+}
+
 fn mtp(family: Family, p: &Plan, path: &Path, files: &[Gguf]) -> Result<Gguf> {
     match files {
         [target] if p.inside => target.mtp(),
@@ -214,7 +263,7 @@ impl Coordinator {
         family: Family,
         files: &mut [Gguf],
         stages: &mut [Segment],
-        head: &Matrix,
+        (heads, places): (&[Matrix], &[Place]),
         capacity: usize,
         tile: u32,
     ) -> Result<Self> {
@@ -230,10 +279,11 @@ impl Coordinator {
                 Some(file) => file,
                 None => mtp(family, &p, &p.checkpoint, files)?,
             };
-            let lent = match (p.target_head, stages.last_mut()) {
-                (false, _) => None,
-                (true, Some(s)) => Some((&mut s.ctx, head)),
-                (true, None) => return Err("target_head needs a local last stage".into()),
+            let lent = if p.target_head {
+                let cards = generate::answer::head_cards(stages, places)?;
+                cards.into_iter().zip(heads).collect()
+            } else {
+                vec![]
             };
             let session = Session::load_beside(family, &p, &mut file, lent, Engine::open)?;
             eprintln!(
@@ -245,6 +295,7 @@ impl Coordinator {
         };
         Ok(Self {
             active,
+            places: places.to_vec(),
             width: p.width(family),
             tile: tile as usize,
             depth: o.depth,
@@ -253,6 +304,11 @@ impl Coordinator {
             rounds: 0,
             rollback: 0,
             nanos: 0,
+            extend: extends(o.extend, family, p.strategy),
+            repeat: None,
+            last: (vec![], 0),
+            added: 0,
+            added_right: 0,
             since: 0,
         })
     }
@@ -314,6 +370,27 @@ impl Coordinator {
     fn start(&mut self) {
         (self.guesses, self.accepted, self.rounds) = (0, 0, 0);
         (self.rollback, self.nanos) = (0, 0);
+        (self.added, self.added_right) = (0, 0);
+        self.repeat = None;
+        self.last = (vec![], 0);
+    }
+
+    /// The drafter's guesses, and with `extend` up to `most` with what
+    /// followed them earlier in `prompt` and `answer`.
+    pub(crate) fn extend(
+        &mut self,
+        prompt: &[u32],
+        answer: &[u32],
+        mut guesses: Vec<u32>,
+        most: usize,
+    ) -> Vec<u32> {
+        if self.extend {
+            let own = guesses.len();
+            let text = self.repeat.get_or_insert_with(|| Repeat::new(prompt));
+            guesses.extend(text.after(answer, &guesses, most.saturating_sub(own)));
+            self.last = (guesses.clone(), own);
+        }
+        guesses
     }
 
     /// Copy what the drafter needs to continue at `pos`. DFlash2 may be
@@ -404,9 +481,13 @@ impl Coordinator {
             last
         };
         let depth = self.depth.min(remaining.saturating_sub(1) as u32);
+        let mut far = None;
+        if depth > 0 && matches!(&self.active, Active::Mtp(s) if s.far.is_some()) {
+            far = generate::answer::head_cards(stages, &self.places)?.pop();
+        }
         self.nanos += self
             .active
-            .feed(tokens, &states, self.width, pending, depth)?;
+            .feed(tokens, &states, self.width, pending, depth, far)?;
         let proposal = self.active.cursor().2.ok_or("missing proposal")?;
         if proposal.tokens.len() != depth as usize {
             return Err("incorrect proposal depth".into());
@@ -431,11 +512,14 @@ impl Coordinator {
         self.rounds += 1;
         self.guesses += proposal.len();
         // A matching EOG can stop verification before a bonus row.
-        self.accepted += proposal
-            .iter()
-            .zip(target)
-            .take_while(|(a, b)| a == b)
-            .count();
+        let same = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(a, b)| a == b).count();
+        let right = same(proposal, target);
+        self.accepted += right;
+        // A grammar may have changed the guesses since.
+        let (all, own) = &self.last;
+        let sent = same(proposal, all);
+        self.added += sent.saturating_sub(*own);
+        self.added_right += sent.min(right).saturating_sub(*own);
         self.rollback += rewind;
         Ok(keep)
     }
@@ -445,13 +529,14 @@ impl Coordinator {
             Active::Dflash(s) => s.device_bytes,
         };
         let rough = matches!(&self.active, Active::Mtp(s) if s.rough.is_some());
-        json!({"two_bit_head":rough,"draft_device_bytes_upper_bound":bytes,"drafter":if self.width==dflash::FEATURES{"dflash2"}else{"mtp"},"depth":self.depth,"guesses":self.guesses,"accepted":self.accepted,"rounds":self.rounds,"rewound":self.rollback,"draft_ns":self.nanos})
+        json!({"two_bit_head":rough,"draft_device_bytes_upper_bound":bytes,"drafter":if self.width==dflash::FEATURES{"dflash2"}else{"mtp"},"depth":self.depth,"guesses":self.guesses,"accepted":self.accepted,"rounds":self.rounds,"rewound":self.rollback,"added":self.added,"added_right":self.added_right,"draft_ns":self.nanos})
     }
 }
 
 impl Active {
     /// Commit confirmed rows in strips of the current limit. Only the last
-    /// strip proposes. Returns the time in nanoseconds.
+    /// strip proposes. Returns the time in nanoseconds. `far` is the card
+    /// with the other half of a split output matrix.
     pub(super) fn feed(
         &mut self,
         tokens: &[u32],
@@ -459,6 +544,7 @@ impl Active {
         width: usize,
         pending: u32,
         depth: u32,
+        mut far: Option<&mut Engine>,
     ) -> Result<u64> {
         let strip = self.cursor().1 as usize;
         if states.len() != tokens.len() * width {
@@ -472,12 +558,16 @@ impl Active {
             .enumerate()
         {
             let last = i + 1 == count;
-            let result = self.round(&Round {
+            let round = Round {
                 tokens: t.to_vec(),
                 states: x.to_vec(),
                 pending: if last { pending } else { 0 },
                 depth: if last { depth } else { 0 },
-            })?;
+            };
+            let result = match self {
+                Self::Mtp(s) => s.round_with(&round, far.as_deref_mut())?,
+                Self::Dflash(s) => s.round(&round)?,
+            };
             nanos += result["timing_ns"].as_u64().ok_or("invalid draft timing")?;
         }
         Ok(nanos)
@@ -562,6 +652,31 @@ fn assemble_taps_across_stages_and_discard_rejected_rows() {
     assert!(combine(parts.clone().into_iter(), 20, 2, &last).is_err());
     parts.truncate(7);
     assert!(combine(parts.into_iter(), 20, 2, &last).is_err());
+}
+
+#[test]
+fn three_guesses_and_extend_for_nano_with_mtp_unless_asked() -> Result<()> {
+    let read = |more: serde_json::Value| -> Result<Options> {
+        let card = json!({"backend":"hip","index":0,"budget_mib":4096,"product":"test"});
+        let mut v = json!({"device":card,"checkpoint":"m"});
+        let all = v.as_object_mut().ok_or("no object")?;
+        all.extend(more.as_object().ok_or("no object")?.clone());
+        serde_json::from_value(v).map_err(|e| e.to_string())
+    };
+    let o = read(json!({}))?;
+    assert_eq!((o.depth, o.extend), (3, None));
+    let o = read(json!({"depth":2,"extend":false}))?;
+    assert_eq!((o.depth, o.extend), (2, Some(false)));
+    for family in [Family::Nano, Family::Flash] {
+        for chosen in [Strategy::Mtp, Strategy::Dflash2] {
+            let nano_mtp = family == Family::Nano && chosen == Strategy::Mtp;
+            assert_eq!(extends(None, family, chosen), nano_mtp);
+            for asked in [false, true] {
+                assert_eq!(extends(Some(asked), family, chosen), asked);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

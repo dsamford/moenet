@@ -8,9 +8,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(super) const MAX_LIVE: usize = 1024;
-/// Steps for one position and for a whole answer. About 10 ns each.
+/// Steps for one position and for a whole answer. About 10 ns each. An answer
+/// gets more with each token, so its length alone never uses them up.
 pub(super) const POSITION_WORK: u64 = 2_000_000;
 pub(super) const ANSWER_WORK: u64 = 200_000_000;
+pub(super) const TOKEN_WORK: u64 = 2_000;
 /// Start again with the live states once this many sets or frames exist.
 const KEEP: usize = 1 << 18;
 
@@ -135,10 +137,7 @@ impl Matcher {
         self.set(fresh.into())
     }
     fn spend(&mut self, n: u64) -> Result<(), Error> {
-        self.left = self
-            .left
-            .checked_sub(n)
-            .ok_or(Error::Limit("the grammar needs too much work"))?;
+        self.left = self.left.checked_sub(n).ok_or(Error::Limit(super::WORK))?;
         Ok(())
     }
 
@@ -155,7 +154,7 @@ impl Matcher {
                 continue;
             }
             if done.len() > 64 * MAX_LIVE {
-                return Err(Error::Limit("the grammar has too many parallel states"));
+                return Err(Error::Limit(super::AMBIGUOUS));
             }
             match &program.nodes[node as usize] {
                 Node::Accept | Node::Bytes(_) | Node::Token { .. } => live.push((node, frame)),
@@ -279,7 +278,7 @@ impl Matcher {
         live.sort_unstable();
         live.dedup();
         if live.len() > MAX_LIVE {
-            return Err(Error::Limit("the grammar has too many parallel states"));
+            return Err(Error::Limit(super::AMBIGUOUS));
         }
         Ok(self.set(live.into()))
     }
@@ -358,6 +357,78 @@ impl Matcher {
         };
         self.tokens.insert((set, token), to);
         Ok(to)
+    }
+    /// The bytes that fit, None if the text may end here or a token named by
+    /// the grammar may come.
+    pub(super) fn next(&self, set: u32) -> Option<[bool; 256]> {
+        let mut out = [false; 256];
+        for &(node, _) in &self.sets[set as usize] {
+            let Node::Bytes(edges) = &self.program.nodes[node as usize] else {
+                return None;
+            };
+            for e in edges {
+                out[e.0 as usize..=e.1 as usize].fill(true);
+            }
+        }
+        Some(out)
+    }
+    /// The token that the grammar names here, if nothing else fits.
+    pub(super) fn control(&self, set: u32) -> Option<u32> {
+        let mut all = self.sets[set as usize].iter().map(|s| s.0);
+        let node = all.next().filter(|&n| all.all(|o| o == n))?;
+        match &self.program.nodes[node as usize] {
+            Node::Token {
+                ids, not: false, ..
+            } => match ids[..] {
+                [(a, b)] if a == b => Some(a),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    /// Inside the name of a key: the byte of the one that comes next in the
+    /// order of the schema, after the keys that the object already has.
+    pub(super) fn key(&self, set: u32) -> Option<u8> {
+        let mut all = vec![];
+        for &(node, mut frame) in &self.sets[set as usize] {
+            let seen = loop {
+                let f = self.frames[frame as usize];
+                if frame == ROOT {
+                    return None;
+                }
+                let back = &self.program.nodes[f.back as usize];
+                if f.record != CALL && matches!(back, Node::Member(_)) {
+                    break &self.seen[f.record as usize];
+                }
+                frame = f.parent;
+            };
+            all.push((node, seen));
+        }
+        let (_, one) = all.first()?;
+        let same = all.iter().all(|a| a.1.len() == one.len());
+        let before: Vec<u64> = (0..one.len())
+            .map(|i| {
+                all.iter()
+                    .fold(u64::MAX, |x, a| x & a.1.get(i).unwrap_or(&0))
+            })
+            .collect();
+        let bits = |w: &[u64]| {
+            let w = w.to_vec();
+            (0..w.len() * 64).filter(move |&i| has(&w, i))
+        };
+        let last = bits(&before).next_back();
+        let rank = |seen: &[u64]| {
+            let new = bits(seen).find(|&i| !has(&before, i))?;
+            Some((last.is_some_and(|l| new < l), new))
+        };
+        let best = all.iter().filter_map(|a| Some((rank(a.1)?, a.0))).min()?;
+        match &self.program.nodes[best.1 as usize] {
+            Node::Bytes(edges) if same => match edges[..] {
+                [(a, b, _)] if a == b => Some(a),
+                _ => None,
+            },
+            _ => None,
+        }
     }
     pub(super) fn ends(&self, set: u32) -> bool {
         self.sets[set as usize].first() == Some(&(ACCEPT, ROOT))

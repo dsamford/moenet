@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 const HEADER: usize = 32 * 1024;
 const BODY: usize = 64 * 1024 * 1024;
+const CONNECT: Duration = Duration::from_secs(60);
 pub(super) const TIMEOUT: &str = "Native request timed out";
+const REFUSED: &str = "Native request refused";
 
 pub(super) fn address(origin: &str) -> Result<SocketAddr, String> {
     let err = "Use the coordinator's loopback HTTP origin";
@@ -24,10 +26,15 @@ pub(super) fn address(origin: &str) -> Result<SocketAddr, String> {
     }
     Ok(addr)
 }
-fn left(end: Instant) -> Result<Duration, String> {
-    end.checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .ok_or_else(|| TIMEOUT.into())
+/// None without a deadline. Then only the service ends the wait. It runs on
+/// this machine, so a dead one closes the connection.
+fn left(end: Option<Instant>) -> Result<Option<Duration>, String> {
+    end.map(|end| {
+        end.checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| TIMEOUT.into())
+    })
+    .transpose()
 }
 fn failed(e: io::Error) -> String {
     match e.kind() {
@@ -36,13 +43,16 @@ fn failed(e: io::Error) -> String {
     }
     .into()
 }
-fn length(head: &[u8]) -> Result<usize, String> {
+/// `strict` refuses anything but a success, whatever else the header says.
+fn length(head: &[u8], strict: bool) -> Result<(u16, usize), String> {
     let err = "Invalid native HTTP response";
     let mut lines = std::str::from_utf8(head).map_err(|_| err)?.split("\r\n");
     let mut parts = lines.next().ok_or(err)?.split_whitespace();
-    if !matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) || parts.next() != Some("200") {
-        return Err("Native request refused".into());
+    if !matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
+        return Err(REFUSED.into());
     }
+    let status = parts.next().and_then(|s| s.parse::<u16>().ok());
+    let status = status.filter(|s| !strict || *s == 200).ok_or(REFUSED)?;
     let mut size = None;
     for line in lines {
         let (key, val) = line.split_once(':').ok_or(err)?;
@@ -60,6 +70,7 @@ fn length(head: &[u8]) -> Result<usize, String> {
         }
     }
     size.filter(|s| (1..=BODY).contains(s))
+        .map(|n| (status, n))
         .ok_or_else(|| err.into())
 }
 
@@ -67,9 +78,34 @@ pub(super) fn request(
     addr: SocketAddr,
     path: &str,
     data: Option<&str>,
-    end: Instant,
+    end: impl Into<Option<Instant>>,
 ) -> Result<Value, String> {
-    let mut stream = TcpStream::connect_timeout(&addr, left(end)?).map_err(failed)?;
+    let end = end.into();
+    let (_, bytes) = send(addr, path, data, end, true)?;
+    let value = serde_json::from_slice(&bytes).map_err(|_| "Invalid native JSON")?;
+    left(end)?;
+    Ok(value)
+}
+
+/// The status and body of any answer, for engines whose refusals are kept.
+pub(super) fn exchange(
+    addr: SocketAddr,
+    path: &str,
+    data: Option<&str>,
+    end: impl Into<Option<Instant>>,
+) -> Result<(u16, Vec<u8>), String> {
+    send(addr, path, data, end.into(), false)
+}
+
+fn send(
+    addr: SocketAddr,
+    path: &str,
+    data: Option<&str>,
+    end: Option<Instant>,
+    strict: bool,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut stream =
+        TcpStream::connect_timeout(&addr, left(end)?.unwrap_or(CONNECT)).map_err(failed)?;
     let method = if data.is_some() { "POST" } else { "GET" };
     let extra = data
         .map(|s| {
@@ -83,7 +119,7 @@ pub(super) fn request(
         format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{extra}\r\n");
     for mut bytes in [head.as_bytes(), data.unwrap_or_default().as_bytes()] {
         while !bytes.is_empty() {
-            stream.set_write_timeout(Some(left(end)?)).map_err(failed)?;
+            stream.set_write_timeout(left(end)?).map_err(failed)?;
             match stream.write(bytes) {
                 Ok(0) => return Err("Native request interrupted".into()),
                 Ok(n) => bytes = &bytes[n..],
@@ -96,7 +132,7 @@ pub(super) fn request(
     let mut bytes = Vec::new();
     let mut expected = None;
     loop {
-        stream.set_read_timeout(Some(left(end)?)).map_err(failed)?;
+        stream.set_read_timeout(left(end)?).map_err(failed)?;
         let n = match stream.read(&mut buf) {
             Ok(0) => return Err("Incomplete native HTTP response".into()),
             Ok(n) => n,
@@ -114,18 +150,16 @@ pub(super) fn request(
                 return Err("Native HTTP header too large".into());
             }
             if let Some(i) = at {
-                expected = Some(length(&bytes[..i])?);
+                expected = Some(length(&bytes[..i], strict)?);
                 bytes.drain(..i + 4);
             }
         }
-        if let Some(len) = expected {
+        if let Some((status, len)) = expected {
             if bytes.len() > len {
                 return Err("Excess native HTTP data".into());
             }
             if bytes.len() == len {
-                let value = serde_json::from_slice(&bytes).map_err(|_| "Invalid native JSON")?;
-                left(end)?;
-                return Ok(value);
+                return Ok((status, bytes));
             }
         }
     }

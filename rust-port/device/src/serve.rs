@@ -6,7 +6,7 @@ use super::generate::answer::{
     self, chats, limited::Limited, Answer, Checked, Loaded, Setup, Sink, Stop, Turn,
 };
 use super::{draft, lifetime};
-use crate::{open_shards, Plan};
+use crate::{open_checking, Plan};
 use ask::{Ask, Limits};
 use http::{Connection, Gate, Listener, Refusal};
 use moenet_reference::{tokenizer::Tokenizer, Result};
@@ -123,6 +123,8 @@ struct Usage {
     prefill: Duration,
     decode: Duration,
     rows: [u32; 3],
+    /// Only for an answer that reached a limit: which one.
+    limited_by: Option<&'static str>,
 }
 impl Usage {
     fn json(self) -> Value {
@@ -137,6 +139,9 @@ impl Usage {
         let ms = |t: Duration| t.as_micros() as f64 / 1000.;
         out["timings"] = json!({"prompt_ms":ms(self.prefill),"predicted_ms":ms(self.decode)});
         out["moenet"] = json!({"batch_rows":batch,"coordinator_rows":width,"pipeline":depth});
+        if let Some(limit) = self.limited_by {
+            out["moenet"]["limited_by"] = json!(limit);
+        }
     }
 }
 
@@ -223,6 +228,7 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         fault: None,
     };
     let clock = Instant::now();
+    crate::driver::times::start();
     let rules = ask.rules.as_ref();
     let mut limited = rules.map(|r| Limited::new(r, &ask.prompt, ask.sampling));
     let ends = ["[/INST]", "[/TOOL_RESULTS]"].map(|name| tok.control(name));
@@ -258,13 +264,14 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
         prefill: a.prefilled,
         decode: a.decoded - a.prefilled,
         rows: loaded.rows(),
+        limited_by: matches!(a.stop, Stop::Cap).then_some(ask.limit),
     };
-    let (finish, event) = match a.stop {
+    let (finish, event) = match &a.stop {
         Stop::Eog if live.reply.calls() > 0 => ("tool_calls", None),
         Stop::Eog | Stop::Sink => ("stop", None),
         Stop::Cap => ("length", None),
         Stop::Cancelled => ("cancelled", Some("the answer was cancelled")),
-        Stop::Rule(_) => ("rule", Some("the answer could not follow its rule")),
+        Stop::Rule(e) => ("rule", Some(broken(e))),
     };
     eprintln!(
         "answer,{},{},{},{},{},{finish},{},{}",
@@ -278,16 +285,33 @@ fn work(loaded: &mut Loaded, tok: &Tokenizer, job: &Job) -> Result<()> {
     );
     if let Some(d) = loaded.draft_report() {
         eprintln!("draft,{},{},{}", d["rounds"], d["guesses"], d["accepted"]);
+        if d["added"] != 0 {
+            eprintln!("draft_extend,{},{}", d["added"], d["added_right"]);
+        }
+    }
+    for l in crate::driver::times::lines() {
+        eprintln!("{l}");
     }
     if let Some(l) = &limited {
         let c = l.constraint().counts();
-        eprintln!("constraint,{},{},{}", c.checked, c.replaced, c.cut);
+        eprintln!(
+            "constraint,{},{},{},{}",
+            c.checked, c.replaced, c.cut, c.made
+        );
     }
     let _ = job.events.send(match event {
         Some(message) => Event::Failed(message),
         None => Event::Done { finish, usage },
     });
     Ok(())
+}
+
+/// Why an answer could not follow its rule. Only texts that are known to quote
+/// nothing go to the client.
+fn broken(error: &str) -> &'static str {
+    let known = moenet_reference::grammar::ENDED;
+    let known = known.into_iter().find(|&e| error.contains(e));
+    known.unwrap_or("the answer could not follow its rule")
 }
 
 /// Counts an open connection until its thread ends.
@@ -324,8 +348,8 @@ pub(crate) fn run(path: &Path) -> Result<()> {
     // the address is in use.
     let listener = Listener::open(&config.listen)?;
     let _name = listener.cleanup();
-    let files = open_shards(&plan.shards)?;
-    let tok = Arc::new(Tokenizer::open(&plan.shards[0].file)?);
+    let (files, checks) = open_checking(&plan.shards)?;
+    let tok = Arc::new(Tokenizer::read(checks.first()?)?);
     let (jobs, work_list) = mpsc::sync_channel(config.queue);
     let shared = Arc::new(Shared {
         gate: Gate {
@@ -374,6 +398,11 @@ pub(crate) fn run(path: &Path) -> Result<()> {
         files,
         &shared.tok,
     )?;
+    // No request is read before this.
+    if let Err(e) = checks.finish() {
+        loaded.close()?;
+        return Err(e);
+    }
     if config.stop_with_stdin {
         std::thread::spawn(|| {
             let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
@@ -807,6 +836,14 @@ mod tests {
     // Exercise the real non-streaming writer with synthetic events. Neither
     // elapsed time nor the number of events says how fast a card would run.
     #[test]
+    fn a_broken_rule_names_its_reason_and_quotes_nothing() {
+        for reason in moenet_reference::grammar::ENDED {
+            assert_eq!(broken(&format!("grammar: {reason}")), reason);
+        }
+        let other = broken("no token fits after secret");
+        assert_eq!(other, "the answer could not follow its rule");
+    }
+    #[test]
     fn a_long_reply_keeps_the_last_byte_and_its_usage() {
         let listener = Listener::open("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.address()).unwrap();
@@ -845,6 +882,7 @@ mod tests {
             prefill: Duration::from_micros(12_345),
             decode: Duration::from_secs(36_000),
             rows: [16, 64, 8],
+            limited_by: Some("max_output"),
         };
         send.send(Event::Done {
             finish: "length",
@@ -875,7 +913,7 @@ mod tests {
         );
         assert_eq!(
             body["moenet"],
-            json!({"batch_rows":16,"coordinator_rows":64,"pipeline":8})
+            json!({"batch_rows":16,"coordinator_rows":64,"pipeline":8,"limited_by":"max_output"})
         );
     }
 }

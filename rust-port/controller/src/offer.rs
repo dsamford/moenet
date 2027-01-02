@@ -1,6 +1,6 @@
 //! What a worker's owner allows, and how a coordinator's request becomes the
 //! engine's start file. Only the owner names programs, files and cards.
-use crate::{crypto, mac, report, selftest::Subject, session_rules, state, wire::LIMITS, Result};
+use crate::{crypto, mac, report, selftest::Subject, session_rules, speed, state, wire::LIMITS, Result};
 use moenet_reference::Family;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -222,6 +222,13 @@ pub struct Allowed {
     /// "exact" keeps the faster attention kernels out.
     #[serde(default)]
     pub attention: Option<Attention>,
+    /// How many seconds the model stays on the card after a lost connection.
+    /// 0: not at all.
+    #[serde(default)]
+    pub keep_s: Option<u64>,
+    /// For cards without the owner's `layer_ms`.
+    #[serde(skip)]
+    pub known: speed::Known,
 }
 
 impl Allowed {
@@ -229,6 +236,11 @@ impl Allowed {
     /// get a share of what is left once the layers are loaded.
     fn kept_mib(&self) -> u64 {
         self.available_mib + self.states_mib.unwrap_or(STATES) + self.chats_mib.unwrap_or(0)
+    }
+
+    /// How long the engine waits for its coordinator after a lost connection.
+    pub fn keep(&self) -> Duration {
+        Duration::from_secs(self.keep_s.unwrap_or(crate::keep::SECONDS).min(3600))
     }
 
     /// What an assignment may cost apart from the card, for the owner's log.
@@ -265,9 +277,9 @@ impl Speed {
     }
 }
 
-/// What the worker tells its coordinator. No paths, no PCI address.
+/// What the worker tells its coordinator. No paths, no PCI address. Fields
+/// from a newer worker are dropped.
 #[derive(Clone, Serialize, Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
 pub struct Offer {
     pub engine_sha256: String,
     /// Version of the engine's messages, if the engine reports one.
@@ -285,12 +297,15 @@ pub struct Offer {
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
 pub struct Card {
     pub product: String,
     /// Free now, and allowed by the owner.
     pub budget_mib: u64,
     pub layer_ms: Option<Speed>,
+    /// The same with the exact attention kernels, if `layer_ms` is for others.
+    /// Older programs refuse an offer that has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_ms: Option<Speed>,
     /// How many further cards hold experts of its layers.
     #[serde(default, skip_serializing_if = "none")]
     pub helpers: usize,
@@ -348,7 +363,9 @@ impl Offer {
         }
         let n = Family::Nano.routed().len();
         for c in &self.cards {
-            c.layer_ms.map(Speed::check).transpose()?;
+            for speed in [c.layer_ms, c.exact_ms].into_iter().flatten() {
+                speed.check()?;
+            }
             let printable = c.product.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
             if c.product.len() > 128 || !printable || c.budget_mib > 1 << 24 {
                 return Err("invalid offer".into());
@@ -400,7 +417,11 @@ fn layer(block: usize) -> Option<usize> {
 
 impl Allowed {
     pub fn open(path: &Path) -> Result<Self> {
-        let a: Self = state::load(path)?;
+        state::load::<Self>(path)?.check()
+    }
+
+    pub fn check(self) -> Result<Self> {
+        let a = self;
         a.engine.check()?;
         a.model.check()?;
         a.layer_ms.map(Speed::check).transpose()?;
@@ -496,7 +517,8 @@ impl Allowed {
         reach(&self.engine.file, &self.model.file, stage.clone(), contexts, self.tile_rows, Place::Worker).await
     }
 
-    pub async fn offer(&self) -> Result<Offer> {
+    /// `newer`: the coordinator agreed on `wire::TUNNEL`.
+    pub async fn offer(&self, newer: bool) -> Result<Offer> {
         self.verify().await?;
         let (paths, contexts) = (self.paths(), contexts(self.capacity));
         let (mut cards, mut all) = (vec![], vec![]);
@@ -505,10 +527,15 @@ impl Allowed {
             all.push(card);
             let reach = self.reach(&stage, &contexts).await?;
             let budget_mib = stage["device"]["budget_mib"].as_u64().unwrap_or_default();
-            cards.push(Card { product: d.product.clone(), budget_mib, layer_ms: d.layer_ms.or(self.layer_ms), helpers: d.helpers.len(), reach });
+            cards.push(Card { product: d.product.clone(), budget_mib, layer_ms: None, exact_ms: None, helpers: d.helpers.len(), reach });
         }
         let path = paths.iter().find(|p| *p != "direct").map_or("direct", String::as_str);
         let attention = attention(&all, path, self.attention()).unwrap_or_default();
+        for (card, d) in cards.iter_mut().zip(&self.device) {
+            let speed = |kind| self.known.speed(d, self.layer_ms, kind);
+            card.layer_ms = speed(attention);
+            card.exact_ms = speed(Attention::Exact).filter(|s| newer && card.layer_ms != Some(*s));
+        }
         Offer {
             engine_sha256: self.engine.sha256.clone(),
             session: version(&self.engine.file).await,
@@ -551,7 +578,8 @@ impl Allowed {
     }
 
     /// The engine's start file, or a refusal before it reads the whole model.
-    pub async fn admission(&self, a: &Assignment) -> Result<Value> {
+    /// Also whether the engine can outlive a lost connection.
+    pub async fn admission(&self, a: &Assignment) -> Result<(Value, bool)> {
         let bounds: Vec<usize> = [a.first].into_iter().chain(a.cuts.iter().copied()).chain([a.end]).collect();
         let mut stages = vec![];
         let mut cards = vec![];
@@ -566,6 +594,7 @@ impl Allowed {
             place(&mut stage, r[0], r[1]);
             stages.push(stage);
         }
+        let keeps = cards.iter().all(|c| c["keep"] == true);
         let best = attention(&cards, &a.path, self.attention());
         if a.attention != Attention::Exact && best != Some(a.attention) {
             return Err("the assignment asks for attention kernels that these cards or their owner don't allow".into());
@@ -589,7 +618,7 @@ impl Allowed {
         if best.is_some() {
             v["attention"] = json!(a.attention);
         }
-        Ok(v)
+        Ok((v, keeps))
     }
 }
 

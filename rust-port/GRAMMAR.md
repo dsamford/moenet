@@ -34,9 +34,10 @@ Only one of `grammar`, `json_schema` and `response_format` can be used.
 * **An invalid grammar is an error**, status 400, before anything runs. It is never ignored. Messages name a place and a keyword, never the contents.
 * **The model is asked first.** Its token stays if it fits. An answer that fits by itself is therefore not changed.
 * **Greedy answers** otherwise take the best token that fits. **Sampled answers** draw again, among the tokens that fit and that the first draw could have returned. This gives exactly the free distribution under the condition that the token fits. If there is no such token, the sampling limits apply again to the best 32 that fit (with `top_k`: that many).
-* **Drafting goes on.** Guesses that do not fit are dropped, the rest are confirmed as usual. Replacement draws depend only on seed, position and token, so the same answer comes out with and without drafting.
+* **Drafting goes on.** Guesses that do not fit, or that take too much work to check, are dropped, the rest are confirmed as usual. Replacement draws depend only on seed, position and token, so the same answer comes out with and without drafting.
+* **Guesses from the grammar** (`MOENET_GRAMMAR_DRAFTS=1`, off by default, needs a drafter). In JSON that follows a schema, and in calls of tools, keys, colons, brackets and opening quotes up to the next free value are nearly certain. They replace the drafter's guesses or follow them, up to seven guesses in all. Spaces and line breaks are copied from the answer so far. In other grammars only bytes without an alternative are guessed. The model checks every guess, so a wrong one costs a row and changes nothing. In 135 recorded answers, with a simulated drafter, 9 to 12% more tokens came from each round. The speed on cards has not been measured yet.
 * **The answer can end only where the grammar can.** `finish_reason` `length` means that the limit came first: do not parse such an answer. A grammar that needs too much work, or that leads to a place where no token fits, ends the answer with an error.
-* Reports and logs contain counts only: tokens checked and replaced, guesses dropped.
+* Reports and logs contain counts only: tokens checked and replaced, guesses dropped and added.
 
 Scores are read from the card only for a token that does not fit, one row of 1 MiB.
 
@@ -57,6 +58,21 @@ The result can be a little narrower than the schema. Without `type`, `properties
 **Two defaults are those of llama.cpp, not of the standard.** If a schema has `properties` and nothing about other keys, no other key can appear. If it has `prefixItems` and nothing about further items or `minItems`, exactly these items appear. Every such answer is also valid under the standard. `"standard_defaults": true` allows more keys and items, and shorter lists.
 
 Between the parts of JSON up to 64 spaces, tabs or line breaks can stand. Raise `json_spaces` if you need very deep indentation. Numbers have up to 64 digits before the point. No key appears twice among the named ones. Repeated names are possible among other keys.
+
+## Limits for the length of an answer
+
+Limits can be large. They are counted, not written out: 950 and 100,000 words need the same small program and about 10 µs for a token. They hold for the answer. What the model thinks before it does not count, unless `constrain` is `all`.
+
+```
+root  ::= word (space word){649,949}
+word  ::= [^ \t\r\n]{1,40}
+space ::= [ \t\r\n]{1,4}
+```
+
+* This means 650 to 950 words. Give `word` and `space` an end as well. Otherwise a model that may not begin another word can go on with the last one, and nothing stops it but the context.
+* It must be clear where one word ends. With `(word space?){650,950}` every letter could begin a new word. Such an answer ends after a few hundred characters with an error that says so.
+* In a schema use `minLength`, `maxLength` (characters), `minItems` and `maxItems`, or count words with `"pattern":"^\\S{1,40}(\\s\\S{1,40}){649,949}$"`. Several patterns for one string, together with `minLength` or `maxLength`, are refused before the answer begins when they get too large. Two short patterns worked with a `maxLength` of 2,000 and not with 3,000. One pattern has no such limit in practice.
+* Tell the model the limit too. At the upper limit the answer ends in the middle of its thought, and below the lower one it has to go on when it wanted to stop.
 
 ## Tools
 
@@ -85,4 +101,4 @@ The service does not run anything. Check arguments before you use them: they hav
 
 ## Limits
 
-A grammar or schema has at most 256 KiB and 262,144 program states. The work for a token and for an answer is counted in steps, not in time, so the same request always ends in the same way.
+A grammar or schema has at most 256 KiB and 262,144 program states. The work for a token and for an answer is counted in steps, not in time, and grows with the length of the answer, so the same request always ends in the same way.

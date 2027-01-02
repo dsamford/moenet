@@ -1072,8 +1072,7 @@ impl Host {
         if call.name == verify::ENTRY {
             return Err("private HIP peer verification entry".into());
         }
-        if (call.name == "matrix_project" && self.matrix_info().is_none_or(|m| call.threads != m.2))
-            || (call.name == "matrix_group" && self.matrix_info().is_none())
+        if call.name == "matrix_project" && self.matrix_info().is_none_or(|m| call.threads != m.2)
         {
             return Err("wrong native AMD matrix geometry".into());
         }

@@ -65,7 +65,7 @@ fn the_largest_report_fits_into_a_note() {
         let coordinator = Own {
             product: text.clone(), tested: LONG, kernels: Some(Kernels::Matrix), attention: Some(Attention::Precise), context: u32::MAX, started_s: MOST, ended_s: MOST,
             reason: Reason::Running, totals, ranges: vec![r.clone(); n], answers: vec![a.clone(); lines(n)],
-            moenet_session: Some(ID.into()),
+            moenet_session: Some(ID.into()), times: Default::default(),
         };
         let whole = Report { version: VERSION, session: ID.into(), coordinator, workers: vec![site.clone(); n] };
         whole.check().unwrap();
@@ -282,7 +282,9 @@ fn a_worker_keeps_its_part_until_the_right_report_comes() {
     bad = Report { version: 2, ..good.clone() };
     assert!(refused(&bad, None).contains("invalid report"));
 
-    let file = o.accept(&digest(&good).unwrap(), &good).unwrap();
+    let file = o.accept(&digest(&good).unwrap(), &good).unwrap().unwrap();
+    // Parts sent again bring it again.
+    assert!(o.accept(&digest(&good).unwrap(), &good).unwrap().is_none());
     assert!(o.waiting().is_empty());
     assert_eq!(digest(&state::load::<Report>(&file).unwrap()).unwrap(), digest(&good).unwrap());
     // A session with a report doesn't get a new part.

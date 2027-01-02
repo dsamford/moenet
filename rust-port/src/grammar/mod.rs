@@ -2,6 +2,7 @@
 //! stays whenever it fits, so an answer that is valid by itself never changes.
 //! Nothing here touches a card or another site.
 mod constraint;
+mod drafts;
 mod gbnf;
 mod json;
 mod language;
@@ -20,6 +21,13 @@ use std::sync::Arc;
 pub use tools::{Choice, Tool};
 
 pub const MAX_TEXT: usize = 256 << 10;
+
+/// What can end an answer that has begun. A service may show these.
+pub const ENDED: [&str; 3] = [AMBIGUOUS, WORK, ANSWER_WORK];
+const AMBIGUOUS: &str = "the grammar can read this answer in too many ways. \
+    Make clear where each repeated part ends: word (space word){1,99}, not (word space?){2,100}";
+const WORK: &str = "the grammar needs too much work for one token. Use a simpler one";
+const ANSWER_WORK: &str = "the grammar needs too much work for this answer. Use a simpler one";
 
 /// Messages never quote the grammar or the answer.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +59,10 @@ pub trait Vocabulary: Send + Sync {
     fn ends(&self, id: u32) -> bool;
     /// A token by its text, control tokens included.
     fn named(&self, text: &str) -> Option<u32>;
+    /// Ordinary text as the model would write it. Only for guesses.
+    fn split(&self, _text: &str) -> Vec<u32> {
+        vec![]
+    }
 }
 
 /// A compiled grammar with everything one answer has read of it. Cloning

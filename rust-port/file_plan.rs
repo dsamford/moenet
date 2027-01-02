@@ -13,6 +13,17 @@ struct Plan {
     input: Option<Artifact>,
     #[serde(default)]
     logits: bool,
+    /// Where the output matrix lies. Left out, generation decides.
+    #[serde(default)]
+    head: Vec<HeadPart>,
+}
+/// The output matrix on the card of one stage. More than one part is not
+/// supported yet.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeadPart {
+    /// Index in `stages`.
+    stage: usize,
 }
 const VOCAB: usize = 262144;
 fn default_context() -> usize {
@@ -40,6 +51,9 @@ fn topology(p: &Plan, f: Family) -> Result<()> {
         }
         s.validate_incoming(p.stages[..i].last())?;
         cursor = s.end;
+    }
+    if !p.head.is_empty() {
+        return Err("only generate and serve take a head".into());
     }
     if p.logits && cursor != f.blocks() {
         return Err("head requires final block".into());

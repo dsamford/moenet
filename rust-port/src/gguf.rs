@@ -345,7 +345,13 @@ impl Gguf {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
-        Self::parse(File::open(path).map_err(|e| e.to_string())?)
+        Self::read(File::open(path).map_err(|e| e.to_string())?)
+    }
+
+    /// Every size and offset is checked against the file, so its digest may
+    /// still be unknown.
+    pub fn read(file: File) -> Result<Self> {
+        Self::parse(file)
     }
 
     /// Present a RAD file as the single checkpoint of its model.

@@ -53,6 +53,8 @@ mod resident;
 pub(crate) mod serve;
 #[path = "split.rs"]
 mod split;
+#[path = "timing.rs"]
+pub(crate) mod timing;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[allow(clippy::manual_is_multiple_of, clippy::manual_div_ceil)]
 #[path = "../../upload_bounds.rs"]
@@ -394,6 +396,8 @@ pub(crate) struct Matrix {
     amd_packed: bool,
     intel_packed: bool,
     apple_packed: bool,
+    /// Tiles of 64 columns for packed dot instructions, see dot.rs.
+    dot_packed: bool,
     k: u32,
     n: u32,
     kind: u32,
@@ -1108,6 +1112,7 @@ impl Engine {
             amd_packed: transfer.amd_packed(),
             intel_packed: transfer.intel_packed(),
             apple_packed: transfer.apple_packed(),
+            dot_packed: transfer.dot_packed(),
             k: t.k as u32,
             n: t.n as u32,
             kind,
@@ -1122,7 +1127,7 @@ impl Engine {
             // A device repack writes the final allocation by kernel.
             // Use an initialized buffer to preserve the driver's full
             // contiguous host-write rule for ordinary static allocations.
-            let buffer = if m.amd_packed || m.intel_packed || m.apple_packed {
+            let buffer = if transfer.packs() {
                 self.gpu.alloc(n as usize)?
             } else {
                 self.gpu.alloc_weight(n as usize)?
@@ -1615,6 +1620,24 @@ impl Segment {
         }
         self.window = Window::seek(0, self.window.capacity, self.rollback);
         Ok(())
+    }
+    /// For the next connection. Nothing that the last one left is used again.
+    pub(crate) fn fresh(&mut self) -> Result<()> {
+        for h in &mut self.helpers {
+            h.gpu.finish()?;
+        }
+        self.reset()?;
+        for e in std::iter::once(&mut self.ctx).chain(&mut self.helpers) {
+            if e.chain.is_some() {
+                return Err("a batch is still open".into());
+            }
+            e.carry = Default::default();
+            (e.fed, e.taps) = (None, None);
+        }
+        if self.window.end != 0 {
+            return Err("a stage didn't go back to its start".into());
+        }
+        self.ctx.gpu.finish()
     }
     pub fn rollback(&mut self, pos: usize) -> Result<()> {
         if !self

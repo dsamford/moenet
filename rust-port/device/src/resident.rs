@@ -2,6 +2,7 @@
 //! on the original GPU path. Only route IDs and missing encoded matrices
 //! cross the host link. Helper-sharded layers retain static placement.
 use super::*;
+use crate::driver::dot;
 use moenet_reference::gguf::DeviceBank;
 use std::{
     cell::{Cell, RefCell},
@@ -108,7 +109,20 @@ impl Upload {
             && (kind != 39 || matches!(t.name, UP | DOWN))
             && (kind == 39 || t.m == 1)
             && crate::driver::metal::packs(engine.gpu.apple(), kind, t.k, t.n, paging);
-        if !packed && !amd && !intel && !apple {
+        // The path without matrix units. Experts are paged in this layout too.
+        let wanted = if kind == 39 && matches!(t.name, UP | DOWN) {
+            dot::EXPERTS
+        } else if is_int8(kind) && !paging && t.m == 1 {
+            dot::DENSE
+        } else {
+            0
+        };
+        let dots = wanted != 0
+            && !engine.matrix
+            && !engine.ggml
+            && engine.gpu.dots(wanted)
+            && dot::fits(t.k, t.n);
+        if !packed && !amd && !intel && !apple && !dots {
             return Ok(Self {
                 group: 1,
                 available: 32 << 20,
@@ -133,10 +147,20 @@ impl Upload {
                 upload_bounds::paging_room(s.partials, s.partial_words, s.products)
                     .ok_or("invalid expert repack region")?,
             )
+        } else if dots {
+            // With one row per batch, a tile of a wide matrix needs the
+            // attention's scratch, too. The zeros behind it have to stay.
+            upload_bounds::paging_room(s.partials, s.partial_words, s.products)
+                .ok_or("invalid matrix repack region")?;
+            (0, (s.products as usize * 4).min(32 << 20))
         } else {
             (0, (s.partials as usize * 4).min(32 << 20))
         };
-        let tile_rows = if t.n.is_multiple_of(16) { 16 } else { 8 };
+        let tile_rows = match t.n {
+            _ if dots => 64,
+            n if n.is_multiple_of(16) => 16,
+            _ => 8,
+        };
         let tile_bytes = tile_rows * if kind == 39 { 17 } else { 34 };
         let group = (t.k / 32) * tile_bytes;
         if group == 0
@@ -163,7 +187,9 @@ impl Upload {
         p[3] = kind;
         p[4] = tile_rows as u32;
         p[5] = base;
-        p[6] = if apple {
+        p[6] = if dots {
+            4
+        } else if apple {
             3
         } else if intel {
             2
@@ -190,6 +216,15 @@ impl Upload {
         self.pack.as_ref().is_some_and(|p| p[6] == 3)
     }
 
+    pub(super) fn dot_packed(&self) -> bool {
+        self.pack.as_ref().is_some_and(|p| p[6] == 4)
+    }
+
+    /// Whether a kernel writes the final allocation.
+    pub(super) fn packs(&self) -> bool {
+        self.pack.as_ref().is_some_and(|p| p[6] != 0)
+    }
+
     pub(super) fn write(
         &self,
         engine: &mut Engine,
@@ -214,7 +249,10 @@ impl Upload {
                 p[2] = base;
                 engine.gpu.write(engine.arena, p[5] as usize * 4, chunk)?;
                 let mut threads = 256;
-                let (name, groups) = if self.apple_packed() {
+                let (name, groups) = if self.dot_packed() {
+                    // Each K32 block of 64 columns is a group of its own.
+                    ("dot_pack", tiles)
+                } else if self.apple_packed() {
                     // Four tiles of 16 outputs are one of 64.
                     if !tiles.is_multiple_of(4) || !base.is_multiple_of(4) {
                         return Err("misaligned packed Apple upload".into());
@@ -642,6 +680,7 @@ impl Pool {
                 a.amd_packed,
                 a.intel_packed,
                 a.apple_packed,
+                a.dot_packed,
             ) == (
                 b.matrix.k,
                 b.matrix.n,
@@ -649,6 +688,7 @@ impl Pool {
                 b.matrix.amd_packed,
                 b.matrix.intel_packed,
                 b.matrix.apple_packed,
+                b.matrix.dot_packed,
             )
         };
         r.pair()
@@ -749,6 +789,7 @@ impl Resident {
             amd_packed: upload.amd_packed(),
             intel_packed: upload.intel_packed(),
             apple_packed: upload.apple_packed(),
+            dot_packed: upload.dot_packed(),
             kind,
             banks: vec![],
         };

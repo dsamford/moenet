@@ -1,6 +1,6 @@
 //! All attention, convolution, state, routing and reductions stay on device.
 use super::*;
-use crate::driver::r9700;
+use crate::driver::{dot, r9700};
 
 #[path = "../../fusion_bounds.rs"]
 pub(super) mod bounds;
@@ -207,6 +207,7 @@ impl Engine {
         let _ = rows;
         "pack_codes"
     }
+    #[cfg(any(test, feature = "qualification"))]
     pub(super) fn group(&mut self, rows: u32) -> Result<()> {
         self.group_ids(rows, self.s.ids)
     }
@@ -230,7 +231,7 @@ impl Engine {
         rows >= r9700::MANY_ROWS && self.gpu.gfx1201(r9700::MANY)
     }
     fn group_ids(&mut self, rows: u32, ids: u32) -> Result<()> {
-        if self.matrix {
+        if self.matrix || (!self.ggml && self.gpu.dots(dot::EXPERTS)) {
             let mut p = [0; 19];
             p[9] = ids;
             p[13] = rows * 10;
@@ -436,6 +437,39 @@ impl Engine {
             }
             if m.apple_packed {
                 return Err("invalid packed Apple projection".into());
+            }
+            if m.dot_packed {
+                if self.matrix || self.ggml || src.expert_pack.is_some() {
+                    return Err("invalid packed dot projection".into());
+                }
+                let grid = if mode == 0 {
+                    dot::dense_grid(m.k, m.n, rows)
+                } else {
+                    dot::expert_grid(m.k, m.n, jobs).map(|groups| (groups, 0))
+                };
+                let (groups, batches) = grid.ok_or("invalid packed dot extent")?;
+                let mut params = [0; 17];
+                params[..16].copy_from_slice(&p);
+                params[16] = batches;
+                let name = if mode == 0 { "dot_dense" } else { "dot_expert" };
+                self.launch(name, groups, dot::THREADS, bank.buffer, &params)?;
+                continue;
+            }
+            if m.kind == 0
+                && mode == 0
+                && !self.ggml
+                && (bank.first, bank.end) == (0, 1)
+                && self.gpu.dots(dot::FLOAT)
+            {
+                if let Some((groups, batches)) =
+                    dot::float_grid(m.k, m.n, rows).filter(|_| !activate)
+                {
+                    let mut params = [0; 17];
+                    params[..16].copy_from_slice(&p);
+                    params[16] = batches;
+                    self.launch("dot_float", groups, 256, bank.buffer, &params)?;
+                    continue;
+                }
             }
             if m.intel_packed && int8 {
                 if !self.matrix || self.ggml || mode != 0 || (bank.first, bank.end) != (0, 1) {
@@ -1172,6 +1206,7 @@ impl Engine {
                 #[cfg(not(feature = "cuda"))]
                 let wide = false;
                 let amd = self.gpu.gfx1201(r9700::INDEX);
+                let arc = self.matrix && self.gpu.intel(crate::driver::intel::ATTENTION);
                 if (wide || amd) && count >= 8 {
                     self.op(
                         if amd {
@@ -1184,26 +1219,27 @@ impl Engine {
                         count.div_ceil(8) * end.div_ceil(8),
                         &tile,
                     )?;
-                } else if self.matrix
-                    && matches!(g, 4 | 8)
-                    && self.gpu.intel(crate::driver::intel::ATTENTION)
-                {
+                } else if arc && matches!(g, 4 | 8) {
                     let groups = count.div_ceil(8) * end.div_ceil(64);
                     self.launch("intel_find", groups, 128, self.dummy, &tile)?;
                 } else {
                     self.op("attn_find", count * end.div_ceil(8), &tile)?;
                 }
-                self.op(
-                    if amd {
-                        "amd_attn_pick"
-                    } else if wide {
-                        "attn_pick_radix"
-                    } else {
-                        "attn_pick"
-                    },
-                    count,
-                    &tile,
-                )?;
+                if arc {
+                    self.launch("intel_pick", count, 256, self.dummy, &tile)?;
+                } else {
+                    self.op(
+                        if amd {
+                            "amd_attn_pick"
+                        } else if wide {
+                            "attn_pick_radix"
+                        } else {
+                            "attn_pick"
+                        },
+                        count,
+                        &tile,
+                    )?;
+                }
             }
             if self.ggml {
                 if end > top {

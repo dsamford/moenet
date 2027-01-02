@@ -1,0 +1,1219 @@
+{
+ "3063fc5725823e60": {
+  "files": [
+   "lib.rs"
+  ],
+  "tests": [
+   "lib.rs"
+  ],
+  "fault": [
+   "lib.rs",
+   "pub fn peak(slots: &[(u32, u32)]) -> usize {\n    slots.iter().map(|&(t, _)| {\n        slots.iter().filter(|&&(a, b)| a <= t && t <= b).count()\n    }).max().unwrap_or(0)\n}\n"
+  ]
+ },
+ "ce959ab4be1a9762": {
+  "files": [
+   "solution.mjs",
+   "solution.test.mjs",
+   "planner.mjs",
+   "planner.test.mjs",
+   "explain.mjs",
+   "verify.mjs",
+   "calendar.mjs",
+   "calendar.test.mjs",
+   "experiment.test.mjs",
+   "OPERATIONS.md"
+  ],
+  "tests": [
+   "solution.test.mjs",
+   "planner.test.mjs",
+   "calendar.test.mjs",
+   "experiment.test.mjs"
+  ],
+  "read": [
+   11
+  ],
+  "fault": [
+   "solution.mjs",
+   "export const fits = (seats,n) => seats >= n;\nexport function choose(rooms,bookings,n,start,end) { return null; }\n"
+  ],
+  "probes": [
+   {
+    "check": 7,
+    "module": "planner.mjs",
+    "fn": "plan",
+    "args": [
+     [
+      [
+       "A",
+       2,
+       [
+        "caption"
+       ]
+      ],
+      [
+       "B",
+       4,
+       []
+      ]
+     ],
+     [],
+     [
+      [
+       "F",
+       2,
+       [],
+       [
+        [
+         10,
+         20
+        ]
+       ],
+       6
+      ],
+      [
+       "G",
+       2,
+       [
+        "caption"
+       ],
+       [
+        [
+         10,
+         20
+        ],
+        [
+         30,
+         40
+        ]
+       ],
+       5
+      ],
+      [
+       "H",
+       1,
+       [
+        "caption"
+       ],
+       [
+        [
+         31,
+         32
+        ]
+       ],
+       4
+      ]
+     ]
+    ],
+    "want": {
+     "assignments": [
+      [
+       "F",
+       "B"
+      ],
+      [
+       "G",
+       "A"
+      ],
+      [
+       "H",
+       null
+      ]
+     ],
+     "priority": 11,
+     "served": 2,
+     "waste": 2
+    },
+    "save": "first"
+   },
+   {
+    "check": 8,
+    "module": "explain.mjs",
+    "fn": "explain",
+    "args": [
+     [
+      [
+       "A",
+       2,
+       [
+        "caption"
+       ]
+      ],
+      [
+       "B",
+       4,
+       []
+      ]
+     ],
+     [],
+     [
+      [
+       "F",
+       2,
+       [],
+       [
+        [
+         10,
+         20
+        ]
+       ],
+       6
+      ],
+      [
+       "G",
+       2,
+       [
+        "caption"
+       ],
+       [
+        [
+         10,
+         20
+        ],
+        [
+         30,
+         40
+        ]
+       ],
+       5
+      ],
+      [
+       "H",
+       1,
+       [
+        "caption"
+       ],
+       [
+        [
+         31,
+         32
+        ]
+       ],
+       4
+      ]
+     ],
+     {
+      "$ref": "first"
+     }
+    ],
+    "want": [
+     [
+      "H",
+      "A",
+      "assigned"
+     ],
+     [
+      "H",
+      "B",
+      "feature"
+     ]
+    ]
+   },
+   {
+    "check": 8,
+    "module": "planner.mjs",
+    "fn": "plan",
+    "args": [
+     [
+      [
+       "A",
+       2,
+       [
+        "caption"
+       ]
+      ],
+      [
+       "B",
+       4,
+       []
+      ]
+     ],
+     [],
+     [
+      [
+       "F",
+       2,
+       [],
+       [
+        [
+         10,
+         20
+        ]
+       ],
+       6
+      ],
+      [
+       "G",
+       2,
+       [
+        "caption"
+       ],
+       [
+        [
+         10,
+         20
+        ],
+        [
+         30,
+         40
+        ]
+       ],
+       5
+      ],
+      [
+       "H",
+       1,
+       [
+        "caption"
+       ],
+       [
+        [
+         31,
+         32
+        ]
+       ],
+       5
+      ]
+     ]
+    ],
+    "want": {
+     "assignments": [
+      [
+       "F",
+       "A"
+      ],
+      [
+       "G",
+       null
+      ],
+      [
+       "H",
+       "A"
+      ]
+     ],
+     "priority": 11,
+     "served": 2,
+     "waste": 1
+    }
+   },
+   {
+    "check": 8,
+    "module": "planner.mjs",
+    "fn": "plan",
+    "args": [
+     [
+      [
+       "B",
+       4,
+       []
+      ],
+      [
+       "A",
+       2,
+       [
+        "caption"
+       ]
+      ]
+     ],
+     [],
+     [
+      [
+       "H",
+       1,
+       [
+        "caption"
+       ],
+       [
+        [
+         31,
+         32
+        ]
+       ],
+       5
+      ],
+      [
+       "G",
+       2,
+       [
+        "caption"
+       ],
+       [
+        [
+         30,
+         40
+        ],
+        [
+         10,
+         20
+        ]
+       ],
+       5
+      ],
+      [
+       "F",
+       2,
+       [],
+       [
+        [
+         10,
+         20
+        ]
+       ],
+       6
+      ]
+     ]
+    ],
+    "want": {
+     "assignments": [
+      [
+       "F",
+       "A"
+      ],
+      [
+       "G",
+       null
+      ],
+      [
+       "H",
+       "A"
+      ]
+     ],
+     "priority": 11,
+     "served": 2,
+     "waste": 1
+    }
+   },
+   {
+    "check": 9,
+    "module": "planner.mjs",
+    "fn": "plan",
+    "args": [
+     [
+      [
+       "A",
+       2,
+       [
+        "caption"
+       ]
+      ]
+     ],
+     [],
+     [
+      [
+       "X",
+       1,
+       [],
+       [
+        [
+         0,
+         2
+        ]
+       ],
+       2
+      ],
+      [
+       "Y",
+       1,
+       [],
+       [
+        [
+         0,
+         1
+        ]
+       ],
+       1
+      ],
+      [
+       "Z",
+       1,
+       [],
+       [
+        [
+         1,
+         2
+        ]
+       ],
+       1
+      ]
+     ]
+    ],
+    "want": {
+     "assignments": [
+      [
+       "X",
+       null
+      ],
+      [
+       "Y",
+       "A"
+      ],
+      [
+       "Z",
+       "A"
+      ]
+     ],
+     "priority": 2,
+     "served": 2,
+     "waste": 2
+    }
+   },
+   {
+    "check": 9,
+    "module": "verify.mjs",
+    "fn": "feasible",
+    "args": [
+     [
+      [
+       "A",
+       2,
+       [
+        "caption"
+       ]
+      ]
+     ],
+     [],
+     [
+      [
+       "X",
+       1,
+       [],
+       [
+        [
+         0,
+         2
+        ]
+       ],
+       2
+      ],
+      [
+       "Y",
+       1,
+       [],
+       [
+        [
+         0,
+         1
+        ]
+       ],
+       1
+      ],
+      [
+       "Z",
+       1,
+       [],
+       [
+        [
+         1,
+         2
+        ]
+       ],
+       1
+      ]
+     ],
+     {
+      "assignments": [
+       [
+        "X",
+        null
+       ],
+       [
+        "Y",
+        "A"
+       ],
+       [
+        "Z",
+        "A"
+       ]
+      ],
+      "priority": 2,
+      "served": 2,
+      "waste": 2
+     }
+    ],
+    "want": true
+   },
+   {
+    "check": 9,
+    "module": "verify.mjs",
+    "fn": "feasible",
+    "args": [
+     [
+      [
+       "A",
+       2,
+       [
+        "caption"
+       ]
+      ]
+     ],
+     [],
+     [
+      [
+       "X",
+       1,
+       [],
+       [
+        [
+         0,
+         2
+        ]
+       ],
+       2
+      ],
+      [
+       "Y",
+       1,
+       [],
+       [
+        [
+         0,
+         1
+        ]
+       ],
+       1
+      ],
+      [
+       "Z",
+       1,
+       [],
+       [
+        [
+         1,
+         2
+        ]
+       ],
+       1
+      ]
+     ],
+     {
+      "assignments": [
+       [
+        "X",
+        null
+       ],
+       [
+        "Y",
+        "A"
+       ],
+       [
+        "Z",
+        "A"
+       ]
+      ],
+      "priority": 3,
+      "served": 2,
+      "waste": 2
+     }
+    ],
+    "want": false
+   },
+   {
+    "check": 9,
+    "module": "verify.mjs",
+    "fn": "feasible",
+    "args": [
+     [
+      [
+       "A",
+       2,
+       [
+        "caption"
+       ]
+      ]
+     ],
+     [],
+     [
+      [
+       "X",
+       1,
+       [],
+       [
+        [
+         0,
+         2
+        ]
+       ],
+       2
+      ],
+      [
+       "Y",
+       1,
+       [],
+       [
+        [
+         0,
+         1
+        ]
+       ],
+       1
+      ],
+      [
+       "Z",
+       1,
+       [],
+       [
+        [
+         1,
+         2
+        ]
+       ],
+       1
+      ]
+     ],
+     {
+      "assignments": [
+       [
+        "X",
+        "A"
+       ],
+       [
+        "Y",
+        "A"
+       ],
+       [
+        "Z",
+        null
+       ]
+      ],
+      "priority": 3,
+      "served": 2,
+      "waste": 2
+     }
+    ],
+    "want": false
+   },
+   {
+    "check": 10,
+    "module": "calendar.mjs",
+    "fn": "create",
+    "args": [
+     [
+      [
+       "A",
+       2,
+       [
+        "caption"
+       ]
+      ],
+      [
+       "B",
+       4,
+       []
+      ]
+     ],
+     [
+      [
+       "A",
+       40,
+       50
+      ]
+     ]
+    ],
+    "save": "v0"
+   },
+   {
+    "check": 10,
+    "module": "calendar.mjs",
+    "fn": "commit",
+    "args": [
+     {
+      "$ref": "v0"
+     },
+     0,
+     [
+      [
+       "F",
+       2,
+       [],
+       [
+        [
+         10,
+         20
+        ]
+       ],
+       6
+      ],
+      [
+       "G",
+       2,
+       [
+        "caption"
+       ],
+       [
+        [
+         10,
+         20
+        ],
+        [
+         30,
+         40
+        ]
+       ],
+       5
+      ],
+      [
+       "H",
+       1,
+       [
+        "caption"
+       ],
+       [
+        [
+         31,
+         32
+        ]
+       ],
+       4
+      ]
+     ]
+    ],
+    "pick": "result",
+    "want": {
+     "assignments": [
+      [
+       "F",
+       "B"
+      ],
+      [
+       "G",
+       "A"
+      ],
+      [
+       "H",
+       null
+      ]
+     ],
+     "priority": 11,
+     "served": 2,
+     "waste": 2
+    },
+    "save": "one"
+   },
+   {
+    "check": 10,
+    "module": "calendar.mjs",
+    "fn": "cancel",
+    "args": [
+     {
+      "$ref": "one.calendar"
+     },
+     1,
+     [
+      "G",
+      "H"
+     ]
+    ],
+    "throws": "RangeError"
+   },
+   {
+    "check": 10,
+    "module": "calendar.mjs",
+    "fn": "cancel",
+    "args": [
+     {
+      "$ref": "one.calendar"
+     },
+     0,
+     [
+      "G"
+     ]
+    ],
+    "throws": "RangeError"
+   },
+   {
+    "check": 10,
+    "module": "calendar.mjs",
+    "fn": "cancel",
+    "args": [
+     {
+      "$ref": "one.calendar"
+     },
+     1,
+     [
+      "G"
+     ]
+    ],
+    "save": "v2"
+   },
+   {
+    "check": 10,
+    "module": "calendar.mjs",
+    "fn": "commit",
+    "args": [
+     {
+      "$ref": "v2"
+     },
+     2,
+     [
+      [
+       "H",
+       1,
+       [
+        "caption"
+       ],
+       [
+        [
+         31,
+         32
+        ]
+       ],
+       4
+      ]
+     ]
+    ],
+    "pick": "result.assignments",
+    "want": [
+     [
+      "H",
+      "A"
+     ]
+    ]
+   },
+   {
+    "check": 10,
+    "module": "calendar.mjs",
+    "fn": "commit",
+    "args": [
+     {
+      "$ref": "v2"
+     },
+     2,
+     [
+      [
+       "K",
+       1,
+       [
+        "caption"
+       ],
+       [
+        [
+         40,
+         41
+        ]
+       ],
+       1
+      ]
+     ]
+    ],
+    "pick": "result.assignments",
+    "want": [
+     [
+      "K",
+      null
+     ]
+    ]
+   },
+   {
+    "check": 10,
+    "module": "calendar.mjs",
+    "fn": "commit",
+    "args": [
+     {
+      "$ref": "one.calendar"
+     },
+     1,
+     [
+      [
+       "K",
+       1,
+       [
+        "caption"
+       ],
+       [
+        [
+         10,
+         11
+        ]
+       ],
+       1
+      ]
+     ]
+    ],
+    "pick": "result.assignments",
+    "want": [
+     [
+      "K",
+      null
+     ]
+    ]
+   },
+   {
+    "check": 10,
+    "module": "calendar.mjs",
+    "fn": "commit",
+    "args": [
+     {
+      "$ref": "one.calendar"
+     },
+     1,
+     [
+      [
+       "K",
+       1,
+       [
+        "caption"
+       ],
+       [
+        [
+         39,
+         40
+        ]
+       ],
+       1
+      ]
+     ]
+    ],
+    "pick": "result.assignments",
+    "want": [
+     [
+      "K",
+      null
+     ]
+    ]
+   },
+   {
+    "check": 11,
+    "module": "planner.mjs",
+    "fn": "plan",
+    "args": [
+     [
+      [
+       "A",
+       2,
+       []
+      ],
+      [
+       "B",
+       2,
+       []
+      ],
+      [
+       "C",
+       2,
+       []
+      ],
+      [
+       "D",
+       2,
+       []
+      ],
+      [
+       "E",
+       2,
+       []
+      ]
+     ],
+     [],
+     [
+      [
+       "P",
+       1,
+       [],
+       [
+        [
+         0,
+         10
+        ]
+       ],
+       1
+      ],
+      [
+       "Q",
+       1,
+       [],
+       [
+        [
+         0,
+         10
+        ]
+       ],
+       1
+      ],
+      [
+       "R",
+       1,
+       [],
+       [
+        [
+         0,
+         10
+        ]
+       ],
+       1
+      ],
+      [
+       "S",
+       1,
+       [],
+       [
+        [
+         0,
+         10
+        ]
+       ],
+       1
+      ],
+      [
+       "T",
+       1,
+       [],
+       [
+        [
+         0,
+         10
+        ]
+       ],
+       1
+      ],
+      [
+       "U",
+       1,
+       [],
+       [
+        [
+         0,
+         10
+        ]
+       ],
+       1
+      ],
+      [
+       "V",
+       1,
+       [],
+       [
+        [
+         0,
+         10
+        ]
+       ],
+       1
+      ],
+      [
+       "W",
+       1,
+       [],
+       [
+        [
+         0,
+         10
+        ]
+       ],
+       1
+      ]
+     ]
+    ],
+    "want": {
+     "assignments": [
+      [
+       "P",
+       "A"
+      ],
+      [
+       "Q",
+       "B"
+      ],
+      [
+       "R",
+       "C"
+      ],
+      [
+       "S",
+       "D"
+      ],
+      [
+       "T",
+       "E"
+      ],
+      [
+       "U",
+       null
+      ],
+      [
+       "V",
+       null
+      ],
+      [
+       "W",
+       null
+      ]
+     ],
+     "priority": 5,
+     "served": 5,
+     "waste": 5
+    },
+    "maxMs": 20000
+   }
+  ]
+ },
+ "a2dcce119b8f6d4e": {
+  "files": [
+   "Solution.java",
+   "SolutionTest.java"
+  ],
+  "tests": [
+   "SolutionTest.java"
+  ],
+  "fault": [
+   "Solution.java",
+   "import java.util.*;\npublic final class Solution {\n    public static List<String> labels(List<Integer> xs) {\n        var out = new ArrayList<String>();\n        for (var x : xs) out.add(x == null ? \"unknown\" : x > 70 ? \"closed\" : \"open\");\n        return out;\n    }\n    public static int closedCount(List<Integer> xs) {\n        return (int) labels(xs).stream().filter(\"closed\"::equals).count();\n    }\n}\n"
+  ]
+ },
+ "f6a163c6f921e14f": {
+  "files": [
+   "solution.py",
+   "test_solution.py"
+  ],
+  "tests": [
+   "test_solution.py"
+  ],
+  "fault": [
+   "solution.py",
+   "def upgrade(rows):\n    return [{\"doc\": row[\"doc\"], \"items\": []} for row in rows]\n"
+  ]
+ },
+ "6eb4323600f3aff8": {
+  "files": [
+   "solution.go",
+   "solution_test.go"
+  ],
+  "tests": [
+   "solution_test.go"
+  ],
+  "fault": [
+   "solution.go",
+   "package solution\n\nfunc minutes(log []int64, queries [][2]int) []int64 {\n\tsums := make([]int64, len(log)+1)\n\tfor i, m := range log {\n\t\tsums[i+1] = sums[i] + max(m, 0)\n\t}\n\tresult := make([]int64, len(queries))\n\tfor i, q := range queries {\n\t\tresult[i] = sums[q[1]] - sums[q[0]]\n\t}\n\treturn result\n}\n"
+  ],
+  "probes": [
+   {
+    "check": 5,
+    "module": "solution.go",
+    "fn": "minutes",
+    "args": [
+     {
+      "$each": [
+       100000,
+       1
+      ]
+     },
+     {
+      "$each": [
+       100000,
+       [
+        0,
+        100000
+       ]
+      ]
+     }
+    ],
+    "want": {
+     "$each": [
+      100000,
+      100000
+     ]
+    },
+    "maxMs": 3000
+   }
+  ]
+ }
+}

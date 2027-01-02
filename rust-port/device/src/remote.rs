@@ -3,7 +3,7 @@
 use super::super::draft::speculate::Tap;
 use super::super::remote_wire::{self as wire, Contract, STRIDE};
 use super::*;
-use crate::driver::r9700::Attention;
+use crate::driver::{r9700::Attention, times};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
@@ -118,6 +118,8 @@ struct Ask {
     pos: u32,
     rows: u32,
     plain: bool,
+    /// Only for the last frame of a batch: when it was sent.
+    sent: Option<Instant>,
 }
 
 /// `prompt` is None for a service, whose answers all have another length. The
@@ -148,6 +150,19 @@ fn admit(
     }
     let offer = Offer::parse(pipe::fields(&b[88..]))?;
     Ok((window.min(depth) as usize, offer))
+}
+
+/// This stage as it will be loaded: without the blocks that other machines
+/// take. `place` checks the intervals later.
+pub(super) fn kept(stage: &Stage, peers: &[Peer]) -> Stage {
+    let mut s = stage.clone();
+    for p in peers {
+        if s.first <= p.first && s.end >= p.end {
+            s.offloaded.push(p.first..p.end);
+            s.keep_helpers(|b| !(p.first..p.end).contains(&b));
+        }
+    }
+    s
 }
 
 pub(super) fn place(plan: &mut Plan, family: Family, peers: &[Peer]) -> Result<()> {
@@ -546,13 +561,14 @@ impl Session {
         let mut encoded = Vec::with_capacity(self.contract.request_size(n as u32)?);
         let (seq, pos) = (self.sequence, self.end as u32);
         encoded.extend(self.contract.header(seq, pos, n as u32)?);
-        self.contract.write_residual(&mut encoded, data)?;
+        times::convert(|| self.contract.write_residual(&mut encoded, data))?;
         self.send(encoded)?;
         self.open.push_back(Ask {
             seq,
             pos,
             rows: n as u32,
             plain: self.plain && self.left != 0,
+            sent: (self.left <= n).then(Instant::now),
         });
         self.flight.change(self.flight.rows + n as u32);
         self.end += n;
@@ -590,8 +606,10 @@ impl Session {
         };
         self.quiet = None;
         self.received += b.len() as u64;
-        let (next, features) = c
-            .parse(&b, ask.seq, ask.pos, ask.rows)
+        if let Some(t) = ask.sent {
+            times::batch((self.contract.first, self.contract.end), t.elapsed());
+        }
+        let (next, features) = times::convert(|| c.parse(&b, ask.seq, ask.pos, ask.rows))
             .map_err(|e| lost(self.contract, &e))?;
         if let Some(taps) = taps {
             taps.extend(features);
@@ -915,12 +933,11 @@ mod tests {
             .unwrap()
         };
         let mut p = plan();
-        place(
-            &mut p,
-            Family::Nano,
-            &[peer(3, 12), peer(12, 17), peer(27, 38)],
-        )
-        .unwrap();
+        let peers = [peer(3, 12), peer(12, 17), peer(27, 38)];
+        let kept = [0, 1, 2].map(|i| super::kept(&p.stages[i], &peers).offloaded);
+        place(&mut p, Family::Nano, &peers).unwrap();
+        // Prices before the placement already leave out the same blocks.
+        assert_eq!(kept, [0, 1, 2].map(|i| p.stages[i].offloaded.clone()));
         let limits = Limits {
             capacity: 4096,
             max_rows: 64,

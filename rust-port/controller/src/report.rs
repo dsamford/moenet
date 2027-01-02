@@ -45,6 +45,8 @@ const UPDATE: Duration = Duration::from_secs(10);
 /// A worker's parts without an answer, and finished reports on disk.
 const PARTS: usize = 8;
 const REPORTS: usize = 100;
+/// The coordinator's times for each answer, beside its reports.
+const TIMES: &str = "times-";
 const WEEK: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Digests of earlier versions of a part. One of them may be in the report.
 const SENT: usize = 16;
@@ -252,6 +254,9 @@ pub struct Own {
     /// has a separate number, assigned before the engine starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moenet_session: Option<String>,
+    /// Not a part of the report. See `times`.
+    #[serde(skip)]
+    pub times: crate::times::Session,
 }
 
 /// 32-bit or 8-bit values.
@@ -388,6 +393,9 @@ impl Own {
 
     /// One line of the coordinator's engine. Other lines are ignored.
     pub fn line(&mut self, line: &str) {
+        if self.times.line(line, self.answers.last()) {
+            return;
+        }
         let t = &mut self.totals;
         if line.starts_with("serving,") {
             self.ranges.iter_mut().for_each(|r| r.links = r.links.max(1));
@@ -444,7 +452,7 @@ impl Own {
 }
 
 /// The first N numbers after `start`. None if one is missing or too large.
-fn numbers<const N: usize>(line: &str, start: &str) -> Option<[u64; N]> {
+pub fn numbers<const N: usize>(line: &str, start: &str) -> Option<[u64; N]> {
     let mut words = line.strip_prefix(start)?.split(',');
     let mut all = [0; N];
     for n in &mut all {
@@ -685,7 +693,7 @@ pub async fn collect(desk: Rc<Desk>, state: PathBuf) {
 pub fn own(product: &str, tested: Tested, context: u32, ranges: Vec<Range>) -> Own {
     Own {
         product: product.into(), tested, kernels: None, attention: None, context, started_s: now(), ended_s: now(), reason: Reason::Running,
-        totals: Totals::default(), ranges, answers: vec![], moenet_session: None,
+        totals: Totals::default(), ranges, answers: vec![], moenet_session: None, times: Default::default(),
     }
 }
 
@@ -731,11 +739,24 @@ impl Teller {
 }
 
 async fn tell(folder: &Path, session: &str, workers: &[String], own: &Shared<Own>) -> Result<()> {
-    let own = Box::new(lock(own).clone());
+    let mut own = Box::new(lock(own).clone());
+    let mut times = std::mem::take(&mut own.times);
+    let mut saved = Ok(());
+    if !times.is_empty() {
+        times.moenet_session.clone_from(&own.moenet_session);
+        let (at, name) = (folder.to_path_buf(), format!("{TIMES}{session}.json"));
+        let task = tokio::task::spawn_blocking(move || {
+            let dir = self::folder(&at)?;
+            state::save(&dir.join(name), &times)?;
+            thin(&dir, TIMES, REPORTS, None);
+            Ok::<_, crate::Error>(())
+        });
+        saved = task.await?;
+    }
     let ask = Ask::Update { session: session.into(), workers: workers.to_vec(), own };
     let asked = call(folder, json!({"command": "module", "module": NAME, "body": ask}));
     timeout(Duration::from_secs(5), asked).await.map_err(|_| "the coordinator doesn't answer")??;
-    Ok(())
+    saved
 }
 
 /// Waits a moment for the finished report. Another stop signal ends this.
@@ -849,13 +870,17 @@ impl Outbox {
     }
 
     /// The report for a part of this worker. Everything else is refused.
-    fn accept(&self, sha256: &str, r: &Report) -> Result<PathBuf> {
+    /// None if it is here already: after a reconnection it may come twice.
+    fn accept(&self, sha256: &str, r: &Report) -> Result<Option<PathBuf>> {
         r.check()?;
         if digest(r)? != sha256 {
             return Err("damaged report".into());
         }
         let _one = lock(&self.disk);
         let dir = folder(&self.state)?;
+        if report(&dir, &r.session).exists() {
+            return Ok(None);
+        }
         let file = draft(&dir, &r.session);
         let d: Draft = state::load(&file).map_err(|_| "a report for an unknown session")?;
         let mut ours = false;
@@ -870,7 +895,7 @@ impl Outbox {
         }
         let saved = keep(&dir, r)?;
         std::fs::remove_file(&file)?;
-        Ok(saved)
+        Ok(Some(saved))
     }
 
     fn waiting(&self) -> Vec<Value> {
@@ -929,9 +954,11 @@ pub fn answer(here: &Arc<Here>, body: Value) -> Result<()> {
         let same = here.clone();
         let saved = tokio::task::spawn_blocking(move || same.reports.accept(&sha256, &report)).await;
         match saved.map_err(crate::Error::from).and_then(|r| r) {
-            Ok(f) => eprintln!("moenet_report,{}", f.display()),
-            Err(e) => {
-                eprintln!("moenet_warning,{e}");
+            Ok(Some(f)) => eprintln!("moenet_report,{}", f.display()),
+            again => {
+                if let Err(e) = again {
+                    eprintln!("moenet_warning,{e}");
+                }
                 sleep(Duration::from_secs(1)).await;
             }
         }
@@ -1061,6 +1088,10 @@ pub fn show(folder_: &Path) -> Result<String> {
         let r: Report = state::load(&f)?;
         r.check()?;
         text = format!("{r}{}\n", f.display());
+        let times = dir.join(format!("{TIMES}{}.json", r.session));
+        if let Ok(t) = state::load::<crate::times::Session>(&times) {
+            text += &format!("{t}{}\n", times.display());
+        }
     }
     for f in files(&dir, "part-") {
         let d: Draft = state::load(&f)?;

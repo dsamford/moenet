@@ -26,7 +26,7 @@ pub(super) struct Language {
 }
 fn large<T>() -> Result<T, Error> {
     Err(Error::Limit(
-        "the patterns of the schema are too large together",
+        "the patterns of the schema are too large together. Use one pattern or smaller lengths",
     ))
 }
 /// Any number of characters within these limits.
