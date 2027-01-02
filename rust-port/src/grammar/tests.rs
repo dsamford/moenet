@@ -51,6 +51,9 @@ impl Vocabulary for Small {
     fn named(&self, text: &str) -> Option<u32> {
         self.controls.get(text).copied()
     }
+    fn split(&self, text: &str) -> Vec<u32> {
+        text.bytes().map(u32::from).collect()
+    }
 }
 
 /// Whether the grammar accepts exactly this text.
@@ -1273,7 +1276,9 @@ fn recorded_answers_pass_unchanged() {
             token.push(began.elapsed().as_secs_f64() * 1e6);
             if i % 8 == 0 {
                 let guesses = &line.tokens[i..line.tokens.len().min(i + 7)];
-                assert_eq!(other.keep(guesses), Ok(guesses.len()));
+                // An end is never guessed.
+                let most = guesses.iter().take_while(|&&t| !v.ends(t)).count();
+                assert_eq!(other.keep(guesses), Ok(most));
                 let scores: Vec<f32> = (0..v.size())
                     .map(|_| {
                         random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -1304,6 +1309,133 @@ fn recorded_answers_pass_unchanged() {
             at(0.99),
             at(1.)
         );
+    }
+}
+
+fn drafted(spec: &str, so_far: &str, guesses: &str, most: usize) -> String {
+    let spec: Spec = serde_json::from_str(spec).unwrap();
+    let rules = spec.rules(Arc::new(Small::new())).unwrap().unwrap();
+    let mut c = rules.answer(&[302]);
+    for b in so_far.bytes() {
+        c.accept(b.into()).unwrap();
+    }
+    let guesses: Vec<u32> = guesses.bytes().map(u32::from).collect();
+    let (now, out) = (c.now(), c.draft(&guesses, most).unwrap());
+    assert_eq!(now, c.now());
+    assert!(out.len() <= most);
+    // All of them fit, one after the other.
+    out.iter().for_each(|&t| c.accept(t).unwrap());
+    out.iter().map(|&t| t as u8 as char).collect()
+}
+#[test]
+fn guesses_from_the_grammar() {
+    let schema = r#"{"json_schema":{"type":"object","required":["name","near","list"],"properties":{
+        "name":{"type":"string"},"extra":{"type":"string"},"near":{"type":"integer"},
+        "list":{"type":"array","items":{"enum":["left","right"]}}}}}"#;
+    let draft = |so_far: &str, guesses: &str| drafted(schema, so_far, guesses, 40);
+    // The first space is the model's choice, and so are free values.
+    assert_eq!(draft("", ""), "{");
+    assert_eq!(draft("{", ""), "");
+    assert_eq!(draft("{\"", ""), "name\":\"");
+    assert_eq!(draft("{\n  \"", ""), "name\": \"");
+    assert_eq!(draft("{\"name\":\"", ""), "");
+    // Behind good guesses, and instead of bad ones.
+    assert_eq!(draft("{\"name\":\"", "ab\""), "ab\",\"extra\":\"");
+    assert_eq!(draft("{\"name\":\"ab\"", ""), ",\"extra\":\"");
+    assert_eq!(draft("{\"name\":\"ab\"", ",\"near"), ",\"extra\":\"");
+    assert_eq!(
+        draft("{\"name\":\"ab\"", ",\"extra\":\"cd"),
+        ",\"extra\":\"cd"
+    );
+    assert_eq!(draft("{\"name\":\"ab\",\"n", ""), "ear\":");
+    assert_eq!(draft("{\"name\":\"ab\",\"near\":1,", ""), "\"list\":[\"");
+    assert_eq!(draft("{\"list\":[\"l", ""), "eft\"");
+    assert_eq!(drafted(schema, "{\"", "", 3), "nam");
+    assert_eq!(drafted(schema, "{\"", "name\"", 3), "nam");
+    assert_eq!(drafted(schema, "{\"", "", 0), "");
+    // Another grammar: only what it forces.
+    let g = r#"{"grammar":"root ::= \"yes\" \" \"? (\"abc\" | \"abd\")"}"#;
+    assert_eq!(drafted(g, "", "", 40), "yes");
+    assert_eq!(drafted(g, "yes ", "", 40), "ab");
+    assert_eq!(drafted(g, "yes", "x", 40), "");
+}
+
+/// How often guesses from the grammar are right, with a made-up drafter that
+/// guesses three tokens before them.
+#[test]
+#[ignore = "needs GRAMMAR_MODEL and GRAMMAR_ANSWERS"]
+fn guesses_for_recorded_answers() {
+    #[derive(serde::Deserialize)]
+    struct Line {
+        id: String,
+        tokens: Vec<u32>,
+        spec: Spec,
+    }
+    let path = |key: &str| std::path::PathBuf::from(std::env::var_os(key).unwrap());
+    let v = Arc::new(crate::tokenizer::Tokenizer::open(&path("GRAMMAR_MODEL")).unwrap());
+    let text = std::fs::read_to_string(path("GRAMMAR_ANSWERS")).unwrap();
+    let lines: Vec<Line> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let show = std::env::var_os("GRAMMAR_SHOW").is_some();
+    for hit in [0.5, 0.7, 0.85, 0.95] {
+        for grammar in [false, true] {
+            let (mut rounds, mut rows, mut total, mut made) = (0, 0, 0, 0);
+            let (mut spent, mut worst) = (0., 0f64);
+            let mut random = 1u64;
+            for line in &lines {
+                let rules = line.spec.rules(v.clone()).unwrap().unwrap();
+                let (mut c, t, mut i) = (rules.answer(&[]), &line.tokens, 0);
+                total += t.len();
+                while i < t.len() {
+                    // Row i answers token i. Then guesses follow.
+                    let same = |ids: &[u32], at: usize| {
+                        ids.iter().zip(&t[at..]).take_while(|(a, b)| a == b).count()
+                    };
+                    let mut n = 0;
+                    while n < 3 && i + n < t.len() {
+                        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        if (random >> 40) as f64 / (1u64 << 24) as f64 >= hit {
+                            break;
+                        }
+                        n += 1;
+                    }
+                    // A wrong guess is the unknown token, which fits nowhere.
+                    let mut ids = t[i..i + n].to_vec();
+                    ids.resize(3, 0);
+                    if grammar {
+                        let began = std::time::Instant::now();
+                        ids = c.draft(&ids, 7).unwrap();
+                        let s = began.elapsed().as_secs_f64() * 1e6;
+                        (spent, worst) = (spent + s, worst.max(s));
+                    }
+                    let n = same(&ids, i);
+                    if show && grammar && n < ids.len() && i + n < t.len() {
+                        let text = |ids: &[u32]| {
+                            let all = ids.iter().flat_map(|&t| v.text(t).unwrap_or(b""));
+                            String::from_utf8_lossy(&all.copied().collect::<Vec<_>>()).into_owned()
+                        };
+                        let to = t.len().min(i + 7);
+                        eprintln!("{} {:?} not {:?}", line.id, text(&ids), text(&t[i..to]));
+                    }
+                    rows += ids.len();
+                    rounds += 1;
+                    rows += 1;
+                    let to = t.len().min(i + n + 1);
+                    t[i..to].iter().for_each(|&t| c.accept(t).unwrap());
+                    i = to;
+                }
+                made += c.counts().made;
+            }
+            eprintln!(
+                "hit {hit}, grammar {grammar}: {total} tokens, {:.3} per round, {:.2} rows, \
+                 made {made}, {:.1} us per round, most {worst:.0}",
+                total as f64 / rounds as f64,
+                rows as f64 / rounds as f64,
+                spent / rounds as f64
+            );
+        }
     }
 }
 
@@ -1469,6 +1601,36 @@ fn tool_calls() {
     let auto = make(Choice::Auto, true).unwrap();
     assert_eq!(run(&auto, "plain text: add"), Some(true));
     assert_eq!(run(&auto, "ok!"), Some(false));
+    // Guesses go on behind the control tokens.
+    let guess = |r: &Rules, s: &str| {
+        let mut c = r.answer(&[302]);
+        for b in s.bytes() {
+            c.accept(match b {
+                b'!' => 303,
+                b'~' => 304,
+                b => b as u32,
+            })
+            .unwrap();
+        }
+        let byte = |&t: &u32| match t {
+            303 => '!',
+            304 => '~',
+            t => t as u8 as char,
+        };
+        c.draft(&[], 40)
+            .unwrap()
+            .iter()
+            .map(byte)
+            .collect::<String>()
+    };
+    assert_eq!(guess(&auto, "ok"), "");
+    assert_eq!(guess(&auto, "ok!"), "");
+    assert_eq!(guess(&auto, "ok!add_"), "all~{\"n\": [\"q\"");
+    assert_eq!(guess(&auto, "ok!add_all~{\"n\": [\"q\", "), "\"q\"");
+    assert_eq!(
+        guess(&make(Choice::Named("add"), true).unwrap(), ""),
+        "!add~{\"n\":"
+    );
     assert_eq!(run(&auto, r#"ok!add~{"n":12}"#), Some(true));
     assert_eq!(
         run(&auto, r#"!add~{"n":12}!now~{}!add_all~{"n":["q"]}"#),

@@ -3,6 +3,9 @@
 use super::*;
 use crate::private::Private;
 use crate::stage::generate::answer::Place;
+#[path = "repeat.rs"]
+mod repeat;
+use repeat::Repeat;
 pub(crate) type Tap = (usize, usize, Vec<f32>);
 pub(crate) const BLOCKS: [usize; 4] = [3, 12, 22, 32];
 
@@ -28,6 +31,9 @@ pub(crate) struct Options {
     expert_slots: Option<usize>,
     device: Card,
     depth: u32,
+    /// Also guess what followed these tokens earlier in the conversation.
+    #[serde(default)]
+    extend: bool,
     /// The authenticated MTP file, from the first check until it is loaded.
     #[serde(skip)]
     mtp: Option<Gguf>,
@@ -46,6 +52,13 @@ pub(crate) struct Coordinator {
     rounds: usize,
     rollback: usize,
     nanos: u64,
+    extend: bool,
+    /// The text of the answer under way, if `extend` is on.
+    repeat: Option<Repeat>,
+    /// The newest guesses with added ones, and how many the drafter made.
+    last: (Vec<u32>, usize),
+    added: usize,
+    added_right: usize,
     /// First prompt row that the drafter holds, after `skip`.
     since: usize,
 }
@@ -270,6 +283,11 @@ impl Coordinator {
             rounds: 0,
             rollback: 0,
             nanos: 0,
+            extend: o.extend,
+            repeat: None,
+            last: (vec![], 0),
+            added: 0,
+            added_right: 0,
             since: 0,
         })
     }
@@ -331,6 +349,27 @@ impl Coordinator {
     fn start(&mut self) {
         (self.guesses, self.accepted, self.rounds) = (0, 0, 0);
         (self.rollback, self.nanos) = (0, 0);
+        (self.added, self.added_right) = (0, 0);
+        self.repeat = None;
+        self.last = (vec![], 0);
+    }
+
+    /// The drafter's guesses, and with `extend` up to `most` with what
+    /// followed them earlier in `prompt` and `answer`.
+    pub(crate) fn extend(
+        &mut self,
+        prompt: &[u32],
+        answer: &[u32],
+        mut guesses: Vec<u32>,
+        most: usize,
+    ) -> Vec<u32> {
+        if self.extend {
+            let own = guesses.len();
+            let text = self.repeat.get_or_insert_with(|| Repeat::new(prompt));
+            guesses.extend(text.after(answer, &guesses, most.saturating_sub(own)));
+            self.last = (guesses.clone(), own);
+        }
+        guesses
     }
 
     /// Copy what the drafter needs to continue at `pos`. DFlash2 may be
@@ -452,11 +491,14 @@ impl Coordinator {
         self.rounds += 1;
         self.guesses += proposal.len();
         // A matching EOG can stop verification before a bonus row.
-        self.accepted += proposal
-            .iter()
-            .zip(target)
-            .take_while(|(a, b)| a == b)
-            .count();
+        let same = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(a, b)| a == b).count();
+        let right = same(proposal, target);
+        self.accepted += right;
+        // A grammar may have changed the guesses since.
+        let (all, own) = &self.last;
+        let sent = same(proposal, all);
+        self.added += sent.saturating_sub(*own);
+        self.added_right += sent.min(right).saturating_sub(*own);
         self.rollback += rewind;
         Ok(keep)
     }
@@ -466,7 +508,7 @@ impl Coordinator {
             Active::Dflash(s) => s.device_bytes,
         };
         let rough = matches!(&self.active, Active::Mtp(s) if s.rough.is_some());
-        json!({"two_bit_head":rough,"draft_device_bytes_upper_bound":bytes,"drafter":if self.width==dflash::FEATURES{"dflash2"}else{"mtp"},"depth":self.depth,"guesses":self.guesses,"accepted":self.accepted,"rounds":self.rounds,"rewound":self.rollback,"draft_ns":self.nanos})
+        json!({"two_bit_head":rough,"draft_device_bytes_upper_bound":bytes,"drafter":if self.width==dflash::FEATURES{"dflash2"}else{"mtp"},"depth":self.depth,"guesses":self.guesses,"accepted":self.accepted,"rounds":self.rounds,"rewound":self.rollback,"added":self.added,"added_right":self.added_right,"draft_ns":self.nanos})
     }
 }
 
