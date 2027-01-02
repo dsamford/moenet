@@ -95,7 +95,7 @@ budget=$(((free >> 20) - 2100))
 # Whole Nano takes 89.25 MiB per slot of all layers. The rest is 4.4 GiB, and
 # 1.7 GiB more for a prompt that goes through layer by layer.
 if [ -z "$slots" ]; then
-    slots=$(((budget - 6300) / 90))
+    slots=$(((budget - 6700) / 90))
     [ "$slots" -le 250 ] || slots=250
     [ "$slots" -ge 16 ] || slots=16
 fi

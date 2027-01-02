@@ -121,11 +121,11 @@ impl Gpu {
         }
     }
     /// A page-locked block for finished weights. None without a store or
-    /// when the system locks no more. CUDA has its own.
+    /// when the system locks no more. On CUDA only within its `store_limit`.
     pub(crate) fn store(&mut self, _bytes: usize) -> Result<Option<u32>> {
         match self {
             #[cfg(feature = "cuda")]
-            Self::Cuda(_) => Ok(None),
+            Self::Cuda(g) => Ok(g.store(1, _bytes)?.map(|(block, _)| block)),
             #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
             Self::Other(g) => g.store(_bytes),
         }
@@ -138,7 +138,7 @@ impl Gpu {
     ) -> Result<()> {
         match self {
             #[cfg(feature = "cuda")]
-            Self::Cuda(_) => Err("CUDA keeps its own store".into()),
+            Self::Cuda(g) => g.store_save(_from, _to, _len),
             #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
             Self::Other(g) => g.store_save(_from, _to, _len),
         }
@@ -151,7 +151,7 @@ impl Gpu {
     ) -> Result<()> {
         match self {
             #[cfg(feature = "cuda")]
-            Self::Cuda(_) => Err("CUDA keeps its own store".into()),
+            Self::Cuda(g) => g.store_load(_to, _from, _len),
             #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
             Self::Other(g) => g.store_load(_to, _from, _len),
         }

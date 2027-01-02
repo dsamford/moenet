@@ -487,6 +487,10 @@ fn memory(gpu: &mut Gpu) -> Result<()> {
         return Ok(());
     };
     // The same bytes from page-locked memory, where paged experts wait.
+    #[cfg(feature = "cuda")]
+    if let Some(g) = gpu.cuda_mut() {
+        g.store_limit(PART as u64);
+    }
     let Some(block) = gpu.store(PART)? else {
         println!("memory,locked,refused");
         return Ok(());
