@@ -55,7 +55,7 @@ pub(crate) mod serve;
 mod split;
 #[path = "timing.rs"]
 pub(crate) mod timing;
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "cuda", windows)), allow(dead_code))]
 #[allow(clippy::manual_is_multiple_of, clippy::manual_div_ceil)]
 #[path = "../../upload_bounds.rs"]
 mod upload_bounds;
@@ -223,7 +223,47 @@ pub(crate) struct Probe {
     index: usize,
     gpu: Gpu,
 }
+/// The target's files and what is left of their check. Automatic parallel
+/// authentication requires a paged Flash target. Other three-file users,
+/// including the standalone native worker, keep their policy.
+pub(crate) fn open_target(
+    shards: &[crate::Artifact],
+    _family: &str,
+    _stages: &[Stage],
+) -> Result<(Vec<Gguf>, crate::Checks)> {
+    #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
+    if _family == "flash"
+        && shards.len() == 3
+        && std::env::var_os("MOENET_CUDA_SHARD_READS").is_none()
+        && _stages
+            .iter()
+            .any(|s| s.device.backend == "cuda" && s.expert_slots.is_some())
+    {
+        for stage in _stages {
+            if stage.flash_defaults()? {
+                let open = |i: usize, check: &dyn Fn() -> Result<()>| {
+                    crate::open_shard(&shards[i], check)
+                };
+                return crate::checked(crate::shard_triplet(2, open)?, shards);
+            }
+        }
+    }
+    crate::open_checking(shards)
+}
+
 impl Stage {
+    #[cfg(feature = "cuda")]
+    fn flash_defaults(&self) -> Result<bool> {
+        let eligible = self.device.backend == "cuda" && self.helpers.is_empty();
+        Ok(upload_bounds::flash_defaults(
+            eligible,
+            crate::driver::selection::baseline()?,
+            crate::driver::selection::explicit("MOENET_CUDA_PAGING")?.is_some(),
+            self.expert_slots.unwrap_or(0),
+            self.expert_store_mib.unwrap_or(0),
+        ))
+    }
+
     #[cfg(all(feature = "qualification", feature = "cuda"))]
     pub(crate) fn resident_cuda(&self) -> bool {
         self.device.backend == "cuda" && self.helpers.is_empty() && self.expert_slots.is_none()
@@ -1331,10 +1371,47 @@ impl Segment {
             _ => None,
         };
         let mut paged_count = 0;
+        #[cfg(feature = "cuda")]
+        let automatic_paging = f == Family::Flash
+            && !half
+            && stage.expert_slots.is_some()
+            && matches!(engines[0].gpu, Gpu::Cuda(_))
+            && stage.flash_defaults()?;
+        #[cfg(all(feature = "cuda", windows, target_pointer_width = "64"))]
+        let host_share = if !half
+            && f == Family::Flash
+            && stage.expert_slots.is_some()
+            && matches!(engines[0].gpu, Gpu::Cuda(_))
+        {
+            let layers = plan
+                .layers
+                .iter()
+                .filter(|l| l.block.ffn == Ffn::Routed && l.split.is_none())
+                .count();
+            if layers == 0 {
+                None
+            } else {
+                resident::window::stage_budget(
+                    layers,
+                    stage.expert_store_mib.unwrap_or(0),
+                    automatic_paging,
+                )?
+            }
+        } else {
+            None
+        };
         for layer in plan.layers.iter_mut().filter(|_| !half) {
             if layer.block.ffn == Ffn::Routed && layer.split.is_none() {
                 if let Some(slots) = stage.expert_slots {
                     let mut r = resident::Resident::new(slots)?;
+                    #[cfg(feature = "cuda")]
+                    if f == Family::Flash && matches!(engines[0].gpu, Gpu::Cuda(_)) {
+                        r.flash_policy(paged_count == 0, automatic_paging)?;
+                        #[cfg(all(windows, target_pointer_width = "64"))]
+                        if let Some(limit) = host_share {
+                            r.window_limit(limit);
+                        }
+                    }
                     r.pool_owner = Some(paged_count);
                     paged_count += 1;
                     layer.resident = Some(r);

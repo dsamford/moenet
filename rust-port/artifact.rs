@@ -5,32 +5,92 @@ struct Artifact {
     sha256: String,
 }
 fn open_shards(shards: &[Artifact]) -> Result<Vec<Gguf>> {
-    let mut files = Vec::new();
-    for shard in shards {
-        // Hold a read lease from before hashing through guarded mapping
-        // creation. Both qualification runs borrow these exact views.
-        #[cfg(windows)]
-        let _guard = {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_SHARE_READ: u32 = 1;
-            File::options()
-                .read(true)
-                .share_mode(FILE_SHARE_READ)
-                .open(&shard.file)
-                .map_err(|_| "cannot guard pinned checkpoint")?
-        };
-        verify(&shard.file, &shard.sha256)?;
-        if Rad::magic(&shard.file)? {
-            files.push(Gguf::from_rad(Rad::open(&shard.file)?, Family::Nano)?);
-            continue;
+    // The standalone native worker includes this file without a cuda feature.
+    #[cfg(windows)]
+    #[allow(unexpected_cfgs)]
+    if cfg!(feature = "cuda") && shards.len() == 3 {
+        match std::env::var("MOENET_CUDA_SHARD_READS").as_deref() {
+            Ok("1") => return shard_triplet(2, |i, check| open_shard(&shards[i], check)),
+            Ok("0") | Err(std::env::VarError::NotPresent) => {}
+            _ => return Err("MOENET_CUDA_SHARD_READS must be 0 or 1".into()),
         }
-        #[cfg(windows)]
-        let file = Gguf::open_mapped(&shard.file)?;
-        #[cfg(not(windows))]
-        let file = Gguf::open(&shard.file)?;
-        files.push(file);
     }
-    Ok(files)
+    shards
+        .iter()
+        .map(|s| open_shard(s, lifetime::boundary))
+        .collect()
+}
+
+// The caller reads shard zero. If a helper cannot start, the caller also
+// reads that shard in turn. A failure cancels only higher indices, so the
+// earliest error in checkpoint order wins even if a later one arrives first.
+#[cfg(any(windows, test))]
+fn shard_triplet<T: Send>(
+    helpers: usize,
+    read: impl Fn(usize, &dyn Fn() -> Result<()>) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let failed = AtomicUsize::new(3);
+    let load = |i| {
+        let check = || {
+            lifetime::boundary()?;
+            if i > failed.load(Ordering::Acquire) {
+                return Err("earlier checkpoint shard failed".into());
+            }
+            Ok(())
+        };
+        check()?;
+        read(i, &check).inspect_err(|_| {
+            failed.fetch_min(i, Ordering::Release);
+        })
+    };
+    std::thread::scope(|scope| {
+        let workers = [1, 2].map(|i| {
+            let load = &load;
+            if i <= helpers {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || load(i))
+                    .ok()
+            } else {
+                None
+            }
+        });
+        let mut results = vec![load(0)];
+        for (i, worker) in workers.into_iter().enumerate() {
+            // Always join both helpers, including after a failed first read.
+            results.push(match worker {
+                Some(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| Err("checkpoint reader failed".into())),
+                None => load(i + 1),
+            });
+        }
+        results.into_iter().collect()
+    })
+}
+
+fn open_shard(shard: &Artifact, boundary: impl Fn() -> Result<()>) -> Result<Gguf> {
+    // Hold a read lease from before hashing through guarded mapping
+    // creation. Both qualification runs borrow these exact views.
+    #[cfg(windows)]
+    let _guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&shard.file)
+            .map_err(|_| "cannot guard pinned checkpoint")?
+    };
+    verify_with(&shard.file, &shard.sha256, boundary)?;
+    if Rad::magic(&shard.file)? {
+        return Gguf::from_rad(Rad::open(&shard.file)?, Family::Nano);
+    }
+    #[cfg(windows)]
+    let file = Gguf::open_mapped(&shard.file)?;
+    #[cfg(not(windows))]
+    let file = Gguf::open(&shard.file)?;
+    Ok(file)
 }
 
 fn pinned(path: &Path, hash: &str) -> Result<File> {
@@ -45,8 +105,12 @@ fn pinned(path: &Path, hash: &str) -> Result<File> {
 }
 
 fn verify(path: &Path, hash: &str) -> Result<()> {
+    verify_with(path, hash, lifetime::boundary)
+}
+
+fn verify_with(path: &Path, hash: &str, boundary: impl FnMut() -> Result<()>) -> Result<()> {
     let file = pinned(path, hash)?;
-    digest(&file, &file, hash, lifetime::boundary)
+    digest(&file, &file, hash, boundary)
 }
 
 fn digest(
@@ -130,6 +194,42 @@ fn hash_stream(
 #[cfg(test)]
 mod artifact_tests {
     use super::*;
+
+    #[test]
+    fn shard_order_survives_partial_and_full_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for helpers in 0..=2 {
+            let calls = [const { AtomicUsize::new(0) }; 3];
+            let files = shard_triplet(helpers, |i, check| {
+                check()?;
+                calls[i].fetch_add(1, Ordering::Relaxed);
+                Ok(10 - i)
+            })
+            .unwrap();
+            assert_eq!(files, [10, 9, 8]);
+            assert_eq!(calls.map(AtomicUsize::into_inner), [1, 1, 1]);
+        }
+    }
+
+    #[test]
+    fn shard_error_is_ordered_and_stops_unstarted_reads() {
+        for helpers in 0..=2 {
+            let result = shard_triplet(helpers, |i, check| {
+                check()?;
+                if i == 0 {
+                    Ok(i)
+                } else {
+                    Err(format!("bad shard {i}"))
+                }
+            });
+            assert_eq!(result.unwrap_err(), "bad shard 1");
+        }
+        let result = shard_triplet::<()>(0, |i, _| {
+            assert_eq!(i, 0);
+            Err("first shard failed".into())
+        });
+        assert_eq!(result.unwrap_err(), "first shard failed");
+    }
 
     #[test]
     fn digest_matches_serial_across_short_reads_and_sha_padding() {

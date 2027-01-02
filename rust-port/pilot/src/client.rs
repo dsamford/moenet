@@ -11,6 +11,7 @@ use std::{
 
 pub mod engine;
 mod http;
+mod remote;
 mod report;
 pub mod template;
 #[cfg(test)]
@@ -271,10 +272,13 @@ fn project(reply: &Value, s: &Value, call: &mut Value) -> Result<(String, Value,
     }
     let times = &reply["timings"];
     let policy = &reply["moenet"];
-    let stats = json!({"id":reply["id"],"finish":finish,"generated":generated,"cached":cached,
+    let mut stats = json!({"id":reply["id"],"finish":finish,"generated":generated,"cached":cached,
         "visible":visible,"reasoning":reasoning,"control":control,"prefillMs":ms(&times["prompt_ms"])?,
         "decodeMs":ms(&times["predicted_ms"])?,"batchRows":positive(&policy["batch_rows"])?,
         "coordinatorRows":positive(&policy["coordinator_rows"])?,"pipeline":positive(&policy["pipeline"])?});
+    if let Some(peers) = remote::check(policy, s)? {
+        stats["remotePrompt"] = peers;
+    }
     call.as_object_mut()
         .unwrap()
         .extend(stats.as_object().unwrap().clone());

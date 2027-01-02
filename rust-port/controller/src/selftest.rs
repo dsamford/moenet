@@ -35,8 +35,10 @@ const VERSION: u32 = 4;
 /// every batch, and its last 7 rows once more after taking them back.
 const RUNS: [(usize, usize); 2] = [(16, 17), (128, 132)];
 const ROWS: usize = 132;
-/// One row of Nano's activations: width times streams.
-const ROW: usize = 3072 * 3;
+fn row(family: Family) -> usize {
+    let d = family.config();
+    d.width * d.streams
+}
 const CAPACITY: usize = 4096;
 /// Largest error of a row and of the middle row, as a share of the change
 /// that the block makes. If only the last bit of its input changes, the
@@ -52,7 +54,9 @@ const KEPT: usize = 32;
 /// What is tested.
 pub struct Subject<'a> {
     pub engine: &'a offer::File,
-    pub model: &'a offer::File,
+    pub family: Family,
+    pub shards: &'a [offer::File],
+    pub expert_slots: Option<usize>,
     /// As in the session's plan for the engine, also with the same path.
     pub device: Value,
     /// The owner's choice of attention kernels.
@@ -126,8 +130,9 @@ pub async fn check(folder: &Path, mut s: Subject<'_>, stop: watch::Receiver<bool
     }
     let text = |k: &str| s.device[k].as_str().unwrap_or_default();
     let began = Instant::now();
-    eprintln!("moenet_selftest,{},first use with this version. It takes up to two minutes, longer with a slow disk, about 2 GiB on the card and 5 GiB of memory. It covers short contexts only, up to {} rows", text("product"), ROWS);
-    let pass = match examine(&dir, &s, &kinds(&card, text("path"), s.attention), stop).await {
+    eprintln!("moenet_selftest,{},first use with this version. Checks one routed block at a time on the card. It covers short contexts only, up to {} rows", text("product"), ROWS);
+    let attention = if s.family == Family::Flash { Some(Attention::Exact) } else { s.attention };
+    let pass = match examine(&dir, &s, &kinds(&card, text("path"), attention), stop).await {
         Ok(Some(p)) => p,
         Ok(None) => return Ok(None),
         Err(e) => return Err(Final(format!("this card failed its self-test and isn't used: {e}. Its owner can use it anyway, with \"skip_selftest\": true, but its answers may be wrong")).into()),
@@ -148,7 +153,7 @@ pub(crate) fn identity(s: &Subject, card: &Value, system: &[String]) -> Result<S
         .filter(|(k, _)| ["MOENET_", "HSA_", "HIP_", "CUDA_", "SYCL_", "UR_", "ZE_"].iter().any(|p| k.starts_with(p)))
         .collect();
     names.sort();
-    let all = json!([VERSION, s.engine.sha256, s.model.sha256, s.device, s.attention, card, names, system]);
+    let all = json!([VERSION, s.engine.sha256, offer::family::name(s.family), offer::pin(s.family,s.shards)?, s.expert_slots, s.device, s.attention, card, names, system]);
     Ok(crypto::text(crypto::sha(all.to_string().as_bytes())))
 }
 
@@ -190,14 +195,14 @@ fn thin(dir: &Path) {
 
 /// One routed block with each kind of mixer, if the file has them. They run
 /// alone: one block's rounding would hide errors of the other.
-fn choose(blocks: &[usize]) -> Vec<usize> {
-    let kind = |id: usize| Family::Nano.block(id).ok().filter(|b| b.ffn == Ffn::Routed).map(|b| b.mixer);
+fn choose(family: Family, blocks: &[usize]) -> Vec<usize> {
+    let kind = |id: usize| family.block(id).ok().filter(|b| b.ffn == Ffn::Routed).map(|b| b.mixer);
     let first = |m| blocks.iter().copied().filter(|id| kind(*id) == Some(m)).min();
     [MixerKind::Attention, MixerKind::Recurrent].into_iter().filter_map(first).collect()
 }
 
-fn attends(block: usize) -> bool {
-    Family::Nano.block(block).is_ok_and(|b| b.mixer == MixerKind::Attention)
+fn attends(family: Family, block: usize) -> bool {
+    family.block(block).is_ok_and(|b| b.mixer == MixerKind::Attention)
 }
 
 /// The attention kernels that a session can ask this card for. None: an engine
@@ -210,13 +215,15 @@ pub(crate) fn kinds(card: &Value, path: &str, owner: Option<Attention>) -> Vec<O
     }
 }
 
-pub(crate) fn open(model: &Path) -> moenet_reference::Result<Gguf> {
-    if Rad::magic(model)? { Gguf::from_rad(Rad::open(model)?, Family::Nano) } else { Gguf::open(model) }
+pub(crate) fn open(family: Family, files: &[offer::File]) -> moenet_reference::Result<Vec<Gguf>> {
+    files.iter().map(|f| {
+        if Rad::magic(&f.file)? { Gguf::from_rad(Rad::open(&f.file)?, family) } else { Gguf::open(&f.file) }
+    }).collect()
 }
 
 /// Made-up activations, always the same: sums of 12 even numbers are nearly
 /// normally distributed.
-pub(crate) fn inputs(rows: usize) -> Vec<f32> {
+pub(crate) fn inputs(family: Family, rows: usize) -> Vec<f32> {
     let mut noise = 0x6d6f_656e_6574u64;
     let mut next = || {
         noise ^= noise << 13;
@@ -224,18 +231,18 @@ pub(crate) fn inputs(rows: usize) -> Vec<f32> {
         noise ^= noise << 17;
         (noise >> 40) as f32 / (1 << 24) as f32
     };
-    (0..rows * ROW).map(|_| (0..12).map(|_| next()).sum::<f32>() - 6.).collect()
+    (0..rows * row(family)).map(|_| (0..12).map(|_| next()).sum::<f32>() - 6.).collect()
 }
 
 /// The reference. Smaller batches than the card's give the same numbers here.
-fn reference(model: &Path, block: usize, x: &[f32], stop: &AtomicBool) -> Result<Vec<f32>> {
-    let limits = Limits { capacity: CAPACITY, max_rows: 4, max_rollback: 0, max_bytes: 3 << 30 };
+fn reference(family: Family, model: &[offer::File], block: usize, x: &[f32], stop: &AtomicBool) -> Result<Vec<f32>> {
+    let limits = Limits { capacity: CAPACITY, max_rows: 4, max_rollback: 0, max_bytes: if family == Family::Flash { 8 << 30 } else { 3 << 30 } };
     fn failed(e: impl std::fmt::Display) -> String {
         format!("the reference failed: {e}")
     }
-    let mut s = load_segment(Family::Nano, &mut [open(model).map_err(failed)?], block..block + 1, limits).map_err(failed)?;
+    let mut s = load_segment(family, &mut open(family,model).map_err(failed)?, block..block + 1, limits).map_err(failed)?;
     let mut y = Vec::with_capacity(x.len());
-    for x in x.chunks(4 * ROW) {
+    for x in x.chunks(4 * row(family)) {
         if stop.load(Ordering::Relaxed) {
             return Err("stopped".into());
         }
@@ -245,12 +252,13 @@ fn reference(model: &Path, block: usize, x: &[f32], stop: &AtomicBool) -> Result
 }
 
 /// The middle and the largest error of a row.
-fn judge(x: &[f32], right: &[f32], got: &[f32]) -> Result<(f64, f64)> {
-    if got.len() != right.len() || x.len() < got.len() || got.is_empty() || !got.len().is_multiple_of(ROW) {
+fn judge(family: Family, x: &[f32], right: &[f32], got: &[f32]) -> Result<(f64, f64)> {
+    let width = row(family);
+    if got.len() != right.len() || x.len() < got.len() || got.is_empty() || !got.len().is_multiple_of(width) {
         return Err("rows are missing in the card's result".into());
     }
     let length = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2)).sum::<f64>().sqrt();
-    let rows = x.chunks(ROW).zip(right.chunks(ROW)).zip(got.chunks(ROW));
+    let rows = x.chunks(width).zip(right.chunks(width)).zip(got.chunks(width));
     let mut all: Vec<f64> = rows.map(|((x, r), g)| length(r, g) / length(r, x)).collect();
     let worst = all.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or_default();
     all.sort_by(f64::total_cmp);
@@ -275,24 +283,31 @@ async fn examine(dir: &Path, s: &Subject<'_>, kinds: &[Option<&str>], mut stop: 
     let dir = dir.join(format!("run-{}", report::session()?));
     std::fs::create_dir(&dir)?;
     let result = async {
-        let model = s.model.file.clone();
-        let blocks = choose(&open(&model)?.blocks().collect::<Vec<_>>());
+        let family = s.family;
+        let blocks = choose(family, &open(family, s.shards)?.iter().flat_map(Gguf::blocks).collect::<Vec<_>>());
         if blocks.is_empty() {
             return Err("the model's file has no block for it".into());
         }
-        let x = Arc::new(inputs(ROWS));
+        let x = Arc::new(inputs(family, ROWS));
         let end = Ended(Arc::default());
         // On the CPU while the card works.
+        // A single Flash expert block already needs several GiB. Serialize
+        // its CPU references while the GPU runs, retaining Nano's parallelism.
+        let gate = Arc::new(std::sync::Mutex::new(()));
         let right: Vec<_> = blocks.iter().map(|&block| {
-            let (model, rows, end) = (model.clone(), x.clone(), end.0.clone());
-            tokio::task::spawn_blocking(move || reference(&model, block, &rows, &end))
+            let (model, rows, end, gate) = (s.shards.to_vec(), x.clone(), end.0.clone(), gate.clone());
+            tokio::task::spawn_blocking(move || {
+                let _one = (family == Family::Flash).then(|| gate.lock().unwrap_or_else(|p| p.into_inner()));
+                if end.load(Ordering::Relaxed) { return Err("stopped".into()); }
+                reference(family, &model, block, &rows, &end)
+            })
         }).collect();
         let mut errors = (0., 0.);
         // The card's other attention kernels need a start of their own. They
         // change nothing in a recurrent block.
         let (mut results, mut chosen) = (vec![], vec![]);
         for (i, kind) in kinds.iter().enumerate() {
-            let blocks: Vec<_> = blocks.iter().copied().filter(|b| i == 0 || attends(*b)).collect();
+            let blocks: Vec<_> = blocks.iter().copied().filter(|b| i == 0 || attends(family, *b)).collect();
             if blocks.is_empty() {
                 continue;
             }
@@ -313,9 +328,9 @@ async fn examine(dir: &Path, s: &Subject<'_>, kinds: &[Option<&str>], mut stop: 
                 return Err("the reference failed".into());
             }
             for (_, kind, y) in results.iter().filter(|r| r.0 == *block) {
-                let name = kind.filter(|_| attends(*block)).map_or(String::new(), |k| format!(" with {k} attention"));
-                let (middle, worst) = judge(&x, &right[..y.len().min(right.len())], y).map_err(|e| format!("block {block}{name}: {e}"))?;
-                eprintln!("moenet_selftest,tested,block {block}{name}, {} rows,error {middle:.1e} at most {worst:.1e}", y.len() / ROW);
+                let name = kind.filter(|_| attends(family, *block)).map_or(String::new(), |k| format!(" with {k} attention"));
+                let (middle, worst) = judge(family, &x, &right[..y.len().min(right.len())], y).map_err(|e| format!("block {block}{name}: {e}"))?;
+                eprintln!("moenet_selftest,tested,block {block}{name}, {} rows,error {middle:.1e} at most {worst:.1e}", y.len() / row(family));
                 errors = (f64::max(errors.0, middle), f64::max(errors.1, worst));
             }
         }
@@ -360,13 +375,16 @@ async fn run<'a>(
     for &block in blocks {
         for (tile, rows) in RUNS {
             let path = |name: &str| dir.join(format!("{name}-{}-{block}-{tile}", kind.unwrap_or("any")));
-            let x = bytes(&x[..rows * ROW]);
+            let x = bytes(&x[..rows * row(s.family)]);
             std::fs::write(path("in"), &x)?;
             let mut plan = json!({
-                "family": "nano", "shards": [s.model], "capacity": CAPACITY, "tile": tile, "tokens": vec![1; rows],
+                "family": offer::family::name(s.family), "shards": s.shards, "capacity": CAPACITY, "tile": tile, "tokens": vec![1; rows],
                 "stages": [{"first": block, "end": block + 1, "device": s.device}],
                 "input": {"file": path("in"), "sha256": crypto::text(crypto::sha(&x))},
             });
+            if let Some(n) = s.expert_slots {
+                plan["stages"][0]["expert_slots"] = n.into();
+            }
             if let Some(kind) = kind {
                 plan["attention"] = kind.into();
             }
@@ -423,6 +441,15 @@ async fn run<'a>(
     Ok(Some((all, kernels)))
 }
 
+/// From one line of the engine's log: whether a limit on the experts in the
+/// card's memory was tested. Without replaced ones it shows nothing.
+fn residency(line: &str) -> Option<String> {
+    let all: Vec<_> = line.strip_prefix("expert_residency,")?.split(',').collect();
+    let value = |k: &str| all.chunks_exact(2).find(|p| p[0] == k)?[1].parse::<u64>().ok();
+    let (block, slots, loads) = (value("block")?, value("slots")?, value("misses")?);
+    Some(format!("block {block}, room for {slots}, {loads} loaded, {} replaced", loads.saturating_sub(slots)))
+}
+
 /// The engine's last line, and the kernels that it chose, once each in a row.
 async fn read(log: impl tokio::io::AsyncRead + Unpin) -> (String, Vec<Kernels>) {
     let mut kernels = vec![];
@@ -431,6 +458,9 @@ async fn read(log: impl tokio::io::AsyncRead + Unpin) -> (String, Vec<Kernels>) 
         let text = String::from_utf8_lossy(&line);
         if !text.trim().is_empty() {
             last = text.trim_end().into();
+            if let Some(experts) = residency(&last) {
+                eprintln!("moenet_selftest,experts,{experts}");
+            }
             if let Some(k) = Kernels::chosen(&last).filter(|k| kernels.last() != Some(k)) {
                 // More than a few changes say nothing new.
                 if kernels.len() < 4 { kernels.push(k); }

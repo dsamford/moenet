@@ -12,7 +12,9 @@ const json = f => JSON.parse(readFileSync(f, 'utf8'));
 const sha = f => createHash('sha256').update(readFileSync(f)).digest('hex');
 const words = (...v) => { const b = Buffer.alloc(4 * v.length); v.forEach((x, i) => b.writeUInt32LE(x, 4 * i)); return b; };
 const ROUTED = [3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37];
-const count = (first, end) => ROUTED.filter(b => b >= first && b < end).length;
+const FLASH = [3,4,5,7,8,9,11,12,13,15,16,17,19,20,21,23,24,25,27,28,29,30,32,33,34,36,37,38,40,41,42,44,45,46,48,49];
+const count = (first, end, flash) => (flash ? FLASH : ROUTED).filter(b => b >= first && b < end).length;
+const pin = shards => createHash('sha256').update(Buffer.concat(shards.map(s => Buffer.from(s.sha256, 'hex')))).digest('hex');
 // Session version 2, see remote_control.rs of the engine.
 const OFFER = 0x32534553, CONTROL = 0x314c5443;
 const [TILE, SAVE, RESTORE, DROP, KEEP, LOAD, FORGET] = [1, 2, 3, 4, 5, 6, 7];
@@ -21,7 +23,7 @@ const history = (state, body) => createHash('sha256').update(state).update(body)
 const EMPTY = Buffer.alloc(32);
 /** What a worker answers: the other bits, and its history in the first bytes. */
 const answer = (state, body) => { const b = Buffer.from(body.map(x => x ^ 255)); state.copy(b); return b; };
-const size = (network, rows) => 16 + rows * 3 * (network === 'wan' ? 3072 + 384 : 4 * 3072);
+const size = (link, rows) => 16 + rows * (link.link_format ? (link.link_format === 'int8' ? 19008 : 67584) : 3 * (link.network === 'wan' ? 3072 + 384 : 4 * 3072));
 
 /** Reads exactly n bytes, or null at a clean end. */
 function reader(stream) {
@@ -79,7 +81,8 @@ const attention = (plan, device) => {
 async function prefill(file, keep) {
   const a = json(file);
   if (a.mode) return require('./mock.cjs');
-  appendFileSync('events', JSON.stringify({start: a}) + '\n');
+  const events = a.family === 'flash' ? 'flash-events' : 'events';
+  appendFileSync(events, JSON.stringify({start: a}) + '\n');
   const {first, device} = a.stage, {end} = [a.stage, ...a.more].at(-1);
   const stages = [a.stage, ...a.more], helpers = stages.flatMap(s => s.helpers ?? []);
   assert.equal(a.host_cards, stages.length + helpers.length);
@@ -96,6 +99,13 @@ async function prefill(file, keep) {
   assert.equal(a.rows, 16);
   assert.ok(device.budget_mib > 0);
   assert.ok(['auto', 'direct'].includes(device.path)); // without it, the engine takes its slow portable kernels
+  const flash = a.family === 'flash';
+  if (flash) {
+    assert.equal(a.residual_only, true);
+    assert.equal(a.target_sha256, pin(a.shards));
+    assert.equal(a.attention, 'exact');
+    assert.equal(a.rollback, 7);
+  }
   const write = b => process.stdout.write(keep ? Buffer.concat([words(b.length), b]) : b);
   const link = keep && pieces(process.stdin);
   for (let n = 1; ; n++) {
@@ -108,8 +118,11 @@ async function prefill(file, keep) {
 /** One link, with the state of a new process. True: another one may follow. */
 async function one(a, n, write, {read, over}) {
   const {first, device} = a.stage, {end} = [a.stage, ...a.more].at(-1);
-  write(Buffer.concat([words(0x33474452, count(first, end), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
-    words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0), Buffer.from(a.dflash2_target_sha256, 'hex'),
+  const flash = a.family === 'flash', events = flash ? 'flash-events' : 'events';
+  write(Buffer.concat([words(flash ? 0x34474452 : 0x33474452, count(first, end, flash), a.capacity, 1 << 24 | 7 << 16 | 16 << 8, 1000, 0),
+    flash ? words(0x32524644, first, end, 0, 5632, 0, 128, a.link_format === 'int8' ? 5 : 1)
+          : words(0x31524644, first, end, 0, 3072, 0, 128, a.network === 'wan' ? 6 : 0),
+    Buffer.from(flash ? a.target_sha256 : a.dflash2_target_sha256, 'hex'),
     words(OFFER, a.tile_rows, a.states_mib === 64 ? 4 : 64, (a.chats_mib === 0 ? 0 : 1024) + attention(a, device))]));
   if (n === 1) {
     kernels(device);
@@ -148,25 +161,27 @@ async function one(a, n, write, {read, over}) {
     last_row = pos + rows;
     // Fails in the middle of its second answer, each time.
     if (json('cards.json').flaky === device.index && resets > 1) throw Error('a card fell over');
-    const body = await read(size(a.network, rows) - 16);
+    const body = await read(size(a, rows) - 16);
     if (!body) break;
     // A long calculation.
     const {slow_ms} = json('cards.json');
     if (slow_ms) await new Promise(r => setTimeout(r, slow_ms));
     state = history(state, Buffer.from(body));
-    write(Buffer.concat([h, answer(state, Buffer.from(body))]));
+    const tail = flash ? words(0x31504154, seq, pos, rows, first, end, 0, 5632) : Buffer.alloc(0);
+    write(Buffer.concat([h, answer(state, Buffer.from(body)), tail]));
   }
   console.error('segment_total,' + [batches, all, 1000 * batches, 0]);
   // Two requests, as fast as the numbers in the tests' session files.
   // One kind of attention is faster, as on real cards.
-  const time = us => us * count(first, end) * (a.attention === 'precise' ? 0.75 : 1);
+  const time = us => us * count(first, end, flash) * (a.attention === 'precise' ? 0.75 : 1);
   for (let i = 0; i < 2; i++) console.error(`segment_request,4:40:${time(600)},512:9:${time(25600)}`);
-  appendFileSync('events', JSON.stringify(over() ? {lost: {first, n, batches}} : {end: {first, batches, resets, tiles, controls}}) + '\n');
+  appendFileSync(events, JSON.stringify(over() ? {lost: {first, n, batches}} : {end: {first, batches, resets, tiles, controls}}) + '\n');
   return over();
 }
 
 async function serve(file) {
   const config = json(file), {plan, remote} = config;
+  const flash = plan.family === 'flash';
   let stopping = false;
   const fail = why => { console.error('stand-in: ' + why); process.exit(1); };
   // The sizes of 'reach'. A drafter's whole budget has to be free beside them.
@@ -199,9 +214,13 @@ async function serve(file) {
     for (const l of links) {
     const b = await l.read(104);
     if (!b) { lost = l; if (!served) gone(l, 'no link'); return false; }
-    assert.equal(b.readUInt32LE(4), count(l.first, l.end));
+    assert.equal(b.readUInt32LE(4), count(l.first, l.end, flash));
     assert.equal(b.readUInt32LE(8), plan.capacity);
-    assert.equal(b.subarray(56, 88).toString('hex'), plan.shards[0].sha256);
+    assert.equal(b.subarray(56, 88).toString('hex'), flash ? pin(plan.shards) : plan.shards[0].sha256);
+    if (flash) {
+      assert.equal(b.readUInt32LE(0), 0x34474452);
+      assert.deepEqual(b.subarray(24, 56), words(0x32524644, l.first, l.end, 0, 5632, 0, 128, l.link_format === 'int8' ? 5 : 1));
+    }
     assert.equal(b.readUInt32LE(88), OFFER);
     [l.tile, l.slots, l.chunks] = [92, 96, 100].map(i => b.readUInt32LE(i));
     assert.equal(l.chunks >= 2 ** 31, config.attention === 'precise', 'different attention');
@@ -223,8 +242,8 @@ async function serve(file) {
   const frames = async (l, text, from, rows) => {
     const sent = [];
     for (let pos = from; pos < from + rows; pos += 16) {
-      const n = Math.min(16, from + rows - pos), body = Buffer.alloc(size(l.network, n) - 16, text + pos);
-      sent.push([words(0x3147534d, ++l.seq, l.first, pos << 16 | n), body]);
+      const n = Math.min(16, from + rows - pos), body = Buffer.alloc(size(l, n) - 16, text + pos);
+      sent.push([words(l.link_format === 'int8' ? 0x0231464d : 0x3147534d, ++l.seq, l.first, pos << 16 | n), body]);
       l.p.stdin.write(Buffer.concat(sent.at(-1)));
       l.frames = (l.frames ?? 0) + 1;
     }
@@ -234,6 +253,10 @@ async function serve(file) {
       assert.deepEqual(reply.subarray(0, 16), head);
       l.state = history(l.state, body);
       assert.ok(reply.subarray(16).equals(answer(l.state, body)), 'another history');
+      if (flash) {
+        const packed = head.readUInt32LE(12);
+        assert.deepEqual(await l.read(32), words(0x31504154, head.readUInt32LE(4), packed >>> 16, packed & 65535, l.first, l.end, 0, 5632));
+      }
     }
   };
   const once = async rows => {
@@ -333,11 +356,12 @@ if (command === 'probe') {
   const room = q.stage.device.budget_mib - (q.tail ? 7024 : 1024);
   if (q.tail && room < 0) bad(Error('insufficient device budget'));
   const most = Math.max(Math.floor(room / 1700), 0);
-  const ends = ROUTED.map((_, l) => Math.min(l + most, 28));
+  const blocks = q.family === 'flash' ? FLASH : ROUTED;
+  const ends = blocks.map((_, l) => Math.min(l + most, blocks.length));
   console.log(JSON.stringify({reach: q.capacities.flatMap(capacity => q.rows.map(rows => ({capacity, rows, ends})))}));
 } else if (command === 'version') {
   const {session} = json('cards.json');
   if (!session) process.exit(1);
-  console.log(JSON.stringify({session}));
+  console.log(JSON.stringify({session, flash_remote: 1}));
 } else if (command === 'prefill') prefill(args.at(-1), args[0] === '--keep').catch(bad);
 else if (command === 'serve') serve(args[0]).catch(bad);

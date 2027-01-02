@@ -23,5 +23,5 @@ await withTransport(baseline, async ({listen,dial,save,track,dir,sha}) => {
   if (result.error) throw result.error;
   assert.equal(result.status,0,result.stderr+'\n'+result.stdout);
   assert.match(result.stdout,/test result: ok\. 1 passed;/);
-  console.log('Pinned TLS loopback passed for 64 prompt rows, two four-row rounds, a two-row rewind and a tile without features.');
+  console.log('Pinned TLS loopback passed for four Nano modes and Flash FP32 and INT8, with prompt credits and rollback.');
 });

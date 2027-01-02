@@ -671,7 +671,8 @@ impl Loaded {
         };
         let head = load::global_kind(&files, "output.weight")?;
         let fits = scored(family, head, &p.stages);
-        match attention {
+        let exact = remote.iter().any(|peer| peer.needs_exact(family));
+        match attention.or_else(|| exact.then_some(Attention::Exact)) {
             None if fits && remote.is_empty() => r9700::scored_session()?,
             None => {}
             Some(Attention::Precise) if !fits => {
@@ -679,7 +680,7 @@ impl Loaded {
                     "precise attention needs Nano in Q8_0 with whole layers on R9700s".into(),
                 );
             }
-            Some(Attention::Precise) if remote.iter().any(remote::Peer::packed) => {
+            Some(Attention::Precise) if exact => {
                 return Err("precise attention needs float32 links".into());
             }
             Some(kind) => r9700::attention(kind)?,
@@ -786,7 +787,10 @@ impl Loaded {
         }
         if shortened() {
             p.logits = false;
-            p.shards.truncate(1);
+            // Flash is identified by all three.
+            if family == Family::Nano {
+                p.shards.truncate(1);
+            }
         }
         topology(&p, family)?;
         remote::place(&mut p, family, &remote)?;
@@ -937,6 +941,9 @@ impl Loaded {
     /// Frame rows, coordinator rows and pipeline depth.
     pub(crate) fn rows(&self) -> [u32; 3] {
         [self.policy.frame, self.policy.width, self.policy.depth]
+    }
+    pub(crate) fn remote_rows(&self) -> Vec<serde_json::Value> {
+        remote::Links::negotiated(&self.stages, self.tile)
     }
     pub(crate) fn draft_report(&self) -> Option<serde_json::Value> {
         self.draft.as_ref().map(|c| c.report())
@@ -1437,6 +1444,8 @@ impl Loaded {
         if !sink.tokens(&tokens) && stop.is_none() {
             stop = Some(Stop::Sink);
         }
+        #[cfg(feature = "qualification")]
+        let mut planted = 0;
         while stop.is_none() && tokens.len() < cap {
             if sink.cancelled() {
                 stop = Some(Stop::Cancelled);
@@ -1451,6 +1460,14 @@ impl Loaded {
                 #[cfg(feature = "qualification")]
                 if std::env::var_os("MOENET_TEST_PROPOSALS").is_some() {
                     eprintln!("draft_proposal,{pos},{anchor},{guesses:?}");
+                }
+                // The expected answer in place of the drafter's guesses, with a
+                // wrong last one in every other round. A shortened target
+                // never agrees with its drafter otherwise.
+                #[cfg(feature = "qualification")]
+                if let Ok(known) = std::env::var("MOENET_TEST_GUESSES") {
+                    plant(&known, tokens.len(), planted, &mut guesses)?;
+                    planted += 1;
                 }
                 // No row may ask for a token behind the cap.
                 let most = ROLLBACK.min(cap - tokens.len() - 1);
@@ -1535,6 +1552,23 @@ impl Loaded {
         let sha = format!("{:x}", decode_logits.finalize());
         finish!(tokens, stop.unwrap_or(Stop::Cap), prefilled, sha)
     }
+}
+
+/// Guesses from a known answer, for tests without a matching drafter.
+#[cfg(feature = "qualification")]
+fn plant(known: &str, from: usize, round: usize, guesses: &mut [u32]) -> Result<()> {
+    let known = known
+        .split(',')
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<u32>, _>>();
+    let known = known.map_err(|_| "MOENET_TEST_GUESSES needs token numbers")?;
+    for (g, id) in guesses.iter_mut().zip(known.iter().skip(from)) {
+        *g = *id;
+    }
+    if let Some(last) = guesses.last_mut().filter(|_| round % 2 == 1) {
+        *last ^= 1;
+    }
+    Ok(())
 }
 
 /// The attention rows of every stage and of an MTP drafter.

@@ -7,7 +7,7 @@ use crate::{prefill_bounds as bounds, Family, Result};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
-pub use bounds::{can_append, reply_span, slot_span, Credits};
+pub use bounds::{can_append, remote_ceiling, reply_span, slot_span, Credits};
 
 pub const MAX_DEPTH: u32 = 128;
 pub const MAX_JOIN_ROWS: u32 = 1024;

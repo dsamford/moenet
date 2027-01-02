@@ -441,7 +441,7 @@ async fn prepare(w: &Work, pin: Digest, digest: &str, assignment: Option<&str>) 
             let asked = a.accept(text).map_err(no(NotOpened::Offer))?;
             check_files(&w.plan).await.map_err(no(NotOpened::Files))?;
             // Before the engine opens them, so that no change stays unseen.
-            let seen = Seen::now(a.engine.file.clone()).and_then(|e| Ok(vec![e, Seen::now(a.model.file.clone())?]));
+            let seen = [&a.engine].into_iter().chain(&a.model).map(|f| Seen::now(f.file.clone())).collect::<Result<Vec<_>>>();
             let files = seen.map_err(no(NotOpened::Files))?;
             let (file, keeps) = a.admission(&asked).await.map_err(no(NotOpened::Card))?;
             let keeps = keeps && !a.keep().is_zero();

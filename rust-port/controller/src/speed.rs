@@ -3,9 +3,12 @@
 //! engine and model, and finished requests correct it, prompts and answers
 //! apart. Everything stays in this computer's state folder. Only two numbers
 //! per card go into an offer.
+//!
+//! Only Nano is measured and learned. Flash has other blocks, so Nano's
+//! numbers would be wrong for it. There only the owner's number counts.
 use crate::{
     crypto,
-    offer::{self, Allowed, Assignment, Attention, Device, File, Speed},
+    offer::{self, Allowed, Assignment, Attention, Device, Speed},
     platform, report,
     selftest::{self, Subject},
     state, Result,
@@ -235,7 +238,7 @@ struct Own<'a> {
 fn same(s: &Subject<'_>, card: &Value) -> Result<String> {
     let mut device = s.device.clone();
     device.as_object_mut().ok_or("expected a device")?.remove("budget_mib");
-    selftest::identity(&Subject { engine: s.engine, model: s.model, device, attention: s.attention, skip: s.skip }, card, &selftest::system()?)
+    selftest::identity(&Subject { engine: s.engine, family: s.family, shards: s.shards, expert_slots: s.expert_slots, device, attention: s.attention, skip: s.skip }, card, &selftest::system()?)
 }
 
 /// Measures every card that has no number yet, with each kind of attention
@@ -247,7 +250,7 @@ async fn cards(folder: &Path, known: &Known, all: Vec<Own<'_>>, stop: &watch::Re
         let (product, pci) = (text("product"), text("pci"));
         let from_requests = placement(own.helped);
         let mut kinds: Vec<(Option<&str>, Option<Attention>)> = vec![];
-        if own.owners.is_none() {
+        if own.owners.is_none() && s.family == Family::Nano {
             let index = s.device["index"].as_u64().unwrap_or_default().to_string();
             let card = offer::ask(&s.engine.file, &["probe", text("backend"), &index], "").await?;
             let identity = same(s, &card)?;
@@ -309,22 +312,11 @@ pub async fn worker(folder: &Path, a: &Allowed, stop: &watch::Receiver<bool>) ->
     Ok(cards(folder, &a.known, all, stop).await?.is_some())
 }
 
-/// The coordinator's own cards, in the order of `stages`. None after the
-/// owner's stop. A plan needs all of them.
-pub async fn coordinator(
-    folder: &Path,
-    (engine, model): (&File, &File),
-    stages: &[Value],
-    attention: Option<Attention>,
-    (owners, skip): (Option<Speed>, bool),
-    stop: &watch::Receiver<bool>,
-) -> Result<Option<Vec<Speeds>>> {
-    let own = |s: &Value| Own {
-        subject: Subject { engine, model, device: s["device"].clone(), attention, skip },
-        owners,
-        helped: s["helpers"].as_array().is_some_and(|h| !h.is_empty()),
-    };
-    let Some(speeds) = cards(folder, &Known::default(), stages.iter().map(own).collect(), stop).await? else { return Ok(None) };
+/// The coordinator's own cards, in the order of `stages`, each with whether it
+/// has helpers. None after the owner's stop. A plan needs all of them.
+pub async fn coordinator(folder: &Path, stages: Vec<(Subject<'_>, bool)>, owners: Option<Speed>, stop: &watch::Receiver<bool>) -> Result<Option<Vec<Speeds>>> {
+    let all = stages.into_iter().map(|(subject, helped)| Own { subject, owners, helped }).collect();
+    let Some(speeds) = cards(folder, &Known::default(), all, stop).await? else { return Ok(None) };
     speeds.into_iter().collect::<Option<_>>().map(Some).ok_or_else(|| {
         crate::Final("the plan needs the speed of this computer's cards. Write `layer_ms` in the session file".into()).into()
     })
@@ -354,7 +346,7 @@ pub fn slowest(all: &[Speeds], kind: Attention) -> Speed {
 async fn real(folder: &Path, s: &Subject<'_>, kind: Option<&str>, stop: watch::Receiver<bool>) -> Result<Option<(Speed, usize)>> {
     let e = s.engine.clone();
     tokio::task::spawn_blocking(move || moenet_transport::verify(&e.file, moenet_transport::digest(&e.sha256)?)).await??;
-    let blocks: Vec<usize> = selftest::open(&s.model.file)?.blocks().collect();
+    let blocks: Vec<usize> = selftest::open(s.family, s.shards)?.iter().flat_map(|g| g.blocks()).collect();
     measure(folder, s, &blocks, kind, stop).await
 }
 
@@ -370,13 +362,16 @@ async fn measure(folder: &Path, s: &Subject<'_>, blocks: &[usize], kind: Option<
     let dir = dir(folder).join(format!("run-{}", report::session()?));
     std::fs::create_dir_all(&dir)?;
     let result = async {
-        let x = selftest::bytes(&selftest::inputs(LARGE));
+        let x = selftest::bytes(&selftest::inputs(Family::Nano, LARGE));
         std::fs::write(dir.join("in"), &x)?;
         let mut plan = json!({
-            "family": "nano", "shards": [s.model], "capacity": 4096, "tile": LARGE, "tokens": vec![1; LARGE],
+            "family": "nano", "shards": s.shards, "capacity": 4096, "tile": LARGE, "tokens": vec![1; LARGE],
             "stages": [{"first": blocks.start, "end": blocks.end, "device": s.device}],
             "input": {"file": dir.join("in"), "sha256": crypto::text(crypto::sha(&x))},
         });
+        if let Some(n) = s.expert_slots {
+            plan["stages"][0]["expert_slots"] = n.into();
+        }
         if let Some(kind) = kind {
             plan["attention"] = kind.into();
         }
@@ -459,10 +454,10 @@ pub struct Learner {
 }
 
 impl Learner {
-    /// None if the owner gave the number, if several cards share the time, or
+    /// None for Flash, if the owner gave the number, if several cards share the time, or
     /// with so few layers that a batch's fixed cost would count as theirs.
     pub fn new(folder: &Path, a: &Allowed, asked: &Assignment) -> Option<Self> {
-        let [d] = &a.device[..] else { return None };
+        let (Family::Nano, [d]) = (a.family, &a.device[..]) else { return None };
         if d.layer_ms.or(a.layer_ms).is_some() {
             return None;
         }
@@ -472,7 +467,7 @@ impl Learner {
         }
         let helped = d.helpers.iter().any(|h| h.blocks.keys().any(|b| (asked.first..asked.end).contains(b)));
         let key = Key {
-            family: asked.family.clone(), backend: d.backend.clone(), product: d.product.clone(), pci: d.pci.clone(), placement: placement(helped), layers,
+            family: offer::family::name(asked.family).into(), backend: d.backend.clone(), product: d.product.clone(), pci: d.pci.clone(), placement: placement(helped), layers,
             attention: Some(asked.attention),
         };
         let known = a.known.clone();

@@ -320,6 +320,38 @@ fn a_finished_long_answer_is_saved_once_and_a_write_failure_stops_the_run() {
 }
 
 #[test]
+fn flash_calls_pin_negotiated_precision_and_omit_private_fields() {
+    let mut service = target();
+    service["family"] = json!("flash");
+    let project_one = |a: &Value| {
+        let mut call = json!({"turn":1,"input":100,"room":512});
+        project(a, &service, &mut call).map(|_| call)
+    };
+    let mut a = answer(1, 100);
+    assert!(project_one(&a).is_err());
+    a["moenet"]["remote_prompt"] = json!([{
+        "first":3,"end":50,"frame_rows":16,"worker_tile_rows":32,"effective_tile_rows":32,
+        "window_frames":1,"tile_window_frames":2,"link_format":"int8","feature_format":"float32",
+        "attention":"exact","residual_only":true,"address":"private"
+    }]);
+    let call = project_one(&a).unwrap();
+    assert_eq!(call["remotePrompt"][0]["effective_tile_rows"], 32);
+    assert!(call["remotePrompt"][0].get("address").is_none());
+    for (field, value) in [
+        ("frame_rows", json!(32)),
+        ("effective_tile_rows", json!(64)),
+        ("attention", json!("precise")),
+        ("tile_window_frames", json!(1)),
+        ("residual_only", json!(false)),
+        ("feature_format", json!("int8")),
+    ] {
+        let mut bad = a.clone();
+        bad["moenet"]["remote_prompt"][0][field] = value;
+        assert!(project_one(&bad).is_err(), "{field}");
+    }
+}
+
+#[test]
 fn reports_require_exact_session_sequence_and_matching_sites() {
     let mut call = json!({"turn":1,"input":100,"room":1048476});
     let a = answer(1, 100);
