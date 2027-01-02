@@ -71,8 +71,12 @@ fn rules(vocab: &Vocab, merges: Vec<String>) -> Result<Rules> {
 impl Tokenizer {
     /// Use the first source shard or a standalone layer with full metadata.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        let raw = if crate::rad::Rad::magic(path)? {
+        Self::read(File::open(path).map_err(|e| e.to_string())?)
+    }
+
+    /// The same from an open file, which must be at its beginning.
+    pub fn read(mut file: File) -> Result<Self> {
+        let raw = if crate::rad::Rad::starts(&mut file)? {
             header::read_rad(file)?
         } else {
             header::read(file)?
