@@ -7,9 +7,9 @@
 //! MOENET_TEST_MISSING is `allow`. Either way the log names it. These need
 //! more than family 5 by Apple's feature table:
 //! - family 6, one thread's value for others (`simd_broadcast`,
-//!   `simd_shuffle_xor`): all of them except `apple_pick`;
-//! - family 7, sums, minimum and maximum of a SIMD group: `apple_find`,
-//!   `apple_pick`, `apple_softmax` and `apple_route`;
+//!   `simd_broadcast_first`, `simd_shuffle_xor`): all of them;
+//! - family 7, sums, minimum and maximum of a SIMD group: `apple_pick`,
+//!   `apple_softmax` and `apple_route`;
 //! - Metal 4 tensor operations: names that end in `_tensor`.
 use super::Gpu;
 use moenet_reference::Result;
