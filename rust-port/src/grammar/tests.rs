@@ -2149,3 +2149,74 @@ fn a_long_answer_has_work_for_every_token() {
     c.counts.work += 50_001 * super::matcher::TOKEN_WORK;
     assert!(matches!(c.accept(A), Err(Error::Limit(_))));
 }
+
+/// Long tokens, so that one of them can cost a large part of a position's work.
+struct Long([Vec<u8>; 3]);
+const LONG: u32 = 0;
+impl Vocabulary for Long {
+    fn size(&self) -> usize {
+        3
+    }
+    fn text(&self, id: u32) -> Option<&[u8]> {
+        self.0.get(id as usize).map(|t| &t[..])
+    }
+    fn ends(&self, _: u32) -> bool {
+        false
+    }
+    fn named(&self, _: &str) -> Option<u32> {
+        None
+    }
+}
+fn expensive() -> Constraint {
+    // Every "a" leaves many ways to go on, and every round is a new state.
+    let more: Vec<String> = (0..400).map(|i| format!("\"b{i}c\"")).collect();
+    let text = format!(
+        "root ::= ((\"a\" | \"d\") ({})?){{1,99999}}",
+        more.join(" | ")
+    );
+    let spec: Spec = serde_json::from_value(serde_json::json!({ "grammar": text })).unwrap();
+    let a = vec![b'a'; 512];
+    let (mut x, mut y) = (vec![b'd'; 512], vec![b'd'; 512]);
+    x.push(b'x');
+    y.push(b'y');
+    let r = spec.rules(Arc::new(Long([a, x, y]))).unwrap().unwrap();
+    r.answer(&[])
+}
+/// Checking guesses takes work too. It must never end an answer that comes
+/// out without guesses.
+#[test]
+fn guesses_never_use_up_the_work_of_the_answer() {
+    // The model wants token 1, then 2, and neither fits.
+    let row: Vec<u8> = [1f32, 3., 2.]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    for (picked, made) in [(LONG, false), (1, false), (LONG, true), (1, true)] {
+        let (mut plain, mut c) = (expensive(), expensive());
+        let pick = |c: &mut Constraint, at| c.choose::<Error>(picked, at, &mut || Ok(row.clone()));
+        for at in 0..24 {
+            assert_eq!(pick(&mut plain, at), Ok(LONG), "without guesses");
+            plain.accept(LONG).unwrap();
+        }
+        let (mut at, mut dropped) = (0, 0);
+        while at < 24 {
+            let n = match made {
+                false => c.keep(&[LONG; 7]).unwrap(),
+                true => c.draft(&[LONG; 7], 7).unwrap().len(),
+            };
+            dropped += 7 - n;
+            for i in 0..=n {
+                assert_eq!(pick(&mut c, at + i), Ok(LONG), "{picked} {at} {i} {n}");
+            }
+            for _ in 0..=n {
+                c.accept(LONG).unwrap();
+            }
+            at += n + 1;
+        }
+        eprintln!(
+            "{dropped} dropped, work {} and {}",
+            plain.counts.work, c.counts.work
+        );
+        assert!(dropped > 0);
+    }
+}
