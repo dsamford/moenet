@@ -115,7 +115,11 @@ async function prefill(file, keep) {
     assert.equal(a.attention, 'exact');
     assert.equal(a.rollback, 7);
   }
-  const write = b => process.stdout.write(keep ? Buffer.concat([words(b.length), b]) : b);
+  // A piece has 1 MiB at most, and a float32 batch of Flash is larger.
+  const write = b => {
+    for (let i = 0; keep && i < b.length; i += 2 ** 20) process.stdout.write(Buffer.concat([words(Math.min(b.length - i, 2 ** 20)), b.subarray(i, i + 2 ** 20)]));
+    if (!keep) process.stdout.write(b);
+  };
   const link = keep && pieces(process.stdin);
   for (let n = 1; ; n++) {
     if (!await one(a, n, write, link ? link() : {read: reader(process.stdin), over: () => false})) return;

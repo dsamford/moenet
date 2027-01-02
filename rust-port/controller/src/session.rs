@@ -6,7 +6,7 @@ use crate::{
     crypto,
     link::{self, call},
     offer::{self, Assignment, Attention, File, Offer, Place, Speed},
-    plan::{self, Card, Link, Remote},
+    plan::{self, Absent, Card, Link, Remote},
     platform,
     report::{self, Kernels, Own, Reason, Shared, Teller, Tested},
     rules::pause,
@@ -818,19 +818,6 @@ async fn engines(folder: &Path, s: &Session, mut stop: watch::Receiver<bool>, la
         }
     }
 }
-
-/// A worker isn't connected, for example because it still tests its card. That
-/// isn't a failed start.
-#[derive(Debug)]
-struct Absent(String);
-
-impl std::fmt::Display for Absent {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Absent {}
 
 /// What earlier starts tell about the next one.
 #[derive(Default)]

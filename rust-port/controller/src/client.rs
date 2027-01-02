@@ -242,6 +242,11 @@ async fn sessions(w: &Work, notes: &mut Option<Notes>, held: &mut Option<Waiting
     if upgrade && older.is_none() {
         return Err("enrol this worker first with `join`".into());
     }
+    if let Plan::Offer(a) = &w.plan {
+        if !a.verify_layers(&stop).await? {
+            return Ok(());
+        }
+    }
     let tested = match &w.plan {
         Plan::Offer(a) => selftest::all(&w.state, a, stop.clone()).await?,
         Plan::Fixed(..) => Some(vec![]),

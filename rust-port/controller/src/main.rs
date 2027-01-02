@@ -321,6 +321,9 @@ async fn run(args: Vec<String>) -> Result<()> {
             let mut f = Flags::parse(rest, &["state", "offer"])?;
             let a = offer::Allowed::open(&f.path("offer")?)?;
             let (state, stop) = (f.path("state")?, stopping());
+            if !a.verify_layers(&stop).await? {
+                return Ok(());
+            }
             let mut tested = selftest::all(&state, &a, stop.clone()).await?;
             if tested.is_some() && !speed::worker(&state, &a, &stop).await? {
                 tested = None;

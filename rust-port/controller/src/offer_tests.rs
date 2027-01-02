@@ -224,6 +224,34 @@ fn flash_rejects_mixed_targets_and_non_routed_cuts() {
 }
 
 #[test]
+fn each_card_has_its_own_slots_and_the_store_stays_here() {
+    let files = ["1", "2", "3"].map(|v| json!({"file": std::env::current_exe().unwrap(), "sha256": v.repeat(64)}));
+    let card = |i: usize| json!({"index": i, "product": "test", "pci": i.to_string(), "backend": "hip", "budget_mib": 28000});
+    let (a, mut b) = (card(0), card(1));
+    b["expert_slots"] = 48.into();
+    let mut v = json!({"family": "flash", "engine": files[0], "model": files, "device": [a, b],
+        "capacity": 131072, "available_mib": 8192, "expert_slots": 64, "expert_store_mib": 4096});
+    let open = |v: &Value| serde_json::from_value::<Allowed>(v.clone()).map_err(|e| e.into()).and_then(Allowed::check);
+    let w = open(&v).unwrap();
+    let parts: Vec<Value> = w.device.iter().map(|d| w.part(d, 9000, "auto")).collect();
+    assert_eq!((&parts[0]["expert_slots"], &parts[1]["expert_slots"]), (&json!(64), &json!(48)));
+    assert!(parts.iter().all(|p| p["expert_store_mib"] == 4096));
+    assert_eq!(w.subjects("auto").iter().map(|s| s.expert_slots).collect::<Vec<_>>(), [Some(64), Some(48)]);
+    v["expert_store_mib"] = "auto".into();
+    assert_eq!(open(&v).unwrap().part(&w.device[0], 9000, "auto")["expert_store_mib"], "auto");
+    for bad in [json!("all"), json!(-1), json!(1.5)] {
+        v["expert_store_mib"] = bad;
+        assert!(open(&v).is_err());
+    }
+    v["expert_store_mib"] = 1.into();
+    v["expert_slots"] = Value::Null;
+    assert!(open(&v).is_err_and(|e| e.to_string().contains("for each card")));
+    v["expert_store_mib"] = Value::Null;
+    v["device"][1]["expert_slots"] = 513.into();
+    assert!(open(&v).is_err());
+}
+
+#[test]
 fn legacy_nano_is_unchanged_and_flash_reach_needs_36_entries() {
     let w = flash();
     let mut v = json!({"engine_sha256":"a".repeat(64),"session":2,"model_sha256":"1".repeat(64),"capacity":4096,"paths":["auto"],
