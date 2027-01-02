@@ -277,9 +277,9 @@ impl Speed {
     }
 }
 
-/// What the worker tells its coordinator. No paths, no PCI address.
+/// What the worker tells its coordinator. No paths, no PCI address. Fields
+/// from a newer worker are dropped.
 #[derive(Clone, Serialize, Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
 pub struct Offer {
     pub engine_sha256: String,
     /// Version of the engine's messages, if the engine reports one.
@@ -297,14 +297,13 @@ pub struct Offer {
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
 pub struct Card {
     pub product: String,
     /// Free now, and allowed by the owner.
     pub budget_mib: u64,
     pub layer_ms: Option<Speed>,
     /// The same with the exact attention kernels, if `layer_ms` is for others.
-    /// Programs from before this field refuse an offer that has it.
+    /// Older programs refuse an offer that has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_ms: Option<Speed>,
     /// How many further cards hold experts of its layers.
@@ -518,7 +517,8 @@ impl Allowed {
         reach(&self.engine.file, &self.model.file, stage.clone(), contexts, self.tile_rows, Place::Worker).await
     }
 
-    pub async fn offer(&self) -> Result<Offer> {
+    /// `newer`: the coordinator agreed on `wire::TUNNEL`.
+    pub async fn offer(&self, newer: bool) -> Result<Offer> {
         self.verify().await?;
         let (paths, contexts) = (self.paths(), contexts(self.capacity));
         let (mut cards, mut all) = (vec![], vec![]);
@@ -534,7 +534,7 @@ impl Allowed {
         for (card, d) in cards.iter_mut().zip(&self.device) {
             let speed = |kind| self.known.speed(d, self.layer_ms, kind);
             card.layer_ms = speed(attention);
-            card.exact_ms = speed(Attention::Exact).filter(|s| card.layer_ms != Some(*s));
+            card.exact_ms = speed(Attention::Exact).filter(|s| newer && card.layer_ms != Some(*s));
         }
         Offer {
             engine_sha256: self.engine.sha256.clone(),

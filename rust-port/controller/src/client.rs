@@ -512,6 +512,7 @@ async fn session(
     };
     *welcome = true;
     eprintln!("moenet_connected,{code}");
+    let newer = tls.get_ref().1.alpn_protocol() == Some(TUNNEL);
     let (r, out) = io::split(tls);
     let mut out = Limited::new(out, notes.here.line.clone());
     let mut incoming = Box::pin(message(r));
@@ -535,7 +536,7 @@ async fn session(
                             meanwhile(&mut out, h.release()).await?;
                             *held = None;
                         }
-                        let r = inform(w, c, ask, r, &mut out, welcome).await?;
+                        let r = inform(w, c, ask, r, &mut out, welcome, newer).await?;
                         incoming = Box::pin(message(r));
                         continue;
                     }
@@ -601,12 +602,13 @@ async fn inform<R: AsyncRead + Unpin>(
     r: R,
     out: &mut (impl AsyncWrite + Unpin),
     welcome: &mut bool,
+    newer: bool,
 ) -> Result<R> {
     match ask {
         Ask::Offer {} => {
             let offer = meanwhile(out, async {
                 match &w.plan {
-                    Plan::Offer(a) => a.offer().await.map_err(|e| eprintln!("moenet_no_offer,{e}")).ok(),
+                    Plan::Offer(a) => a.offer(newer).await.map_err(|e| eprintln!("moenet_no_offer,{e}")).ok(),
                     Plan::Fixed(..) => None,
                 }
             });

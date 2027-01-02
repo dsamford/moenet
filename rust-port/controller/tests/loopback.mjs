@@ -1112,6 +1112,70 @@ const cases = {
     await s.stop();
   },
 
+  async 'a newer worker and an older coordinator'() {
+    const s = await serve(folder('server')), model = join(root, 'model.gguf'), target = sha('the model'), pci = '0000:01:00.0';
+    writeFileSync(model, 'not a model');
+    writeFileSync(join(root, 'cards.json'), JSON.stringify({session: 2, cards: [{backend: 'hip', product: 'Test card', pci, free: 2 ** 35, attention: ['exact', 'precise']}]}));
+    const file = folder('offer') + '.json', worker = folder('worker'), id = await enrol(s, worker);
+    writeFileSync(file, JSON.stringify({engine: {file: process.execPath, sha256: exeSha}, model: {file: model, sha256: target},
+      device: [{backend: 'hip', index: 0, product: 'Test card', pci, budget_mib: 24_000}], capacity: 32768, available_mib: 4096, skip_selftest: true}));
+    // It learns both kinds' times first.
+    const w = work(worker, {args: ['--offer', file]});
+    for (const [attention, ms] of [['exact', '0.800'], ['precise', '0.600']]) {
+      await ready(s, id);
+      const assignment = JSON.stringify({version: 1, family: 'nano', target_sha256: target, first: 32, end: 38, capacity: 32768, network: 'lan', readouts: false, path: 'auto', attention});
+      const l = await link(s, id, {sha: sha(assignment)}, {assignment});
+      let greeted = 0;
+      l.p.stdout.on('data', b => { greeted += b.length; });
+      await until(() => greeted >= 104 || l.p.exitCode !== null, 'no greeting');
+      l.p.stdin.end();
+      const r = await l.done;
+      assert.equal(r.code, 0, r.log + w.log.slice(-20).join('\n'));
+      await w.line(`moenet_speed,Test card,${ms} ms per layer and 16 prompt rows,`);
+    }
+    await until(() => existsSync(own(worker, 'speeds')) && readdirSync(own(worker, 'speeds')).filter(f => json(own(worker, 'speeds', f)).answer.sure).length === 2, 'both kinds kept');
+    await s.stop();
+    // A coordinator of the same enrolment that only asks for the offer.
+    const m = member(worker), identity_ = {key: readFileSync(own(s.state, 'authority/coordinator.key')), cert: readFileSync(own(s.state, 'authority/coordinator.crt'))};
+    const ask = async ALPNProtocols => {
+      let offered, protocol;
+      const fake = tlsServer({minVersion: 'TLSv1.3', ecdhCurve: 'X25519MLKEM768', ...identity_, ca: m.ca, requestCert: true, ALPNProtocols}, c => {
+        let data = Buffer.alloc(0), hello;
+        c.on('error', () => {});
+        c.on('data', b => {
+          data = Buffer.concat([data, b]);
+          while (data.length >= 4 && data.length >= 4 + data.readUInt32BE(0)) {
+            const text = data.subarray(4, 4 + data.readUInt32BE(0));
+            data = data.subarray(4 + text.length);
+            if (!text.length) continue; // a sign of life
+            if (!hello) {
+              hello = JSON.parse(text);
+              const exported = c.exportKeyingMaterial(32, 'EXPORTER-moenet-login/2', Buffer.concat([hex(s.pin), m.digest]));
+              c.write(frame({accepted: true, proof: mac(hex(m.secret), 'moenet-login/2 coordinator', exported)}));
+              if (hello.purpose === 'work') c.write(frame({op: 'offer'}));
+            } else if (hello.purpose === 'work') [offered, protocol] = [JSON.parse(text), c.alpnProtocol];
+          }
+        });
+        open.add(c);
+      });
+      const open = new Set();
+      fake.on('tlsClientError', () => {});
+      await new Promise(r => fake.listen(s.port, host, r));
+      await until(() => offered, 'no offer', 60_000).catch(e => { throw Error(e.message + '\n' + w.log.slice(-15).join('\n')); });
+      for (const c of open) c.destroy();
+      await new Promise(r => fake.close(r));
+      return [protocol, offered.offer.cards[0]];
+    };
+    let [protocol, card] = await ask(['moenet-tunnel/3']);
+    assert.equal(protocol, 'moenet-tunnel/3');
+    assert.deepEqual([card.layer_ms.prompt.toFixed(3), 'exact_ms' in card], ['0.600', false]);
+    [protocol, card] = await ask(['moenet-tunnel/4', 'moenet-tunnel/3']);
+    assert.equal(protocol, 'moenet-tunnel/4');
+    assert.deepEqual([card.layer_ms.prompt.toFixed(3), card.exact_ms.prompt.toFixed(3)], ['0.600', '0.800']);
+    w.kill('SIGTERM');
+    assert.equal((await w.done).code, 0);
+  },
+
   async 'an engine outlives a lost link, but only for the same request'() {
     const s = await serve(folder('server')), open = new Set();
     const proxy = createServer({allowHalfOpen: true}, c => {
