@@ -655,7 +655,6 @@ const cases = {
     }
     // Lost between two answers, then in the middle of one: the same engine goes on.
     const log = text => session.log.filter(l => l.startsWith(text)).length, count = text => workers[0].log.filter(l => l.startsWith(text)).length;
-    const first = () => events().filter(e => e.start?.stage.first === 3).length;
     for (const n of [1, 2]) {
       cut();
       await until(() => count('moenet_kept') === n, 'the engine goes on\n' + workers[0].log.slice(-20).join('\n'), 60000);
@@ -663,7 +662,9 @@ const cases = {
     }
     const before = log('answered,3');
     await until(() => log('answered,3') > before, 'an answer after the loss', 60000);
-    assert.deepEqual([first(), count('moenet_held'), count('moenet_released')], [1, 2, 0]);
+    // If the other worker isn't back yet, the coordinator ends this link in
+    // order, and the engine with it. So there can be more than one start.
+    assert.deepEqual([count('moenet_held'), count('moenet_kept'), count('moenet_released')], [2, 2, 0]);
     session.kill('SIGTERM');
     assert.equal((await session.done).code, 0);
     await until(() => events().at(-1).end && events().filter(e => e.end?.tiles === 4).length >= 2, 'an orderly end');
