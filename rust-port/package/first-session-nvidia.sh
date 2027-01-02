@@ -1,8 +1,8 @@
 #!/bin/sh
 # The first session on an NVIDIA card before sm_80, such as a Tesla P40
 # (sm_61). Needs the driver and its nvidia-smi, no CUDA toolkit. Stops at the
-# first failure. Everything stays in one folder,
-# nothing is installed and no setting of the card is changed.
+# first failure. Everything stays in one folder, nothing is installed and no
+# setting of the card is changed.
 #
 #   first-session-nvidia.sh BIN BASE [1|2|3|4]
 #
@@ -21,11 +21,13 @@
 # numbers. Ctrl-C stops in order. Never use kill -9 while the card computes.
 #   DEVICE        number of the CUDA device, default 0
 #   MAX_C         stops between two steps above this temperature, default 85
-#   SLOTS         experts per layer on the card in part 4, default 96
+#   SLOTS         experts per layer on the card when the others wait in system
+#                 memory, default what fits, at most 250
+#   BUDGET_MIB    use no more of the card, to test a larger one like a smaller one
 #   LONG_ROWS     rows of the longer block tests, default 401
 #   STOP_ROWS     rows of the run that is stopped, default 4096
-#   STORE_MIB     most system memory for paged experts. Default: 3/4 of what
-#                 is available, at most 49000. All experts take 45700
+#   STORE         most page-locked memory for paged experts in MiB, 0 for none.
+#                 Default: what is available without 8 GiB, at most 49000
 set -eu
 umask 077
 # shellcheck disable=SC2046 # one name per line
@@ -35,7 +37,7 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID
 bin=$(cd -- "$1" && pwd) base=$(cd -- "$2" && pwd) part=${3:-1}
 case $part in 1 | 2 | 3 | 4) ;; *) echo "Usage: $0 BIN BASE [1|2|3|4]" >&2; exit 2 ;; esac
 long=${LONG_ROWS:-401}
-device=${DEVICE:-0} most=${MAX_C:-85} slots=${SLOTS:-96}
+device=${DEVICE:-0} most=${MAX_C:-85} slots=${SLOTS:-} store=${STORE:-}
 log=$base/first-session.log
 work=$base/first-session-work
 mark=$work/made-by-first-session-nvidia
@@ -89,9 +91,17 @@ free=$(printf '%s\n' "$probe" | sed -n 's/.*"free":\([0-9]*\).*/\1/p')
 [ -n "$free" ] || fail 'no figure for the free memory'
 # The engine keeps 2 GiB free beside its budget.
 budget=$(((free >> 20) - 2100))
+[ "${BUDGET_MIB:-$budget}" -ge "$budget" ] || budget=$BUDGET_MIB
+# Whole Nano takes 89.25 MiB per slot of all layers. The rest is 4.4 GiB, and
+# 1.7 GiB more for a prompt that goes through layer by layer.
+if [ -z "$slots" ]; then
+    slots=$(((budget - 6300) / 90))
+    [ "$slots" -le 250 ] || slots=250
+    [ "$slots" -ge 16 ] || slots=16
+fi
 [ "$budget" -ge 6000 ] || fail 'less than 8 GiB of the card are free. Close other programs on it'
-if [ -z "${STORE_MIB:-}" ]; then
-    STORE_MIB=$(awk '/^MemAvailable/ { m = int($2 * 3 / 4096); print m > 49000 ? 49000 : m }' /proc/meminfo)
+if [ -z "$store" ]; then
+    store=$(awk '$1 == "MemAvailable:" { m = int($2 / 1024) - 8192; print m < 0 ? 0 : m > 49000 ? 49000 : m }' /proc/meminfo)
 fi
 reading() { nvidia-smi --id="$pci" --query-gpu="$1" --format=csv,noheader,nounits 2>/dev/null || :; }
 state() {
@@ -107,11 +117,18 @@ say "driver $(reading driver_version), power limit $(reading power.limit) W, ECC
 say "programs on the card now: $(nvidia-smi --id="$pci" --query-compute-apps=used_memory --format=csv,noheader 2>/dev/null | grep -c . || :)"
 state
 
+# keep STORE: the plan's words for the page-locked store
+keep() {
+    case $1 in
+    0) ;;
+    *) printf ',"expert_store_mib":%s' "$1" ;;
+    esac
+}
 # plan FILE SHA256 FIRST END ROWS TILE INPUT [SLOTS]
 plan() {
     tokens=$(awk -v n="$5" 'BEGIN { for (i = 0; i < n; i++) printf "%s%d", i ? "," : "", 1000 + i }')
     paged=''
-    [ $# -lt 8 ] || paged=",\"expert_slots\":$8${STORE_MIB:+,\"expert_store_mib\":$STORE_MIB}"
+    [ $# -lt 8 ] || paged=",\"expert_slots\":$8$(keep "$store")"
     printf '{"family":"nano","capacity":4096,"tile":%s,"tokens":[%s],"shards":[{"file":"%s","sha256":"%s"}],"stages":[{"first":%s,"end":%s,"device":{"backend":"cuda","index":%s,"product":"%s","pci":"%s","path":"direct","budget_mib":%s}%s}],"input":{"file":"%s","sha256":"%s"}}\n' \
         "$6" "$tokens" "$1" "$2" "$3" "$4" "$device" "$product" "$pci" "$budget" "$paged" "$7" "$(hash "$7")"
 }
@@ -192,20 +209,24 @@ part_3() {
     else
         say "skipped, $budget MiB are too few"
     fi
-    say '== paged experts'
+    say '== paged experts, from the file and from page-locked memory'
+    kept=$store
     for tile in 1 16 256; do
         blocks 'blocks 3 and 4, all on the card' 3 5 "$long" "$tile" all
         mv "$work/z" "$work/first"
-        blocks "blocks 3 and 4, $slots experts per layer on the card" 3 5 "$long" "$tile" all "$slots"
-        cmp "$work/first" "$work/z" > /dev/null || fail 'paged experts give different bytes'
-        grep '^expert' "$work/out" | cut -c1-300 | clean | tee -a "$log"
+        for store in 0 $kept; do
+            blocks "blocks 3 and 4, $slots experts per layer on the card, store $store" 3 5 "$long" "$tile" all "$slots"
+            cmp "$work/first" "$work/z" > /dev/null || fail 'paged experts give different bytes'
+            grep '^expert' "$work/out" | cut -c1-300 | clean | tee -a "$log"
+        done
         state
     done
 }
-# ask NAME PROMPT CAP: an answer of the whole model, its report in $work/answer
+# ask NAME PROMPT CAP [ROWS]: with ROWS, that many go through a layer at a time.
+# an answer of the whole model, its report in $work/answer
 ask() {
-    printf '{"plan":{"family":"nano","capacity":4096,"tile":64,"tokens":[],"logits":true,"shards":[{"file":"%s","sha256":"%s"}],"stages":[{"first":0,"end":40,"device":{"backend":"cuda","index":%s,"product":"%s","pci":"%s","path":"direct","budget_mib":%s},"expert_slots":%s%s}]},%s,"cap":%s,"return_completion":true}\n' \
-        "$file" "$pin" "$device" "$product" "$pci" "$budget" "$slots" "${STORE_MIB:+,\"expert_store_mib\":$STORE_MIB}" "$2" "$3" > "$work/plan.json"
+    printf '{"plan":{"family":"nano","capacity":4096,"tile":64,"tokens":[],"logits":true,"shards":[{"file":"%s","sha256":"%s"}],"stages":[{"first":0,"end":40,"device":{"backend":"cuda","index":%s,"product":"%s","pci":"%s","path":"direct","budget_mib":%s},"expert_slots":%s%s%s}]},%s,"cap":%s,"return_completion":true}\n' \
+        "$file" "$pin" "$device" "$product" "$pci" "$budget" "$slots" "$(keep "$store")" "${4:+,\"pass_rows\":$4}" "$2" "$3" > "$work/plan.json"
     rm -f "$work/answer"
     say "== whole Nano, $1"
     attempt "$bin/moenet-gpu" generate "$work/plan.json" "$work/answer" || { show 40; fail "whole Nano, $1"; }
@@ -215,15 +236,23 @@ ask() {
     done
     state
 }
+tokens() { tr -d ' \n' < "$work/answer" | sed -n 's/.*"token_sha256":"\([0-9a-f]*\)".*/\1/p'; }
+same() { { [ -n "$1" ] && [ "$1" = "$(tokens)" ]; } || fail "$2"; }
 part_4() {
+    # 44.6 GiB of experts and 8 GiB that stay free.
+    room=$(awk '$1 == "MemAvailable:" { print int($2 / 1048576) }' /proc/meminfo)
+    [ "$room" -ge 53 ] || fail "part 4 needs 53 GiB of available system memory, this PC has $room"
     model NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347
-    question='"prompt":"Here are the numbers from 1 to 40: 1, 2, 3, 4, 5, 6, 7, 8, 9,"'
-    ask 'numbers, first start' "$question" 64
-    a=$(tr -d ' \n' < "$work/answer" | sed -n 's/.*"token_sha256":"\([0-9a-f]*\)".*/\1/p')
-    ask 'numbers, second start' "$question" 64
-    b=$(tr -d ' \n' < "$work/answer" | sed -n 's/.*"token_sha256":"\([0-9a-f]*\)".*/\1/p')
-    { [ -n "$a" ] && [ "$a" = "$b" ]; } || fail 'two starts gave different tokens'
-    ask 'a prompt of 1,000 tokens, for the time only' "\"prompt_ids\":[$(awk 'BEGIN { for (i = 0; i < 1000; i++) printf "%s%d", i ? "," : "", 1000 + i }')]" 2
+    numbers='"prompt":"Here are the numbers from 1 to 40: 1, 2, 3, 4, 5, 6, 7, 8, 9,"'
+    text="\"prompt_ids\":[$(awk 'BEGIN { for (i = 0; i < 1000; i++) printf "%s%d", i ? "," : "", 1000 + i }')]"
+    ask 'numbers, first start' "$numbers" 64
+    a=$(tokens)
+    ask 'numbers, second start' "$numbers" 64
+    same "$a" 'two starts gave different tokens'
+    ask '1,000 tokens, batch by batch' "$text" 16
+    a=$(tokens)
+    ask '1,000 tokens, layer by layer' "$text" 16 2048
+    same "$a" 'layer by layer gave different tokens'
 }
 "part_$part"
 state
