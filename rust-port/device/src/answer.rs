@@ -8,6 +8,7 @@ use super::*;
 use crate::driver::r9700::{self, Attention};
 use crate::driver::times;
 use crate::private::Private;
+use crate::stage::expert_plan::Paged;
 use crate::stage::remote_wire::control::Control;
 use crate::{topology, HeadPart, Plan, VOCAB};
 use chats::{Cards, Chats};
@@ -599,21 +600,30 @@ fn scored(family: Family, head: DType, stages: &[Stage]) -> bool {
 }
 
 /// Move experts that do not fit to system memory, unless the plan says where
-/// they go. Returns whether it did. `price` gets a stage without the blocks
-/// that other machines take. A linked session only pages if the plan asks for
+/// they go. `beside` is what a drafter leaves on a stage's card. `price` gets
+/// a stage without the blocks that other machines take. A linked session only pages if the plan asks for
 /// it: there, another machine can take more blocks instead.
 fn page_experts(
     stages: &mut [Stage],
     peers: &[remote::Peer],
     (capacity, rows, sweeps, room): (usize, (usize, usize), bool, u64),
+    beside: impl Fn(&Stage) -> Result<Option<u64>>,
     price: impl Fn(usize, &Stage, usize) -> Result<u64>,
-) -> Result<bool> {
-    let mut paged = false;
+) -> Result<Paged> {
+    let mut paged = Paged::No;
     for (i, stage) in stages.iter_mut().enumerate() {
         if peers.is_empty() || stage.pages() {
-            paged |= stage.page_if_needed(capacity, rows, sweeps, room, |s, tile| {
-                price(i, &remote::kept(s, peers), tile)
-            })?;
+            // A drafter that had to go leaves its memory to the later stages.
+            let left = match paged {
+                Paged::Alone => None,
+                _ => beside(stage)?,
+            };
+            let price = |s: &Stage, tile| price(i, &remote::kept(s, peers), tile);
+            match stage.page_if_needed(capacity, rows, sweeps, (room, left), price)? {
+                Paged::No => {}
+                Paged::Yes if paged == Paged::Alone => {}
+                now => paged = now,
+            }
         }
     }
     Ok(paged)
@@ -715,6 +725,10 @@ impl Loaded {
             &mut p.stages,
             &remote,
             (p.capacity, rows, sweeps, room),
+            |s| match &draft {
+                Some(d) => d.leaves(s, shared),
+                None => Ok(None),
+            },
             |i, s, tile| {
                 // The usual places come first. Only Intel has others.
                 let parts = choices.first().into_iter().flatten().zip(&head_bytes);
@@ -722,6 +736,10 @@ impl Loaded {
                 Ok(footprint(s, family, &files, limits(tile))?[0] + head)
             },
         )?;
+        if paged == Paged::Alone {
+            draft = None;
+        }
+        let paged = paged != Paged::No;
         let automatic = automatic && !paged;
         if paged {
             p.tile = tile;
@@ -1641,6 +1659,7 @@ mod tests {
                 &mut stages,
                 peers,
                 (4096, (16, 1024), false, 64 << 30),
+                |_| Ok(None),
                 |_, s, _| {
                     let here = s.local_blocks();
                     most.set(here.max(most.get()));
@@ -1648,7 +1667,7 @@ mod tests {
                 },
             )?;
             let [s] = stages;
-            Ok((paged, s, most.get()))
+            Ok((paged != Paged::No, s, most.get()))
         };
         assert!(go(&whole, &[])?.0, "40 blocks do not fit");
         let (paged, s, _) = go(&whole, &peer)?;

@@ -9,6 +9,15 @@ const PASS: usize = 16 << 10;
 /// Fewer own slots than this cost decode more than a pool gains.
 const SLOTS: usize = 64;
 
+/// What `page_if_needed` did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Paged {
+    No,
+    Yes,
+    /// The stage is paged, but only without the drafter on its card.
+    Alone,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Fit {
     slots: usize,
@@ -94,16 +103,18 @@ impl Stage {
     /// tile width. Blocks that fit at `least` rows stay on the card, otherwise
     /// tiles get `tile` rows. `sweeps` is whether the session can go layer by
     /// layer. At most `room` bytes of system memory are locked unasked.
+    /// `beside` is what a drafter leaves on the card. It costs the target
+    /// slots, and has to go if too few would be left.
     pub(crate) fn page_if_needed(
         &mut self,
         capacity: usize,
         (least, tile): (usize, usize),
         sweeps: bool,
-        room: u64,
+        (room, beside): (u64, Option<u64>),
         mut price: impl FnMut(&Self, usize) -> Result<u64>,
-    ) -> Result<bool> {
+    ) -> Result<Paged> {
         if !self.stores() {
-            return Ok(false);
+            return Ok(Paged::No);
         }
         // Without a budget, as pricing refuses whatever exceeds it.
         let mut price = |s: &Self, tile| {
@@ -117,34 +128,41 @@ impl Stage {
                 Ok(0) | Err(_) => {}
                 Ok(n) => self.lock(room, n, "the plan pages them without a store"),
             }
-            return Ok(false);
+            return Ok(Paged::No);
         }
         let budget = self.device.budget()?;
         if self.sets_experts() {
-            return Ok(false);
+            return Ok(Paged::No);
         }
         let whole = price(self, least)?;
         if whole <= budget {
-            return Ok(false);
+            return Ok(Paged::No);
         }
         let most = capacity.min(PASS) / tile * tile;
         let pass = Some(most).filter(|n| sweeps && *n > tile);
         let mut paged = self.clone();
         paged.expert_store_mib = Some(room >> 20);
-        let fit = search(budget, pass, |fit| {
-            paged.expert_slots = Some(fit.slots);
-            paged.pass_rows = fit.pass;
-            price(&paged, tile)
-        });
+        let mut fit = |budget| {
+            search(budget, pass, |fit| {
+                paged.expert_slots = Some(fit.slots);
+                paged.pass_rows = fit.pass;
+                price(&paged, tile)
+            })
+        };
         // No paged layer, or not even one slot each. The caller reports what
         // the plan needs.
-        let Ok(Some(fit)) = fit else {
-            return Ok(false);
+        let Ok(Some(alone)) = fit(budget) else {
+            return Ok(Paged::No);
         };
+        let both = match beside.filter(|n| *n < budget) {
+            Some(n) => fit(n)?.filter(|f| f.slots >= SLOTS.min(alone.slots)),
+            None => Some(alone),
+        };
+        let fit = both.unwrap_or(alone);
         let experts = paged.expert_bytes(&mut |s| price(s, tile))?;
         if room < experts / 2 {
             eprintln!("experts_paged,no,system_memory,{room},experts,{experts}");
-            return Ok(false);
+            return Ok(Paged::No);
         }
         paged.expert_slots = Some(fit.slots);
         paged.pass_rows = fit.pass;
@@ -160,7 +178,15 @@ impl Stage {
             fit.pass.unwrap_or(0)
         );
         *self = paged;
-        Ok(true)
+        if both.is_none() {
+            eprintln!(
+                "Going on without the drafter: beside it, fewer than {} of 512 experts per layer fit on the card, and {} fit without it. A smaller budget_mib of the draft or another card keeps it.",
+                SLOTS.min(alone.slots),
+                alone.slots
+            );
+            return Ok(Paged::Alone);
+        }
+        Ok(Paged::Yes)
     }
 }
 
@@ -233,8 +259,8 @@ mod tests {
         };
         let go = |s: &mut Stage, room: u64| {
             let rows = (16, 1024);
-            s.page_if_needed(9216, rows, true, room << 30, real)
-                .unwrap()
+            let paged = s.page_if_needed(9216, rows, true, (room << 30, None), real);
+            paged.unwrap() == Paged::Yes
         };
         let mut s = stage("hip", "");
         assert!(go(&mut s, 60));
@@ -249,6 +275,19 @@ mod tests {
             let mut s = stage("hip", more);
             assert!(!go(&mut s, room) && s.expert_slots.is_none());
         }
+        // A drafter takes slots first, and goes when too few are left.
+        let pair = |gib: u64| {
+            let mut s = stage("hip", "");
+            let all = (60 << 30, Some(gib << 30));
+            let paged = s.page_if_needed(9216, (16, 1024), true, all, real);
+            (paged.unwrap(), s.expert_slots.unwrap(), s.pass_rows)
+        };
+        let (paged, slots, pass) = pair(22);
+        assert!(paged == Paged::Yes && (130..150).contains(&slots) && pass.is_some());
+        let (paged, slots, pass) = pair(14);
+        assert!(paged == Paged::Yes && (64..90).contains(&slots) && pass.is_none());
+        assert!(pair(10).0 == Paged::Alone && pair(0).1 > 180);
+        assert!(pair(40).0 == Paged::Yes && pair(40).1 == pair(0).1);
         let mut s = stage("hip", r#","expert_slots":64"#);
         assert!(!go(&mut s, 60) && s.expert_store_mib == Some(60 << 10));
     }
