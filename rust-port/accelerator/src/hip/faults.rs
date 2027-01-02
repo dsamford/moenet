@@ -11,6 +11,7 @@ const STATUS: usize = 0x3000_0000;
 
 #[derive(Default)]
 struct Trace {
+    selected: i32,
     copy_error: bool,
     wait_error: usize,
     waits: usize,
@@ -68,6 +69,11 @@ unsafe extern "C" fn copy_peer(
     })
 }
 
+unsafe extern "C" fn select(ordinal: i32) -> i32 {
+    TRACE.with_borrow_mut(|t| t.selected = ordinal);
+    0
+}
+
 unsafe extern "C" fn alloc(ptr: *mut Ptr, n: usize) -> i32 {
     TRACE.with_borrow_mut(|t| t.status.resize(n / 8, 0));
     // SAFETY: Host::prepare_check provides a live pointer-sized output.
@@ -95,10 +101,14 @@ unsafe extern "C" fn launch(
     _: u32,
     _: u32,
     _: u32,
-    _: Ptr,
+    stream: Ptr,
     _: *mut Ptr,
     extra: *mut Ptr,
 ) -> i32 {
+    // HIP refuses a launch on a stream of another device than the selected.
+    if stream.addr() != TRACE.with_borrow(|t| t.selected) as usize + 1 {
+        return 400;
+    }
     // SAFETY: Host::launch_native supplies a stack-local argument buffer
     // at the second entry of the HIP extra array until this call returns.
     let args = unsafe { &*(*extra.add(1)).cast::<Arguments>() };
@@ -185,6 +195,7 @@ unsafe extern "C" fn host_free(_: Ptr) -> i32 {
 
 fn host(ordinal: i32) -> (Host, usize) {
     let mut api = Api::stub();
+    api.set = select;
     api.wait_event = wait;
     api.copy_peer = copy_peer;
     api.query = query;
