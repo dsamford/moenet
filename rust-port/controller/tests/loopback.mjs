@@ -675,7 +675,7 @@ const cases = {
     // Each worker learned its speed from that, for this way to use the card.
     for (const [i, w] of running.slice(0, 2).entries()) {
       assert.ok(w.log.includes('moenet_speed,Test card,unknown,a coordinator counts with its own number'));
-      assert.match(await w.line('moenet_speed,Test card,0.800'), /0\.600 ms per layer for a short batch,from finished requests$/);
+      assert.match(await w.line('moenet_speed,Test card,0.800'), /0\.600 ms per layer for a short batch,from finished requests(,\w+ attention)?$/);
       const kept = () => existsSync(own(states[i], 'speeds')) ? readdirSync(own(states[i], 'speeds')).map(f => json(own(states[i], 'speeds', f))) : [];
       await until(() => kept()[0]?.answer.sure, 'nothing kept');
       const [{key, measured}] = kept(), {product, backend, family, placement, pci} = key;

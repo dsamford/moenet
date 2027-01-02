@@ -53,20 +53,22 @@ fn the_owner_then_requests_then_the_measurement() {
     let own = device(json!({"layer_ms": {"prompt": 9.0, "answer": 9.0}}));
     let d = device(json!({}));
     let k = known(vec![record(key("a", Placement::Whole, 4), true, 9, 1., 2.)]);
-    assert_eq!(k.speed(&d, None), speed(1., 2.));
-    assert_eq!(k.speed(&d, speed(7., 7.)), speed(7., 7.));
-    assert_eq!(k.speed(&own, speed(7., 7.)), speed(9., 9.));
-    assert_eq!(k.speed(&device(json!({"pci": "b"})), None), None);
+    assert_eq!(k.speed(&d, None, Attention::Exact), speed(1., 2.));
+    assert_eq!(k.speed(&d, speed(7., 7.), Attention::Exact), speed(7., 7.));
+    assert_eq!(k.speed(&own, speed(7., 7.), Attention::Exact), speed(9., 9.));
+    assert_eq!(k.speed(&device(json!({"pci": "b"})), None, Attention::Exact), None);
     // Learned, but only one phase, and the newest of two lengths.
     let mut learned = record(key("a", Placement::Whole, 12), false, 5, 0., 3.);
     learned.prompt = Phase { last: Some(8.), sure: None };
     k.lock().records.push(learned);
-    assert_eq!(k.of("a", Placement::Whole), Some((Speed { prompt: 1., answer: 3. }, Source::Requests)));
+    assert_eq!(k.of("a", Placement::Whole, None), Some((Speed { prompt: 1., answer: 3. }, Source::Requests)));
     k.lock().records.push(record(key("a", Placement::Whole, 14), false, 6, 4., 5.));
-    assert_eq!(k.speed(&d, None), speed(4., 5.));
+    assert_eq!(k.speed(&d, None, Attention::Exact), speed(4., 5.));
     // With helpers it's another way to use the card.
-    assert_eq!(k.of("a", Placement::Split), Some((Speed { prompt: 1., answer: 2. }, Source::Measured)));
-    assert_eq!(slowest(&[Speed { prompt: 1., answer: 4. }, Speed { prompt: 2., answer: 3. }]), Speed { prompt: 2., answer: 4. });
+    assert_eq!(k.of("a", Placement::Split, None), Some((Speed { prompt: 1., answer: 2. }, Source::Measured)));
+    let card = |p, a| Speeds { best: Speed { prompt: p, answer: a }, exact: Speed { prompt: 2. * p, answer: a } };
+    assert_eq!(slowest(&[card(1., 4.), card(2., 3.)], Attention::Precise), Speed { prompt: 2., answer: 4. });
+    assert_eq!(slowest(&[card(1., 4.), card(2., 3.)], Attention::Exact), Speed { prompt: 4., answer: 4. });
 }
 
 #[test]
@@ -109,9 +111,9 @@ async fn finished_requests_are_kept_for_the_same_identity_only() {
     let mut l = Learner::new(&dir, &a, &asked(4, 9)).unwrap();
     l.line("segment_total,1,2,3,0");
     l.line("segment_request,4:30:4000,512:8:12800");
-    assert_eq!(a.known.of("a", Placement::Whole).unwrap().1, Source::Measured);
+    assert_eq!(a.known.of("a", Placement::Whole, None).unwrap().1, Source::Measured);
     l.line("segment_request,4:30:4200,512:7:12800");
-    let now = a.known.speed(&a.device[0], None).unwrap();
+    let now = a.known.speed(&a.device[0], None, Attention::Exact).unwrap();
     assert!(now.prompt == 1. && (now.answer - 1.025).abs() < 1e-9, "{now:?}");
     for _ in 0..500 {
         if load(&dir, IDENTITY).first().is_some_and(|r| r.answer.sure.is_some()) {
@@ -122,6 +124,8 @@ async fn finished_requests_are_kept_for_the_same_identity_only() {
     let kept = load(&dir, IDENTITY);
     assert_eq!((kept.len(), kept[0].key.layers, kept[0].measured), (1, 4, false));
     assert!(load(&dir, "another driver").is_empty());
+    // A single layer would carry the whole fixed cost of a batch.
+    assert!(Learner::new(&dir, &a, &asked(4, 6)).is_none());
     // The owner's number stays, and several cards share one time.
     for change in [json!({"layer_ms": {"prompt": 1, "answer": 1}}), json!({"device": [{"backend": "hip", "index": 0, "product": "Card", "pci": "a", "budget_mib": 1}, {"backend": "hip", "index": 1, "product": "Card", "pci": "b", "budget_mib": 1}]})] {
         let mut b = allowed(&none, &none, change);
@@ -167,4 +171,30 @@ async fn an_engine_measures_and_a_stop_or_a_busy_card_keeps_nothing() {
     // No input file stays behind.
     assert_eq!(std::fs::read_dir(super::dir(&dir)).unwrap().count(), 0);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn another_memory_limit_keeps_the_numbers() {
+    let none = File { file: "/x".into(), sha256: "0".repeat(64) };
+    let id = |change: Value| {
+        let mut device = json!({"backend": "hip", "index": 0, "product": "Card", "pci": "a", "budget_mib": 9000});
+        device.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        same(&Subject { engine: &none, model: &none, device, attention: None, skip: false }, &json!({"product": "Card", "free": 1})).unwrap()
+    };
+    assert_eq!(id(json!({})), id(json!({"budget_mib": 5000})));
+    assert_ne!(id(json!({})), id(json!({"path": "direct"})));
+}
+
+#[test]
+fn each_kind_of_attention_has_its_number() {
+    let of = |kind, layers, measured, prompt| record(Key { attention: kind, ..key("a", Placement::Whole, layers) }, measured, 5, prompt, 1.);
+    let (exact, precise) = (Some(Attention::Exact), Some(Attention::Precise));
+    let k = known(vec![of(precise, 4, true, 1.)]);
+    let prompt = |kind| k.of("a", Placement::Whole, kind).unwrap().0.prompt;
+    // Better another kind's number than none.
+    assert_eq!((prompt(precise), prompt(exact), k.has("a", Placement::Whole, exact)), (1., 1., false));
+    k.lock().records.push(of(exact, 4, true, 2.));
+    assert_eq!((prompt(precise), prompt(exact), k.has("a", Placement::Whole, exact)), (1., 2., true));
+    k.lock().records.push(of(exact, 14, false, 3.));
+    assert_eq!((prompt(precise), prompt(exact)), (1., 3.));
 }

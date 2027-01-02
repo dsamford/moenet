@@ -31,6 +31,8 @@ use tokio::{
 const LARGE: usize = 512;
 /// A short batch of an answer has at most so many.
 const SHORT: u32 = 16;
+/// Nothing is learned with fewer layers: as many as are measured.
+const FEW: usize = 4;
 /// Files that stay on disk.
 const KEPT: usize = 128;
 
@@ -116,13 +118,13 @@ impl Known {
     }
 
     /// The newest of each phase. A finished request counts more than the
-    /// measurement, if it used the card in the same way.
-    fn of(&self, pci: &str, placement: Placement) -> Option<(Speed, Source)> {
+    /// measurement, if it used the card in the same way. Numbers for other
+    /// attention kernels only count without any for these.
+    fn of(&self, pci: &str, placement: Placement, kind: Option<Attention>) -> Option<(Speed, Source)> {
         let all = &self.lock().records;
         let pick = |phase: fn(&Record) -> Phase| {
-            let sure = |r: &&Record| r.key.pci == pci && phase(r).sure.is_some();
-            let learned = all.iter().filter(sure).filter(|r| !r.measured && r.key.placement == placement).max_by_key(|r| r.changed_s);
-            let r = learned.or_else(|| all.iter().filter(sure).filter(|r| r.measured).max_by_key(|r| r.changed_s))?;
+            let fits = |r: &&Record| r.key.pci == pci && phase(r).sure.is_some() && (r.measured || r.key.placement == placement);
+            let r = all.iter().filter(fits).max_by_key(|r| (r.key.attention == kind, !r.measured, r.changed_s))?;
             Some((phase(r).sure?, r.measured))
         };
         let ((prompt, a), (answer, b)) = (pick(|r| r.prompt)?, pick(|r| r.answer)?);
@@ -130,8 +132,12 @@ impl Known {
     }
 
     /// For the offer: the owner's number, or the best known one.
-    pub fn speed(&self, d: &Device, all: Option<Speed>) -> Option<Speed> {
-        d.layer_ms.or(all).or_else(|| Some(self.of(&d.pci, placement(!d.helpers.is_empty()))?.0))
+    pub fn speed(&self, d: &Device, all: Option<Speed>, kind: Attention) -> Option<Speed> {
+        d.layer_ms.or(all).or_else(|| Some(self.of(&d.pci, placement(!d.helpers.is_empty()), Some(kind))?.0))
+    }
+
+    fn has(&self, pci: &str, placement: Placement, kind: Option<Attention>) -> bool {
+        self.lock().records.iter().any(|r| r.key.pci == pci && r.key.attention == kind && r.prompt.sure.and(r.answer.sure).is_some() && (r.measured || r.key.placement == placement))
     }
 }
 
@@ -139,7 +145,7 @@ fn placement(helped: bool) -> Placement {
     if helped { Placement::Split } else { Placement::Whole }
 }
 
-fn tell(product: &str, speed: Option<(Speed, Source)>) {
+fn tell(product: &str, kind: Option<Attention>, speed: Option<(Speed, Source)>) {
     match speed {
         Some((s, from)) => {
             let from = match from {
@@ -147,7 +153,11 @@ fn tell(product: &str, speed: Option<(Speed, Source)>) {
                 Source::Requests => "from finished requests",
                 Source::Measured => "measured",
             };
-            eprintln!("moenet_speed,{product},{:.3} ms per layer and 16 prompt rows,{:.3} ms per layer for a short batch,{from}", s.prompt, s.answer);
+            let kind = match kind {
+                Some(k) if from != "the owner's numbers" => format!(",{k:?} attention").to_lowercase(),
+                _ => String::new(),
+            };
+            eprintln!("moenet_speed,{product},{:.3} ms per layer and 16 prompt rows,{:.3} ms per layer for a short batch,{from}{kind}", s.prompt, s.answer);
         }
         None => eprintln!("moenet_speed,{product},unknown,a coordinator counts with its own number"),
     }
@@ -216,52 +226,71 @@ struct Own<'a> {
     helped: bool,
 }
 
-/// Measures every card that has no number yet. None after the owner's stop.
-async fn cards(folder: &Path, known: &Known, all: Vec<Own<'_>>, stop: &watch::Receiver<bool>) -> Result<Option<Vec<Option<Speed>>>> {
+/// Like the self-test's, but another memory limit doesn't change the speed.
+fn same(s: &Subject<'_>, card: &Value) -> Result<String> {
+    let mut device = s.device.clone();
+    device.as_object_mut().ok_or("expected a device")?.remove("budget_mib");
+    selftest::identity(&Subject { engine: s.engine, model: s.model, device, attention: s.attention, skip: s.skip }, card, &selftest::system())
+}
+
+/// Measures every card that has no number yet, with each kind of attention
+/// that a session can ask it for. None after the owner's stop.
+async fn cards(folder: &Path, known: &Known, all: Vec<Own<'_>>, stop: &watch::Receiver<bool>) -> Result<Option<Vec<Option<Speeds>>>> {
     let mut speeds = vec![];
     for own in all {
         let (s, text) = (&own.subject, |k: &str| own.subject.device[k].as_str().unwrap_or_default());
         let (product, pci) = (text("product"), text("pci"));
         let from_requests = placement(own.helped);
+        let mut kinds: Vec<(Option<&str>, Option<Attention>)> = vec![];
         if own.owners.is_none() {
             let index = s.device["index"].as_u64().unwrap_or_default().to_string();
             let card = offer::ask(&s.engine.file, &["probe", text("backend"), &index], "").await?;
-            let identity = selftest::identity(s, &card, &selftest::system())?;
+            let identity = same(s, &card)?;
             {
                 let mut now = known.lock();
                 now.records.extend(load(folder, &identity).into_iter().filter(|r| r.key.pci == pci));
                 now.identities.insert(pci.into(), identity.clone());
             }
+            let typed = |k: Option<&'static str>| (k, k.and_then(|k| serde_json::from_value(json!(k)).ok()));
+            kinds.extend(selftest::kinds(&card, text("path"), s.attention).into_iter().map(typed));
             // Who leaves out the test wants no other work on the card either.
-            if known.of(pci, from_requests).is_none() && !s.skip {
+            let missing: Vec<_> = kinds.iter().filter(|k| !s.skip && !known.has(pci, from_requests, k.1)).collect();
+            if !missing.is_empty() {
                 eprintln!("moenet_speed,{product},measured now and kept. It takes up to a minute, longer with a slow disk, and about 8 GiB on the card");
-                // The newest kind is what a session prefers.
-                let kind = selftest::kinds(&card, text("path"), s.attention).pop().flatten();
+            }
+            // The best kind first: a session prefers it.
+            for &&(kind, attention) in missing.iter().rev() {
                 match real(folder, s, kind, stop.clone()).await {
                     Ok(None) => return Ok(None),
                     Ok(Some((speed, layers))) => {
                         let sure = |ms| Phase { last: Some(ms), sure: Some(ms) };
-                        let attention = kind.and_then(|k| serde_json::from_value(json!(k)).ok());
                         let key = Key { family: "nano".into(), backend: text("backend").into(), product: product.into(), pci: pci.into(), placement: Placement::Whole, layers, attention };
-                        let r = Record { key, identity, measured: true, changed_s: report::now(), prompt: sure(speed.prompt), answer: sure(speed.answer) };
+                        let r = Record { key, identity: identity.clone(), measured: true, changed_s: report::now(), prompt: sure(speed.prompt), answer: sure(speed.answer) };
                         save(folder, &r)?;
                         known.lock().records.push(r);
                     }
                     // The card works. Only the plan gets worse without it.
-                    Err(e) => eprintln!("moenet_warning,this card's speed couldn't be measured: {e}. The next start tries again. Its owner can write `layer_ms` instead"),
+                    Err(e) => {
+                        eprintln!("moenet_warning,this card's speed couldn't be measured: {e}. The next start tries again. Its owner can write `layer_ms` instead");
+                        break;
+                    }
                 }
             }
         }
-        let speed = own.owners.map(|s| (s, Source::Owner)).or_else(|| known.of(pci, from_requests));
-        tell(product, speed);
-        speeds.push(speed.map(|s| s.0));
+        let speed = |kind| own.owners.map(|s| (s, Source::Owner)).or_else(|| known.of(pci, from_requests, kind));
+        // The newest kind is what a session prefers.
+        let best = kinds.last().and_then(|k| k.1);
+        for kind in [best, Some(Attention::Exact)].into_iter().take(kinds.len().clamp(1, 2)) {
+            tell(product, kind, speed(kind));
+        }
+        speeds.push(speed(best).zip(speed(Some(Attention::Exact))).map(|(best, exact)| Speeds { best: best.0, exact: exact.0 }));
     }
     Ok(Some(speeds))
 }
 
 /// Before a worker connects. False after the owner's stop.
 pub async fn worker(folder: &Path, a: &Allowed, stop: &watch::Receiver<bool>) -> Result<bool> {
-    // An offer has one speed, so the portable kernels only count without others.
+    // An offer doesn't say it for each path, so the portable kernels only count without others.
     let paths = a.paths();
     let path = paths.iter().find(|p| *p != "direct").map_or("direct", String::as_str);
     let mut subjects = a.subjects(path).into_iter();
@@ -284,7 +313,7 @@ pub async fn coordinator(
     attention: Option<Attention>,
     (owners, skip): (Option<Speed>, bool),
     stop: &watch::Receiver<bool>,
-) -> Result<Option<Vec<Speed>>> {
+) -> Result<Option<Vec<Speeds>>> {
     let own = |s: &Value| Own {
         subject: Subject { engine, model, device: s["device"].clone(), attention, skip },
         owners,
@@ -296,9 +325,23 @@ pub async fn coordinator(
     })
 }
 
+/// One card's numbers for the best attention kernels that it may use, and for
+/// the exact ones.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Speeds {
+    pub best: Speed,
+    pub exact: Speed,
+}
+
+impl Speeds {
+    pub fn with(&self, kind: Attention) -> Speed {
+        if kind.is_exact() { self.exact } else { self.best }
+    }
+}
+
 /// For cards without any number: the slowest one here.
-pub fn slowest(all: &[Speed]) -> Speed {
-    let most = |of: fn(&Speed) -> f64| all.iter().map(of).fold(0.001, f64::max);
+pub fn slowest(all: &[Speeds], kind: Attention) -> Speed {
+    let most = |of: fn(&Speed) -> f64| all.iter().map(|s| of(&s.with(kind))).fold(0.001, f64::max);
     Speed { prompt: most(|s| s.prompt), answer: most(|s| s.answer) }
 }
 
@@ -404,18 +447,24 @@ pub struct Learner {
     helped: bool,
     /// Rows of a full prompt batch.
     full: u32,
-    /// One after the other writes the file.
+    /// For the file. One task after the other writes it, in any order, so each
+    /// takes the newest.
+    newest: Arc<Mutex<Record>>,
     writing: Arc<Mutex<()>>,
 }
 
 impl Learner {
-    /// None if the owner gave the number, or if several cards share the time.
+    /// None if the owner gave the number, if several cards share the time, or
+    /// with so few layers that a batch's fixed cost would count as theirs.
     pub fn new(folder: &Path, a: &Allowed, asked: &Assignment) -> Option<Self> {
         let [d] = &a.device[..] else { return None };
         if d.layer_ms.or(a.layer_ms).is_some() {
             return None;
         }
         let layers = Family::Nano.routed().iter().filter(|b| (asked.first..asked.end).contains(b)).count();
+        if layers < FEW {
+            return None;
+        }
         let helped = d.helpers.iter().any(|h| h.blocks.keys().any(|b| (asked.first..asked.end).contains(b)));
         let key = Key {
             family: asked.family.clone(), backend: d.backend.clone(), product: d.product.clone(), pci: d.pci.clone(), placement: placement(helped), layers,
@@ -429,7 +478,8 @@ impl Learner {
                 key, identity, measured: false, changed_s: 0, prompt: Phase::default(), answer: Phase::default(),
             })
         };
-        Some(Self { folder: folder.into(), known, record, helped, full: a.tile_rows, writing: Arc::default() })
+        let newest = Arc::new(Mutex::new(record.clone()));
+        Some(Self { folder: folder.into(), known, record, newest, helped, full: a.tile_rows, writing: Arc::default() })
     }
 
     /// `segment_request,ROWS:BATCHES:MEDIAN_US,...` after each request.
@@ -448,13 +498,16 @@ impl Learner {
             all.records.push(self.record.clone());
         }
         if (self.record.prompt.sure, self.record.answer.sure) != (before.prompt.sure, before.answer.sure) {
-            tell(&self.record.key.product, self.known.of(&self.record.key.pci, placement(self.helped)));
+            let (key, kind) = (&self.record.key, self.record.key.attention);
+            tell(&key.product, kind, self.known.of(&key.pci, placement(self.helped), kind));
         }
         // The disk may be slow, and the session's data shouldn't wait for it.
-        let (folder, record, writing) = (self.folder.clone(), self.record.clone(), self.writing.clone());
+        *report::lock(&self.newest) = self.record.clone();
+        let (folder, newest, writing) = (self.folder.clone(), self.newest.clone(), self.writing.clone());
         tokio::task::spawn_blocking(move || {
-            let _one = writing.lock();
-            // A newer one may have been first.
+            let _one = report::lock(&writing);
+            let record = report::lock(&newest).clone();
+            // A newer connection may have been first.
             if state::load::<Record>(&file(&folder, &record)?).is_ok_and(|r| r.identity == record.identity && r.changed_s > record.changed_s) {
                 return Ok(());
             }

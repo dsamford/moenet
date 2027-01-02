@@ -65,7 +65,7 @@ struct Session {
     tested: Option<Tested>,
     /// Of each stage's card.
     #[serde(skip)]
-    speeds: Vec<Speed>,
+    speeds: Vec<speed::Speeds>,
 }
 
 const FAMILY: &str = "nano";
@@ -198,7 +198,7 @@ impl Session {
     }
 
     /// Which layers fit beside the rest on each of this machine's cards.
-    async fn cards(&self) -> Result<Vec<Card>> {
+    async fn cards(&self) -> Result<Vec<(Vec<usize>, speed::Speeds)>> {
         let p = &self.serve["plan"];
         let model = p["shards"][0]["file"].as_str().ok_or("`serve.plan` names no model")?;
         let mut cards = vec![];
@@ -206,7 +206,7 @@ impl Session {
             let place = Place::Coordinator { front: i == 0, tail: i + 1 == self.stages().len() };
             let mut all = offer::reach(&self.engine.file, Path::new(model), stage.clone(), &[self.capacity()?], self.rows(), place).await?;
             let ends = all.pop().ok_or("no answer from the engine")?;
-            cards.push(Card { ends, speed: *self.speeds.get(i).ok_or("a card without a speed")? });
+            cards.push((ends, *self.speeds.get(i).ok_or("a card without a speed")?));
         }
         Ok(cards)
     }
@@ -923,22 +923,30 @@ async fn prepare(folder: &Path, s: &Session, old: &[Candidate], doubts: &Doubts)
     }
     let capacity = s.capacity()?;
     let local = s.cards().await?;
-    let choose = |without: bool| {
+    let choose = |without: bool, kind: Attention| {
+        let local: Vec<_> = local.iter().map(|(ends, s)| Card { ends: ends.clone(), speed: s.with(kind) }).collect();
         let remotes = all.iter().map(|c| {
             let required = s.required.contains(&c.id);
             let out = without && !required && doubts.about(&c.id);
             let ends = c.offer.ends(capacity).filter(|_| !out).unwrap_or_default();
             let card = |(i, card): (usize, &offer::Card)| {
                 let ends = ends.get(i).map(|e| e.to_vec()).unwrap_or_default();
-                Card { ends, speed: card.layer_ms.or(s.layer_ms).unwrap_or_else(|| speed::slowest(&s.speeds)) }
+                let known = card.exact_ms.filter(|_| kind.is_exact()).or(card.layer_ms);
+                Card { ends, speed: known.or(s.layer_ms).unwrap_or_else(|| speed::slowest(&s.speeds, kind)) }
             };
             Remote { cards: c.offer.cards.iter().enumerate().map(card).collect(), link: c.link, way: c.way, required }
         });
         plan::choose(&local, &remotes.collect::<Vec<_>>(), s.rows(), s.frames())
     };
-    let plan = choose(true).or_else(|_| choose(false))?;
+    let plan = |kind| choose(true, kind).or_else(|_| choose(false, kind));
+    let (fast, exact) = (plan(Attention::Precise)?, plan(Attention::Exact)?);
     // One that isn't connected at this moment is left out too.
-    Ok(Chosen { all, plan, best: s.attention().await?, doubted: doubts.all() })
+    let mut chosen = Chosen { all: all.clone(), plan: fast, best: s.attention().await?, doubted: doubts.all() };
+    // The chain decides which kernels all its machines can use, and they decide its speed.
+    if chosen.attention().0.is_exact() {
+        chosen.plan = exact;
+    }
+    Ok(chosen)
 }
 
 /// The engine ends its links in order. It is never killed: a card may be
