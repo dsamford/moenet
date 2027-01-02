@@ -636,9 +636,11 @@ async fn inform<R: AsyncRead + Unpin>(
     Ok(r)
 }
 
-fn timing(ms: u64) -> relay::Timing {
+/// All versions of this program give signs of life equally often.
+pub fn timing(ms: u64) -> relay::Timing {
     let idle = Duration::from_millis(ms);
-    relay::Timing { idle, heartbeat: Some(heartbeat(idle)) }
+    let beat = Some(heartbeat(idle));
+    relay::Timing { idle, heartbeat: beat, peer: beat }
 }
 
 pub fn heartbeat(idle: Duration) -> Duration {

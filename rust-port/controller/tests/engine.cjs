@@ -150,6 +150,9 @@ async function one(a, n, write, {read, over}) {
     if (json('cards.json').flaky === device.index && resets > 1) throw Error('a card fell over');
     const body = await read(size(a.network, rows) - 16);
     if (!body) break;
+    // A long calculation.
+    const {slow_ms} = json('cards.json');
+    if (slow_ms) await new Promise(r => setTimeout(r, slow_ms));
     state = history(state, Buffer.from(body));
     write(Buffer.concat([h, answer(state, Buffer.from(body))]));
   }

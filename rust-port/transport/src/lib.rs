@@ -4,6 +4,7 @@
 //! with heartbeats and the launcher that lets a GPU batch finish.
 pub mod pieces;
 pub mod relay;
+pub mod silence;
 pub mod stop;
 pub mod worker;
 

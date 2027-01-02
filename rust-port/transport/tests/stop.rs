@@ -76,7 +76,7 @@ async fn session(case: &Case, link: Duration, grace: Duration) -> (String, Durat
     let (near, far) = tokio::io::duplex(1 << 16);
     let at = Instant::now();
     let w = Worker { exe: std::env::current_exe().unwrap(), sha256: String::new(), plan: case.plan() };
-    let timing = relay::Timing { idle: Duration::from_secs(60), heartbeat: Some(Duration::from_secs(1)) };
+    let timing = relay::Timing { idle: Duration::from_secs(60), heartbeat: Some(Duration::from_secs(1)), peer: None };
     let lost = async {
         tokio::time::sleep(link).await;
         drop(far);
