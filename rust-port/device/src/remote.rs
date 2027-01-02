@@ -240,9 +240,6 @@ struct Link {
     endpoint: pipe::Endpoint,
 }
 impl Link {
-    fn open(&self, capacity: usize, prompt: Option<usize>, depth: u32) -> Result<Session> {
-        self.greet(self.endpoint.open(self.contract)?, capacity, prompt, depth)
-    }
     /// Wait until the worker has loaded its part.
     fn greet(
         &self,
@@ -252,7 +249,7 @@ impl Link {
         depth: u32,
     ) -> Result<Session> {
         let c = self.contract;
-        let ready = io.read_within(self.endpoint.startup()?)?;
+        let ready = io.first(self.endpoint.startup()?)?;
         let (depth, offer) = admit(&ready, c, capacity, prompt, depth)?;
         if offer.precise != self.precise {
             let [there, here] = [offer.precise, self.precise].map(Attention::label);
@@ -309,9 +306,18 @@ impl Links {
                 endpoint: p.endpoint,
             });
         }
-        for l in &links {
+        // All at once: each worker loads its part only when its link opens.
+        let dialed: Result<Vec<_>> = links
+            .iter()
+            .map(|l| {
+                l.endpoint
+                    .open(l.contract)
+                    .map_err(|e| lost(l.contract, &e))
+            })
+            .collect();
+        for (l, io) in links.iter().zip(dialed?) {
             let session = l
-                .open(plan.capacity, prompt, depth)
+                .greet(io, plan.capacity, prompt, depth)
                 .map_err(|e| lost(l.contract, &e))?;
             stages[l.stage].remote.push(session);
         }
