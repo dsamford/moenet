@@ -110,6 +110,7 @@ hip_api! {
     free:hipFree(Ptr)->i32,
     copy:hipMemcpy(Ptr,*const c_void,usize,i32)->i32,
     copy_on:hipMemcpyWithStream(Ptr,*const c_void,usize,i32,Ptr)->i32,
+    copy_async:hipMemcpyAsync(Ptr,*const c_void,usize,i32,Ptr)->i32,
     query_event:hipEventQuery(Ptr)->i32,
     can_peer:hipDeviceCanAccessPeer(*mut i32,i32,i32)->i32,
     enable_peer:hipDeviceEnablePeerAccess(i32,u32)->i32,
@@ -235,6 +236,8 @@ pub(super) struct Host {
     verifier: verify::Verifier,
     shared: Vec<Shared>,
     bounce: bounce::Bounce,
+    /// Page-locked weights, only read by copies on this device's stream.
+    blocks: Vec<Ptr>,
     // Keep an aligned backing image alive for lazy module initialization.
     image: Vec<u64>,
 }
@@ -359,6 +362,7 @@ impl Host {
             verifier: verify::Verifier::default(),
             shared: Vec::new(),
             bounce: bounce::Bounce::new()?,
+            blocks: Vec::new(),
             kernels: BTreeMap::new(),
             image: vec![0u64; source.len().div_ceil(8)],
         };
@@ -471,6 +475,10 @@ impl Host {
                             .check("free shared host memory", (self.api.host_free)(ptr))?;
                     }
                 }
+            }
+            for block in self.blocks.drain(..) {
+                self.api
+                    .check("free weight store", (self.api.host_free)(block))?;
             }
             if !self.bounce.memory.is_null() {
                 self.api.check(
@@ -854,6 +862,68 @@ impl Driver for Host {
     fn enqueue_beside(&mut self, call: Launch<'_>) -> Result<()> {
         self.start(call, true)
     }
+    fn store(&mut self, bytes: usize) -> Result<bool> {
+        let _guard = self.watch.arm();
+        self.select()?;
+        let mut memory = null_mut();
+        // SAFETY: a valid output pointer. Only copies use the memory, so it
+        // needs no particular coherence.
+        let status = unsafe { (self.api.host_alloc)(&mut memory, bytes, 0) };
+        // hipErrorOutOfMemory and hipErrorOperatingSystem.
+        if matches!(status, 2 | 304) || status == 0 && memory.is_null() {
+            return Ok(false);
+        }
+        self.api.check("allocate weight store", status)?;
+        self.blocks.push(memory);
+        Ok(true)
+    }
+    fn store_save(
+        &mut self,
+        id: usize,
+        region: Range<usize>,
+        block: usize,
+        at: usize,
+    ) -> Result<()> {
+        let _guard = self.watch.arm();
+        if self.is_shared(id) {
+            return Err("shared memory cannot enter the weight store".into());
+        }
+        self.finish()?;
+        // SAFETY: both ranges are checked and idle. The copy blocks.
+        self.api.check("keep weights", unsafe {
+            (self.api.copy)(
+                self.blocks[block].wrapping_byte_add(at),
+                self.allocations[id].wrapping_byte_add(region.start),
+                region.len(),
+                2,
+            )
+        })
+    }
+    fn store_load(
+        &mut self,
+        id: usize,
+        region: Range<usize>,
+        block: usize,
+        at: usize,
+    ) -> Result<()> {
+        let _guard = self.watch.arm();
+        if self.is_shared(id) {
+            return Err("lent weights cannot change".into());
+        }
+        self.select()?;
+        // SAFETY: both ranges are checked. The stream orders the copy with
+        // this device's launches. Blocks only change in `store_save`, after
+        // the stream is idle, and live until `release` has drained it.
+        self.api.check("load kept weights", unsafe {
+            (self.api.copy_async)(
+                self.allocations[id].wrapping_byte_add(region.start),
+                self.blocks[block].wrapping_byte_add(at),
+                region.len(),
+                1,
+                self.queue.stream,
+            )
+        })
+    }
     fn transfers_beside(&self) -> bool {
         true
     }
@@ -1002,8 +1072,7 @@ impl Host {
         if call.name == verify::ENTRY {
             return Err("private HIP peer verification entry".into());
         }
-        if (call.name == "matrix_project" && self.matrix_info().is_none_or(|m| call.threads != m.2))
-            || (call.name == "matrix_group" && self.matrix_info().is_none())
+        if call.name == "matrix_project" && self.matrix_info().is_none_or(|m| call.threads != m.2)
         {
             return Err("wrong native AMD matrix geometry".into());
         }

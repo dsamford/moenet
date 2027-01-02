@@ -1,5 +1,8 @@
 //! Private dispatch surface. Never accept a library or shader path in a plan.
 use moenet_reference::Result;
+#[path = "dot.rs"]
+#[cfg_attr(not(feature = "hip"), allow(dead_code))]
+pub(crate) mod dot;
 #[path = "intel.rs"]
 #[cfg_attr(not(feature = "intel"), allow(dead_code))]
 pub(crate) mod intel;
@@ -119,6 +122,42 @@ impl Gpu {
             _ => Ok(false),
         }
     }
+    /// A page-locked block for finished weights. None without a store or
+    /// when the system locks no more. CUDA has its own.
+    pub(crate) fn store(&mut self, _bytes: usize) -> Result<Option<u32>> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Ok(None),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.store(_bytes),
+        }
+    }
+    pub(crate) fn store_save(
+        &mut self,
+        _from: (u32, usize),
+        _to: (u32, usize),
+        _len: usize,
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("CUDA keeps its own store".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.store_save(_from, _to, _len),
+        }
+    }
+    pub(crate) fn store_load(
+        &mut self,
+        _to: (u32, usize),
+        _from: (u32, usize),
+        _len: usize,
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("CUDA keeps its own store".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.store_load(_to, _from, _len),
+        }
+    }
     /// One host buffer that kernels use in place. None when this backend
     /// has none.
     pub fn host_buffer(&mut self, bytes: usize) -> Result<Option<u32>> {
@@ -176,6 +215,7 @@ impl Gpu {
         #[cfg(feature = "hip")]
         if backend == "hip" {
             r9700::initialize()?;
+            dot::initialize()?;
         }
         #[cfg(feature = "intel")]
         if backend == "intel" {
@@ -376,6 +416,9 @@ fn valid_tile(label: &str, columns: u32, threads: u32) -> bool {
     native_tile(kind, columns, threads)
 }
 
+#[cfg(all(feature = "hip", feature = "qualification"))]
+#[path = "dot_check.rs"]
+pub(crate) mod dot_check;
 #[cfg(all(test, feature = "intel"))]
 #[path = "intel_index_tests.rs"]
 mod intel_index_tests;
