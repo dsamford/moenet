@@ -190,6 +190,43 @@ fn only_one_local_card_may_go_without_flash_layers() {
     assert!(p.cuts.len() == 1 && p.ranges[0].cuts.len() == 1 && p.ranges[0].end == 50);
 }
 
+/// A worker with all files, and one with those from routed layer `from` on.
+fn some_files(whole: usize, from: usize, most: usize) -> [Remote; 2] {
+    let ends = |from: usize, most: usize| (0..36).map(|l| if l < from { l } else { (l + most).min(36) }).collect();
+    let card = |from, most| vec![Card { ends: ends(from, most), speed: FAST }];
+    [Remote { cards: card(0, whole), ..remote(30, FAST, 30.) }, Remote { cards: card(from, most), ..remote(30, FAST, 60.) }]
+}
+
+#[test]
+fn single_layers_only_go_where_their_files_are() {
+    let local = || [Card { ends: (0..36).map(|l| (l + 5).min(36)).collect(), speed: FAST }];
+    for turned in [false, true] {
+        let mut all = some_files(29, 32, 2);
+        if turned {
+            all.reverse();
+        }
+        let p = super::choose(Family::Flash, &local(), &all, 256, 1, 1, 0).unwrap();
+        let [a, b] = &p.ranges[..] else { panic!("{:?}", p.ranges) };
+        assert_eq!((a.worker, b.worker), if turned { (1, 0) } else { (0, 1) });
+        assert!(a.end == b.first && b.first >= 48 && b.end == 50, "{:?}", p.ranges);
+    }
+}
+
+#[test]
+fn a_refusal_names_the_blocks_that_nobody_has() {
+    let local = [Card { ends: (0..36).map(|l| (l + 5).min(36)).collect(), speed: FAST }];
+    let [whole, some] = some_files(29, 32, 2);
+    let why = |all: &[Remote]| super::choose(Family::Flash, &local, all, 256, 1, 1, 0).err().unwrap();
+    let e = why(&[some]);
+    assert!(e.is::<Absent>() && e.to_string().contains("the blocks 9-44. This machine can hold the first 5 of 36"), "{e}");
+    // Each block is there, but not all at once.
+    let e = why(&[whole]);
+    assert!(!e.is::<Absent>() && e.to_string().contains("don't fit"), "{e}");
+    let hole = Remote { cards: vec![Card { ends: (0..36).map(|l| if [7, 20, 21].contains(&l) { l } else { l + 1 }).collect(), speed: FAST }], ..remote(30, FAST, 1.) };
+    let e = why(&[hole]).to_string();
+    assert!(e.contains("the blocks 12, 29-31. "), "{e}");
+}
+
 #[test]
 fn a_slow_link_leaves_the_layers_evenly_divided() {
     // With 32-bit values, the link is slower than any division of the layers.

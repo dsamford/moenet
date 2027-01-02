@@ -153,16 +153,44 @@ pub fn choose(family: Family, local: &[Card], remotes: &[Remote], rows: u32, fra
     })
 }
 
-/// Why there is no chain, in numbers that the owner can change.
-fn misfit(family: Family, local: &[Card], remotes: &[Remote]) -> String {
+/// A worker isn't connected, for example because it still tests its card, or
+/// nobody has some blocks. That isn't a failed start: a worker may still come.
+#[derive(Debug)]
+pub struct Absent(pub String);
+
+impl std::fmt::Display for Absent {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Absent {}
+
+/// Why there is no chain, with what the owner can change.
+fn misfit(family: Family, local: &[Card], remotes: &[Remote]) -> crate::Error {
     // One card goes on where the one before ends.
     let end = |cards: &[Card], first: usize| cards.iter().fold(first, |l, c| c.ends.get(l).copied().unwrap_or(l).max(l));
-    let longest = |cards: &[Card]| (0..family.routed().len()).map(|l| end(cards, l) - l).max().unwrap_or(0);
+    // This machine is always the first one. A worker may have only some files.
+    let all = family.routed().len();
+    let has = |l: usize| l < end(local, 0) || remotes.iter().flat_map(|r| &r.cards).any(|c| c.ends.get(l).is_some_and(|e| *e > l));
+    let missing: Vec<usize> = (0..all).filter(|l| !has(*l)).collect();
+    if !missing.is_empty() && !remotes.is_empty() {
+        let runs = missing.chunk_by(|a, b| a + 1 == *b).filter_map(|r| {
+            let (first, next) = (block(family, r[0])?, block(family, r[r.len() - 1] + 1)?);
+            Some(if first + 1 == next { first.to_string() } else { format!("{first}-{}", next - 1) })
+        });
+        return Absent(format!(
+            "nobody here can take the blocks {}. This machine can hold the first {} of {all} routed layers, and no connected worker offers these blocks. It may lack their files or the memory",
+            runs.collect::<Vec<_>>().join(", "), end(local, 0)
+        )).into();
+    }
+    let longest = |cards: &[Card]| (0..all).map(|l| end(cards, l) - l).max().unwrap_or(0);
     let others: Vec<_> = remotes.iter().map(|r| longest(&r.cards).to_string()).collect();
     format!(
         "the layers don't fit on the connected cards. This machine can hold the first {} of {} routed layers, the workers at most {}. A higher `budget_mib` or a smaller `tile` in `serve.plan` leaves more room for them",
-        end(local, 0), family.routed().len(), others.join(" + ")
+        end(local, 0), all, others.join(" + ")
     )
+    .into()
 }
 
 #[cfg(test)]

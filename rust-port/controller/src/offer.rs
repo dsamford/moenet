@@ -1,6 +1,6 @@
 //! What a worker's owner allows, and how a coordinator's request becomes the
 //! engine's start file. Only the owner names programs, files and cards.
-use crate::{class::Format, crypto, mac, report, selftest::{self, Subject}, session_rules, speed, state, wire::LIMITS, Result};
+use crate::{class::Format, crypto, mac, report, selftest::{self, Subject}, session_rules, speed, state, wire::LIMITS, Final, Result};
 use moenet_reference::{prefill, Family};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -10,7 +10,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use tokio::{io::AsyncWriteExt, process::Command, sync::watch, time::timeout};
 
 /// What the engine keeps free on every card.
 pub const HEADROOM: u64 = 2 << 30;
@@ -102,9 +102,26 @@ pub struct Device {
     /// If this card isn't as fast as the file's `layer_ms` says.
     #[serde(default)]
     pub layer_ms: Option<Speed>,
+    /// For this card instead of the file's `expert_slots`.
+    #[serde(default)]
+    pub expert_slots: Option<usize>,
     /// Further cards that hold some experts of this card's layers.
     #[serde(default)]
     pub helpers: Vec<Helper>,
+}
+
+/// As in the engine's own stages.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Store {
+    Mib(u32),
+    Auto(Auto),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Auto {
+    Auto,
 }
 
 /// A card with experts only. Its owner chooses them, for each model block by
@@ -141,7 +158,7 @@ impl Device {
     pub fn all(&self) -> impl Iterator<Item = Self> + '_ {
         let helper = |h: &Helper| Self {
             backend: h.backend.clone(), index: h.index, product: h.product.clone(), pci: h.pci.clone(), budget_mib: h.budget_mib,
-            paths: self.paths.clone(), layer_ms: None, helpers: vec![],
+            paths: self.paths.clone(), layer_ms: None, expert_slots: self.expert_slots, helpers: vec![],
         };
         std::iter::once(Self { helpers: vec![], ..self.clone() }).chain(self.helpers.iter().map(helper))
     }
@@ -266,6 +283,10 @@ pub struct Allowed {
     /// Optional expert residency limit per routed layer on each card, set only by the owner.
     #[serde(default)]
     pub expert_slots: Option<usize>,
+    /// Most host memory for the experts of each card that don't stay on it,
+    /// or "auto". Only for the engine here. Without it, the engine decides.
+    #[serde(default)]
+    pub expert_store_mib: Option<Store>,
     #[serde(deserialize_with = "cards")]
     pub device: Vec<Device>,
     /// The largest context.
@@ -516,8 +537,12 @@ impl Allowed {
         if a.family == Family::Flash && a.attention == Some(Attention::Precise) {
             return Err("Flash requires exact attention".into());
         }
-        if a.expert_slots.is_some_and(|n| !(1..=a.family.config().experts).contains(&n)) {
+        let slots = a.device.iter().map(|d| d.expert_slots).chain([a.expert_slots]);
+        if slots.flatten().any(|n| !(1..=a.family.config().experts).contains(&n)) {
             return Err("invalid expert_slots in the offer".into());
+        }
+        if a.expert_store_mib.is_some() && a.device.iter().any(|d| a.slots(d).is_none()) {
+            return Err("`expert_store_mib` in the offer needs `expert_slots` for each card".into());
         }
         a.layer_ms.map(Speed::check).transpose()?;
         let all: Vec<Device> = a.cards().collect();
@@ -593,11 +618,15 @@ impl Allowed {
         self.model.get(first.checked_sub(self.base)?..end.checked_sub(self.base)?)
     }
 
+    fn slots(&self, d: &Device) -> Option<usize> {
+        d.expert_slots.or(self.expert_slots)
+    }
+
     /// Every card for the test before the first use, with one of `paths`.
     pub fn subjects(&self, path: &str) -> Vec<Subject<'_>> {
         let subject = |d: Device| {
             let device = d.engine(d.budget_mib, path);
-            Subject { engine: &self.engine, family: self.family, shards: &self.model, layer_files: self.layer_files, expert_slots: self.expert_slots, device, attention: self.attention(), skip: self.skip_selftest }
+            Subject { engine: &self.engine, family: self.family, shards: &self.model, layer_files: self.layer_files, expert_slots: self.slots(&d), device, attention: self.attention(), skip: self.skip_selftest }
         };
         self.cards().map(subject).collect()
     }
@@ -641,6 +670,27 @@ impl Allowed {
         Ok(())
     }
 
+    /// The digests of single layers, before the coordinator hears of them. With
+    /// whole shards that would take minutes, and every worker has the same
+    /// ones. The engine checks all its files again when it loads. False if the
+    /// owner stops the program meanwhile.
+    pub async fn verify_layers(&self, stop: &watch::Receiver<bool>) -> Result<bool> {
+        if !self.layer_files {
+            return Ok(true);
+        }
+        eprintln!("moenet_files,checking the digests of {} layer files", self.model.len());
+        for f in &self.model {
+            if *stop.borrow() {
+                return Ok(false);
+            }
+            let (path, sha) = (f.file.clone(), moenet_transport::digest(&f.sha256)?);
+            tokio::task::spawn_blocking(move || moenet_transport::verify(&path, sha))
+                .await?
+                .map_err(|_| Final(format!("{} is missing, or its digest isn't the one in the offer", f.file.display())))?;
+        }
+        Ok(!*stop.borrow())
+    }
+
     /// Kernels that the owner allows on every card.
     pub fn paths(&self) -> Vec<String> {
         let all = |p: &&String| self.device.iter().all(|d| d.paths.contains(p));
@@ -660,8 +710,11 @@ impl Allowed {
     /// One card's stage, before `place`.
     fn part(&self, d: &Device, budget: u64, path: &str) -> Value {
         let mut stage = json!({"first": 0, "end": 1, "device": d.engine(budget, path)});
-        if let Some(slots) = self.expert_slots {
+        if let Some(slots) = self.slots(d) {
             stage["expert_slots"] = slots.into();
+        }
+        if let Some(store) = &self.expert_store_mib {
+            stage["expert_store_mib"] = json!(store);
         }
         stage
     }
